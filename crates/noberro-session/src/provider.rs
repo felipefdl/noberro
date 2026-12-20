@@ -1,0 +1,470 @@
+//! The provider seam: a realtime speech-to-speech conversation with a voice model, in provider-neutral terms.
+//!
+//! A [`ProviderFactory`] opens a [`VoiceProvider`] for one conversation. [`VoiceProvider::connect`] opens its
+//! connection and returns that connection's [`ProviderEvent`]s; calling it again after a drop resumes the same
+//! conversation. Everything the session sends is sequenced by the provider: it never splits a function call from its
+//! output and holds items while the connection is down.
+
+pub mod openai;
+mod responses;
+mod sample;
+pub mod xai;
+
+pub use sample::{ENGLISH, SampleText, VoiceSamples, sample_text};
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+use crate::audio::Pcm;
+use crate::util::BoxFuture;
+
+/// Times a provider's wire events for the detailed log ([`crate::logging`]): since the connection opened and since
+/// the event before.
+#[derive(Debug, Default)]
+pub(crate) struct WireClock {
+  opened: std::cell::Cell<Option<std::time::Instant>>,
+  last: std::cell::Cell<Option<std::time::Instant>>,
+}
+
+impl WireClock {
+  /// A connection opens: both times count from now.
+  pub(crate) fn open(&self) {
+    let now = std::time::Instant::now();
+    self.opened.set(Some(now));
+    self.last.set(Some(now));
+  }
+
+  /// Milliseconds since the connection opened and since the previous event.
+  pub(crate) fn stamp(&self) -> (u128, u128) {
+    let now = std::time::Instant::now();
+    let since = |at: Option<std::time::Instant>| at.map_or(0, |at| now.duration_since(at).as_millis());
+    let stamp = (since(self.opened.get()), since(self.last.get()));
+    self.last.set(Some(now));
+    stamp
+  }
+
+  /// Whether the detailed log is on: what [`WireClock::log`] writes is only built when it is.
+  pub(crate) fn on() -> bool {
+    tracing::enabled!(tracing::Level::DEBUG)
+  }
+
+  /// Logs a wire event at DEBUG with its times, credentials replaced; `direction` is `sent` or `received`.
+  pub(crate) fn log(&self, direction: &'static str, event: &Value) {
+    if tracing::enabled!(tracing::Level::DEBUG) {
+      let (t_ms, dt_ms) = self.stamp();
+      tracing::debug!(t_ms, dt_ms, event = %crate::logging::redacted(event), "{direction}");
+    }
+  }
+}
+
+/// A function the model may call; the session runs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionSpec {
+  /// The name the model calls.
+  pub name: String,
+  /// What it does.
+  pub description: String,
+  /// JSON Schema object of its arguments.
+  pub parameters: Value,
+}
+
+/// A tool offered to the model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderTool {
+  /// A function the session runs.
+  Function(FunctionSpec),
+  /// An MCP server the provider connects to from its own cloud.
+  RemoteMcp {
+    /// Its label.
+    label: String,
+    /// Its Streamable HTTP address.
+    url: String,
+    /// Headers for every request (an `Authorization` header included).
+    headers: BTreeMap<String, String>,
+  },
+  /// The provider's own web search.
+  WebSearch,
+  /// The provider's own X search.
+  XSearch,
+}
+
+/// What a conversation is set up with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSetup {
+  /// The API key.
+  pub api_key: String,
+  /// The realtime model.
+  pub model: String,
+  /// The voice.
+  pub voice: String,
+  /// The system prompt of the model that does the work: the voice model itself, or the backend of a
+  /// [`Delegation`].
+  pub instructions: String,
+  /// A BCP-47 language code that biases transcription.
+  pub language_hint: Option<String>,
+  /// Let the model reason before answering.
+  pub reasoning: bool,
+  /// The tools.
+  pub tools: Vec<ProviderTool>,
+  /// How fast the voice speaks; normal is left out of the provider's settings.
+  pub speed: crate::config::Speed,
+  /// For a provider whose voice model hands its work to a backend model
+  /// ([`ProviderInfo::backend_models`]); `None` when the voice model does the work itself.
+  pub delegation: Option<Delegation>,
+}
+
+/// How a voice model that only converses is paired with the backend model that reasons and calls the tools.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delegation {
+  /// The backend model; it gets [`SessionSetup::instructions`] and the tools.
+  pub backend_model: String,
+  /// The voice model's own short prompt: how to speak and when to delegate
+  /// ([`crate::prompts::voice_instructions`]).
+  pub voice_instructions: String,
+}
+
+/// What a connection reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderEvent {
+  /// The session is configured and takes audio.
+  Ready,
+  /// Assistant audio.
+  Audio(Pcm),
+  /// The pause inside or after assistant speech, from a provider that streams it: played, so the stream stays
+  /// continuous, but nobody speaks in it.
+  Silence(Pcm),
+  /// The user started speaking: stop playback.
+  UserSpeechStarted,
+  /// The user stopped speaking.
+  UserSpeechStopped,
+  /// What the user said.
+  UserTranscript(String),
+  /// More of what the assistant is saying.
+  AssistantDelta(String),
+  /// The assistant's response ended.
+  TurnDone,
+  /// The model called a function the session runs.
+  FunctionCall {
+    /// Pass back with the output.
+    call_id: String,
+    /// The function.
+    name: String,
+    /// JSON arguments.
+    arguments: String,
+  },
+  /// The provider runs a tool itself (search, remote MCP); for display.
+  HostedTool(String),
+  /// That tool finished. Only a provider that can tell sends it.
+  HostedToolDone(String),
+  /// A model behind the voice model started work on a request (`true`), or all the work it had is done (`false`).
+  /// Sent by a provider whose voice model delegates ([`Delegation`]): the voice may say nothing while it lasts.
+  Working(bool),
+  /// A provider error that did not end the connection.
+  Error(String),
+  /// The connection ended; the last event of its stream.
+  Closed(Option<String>),
+}
+
+/// The close reason of a connection task that panicked: reported like any other close, since a task that dies
+/// without a word leaves the session waiting for a connection that never comes.
+pub(crate) const CRASHED: &str = "the connection crashed";
+
+/// One conversation with a realtime voice model.
+pub trait VoiceProvider: Send + Sync {
+  /// Opens the connection (closing any open one) and returns its events, which end with [`ProviderEvent::Closed`].
+  /// After a drop it resumes the same conversation.
+  fn connect(&self) -> mpsc::UnboundedReceiver<ProviderEvent>;
+  /// Microphone audio; dropped while the connection is not ready.
+  fn send_audio(&self, pcm: Pcm);
+  /// A typed user turn.
+  fn send_text(&self, text: String);
+  /// App context (a late tool result, a catch-up, agent updates) the model should answer.
+  fn send_follow_up(&self, text: String);
+  /// App context the model takes in without answering it (the agent the person put in front): nothing is spoken for
+  /// it, and the answers that follow have it.
+  fn send_context(&self, text: String);
+  /// The conversation so far as text, for the connections after the first: a provider whose service may lose the
+  /// conversation it resumes keeps it where the next connection's model reads it. A newer text replaces the older.
+  fn send_history(&self, text: String);
+  /// The system prompt again, for the connections after the first: replaces [`SessionSetup::instructions`] once the
+  /// memory in it was rewritten while the conversation is open.
+  fn send_instructions(&self, text: String);
+  /// The output of a function call.
+  fn send_function_output(&self, call_id: String, output: String);
+  /// Replaces the tools.
+  fn update_tools(&self, tools: Vec<ProviderTool>);
+  /// The output of a function call, without asking the model to answer it (the call ends the conversation).
+  fn acknowledge_function(&self, call_id: String, output: String);
+  /// Drops the connection as a network failure would; [`VoiceProvider::connect`] resumes.
+  fn disconnect(&self);
+  /// Ends the conversation.
+  fn close(&self);
+}
+
+/// Answers questions about an image with a provider's image model.
+pub trait VisionProvider: Send + Sync {
+  /// Describes `image` following `instructions`, answering `question`.
+  fn describe<'a>(
+    &'a self,
+    image: VisionImage<'a>,
+    instructions: &'a str,
+    question: &'a str,
+  ) -> BoxFuture<'a, Result<String, String>>;
+
+  /// Opens the connection ahead of a request (while a capture is being taken), when one is not already open.
+  fn warm_up(&self) -> BoxFuture<'_, ()> {
+    Box::pin(std::future::ready(()))
+  }
+}
+
+/// One-shot text work with a provider's text model, such as compacting the conversation memory.
+pub trait TextProvider: Send + Sync {
+  /// The model's answer to `input` following `instructions`.
+  fn complete<'a>(&'a self, instructions: &'a str, input: &'a str) -> BoxFuture<'a, Result<String, String>>;
+}
+
+/// An encoded image for [`VisionProvider::describe`].
+#[derive(Debug, Clone, Copy)]
+pub struct VisionImage<'a> {
+  /// The encoded bytes.
+  pub bytes: &'a [u8],
+  /// Their media type, such as `image/jpeg`.
+  pub mime: &'a str,
+}
+
+/// Opens conversations by provider id.
+pub trait ProviderFactory: Send + Sync {
+  /// A conversation with `provider` set up with `setup`, not yet connected.
+  fn open(&self, provider: &str, setup: SessionSetup) -> Result<Arc<dyn VoiceProvider>, String>;
+
+  /// `provider`'s image model `model`, when it has one.
+  fn vision(&self, provider: &str, api_key: String, model: String) -> Option<Arc<dyn VisionProvider>> {
+    let _ = (provider, api_key, model);
+    None
+  }
+
+  /// `provider`'s text model ([`ProviderInfo::text_model`]), when it has one.
+  fn text(&self, provider: &str, api_key: String) -> Option<Arc<dyn TextProvider>> {
+    let _ = (provider, api_key);
+    None
+  }
+}
+
+/// A voice provider the session can use, as settings list it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+  clippy::struct_excessive_bools,
+  reason = "independent capabilities, each read on its own"
+)]
+pub struct ProviderInfo {
+  /// The id in [`crate::Config::provider`] and the key of its settings.
+  pub id: &'static str,
+  /// The name people see.
+  pub name: &'static str,
+  /// Its realtime voice models, the default first.
+  pub voice_models: &'static [&'static str],
+  /// It runs a web search tool of its own ([`crate::config::ProviderSettings::web_search`]).
+  pub web_search: bool,
+  /// It runs an X search tool of its own ([`crate::config::ProviderSettings::x_search`]).
+  pub x_search: bool,
+  /// It can change how fast its voice speaks ([`crate::config::ProviderSettings::speed`]).
+  pub speed: bool,
+  /// Its best image model, for screen captures ([`crate::config::ScreenSettings::vision_model`]).
+  pub vision_model: &'static str,
+  /// Its text model for background work: compacting the conversation memory.
+  pub text_model: &'static str,
+  /// The models delegated work runs on, the default first ([`crate::config::ProviderSettings::backend_model`]); empty
+  /// when the voice model does the work itself.
+  pub backend_models: &'static [&'static str],
+  /// How much audio playback keeps queued before it starts a stretch of speech. Zero for a provider that sends a
+  /// reply faster than it plays; more for one that sends audio as it is generated, whose stalls would otherwise be
+  /// holes in the speech.
+  pub playout_lead: std::time::Duration,
+  /// Its connection may rest while nobody speaks: a dropped connection resumes the conversation, and the service
+  /// bills a connection for its whole duration.
+  pub rests: bool,
+  /// The published prices of its voice sessions, when known, for the session's cost estimate
+  /// ([`crate::SessionEvent::Usage`]): the time its connections were up at the per-minute price, plus the per-text
+  /// price for each text item the session had it create. xAI's are from <https://docs.x.ai/developers/pricing>, where
+  /// a session under server turn detection is billed for its whole duration. The estimate leaves out the provider's
+  /// own search tools, voice samples, and the text and vision models.
+  pub voice_prices: Option<VoicePrices>,
+}
+
+/// What a provider charges for a voice session, in millionths of a US dollar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoicePrices {
+  /// Per minute a connection is up.
+  pub minute_micro_usd: u32,
+  /// Per text item the session has the provider create in the conversation.
+  pub text_micro_usd: u32,
+}
+
+/// Every built-in provider, in the order settings list them. [`BuiltinProviders`] opens each.
+pub const PROVIDERS: &[ProviderInfo] = &[
+  ProviderInfo {
+    id: "xai",
+    name: "xAI",
+    voice_models: xai::VOICE_MODELS,
+    web_search: true,
+    x_search: true,
+    speed: true,
+    vision_model: xai::VISION_MODEL,
+    text_model: xai::TEXT_MODEL,
+    backend_models: &[],
+    playout_lead: std::time::Duration::ZERO,
+    rests: true,
+    // https://docs.x.ai/developers/pricing: $0.08 per minute of a realtime voice session and $0.004 per text input.
+    // A session under server turn detection is billed for its whole duration, silence included.
+    voice_prices: Some(VoicePrices {
+      minute_micro_usd: 80_000,
+      text_micro_usd: 4_000,
+    }),
+  },
+  ProviderInfo {
+    id: "openai",
+    name: "OpenAI",
+    voice_models: openai::VOICE_MODELS,
+    web_search: true,
+    x_search: false,
+    speed: false,
+    vision_model: openai::VISION_MODEL,
+    text_model: openai::TEXT_MODEL,
+    backend_models: openai::BACKEND_MODELS,
+    playout_lead: openai::PLAYOUT_LEAD,
+    rests: false,
+    voice_prices: None,
+  },
+];
+
+/// The built-in provider with `id`.
+pub fn info(id: &str) -> Option<&'static ProviderInfo> {
+  PROVIDERS.iter().find(|provider| provider.id == id)
+}
+
+/// A voice a provider offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceOption {
+  /// Pass this as the voice.
+  pub id: String,
+  /// Its name.
+  pub name: String,
+  /// Gender and language, such as `Female · En`.
+  pub summary: String,
+}
+
+/// A catalog call failed; the text says why.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct CatalogError(String);
+
+/// The voices `provider` offers to the holder of `api_key`. A successful answer also shows the key works.
+pub async fn voices(provider: &str, api_key: &str) -> Result<Vec<VoiceOption>, CatalogError> {
+  match provider {
+    "xai" => xai::voices(api_key).await,
+    "openai" => openai::voices(api_key).await,
+    other => Err(CatalogError(format!("unknown voice provider {other}"))),
+  }
+}
+
+/// `voice` of `provider` speaking `text`, as 24 kHz mono PCM, for hearing a voice without a conversation.
+/// [`VoiceSamples`] keeps them.
+pub async fn voice_sample(provider: &str, api_key: &str, voice: &str, text: &SampleText) -> Result<Pcm, CatalogError> {
+  match provider {
+    "xai" => xai::voice_sample(api_key, voice, text).await,
+    "openai" => openai::voice_sample(api_key, voice, text).await,
+    other => Err(CatalogError(format!("unknown voice provider {other}"))),
+  }
+}
+
+/// The providers built in: `xai` and `openai`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct BuiltinProviders;
+
+impl ProviderFactory for BuiltinProviders {
+  fn open(&self, provider: &str, setup: SessionSetup) -> Result<Arc<dyn VoiceProvider>, String> {
+    match provider {
+      "xai" => Ok(Arc::new(xai::XaiProvider::new(setup))),
+      "openai" => Ok(Arc::new(openai::OpenAiProvider::new(setup)?)),
+      other => Err(format!("unknown voice provider {other}")),
+    }
+  }
+
+  fn vision(&self, provider: &str, api_key: String, model: String) -> Option<Arc<dyn VisionProvider>> {
+    match provider {
+      "xai" => Some(Arc::new(xai::XaiVision::new(api_key, model))),
+      "openai" => Some(Arc::new(openai::OpenAiVision::new(api_key, model))),
+      _ => None,
+    }
+  }
+
+  fn text(&self, provider: &str, api_key: String) -> Option<Arc<dyn TextProvider>> {
+    match provider {
+      "xai" => Some(Arc::new(xai::XaiText::new(api_key, xai::TEXT_MODEL.to_owned()))),
+      "openai" => Some(Arc::new(openai::OpenAiText::new(
+        api_key,
+        openai::TEXT_MODEL.to_owned(),
+      ))),
+      _ => None,
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::config::Config;
+
+  #[tokio::test]
+  async fn every_listed_provider_opens_and_has_a_default_model() {
+    for provider in PROVIDERS {
+      let config = Config {
+        provider: provider.id.to_owned(),
+        ..Config::default()
+      };
+      let settings = config.provider_settings();
+      let setup = SessionSetup {
+        api_key: String::new(),
+        model: settings.model.clone(),
+        voice: settings.voice,
+        instructions: String::new(),
+        language_hint: None,
+        reasoning: false,
+        tools: Vec::new(),
+        speed: crate::config::Speed::NORMAL,
+        delegation: (!provider.backend_models.is_empty()).then(|| Delegation {
+          backend_model: settings.backend_model,
+          voice_instructions: String::new(),
+        }),
+      };
+      assert!(
+        BuiltinProviders.open(provider.id, setup).is_ok(),
+        "{} opens",
+        provider.id
+      );
+      assert!(
+        BuiltinProviders
+          .vision(provider.id, String::new(), provider.vision_model.to_owned())
+          .is_some()
+      );
+      assert!(BuiltinProviders.text(provider.id, String::new()).is_some());
+      assert_eq!(
+        provider.voice_models.first().copied(),
+        Some(config.provider_settings().model.as_str()),
+        "{} defaults to its first model",
+        provider.id
+      );
+      assert_eq!(
+        provider.backend_models.first().copied().unwrap_or_default(),
+        config.provider_settings().backend_model,
+        "{} defaults to its first backend model",
+        provider.id
+      );
+      assert_eq!(info(provider.id), Some(provider));
+    }
+    assert_eq!(info("nobody"), None);
+  }
+}

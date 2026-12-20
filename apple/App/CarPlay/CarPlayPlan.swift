@@ -1,0 +1,159 @@
+import Foundation
+import NoberroKit
+
+/// What the CarPlay screen shows for the app's state, as plain values `CarPlayScreen` draws with templates.
+///
+/// The category's rules live here, where tests reach them: the voice control template is up exactly while a
+/// conversation is open, which is also exactly while the audio session is active; it shows status, never what was
+/// said; nothing in it asks for the iPhone.
+struct CarPlayPlan: Equatable {
+  /// The voice control template while a conversation is open, or nil.
+  var voice: Voice?
+  /// The list under it, to start a conversation. Empty when no computer is paired, which the list's empty view says.
+  var items: [Item]
+  /// With two or more computers, the list's second section: every computer, the selected one marked. Choosing one
+  /// selects it for Talk and Catch me up. Empty with one computer or none.
+  var computers: [Computer]
+
+  struct Voice: Equatable {
+    var state: CarPlayVoiceState
+    var buttons: [Button]
+  }
+
+  enum Button: Equatable {
+    case mute
+    case unmute
+    case end
+
+    var title: String {
+      switch self {
+      case .mute: "Mute"
+      case .unmute: "Unmute"
+      case .end: "End"
+      }
+    }
+
+    var symbol: String {
+      switch self {
+      case .mute: "mic.fill"
+      case .unmute: "mic.slash.fill"
+      case .end: "xmark"
+      }
+    }
+  }
+
+  struct Item: Equatable {
+    var title: String
+    var detail: String?
+    var symbol: String
+    var start: ConversationStart
+  }
+
+  struct Computer: Equatable {
+    var id: PairedLink.ID
+    var title: String
+    /// The first address, when another computer has the same name.
+    var detail: String?
+    var isSelected: Bool
+
+    var symbol: String { isSelected ? "checkmark.circle.fill" : "desktopcomputer" }
+  }
+
+  /// The microphone permission, which CarPlay never asks for: the prompt would be on the iPhone.
+  enum Microphone: Equatable {
+    case granted
+    case undetermined
+    case denied
+  }
+
+  static let emptyTitle = "Not paired"
+  static let emptySubtitle = "Noberro isn't paired with a computer yet."
+  static let computersHeader = "Computers"
+
+  /// `conversationComputer`: the computer of the current or last conversation. Why it ended shows only while that
+  /// computer is still the selected one.
+  init(
+    state: ConversationState, isMuted: Bool, conversationComputer: PairedLink.ID?, computers list: ComputerList,
+    microphone: Microphone
+  ) {
+    voice =
+      state.isLive
+      ? Voice(state: CarPlayVoiceState(state, isMuted: isMuted), buttons: [isMuted ? .unmute : .mute, .end]) : nil
+    guard let selected = list.selected else {
+      items = []
+      computers = []
+      return
+    }
+    let computerName = selected.computerName
+    computers =
+      list.links.count < 2
+      ? []
+      : list.choices.map { Computer(id: $0.id, title: $0.name, detail: $0.address, isSelected: $0.isSelected) }
+    var detail: String?
+    if microphone != .granted {
+      detail = "Microphone not allowed"
+    } else if case .ended(let end) = state, conversationComputer == selected.id {
+      detail = ConversationWording.endReason(end, computerName: computerName)
+    }
+    items = [
+      Item(title: "Talk to \(computerName)", detail: detail, symbol: "waveform", start: .talk),
+      Item(title: "Catch me up", detail: nil, symbol: "text.bubble", start: .brief),
+    ]
+  }
+
+  /// Whether the audio session belongs to an open conversation, the only time the category allows it.
+  var holdsAudioSession: Bool { voice != nil }
+
+  /// Opening Noberro in CarPlay starts a conversation at once, when one can start without the iPhone.
+  static func startsOnConnect(state: ConversationState, isPaired: Bool, microphone: Microphone) -> Bool {
+    isPaired && microphone == .granted && !state.isLive
+  }
+
+  /// A start chosen from the list goes ahead only when it needs nothing from the iPhone.
+  static func canStart(isPaired: Bool, microphone: Microphone) -> Bool {
+    isPaired && microphone == .granted
+  }
+}
+
+/// The voice control template's five states.
+enum CarPlayVoiceState: String, CaseIterable {
+  case connecting
+  case listening
+  case muted
+  case thinking
+  case speaking
+
+  init(_ state: ConversationState, isMuted: Bool) {
+    switch state {
+    case .active(.listening): self = isMuted ? .muted : .listening
+    case .active(.thinking): self = .thinking
+    case .active(.speaking): self = .speaking
+    default: self = .connecting
+    }
+  }
+
+  var titleVariants: [String] {
+    switch self {
+    case .connecting: ["Connecting"]
+    case .listening: ["Listening"]
+    case .muted: ["Muted"]
+    case .thinking: ["Thinking"]
+    case .speaking: ["Speaking"]
+    }
+  }
+
+  /// The waveform mark's frames for the state's animated image.
+  var frames: [BarHeights] {
+    switch self {
+    case .connecting: [0.3, 0.4, 0.5, 0.4].map(BarHeights.scaled)
+    case .listening: [0.4, 0.7, 1, 0.6, 0.8, 0.5].map(BarHeights.scaled)
+    case .muted: [.flat]
+    case .thinking:
+      (0..<6).map { step in
+        let wave = (0..<5).map { index in 0.1 + 0.2 * (0.5 + 0.5 * sin(Double(step - index) * 1.05)) }
+        return BarHeights(first: wave[0], second: wave[1], middle: wave[2], fourth: wave[3], fifth: wave[4])
+      }
+    case .speaking: [0.6, 1, 0.75, 0.9, 0.5, 0.85].map(BarHeights.scaled)
+    }
+  }
+}

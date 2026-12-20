@@ -1,0 +1,3259 @@
+//! The session task. Every state change happens here, one message at a time; timers and slow work run as tasks
+//! that report back with the generation they belong to, so late reports from an ended session are dropped.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::time::Instant;
+
+use super::{Command, Phase, Role, SessionBuilder, SessionEvent, ToolState, TranscriptLine, Usage};
+use crate::audio::{AudioDevice, AudioOpener, Pcm};
+use crate::config::Config;
+use crate::herdr_app::{self, HerdrApp};
+use crate::prompts::{self, shorten};
+use crate::provider::{
+  Delegation, FunctionSpec, ProviderEvent, ProviderFactory, ProviderTool, SessionSetup, TextProvider, VoiceProvider,
+};
+use crate::secrets::{Secrets, keys};
+use crate::tools::{CallResult, Mention, Registry, SourceFactory, SourceStatus, ToolSource, Update, hosted_tools};
+use crate::util::Task;
+
+use super::digests::{self, Digests};
+use super::memory::{HISTORY_CHARS, Memory};
+use super::rest::{self, Feed};
+use super::speech::Speech;
+use super::usage::Meter;
+
+/// How often an open conversation reports what it has taken ([`SessionEvent::Usage`]).
+const USAGE_EVERY: Duration = Duration::from_secs(1);
+/// How long a function call may run before the model gets the deferred placeholder.
+const TOOL_DEADLINE: Duration = Duration::from_secs(6);
+/// The screen look answers a direct question, so its first reply should be the real one: a "still looking"
+/// placeholder followed by the answer reads as a bad first answer. It gets longer before it is deferred.
+const LOOK_DEADLINE: Duration = Duration::from_secs(25);
+/// How long reconnecting may take before the session gives up.
+const RECONNECT_WINDOW: Duration = Duration::from_secs(90);
+/// Waits between reconnect attempts; the last repeats.
+const RECONNECT_DELAYS: [Duration; 5] = [
+  Duration::from_secs(1),
+  Duration::from_secs(2),
+  Duration::from_secs(4),
+  Duration::from_secs(8),
+  Duration::from_secs(15),
+];
+/// How long a reconnect attempt may take to become ready.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one watch call holds.
+const WATCH_WAIT: Duration = Duration::from_secs(25);
+/// How long one watch call may take in all.
+const WATCH_TIMEOUT: Duration = Duration::from_secs(40);
+const WATCH_BACKOFF_START: Duration = Duration::from_secs(5);
+const WATCH_BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// Most characters of one tool output sent to the model.
+/// How often the heard part of an answer is reported while it plays.
+const SPEECH_TICK: Duration = Duration::from_millis(100);
+/// How often that position is logged (debug).
+const SPEECH_LOG_EVERY: Duration = Duration::from_millis(500);
+/// How long the conversation must have been silent before it reopens for changed voice settings.
+const REOPEN_QUIET: Duration = Duration::from_secs(3);
+const MAX_OUTPUT: usize = 16_000;
+const LEVELS_EVERY: Duration = Duration::from_millis(50);
+/// Longest wait for a farewell to finish playing before the conversation ends.
+const FAREWELL_DRAIN: Duration = Duration::from_secs(6);
+/// Longest wait for `end_conversation`'s turn to finish before the conversation ends anyway.
+const FAREWELL_LIMIT: Duration = Duration::from_secs(10);
+/// Longest wait for a catch-up to finish playing.
+const CATCH_UP_DRAIN: Duration = Duration::from_secs(60);
+/// How much longer than its limit a wait for playback lasts while queued audio is still unheard (a stalled output).
+const PLAYOUT_CAP: Duration = Duration::from_secs(180);
+/// Playback counts as finished after this long below `QUIET_LEVEL`.
+const QUIET_FOR: Duration = Duration::from_millis(700);
+const QUIET_LEVEL: f32 = 0.02;
+/// While the backend works, the phase becomes thinking after the output has been quiet this long.
+const WORK_QUIET: Duration = Duration::from_millis(400);
+const DRAIN_POLL: Duration = Duration::from_millis(50);
+/// An update waits for this long without speech from either side before it is told in an open session.
+const UPDATE_PAUSE: Duration = Duration::from_secs(6);
+/// While watching, how long an error stays shown before the phase goes back to watching.
+const WATCH_ERROR_HOLD: Duration = Duration::from_secs(5);
+/// How often a held update looks again while the conversation is busy.
+const UPDATE_POLL: Duration = Duration::from_millis(500);
+/// Longest wait, as a session opens, for the agents that exist (to drop the digests of agents that are gone).
+const LIVE_AGENTS_WAIT: Duration = Duration::from_secs(2);
+/// Longest wait for the agent in front to resolve when a turn starts; past it nothing changes and the next turn tries
+/// again.
+const FRONT_RESOLVE_WAIT: Duration = Duration::from_secs(1);
+/// How long an open conversation must have been quiet before its connection rests.
+const REST_AFTER: Duration = Duration::from_secs(20);
+/// How often a conversation that is busy is looked at again before its connection rests.
+const REST_POLL: Duration = Duration::from_secs(1);
+
+enum Internal {
+  Prepared {
+    generation: u64,
+    prepared: Prepared,
+  },
+  Provider {
+    connection: u64,
+    event: ProviderEvent,
+  },
+  ToolDone {
+    generation: u64,
+    call_id: String,
+    result: CallResult,
+  },
+  ToolDeadline {
+    generation: u64,
+    call_id: String,
+  },
+  ReconnectDue {
+    generation: u64,
+  },
+  ConnectTimeout {
+    generation: u64,
+    connection: u64,
+  },
+  ErrorShown {
+    generation: u64,
+  },
+  /// What the assistant said on its own (a brief, Watch's announcement) has played.
+  Played {
+    generation: u64,
+  },
+  EndNow {
+    generation: u64,
+  },
+  UpdatesDue {
+    generation: u64,
+  },
+  Updates(Vec<Update>),
+  SpeechTick,
+  WorkTick,
+  /// Time to report what the open conversation has taken.
+  UsageTick {
+    generation: u64,
+  },
+  ReopenCheck {
+    generation: u64,
+  },
+  Compacted {
+    token: u64,
+    result: Result<String, String>,
+    covered: usize,
+  },
+  Watchers(Vec<Arc<dyn ToolSource>>),
+  /// A digest request ended.
+  Digested(Digested),
+  /// The agents that existed when the agents were first watched, to digest.
+  DigestSeed(Vec<Mention>),
+  ToolsSynced {
+    generation: u64,
+    specs: Vec<FunctionSpec>,
+    statuses: Vec<SourceStatus>,
+  },
+  /// The microphone carried sound (a non-zero sample), reported at most once a second.
+  Heard,
+  /// The microphone of the audio opened `audio`-th ended: the device closed itself (the opener switched to another).
+  AudioEnded {
+    audio: u64,
+  },
+  /// The quiet before a rest may be over.
+  RestCheck {
+    generation: u64,
+  },
+  /// The window focused this agent for the app (`auto_focus`).
+  Focused(String),
+  /// The agent a call names resolved, for the check against the agent the person just put in front.
+  CallTarget(CallTarget),
+  /// A step of the check of the agent in front ended.
+  Front {
+    generation: u64,
+    step: FrontStep,
+  },
+}
+
+/// A step of the check of the agent in front.
+enum FrontStep {
+  /// The read ended: the handle in front, or `None` when none could be read. A `baseline` read is taken as told:
+  /// as the session opens the prompt names that agent, and after `start_agent` it is the agent the model started.
+  Read { handle: Option<String>, baseline: bool },
+  /// The agent in front resolved, or `None` when it took longer than [`FRONT_RESOLVE_WAIT`].
+  Resolved {
+    handle: String,
+    result: Option<Result<Mention, String>>,
+  },
+}
+
+struct Prepared {
+  api_key: String,
+  specs: Vec<FunctionSpec>,
+  guidance: String,
+  watchers: bool,
+  statuses: Vec<SourceStatus>,
+  /// The agents that exist now, read only while there are digests to prune and date.
+  live: Option<Vec<Mention>>,
+}
+
+/// What a digest request came to.
+struct Digested {
+  token: u64,
+  agent: Mention,
+  /// How long the summary took, once its turn came.
+  ms: u128,
+  result: Result<String, String>,
+}
+
+struct ToolRun {
+  name: String,
+  arguments: String,
+  /// Answered with the placeholder; the result goes out as a follow-up.
+  background: bool,
+  _task: Task,
+  deadline: Option<Task>,
+}
+
+/// The provider connection resting while nobody speaks ([`crate::provider::ProviderInfo::rests`]).
+#[derive(Default)]
+struct Rest {
+  /// When the conversation was last not quiet.
+  stirred: Option<Instant>,
+  /// Looks again once the quiet may have lasted [`REST_AFTER`].
+  check: Option<Task>,
+  state: RestState,
+}
+
+#[derive(Default)]
+enum RestState {
+  #[default]
+  Awake,
+  /// Disconnected for quiet; the microphone is held.
+  Resting,
+  /// Connecting again, with the connect timeout.
+  Waking { _timeout: Task },
+}
+
+struct Reconnect {
+  started: Instant,
+  reason: String,
+  attempt: usize,
+  /// A connect is open and waiting for the session to become ready.
+  in_flight: bool,
+  /// The backoff sleep, or the timeout of the attempt in flight.
+  timer: Option<Task>,
+}
+
+/// Who opened the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Opener {
+  /// The person (talk, toggle).
+  #[default]
+  Person,
+  /// The same conversation opened again with the provider (changed voice settings, a reset context).
+  Reopen,
+  /// Watch, to announce updates.
+  Watch,
+  /// [`super::Session::brief`].
+  Brief,
+}
+
+/// A catch-up asked for in this session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CatchUp {
+  /// A brief that opened the session.
+  Brief,
+  /// Asked for in a session already open; nothing follows.
+  InSession,
+}
+
+/// An update held for the person, one per agent.
+struct Held {
+  update: Update,
+  /// Told without being asked (at the next pause of an open conversation, or a conversation opens for it): Watch
+  /// was on when it arrived, or the open conversation had touched its agent.
+  announce: bool,
+}
+
+/// What resolving a call's `agent` argument came to, for the call it belongs to. `None`: not in time.
+struct CallTarget {
+  generation: u64,
+  call_id: String,
+  result: Option<Result<Mention, String>>,
+}
+
+/// What the open session is for and what happened in it so far. Reset by every start and teardown.
+#[derive(Default)]
+#[expect(
+  clippy::struct_excessive_bools,
+  reason = "independent facts about one session, each read on its own"
+)]
+struct Turns {
+  opener: Opener,
+  /// The assistant said something.
+  assistant_spoke: bool,
+  /// The catch-up waiting for its end, if any.
+  catch_up: Option<CatchUp>,
+  /// A catch-up to ask for once the provider exists.
+  catch_up_queued: Option<CatchUp>,
+  /// The assistant speaks on its own (a brief, Watch's announcement), until that has played or the person joins in.
+  /// The microphone stays open throughout.
+  speaking_alone: bool,
+  /// Updates sent in Watch's announcement and not yet told: back to the queue if the session fails first.
+  announcing: Vec<Update>,
+  /// `end_conversation` was called.
+  ending: bool,
+  /// Waits for playback to finish, or for the end after a catch-up.
+  finish: Option<Task>,
+  /// Ends the conversation if `end_conversation`'s turn never finishes.
+  end_fallback: Option<Task>,
+  /// The person is speaking (server VAD).
+  user_speaking: bool,
+  /// The assistant's response is streaming.
+  assistant_turn_open: bool,
+  /// Delivers held updates at the next pause.
+  update_timer: Option<Task>,
+  /// The handle of the agent the model was last told is in front in the Herdr window, or that Noberro put in front.
+  front_told: Option<String>,
+  /// The agent the person put in front in this turn (a note told the model so), until a call was declined for
+  /// another agent or the person's next turn starts.
+  front_moved: Option<Mention>,
+  /// The check of the agent in front in flight (reading it, then resolving it), if any.
+  front_check: Option<Task>,
+  /// Typed texts held until that check is over, in order, so a note about the agent in front reaches the provider
+  /// first.
+  held_texts: Vec<String>,
+  /// The connection resting while nobody speaks.
+  rest: Rest,
+  /// What the conversation has taken so far.
+  meter: Meter,
+  /// The session's instructions without the memory sections.
+  base: String,
+  /// The addresses of the agents this conversation touched: a tool result was about them (an overview of several
+  /// excepted), or their update was told. Their updates are told at the next pause.
+  touched: Vec<String>,
+}
+
+/// What the Herdr window shows for an answer line.
+struct Showing {
+  line: u64,
+  agents: Vec<Mention>,
+  /// A brief over several agents, marked as the voice reaches each.
+  brief: bool,
+  reached: Option<usize>,
+}
+
+struct Audio {
+  /// Which opening of audio this is, so the end of an earlier one's microphone is told apart.
+  id: u64,
+  device: Arc<dyn AudioDevice>,
+  _mic: Task,
+  _levels: Task,
+}
+
+struct Watch {
+  _task: Task,
+}
+
+/// What a model behind the voice model is doing ([`ProviderEvent::Working`]), for a provider whose voice delegates.
+#[derive(Default)]
+struct BackendWork {
+  /// It is at work.
+  working: bool,
+  /// The user was mid-utterance when that work began: those words are the request it works on.
+  request_open: bool,
+  /// What the user said after that work began and before it ended.
+  words: Option<String>,
+  /// Ticks while the work lasts, to show it once the voice goes quiet.
+  tick: Option<Task>,
+  /// Since when the output has been quiet during the work.
+  quiet: Option<Instant>,
+}
+
+pub(super) struct Actor {
+  config: Config,
+  secrets: Arc<dyn Secrets>,
+  audio_opener: Option<AudioOpener>,
+  providers: Arc<dyn ProviderFactory>,
+  sources: Arc<dyn SourceFactory>,
+  registry: Registry,
+  events: broadcast::Sender<SessionEvent>,
+  phase_tx: watch::Sender<Phase>,
+  internal: mpsc::UnboundedSender<Internal>,
+  internal_rx: Option<mpsc::UnboundedReceiver<Internal>>,
+  /// Bumped on every start and teardown so late reports from an old session are dropped.
+  generation: u64,
+  /// Bumped on every connect so events from a replaced connection are dropped.
+  connection: u64,
+  provider: Option<Arc<dyn VoiceProvider>>,
+  /// Where the microphone goes.
+  feed: watch::Sender<Feed>,
+  audio: Option<Audio>,
+  /// Audio opened so far; the id of the latest [`Audio`].
+  audio_opened: u64,
+  muted: bool,
+  preparing: Option<Task>,
+  forwarder: Option<Task>,
+  tool_sync: Option<Task>,
+  tools: HashMap<String, ToolRun>,
+  reconnect: Option<Reconnect>,
+  watches: HashMap<String, Watch>,
+  watch_refresh: Option<Task>,
+  /// Updates held for the person, one per agent: those marked to announce are told without being asked, the rest
+  /// wait for `recent_updates` or a catch-up.
+  pending: Vec<Held>,
+  /// Watch is on: every update is announced, and one arriving with no conversation open opens one. Never saved.
+  watch: bool,
+  /// Returns an error shown while watching to the watching phase.
+  error_hold: Option<Task>,
+  /// The Herdr window, while `[herdr_app]` is enabled.
+  herdr: Option<HerdrApp>,
+  /// The agents this turn's tool results were about, in order, without repeats.
+  turn_about: Vec<Mention>,
+  /// They came from an overview (`check_agents` listing several, or an announcement): the answer is a brief.
+  turn_overview: bool,
+  /// What the window shows for an answer line.
+  showing: Option<Showing>,
+  /// Waits for a quiet moment to reopen the session with changed voice settings.
+  reopen: Option<Task>,
+  /// Samples of assistant audio received since the last response ended, for the log.
+  answer_samples: u64,
+  /// The speaking speed of the open conversation, which paces the captions while its audio arrives.
+  speed: crate::config::Speed,
+  /// The answer being spoken, for the panel's text.
+  speech: Speech,
+  /// Reports how much of `speech` has been heard while it plays.
+  speech_tick: Option<Task>,
+  speech_logged: Option<Instant>,
+  /// The work of a model behind the voice model.
+  work: BackendWork,
+  /// The memory of earlier conversations and the running session's transcript.
+  memory: Memory,
+  /// Compacts ended transcripts into the memory; dropped (cancelled) when a session starts first.
+  compaction: Option<Task>,
+  compaction_token: u64,
+  /// The assistant line still streaming.
+  open_line: Option<(u64, String)>,
+  next_line: u64,
+  turns: Turns,
+  /// When either side last spoke (or the session became ready).
+  last_speech: Instant,
+  /// What each agent has been working on, for the next session's prompt.
+  digests: Digests,
+  /// Reads the agents to digest once they are first watched.
+  digest_seed: Option<Task>,
+}
+
+impl Actor {
+  pub(super) fn new(
+    builder: SessionBuilder,
+    events: broadcast::Sender<SessionEvent>,
+    phase_tx: watch::Sender<Phase>,
+  ) -> Self {
+    let (internal, internal_rx) = mpsc::unbounded_channel();
+    let (feed, _) = watch::channel(Feed::default());
+    let sources = builder.source_factory();
+    Self {
+      config: builder.config,
+      secrets: builder.secrets,
+      audio_opener: builder.audio,
+      providers: builder.providers,
+      sources,
+      registry: Registry::new(),
+      events,
+      phase_tx,
+      internal,
+      internal_rx: Some(internal_rx),
+      generation: 0,
+      connection: 0,
+      provider: None,
+      feed,
+      audio: None,
+      audio_opened: 0,
+      muted: false,
+      preparing: None,
+      forwarder: None,
+      tool_sync: None,
+      tools: HashMap::new(),
+      reconnect: None,
+      watches: HashMap::new(),
+      watch_refresh: None,
+      pending: Vec::new(),
+      watch: false,
+      error_hold: None,
+      reopen: None,
+      herdr: None,
+      turn_about: Vec::new(),
+      turn_overview: false,
+      showing: None,
+      speech: Speech::default(),
+      speed: crate::config::Speed::NORMAL,
+      answer_samples: 0,
+      speech_tick: None,
+      speech_logged: None,
+      work: BackendWork::default(),
+      memory: Memory::default(),
+      compaction: None,
+      compaction_token: 0,
+      open_line: None,
+      next_line: 0,
+      turns: Turns::default(),
+      last_speech: Instant::now(),
+      digests: Digests::default(),
+      digest_seed: None,
+    }
+  }
+
+  pub(super) async fn run(mut self, mut commands: mpsc::UnboundedReceiver<(Command, oneshot::Sender<()>)>) {
+    let Some(mut internal) = self.internal_rx.take() else {
+      return;
+    };
+    // Updates are collected for as long as the session runs, so a catch-up always has them.
+    self.refresh_watches();
+    self.keep_ready();
+    loop {
+      tokio::select! {
+        command = commands.recv() => match command {
+          Some((Command::Shutdown, ack)) => {
+            self.shutdown().await;
+            let _ = ack.send(());
+            return;
+          }
+          Some((command, ack)) => {
+            self.command(command);
+            self.roll_record();
+            let _ = ack.send(());
+          }
+          None => {
+            self.shutdown().await;
+            return;
+          }
+        },
+        Some(message) = internal.recv() => {
+          self.internal(message);
+          self.roll_record();
+        }
+      }
+    }
+  }
+
+  fn command(&mut self, command: Command) {
+    match command {
+      Command::Talk => {
+        if self.phase().is_active() {
+          self.join_in();
+        } else {
+          self.start(Opener::Person);
+        }
+      }
+      Command::Stop => self.stop(),
+      Command::Toggle => {
+        if self.phase().is_active() {
+          self.stop();
+        } else {
+          self.start(Opener::Person);
+        }
+      }
+      Command::Brief => self.brief(),
+      Command::Watch(on) => self.set_watch(on),
+      Command::Muted(muted) => {
+        if self.muted != muted {
+          self.emit(SessionEvent::Muted(muted));
+        }
+        self.muted = muted;
+        if !muted && self.turns.speaking_alone {
+          self.join_in();
+        }
+        self.apply_mute();
+      }
+      Command::Text(text) => self.send_text(&text),
+      Command::Context(reply) => {
+        let _ = reply.send(self.context());
+      }
+      Command::Reload(config) => self.reload(*config),
+      Command::ResetContext => self.reset_context(),
+      Command::Shutdown => {}
+    }
+  }
+
+  fn internal(&mut self, message: Internal) {
+    match message {
+      Internal::Prepared { generation, prepared } => self.prepared(generation, prepared),
+      Internal::Provider { connection, event } => {
+        if connection == self.connection && self.provider.is_some() {
+          self.provider_event(event);
+        }
+      }
+      Internal::Heard => self.heard(),
+      Internal::AudioEnded { audio } => self.audio_ended(audio),
+      Internal::RestCheck { generation } => self.rest_check(generation),
+      Internal::ToolDone {
+        generation,
+        call_id,
+        result,
+      } => {
+        if generation == self.generation {
+          self.complete_tool(&call_id, &result);
+        }
+      }
+      Internal::ToolDeadline { generation, call_id } => {
+        if generation == self.generation {
+          self.defer_tool(&call_id);
+        }
+      }
+      Internal::ReconnectDue { generation } => {
+        if generation == self.generation {
+          self.attempt_reconnect();
+        }
+      }
+      Internal::ConnectTimeout { generation, connection } => {
+        let waking = matches!(self.turns.rest.state, RestState::Waking { .. });
+        if generation == self.generation && connection == self.connection && (self.reconnect.is_some() || waking) {
+          tracing::info!("connect attempt timed out");
+          // Ends the stream, which counts as a failed attempt.
+          if let Some(provider) = &self.provider {
+            provider.disconnect();
+          }
+        }
+      }
+      Internal::ErrorShown { generation } => self.error_shown(generation),
+      Internal::Played { generation } => {
+        if generation == self.generation {
+          self.played();
+        }
+      }
+      Internal::EndNow { generation } => {
+        if generation == self.generation && self.turns.ending {
+          tracing::info!("conversation ended by the model");
+          self.teardown(Phase::Idle);
+        }
+      }
+      Internal::UpdatesDue { generation } => {
+        if generation == self.generation {
+          self.turns.update_timer = None;
+          self.updates_due();
+        }
+      }
+      Internal::Updates(updates) => self.receive_updates(updates),
+      Internal::Focused(address) => self.turns.front_told = Some(address),
+      Internal::CallTarget(target) => self.call_target(target),
+      Internal::Watchers(sources) => self.reconcile_watches(sources),
+      Internal::Digested(done) => self.digested(done),
+      Internal::DigestSeed(agents) => self.seed_digests(agents),
+      Internal::Compacted { token, result, covered } => self.compacted(token, result, covered),
+      Internal::SpeechTick => self.speech_tick(),
+      Internal::WorkTick => self.work_tick(),
+      Internal::ReopenCheck { generation } if generation == self.generation && self.reopen.take().is_some() => {
+        self.reopen_when_quiet();
+      }
+      Internal::ReopenCheck { .. } => {}
+      Internal::UsageTick { generation } => {
+        if generation == self.generation {
+          self.report_usage();
+        }
+      }
+      Internal::ToolsSynced {
+        generation,
+        specs,
+        statuses,
+      } => {
+        if generation == self.generation
+          && let Some(provider) = &self.provider
+        {
+          self.note_unavailable(&statuses);
+          provider.update_tools(self.provider_tools(specs));
+        }
+      }
+      Internal::Front { generation, step } => self.front_step(generation, step),
+    }
+  }
+
+  // MARK: Output
+
+  fn phase(&self) -> Phase {
+    self.phase_tx.borrow().clone()
+  }
+
+  fn set_phase(&self, phase: Phase) {
+    if *self.phase_tx.borrow() == phase {
+      return;
+    }
+    tracing::debug!(?phase, from = ?*self.phase_tx.borrow(), "phase");
+    self.phase_tx.send_replace(phase.clone());
+    self.emit(SessionEvent::Phase(phase));
+  }
+
+  fn emit(&self, event: SessionEvent) {
+    let _ = self.events.send(event);
+  }
+
+  fn notice(&self, text: impl Into<String>) {
+    self.emit(SessionEvent::Notice(text.into()));
+  }
+
+  fn line(&mut self, role: Role, text: String, is_final: bool) -> u64 {
+    self.next_line += 1;
+    let id = self.next_line;
+    self.emit(SessionEvent::Transcript(TranscriptLine {
+      id,
+      role,
+      text,
+      is_final,
+    }));
+    id
+  }
+
+  /// Records a finished user line in the transcript and the log.
+  fn user_said(&mut self, text: &str) {
+    tracing::info!(text, "user");
+    if let Some(log) = self.memory.log() {
+      log.user(text);
+    }
+  }
+
+  /// Finalizes the streaming assistant line (interrupted ones too), records it in the transcript, and returns its
+  /// text.
+  fn close_open_line(&mut self) -> Option<String> {
+    let (id, text) = self.open_line.take()?;
+    let text = text.trim().to_owned();
+    self.emit(SessionEvent::Transcript(TranscriptLine {
+      id,
+      role: Role::Assistant,
+      text: text.clone(),
+      is_final: true,
+    }));
+    if text.is_empty() {
+      return None;
+    }
+    tracing::info!(text, "assistant");
+    if let Some(log) = self.memory.log() {
+      log.assistant(&text);
+    }
+    Some(text)
+  }
+
+  fn flush_playback(&mut self) {
+    let Some(device) = self.audio.as_ref().map(|audio| audio.device.clone()) else {
+      return;
+    };
+    // Where the audio stops, the text stops: read the position before the flush moves it past the dropped audio.
+    if let Some(playback) = device.playback() {
+      self.speech.cut(playback.played);
+    }
+    device.flush();
+    self.speech_tick();
+    self.end_showing();
+  }
+
+  /// Whether assistant audio is still playing: queued audio not yet heard, or sound at the output.
+  fn playing(&self) -> bool {
+    self.audio.as_ref().is_some_and(|audio| {
+      audio.device.levels().output > QUIET_LEVEL
+        || audio
+          .device
+          .playback()
+          .is_some_and(|playback| playback.played < playback.queued)
+    })
+  }
+
+  /// Where playback is, when the audio can tell.
+  fn playback(&self) -> Option<crate::audio::Playback> {
+    self.audio.as_ref().and_then(|audio| audio.device.playback())
+  }
+
+  /// Starts following a new answer when the last one is over.
+  fn next_speech(&mut self) {
+    if self.speech.over() || (self.speech.line.is_none() && self.speech.text.is_empty() && !self.speech.has_audio()) {
+      self.speech = Speech::paced(self.speed);
+    }
+  }
+
+  /// Reports how much of the answer has been heard, and keeps ticking until it is all heard or cut.
+  fn speech_tick(&mut self) {
+    let Some(playback) = self.playback() else {
+      self.speech_tick = None;
+      return;
+    };
+    let Some(line) = self.speech.line else {
+      return;
+    };
+    let chars = self.speech.revealed(playback.played);
+    if self.speech.shown != Some(chars) {
+      self.speech.shown = Some(chars);
+      self.emit(SessionEvent::Spoken { line, chars });
+      self.advance_showing(line, chars);
+    }
+    if self.speech_logged.is_none_or(|at| at.elapsed() >= SPEECH_LOG_EVERY) {
+      self.speech_logged = Some(Instant::now());
+      let (heard_ms, audio_ms) = self.speech.timing_ms(playback.played);
+      tracing::debug!(
+        heard_ms,
+        audio_ms,
+        chars,
+        of = self.speech.text.chars().count(),
+        "spoken position"
+      );
+    }
+    if self.speech.finished(playback.played) {
+      self.speech_tick = None;
+      if self.showing.as_ref().is_some_and(|showing| showing.line == line) {
+        self.end_showing();
+      }
+      return;
+    }
+    if self.speech_tick.is_none() {
+      let internal = self.internal.clone();
+      self.speech_tick = Some(Task::spawn(async move {
+        let mut every = tokio::time::interval(SPEECH_TICK);
+        loop {
+          every.tick().await;
+          if internal.send(Internal::SpeechTick).is_err() {
+            return;
+          }
+        }
+      }));
+    }
+  }
+
+  /// The backend, or the model itself, calls a function.
+  fn function_call(&mut self, call_id: String, name: String, arguments: String) {
+    self.close_open_line();
+    tracing::info!(%name, arguments = prompts::compact_arguments(&arguments).as_deref().unwrap_or(""), "function call");
+    tracing::debug!(%name, %call_id, %arguments, "function call in full");
+    if self.registry.changes(&name)
+      && let Some(words) = self.work.words.take()
+    {
+      // The user spoke after asking for this and before the backend got to it: the call may belong to a
+      // request they replaced. The API cannot cancel backend work, so the call is declined once, truthfully,
+      // with their words, and the backend decides again.
+      tracing::info!(%name, "function call not run: the user spoke again before it was made");
+      let output = prompts::unconfirmed_call(&words);
+      self.emit(SessionEvent::Tool {
+        name,
+        state: ToolState::Finished {
+          id: call_id.clone(),
+          output: output.clone(),
+          is_error: false,
+        },
+      });
+      self.send_output(call_id, output);
+    } else if name == prompts::END_CONVERSATION {
+      self.end_conversation(call_id, &arguments);
+    } else if name == prompts::RECENT_UPDATES {
+      self.recent_updates(call_id);
+    } else if name == prompts::TURN_ON_WATCH {
+      self.watch_tool(call_id, &arguments, true);
+    } else if name == prompts::TURN_OFF_WATCH {
+      self.watch_tool(call_id, &arguments, false);
+    } else if self.turns.front_moved.is_some() {
+      self.check_call_target(call_id, name, arguments);
+    } else {
+      self.run_function(call_id, name, arguments);
+    }
+  }
+
+  /// A call that names an agent while the person just put another one in front: resolve its agent first, unless it is
+  /// the one in front by its handle or names none.
+  fn check_call_target(&mut self, call_id: String, name: String, arguments: String) {
+    let target = serde_json::from_str::<serde_json::Value>(&arguments)
+      .ok()
+      .and_then(|value| value.get("agent")?.as_str().map(str::to_owned));
+    let Some(target) = target.filter(|target| {
+      self
+        .turns
+        .front_moved
+        .as_ref()
+        .is_some_and(|front| front.address != *target)
+    }) else {
+      self.run_function(call_id, name, arguments);
+      return;
+    };
+    let generation = self.generation;
+    let registry = self.registry.clone();
+    let internal = self.internal.clone();
+    let task_id = call_id.clone();
+    let task = Task::spawn(async move {
+      let result = tokio::time::timeout(FRONT_RESOLVE_WAIT, registry.resolve(&target))
+        .await
+        .ok();
+      let _ = internal.send(Internal::CallTarget(CallTarget {
+        generation,
+        call_id: task_id,
+        result,
+      }));
+    });
+    self.set_phase(Phase::Thinking);
+    self.tools.insert(
+      call_id,
+      ToolRun {
+        name,
+        arguments,
+        background: false,
+        _task: task,
+        deadline: None,
+      },
+    );
+  }
+
+  /// The agent a call names resolved: a call for another agent than the one the person just put in front is declined,
+  /// once per turn; anything else runs.
+  fn call_target(&mut self, target: CallTarget) {
+    let CallTarget {
+      generation,
+      call_id,
+      result,
+    } = target;
+    if generation != self.generation {
+      return;
+    }
+    let Some(run) = self.tools.remove(&call_id) else {
+      return;
+    };
+    let other = match (result, &self.turns.front_moved) {
+      (Some(Ok(agent)), Some(front)) if agent.address != front.address => agent,
+      _ => {
+        self.run_function(call_id, run.name, run.arguments);
+        return;
+      }
+    };
+    let Some(front) = self.turns.front_moved.take() else {
+      return;
+    };
+    tracing::info!(tool = %run.name, "function call not run: it is for another agent than the one just put in front");
+    let output = prompts::other_agent_call(&front, &other);
+    self.emit(SessionEvent::Tool {
+      name: run.name.clone(),
+      state: ToolState::Started {
+        id: call_id.clone(),
+        arguments: prompts::compact_arguments(&run.arguments),
+      },
+    });
+    self.emit(SessionEvent::Tool {
+      name: run.name,
+      state: ToolState::Finished {
+        id: call_id.clone(),
+        output: shorten(&output, 160),
+        is_error: false,
+      },
+    });
+    self.send_output(call_id, output);
+  }
+
+  /// What the user said, once their utterance ended.
+  fn user_transcript(&mut self, text: &str) {
+    let text = text.trim();
+    if text.is_empty() {
+      return;
+    }
+    self.join_in();
+    self.last_speech = Instant::now();
+    self.line(Role::User, text.to_owned(), true);
+    self.user_said(text);
+    if self.work.working && !std::mem::take(&mut self.work.request_open) {
+      tracing::debug!(%text, "the user spoke while the backend works");
+      self.work.words = Some(text.to_owned());
+    }
+    if self.open_line.is_none() && !self.has_foreground_tools() {
+      self.set_phase(Phase::Thinking);
+    }
+  }
+
+  /// The backend started or finished work. While it works and the voice is quiet the session shows it as
+  /// thinking: the voice model may say one line and then nothing until the result.
+  fn backend_work(&mut self, working: bool) {
+    self.work.working = working;
+    self.work.quiet = None;
+    self.work.request_open = working && self.turns.user_speaking;
+    self.work.words = None;
+    tracing::debug!(working, phase = ?self.phase(), "backend work");
+    if !working {
+      self.work.tick = None;
+      return;
+    }
+    if self.phase() == Phase::Listening {
+      self.set_phase(Phase::Thinking);
+    }
+    if self.work.tick.is_none() {
+      let internal = self.internal.clone();
+      self.work.tick = Some(Task::spawn(async move {
+        let mut every = tokio::time::interval(SPEECH_TICK);
+        loop {
+          every.tick().await;
+          if internal.send(Internal::WorkTick).is_err() {
+            return;
+          }
+        }
+      }));
+    }
+  }
+
+  /// While the backend works: once nothing has been heard from the output for [`WORK_QUIET`], the phase is
+  /// thinking, not speaking or listening.
+  fn work_tick(&mut self) {
+    if !self.work.working {
+      self.work.tick = None;
+      return;
+    }
+    // The device's meter when there is one; else the turn state.
+    let sounding = self
+      .audio
+      .as_ref()
+      .is_some_and(|audio| audio.device.levels().output > QUIET_LEVEL);
+    if sounding {
+      self.work.quiet = None;
+      return;
+    }
+    let quiet_for = self.work.quiet.get_or_insert_with(Instant::now).elapsed();
+    if quiet_for >= WORK_QUIET
+      && matches!(self.phase(), Phase::Speaking | Phase::Listening)
+      && !self.turns.user_speaking
+    {
+      tracing::debug!(from = ?self.phase(), "the voice is quiet and the backend is at work: thinking");
+      self.set_phase(Phase::Thinking);
+    }
+  }
+
+  // MARK: Lifecycle
+
+  fn start(&mut self, opener: Opener) {
+    if self.phase().is_active() {
+      return;
+    }
+    let provider = self.config.provider.clone();
+    let api_key = self
+      .secrets
+      .get(&keys::api_key(&provider))
+      .map(|key| key.trim().to_owned())
+      .filter(|key| !key.is_empty());
+    let Some(api_key) = api_key else {
+      self.show_error(format!(
+        "Add your {provider} API key with `noberro key set {provider}`."
+      ));
+      return;
+    };
+    self.generation += 1;
+    self.error_hold = None;
+    self.sync_herdr_app();
+    if self.compaction.take().is_some() {
+      // The memory stays as it was and the queued transcripts go in the prompt; the next end compacts them all.
+      tracing::info!("a session started before the memory was compacted; compacting after this one");
+    }
+    self.memory.begin();
+    self.set_phase(Phase::Connecting);
+    self.open_line = None;
+    self.turns = Turns {
+      opener,
+      speaking_alone: matches!(opener, Opener::Brief | Opener::Watch),
+      catch_up_queued: (opener == Opener::Brief).then_some(CatchUp::Brief),
+      ..Turns::default()
+    };
+    self.check_front(true);
+    self.open_meter();
+    if let Err(error) = self.ensure_audio() {
+      self.teardown(Phase::Error(format!("Audio unavailable: {error}")));
+      return;
+    }
+    if opener == Opener::Person {
+      self.play_start_tone();
+    }
+    let generation = self.generation;
+    let registry = self.registry.clone();
+    let wanted = self.sources.build(&self.config, self.secrets.as_ref());
+    let internal = self.internal.clone();
+    let prune = !self.digests.is_empty();
+    self.preparing = Some(Task::spawn(async move {
+      let statuses = registry.sync(wanted).await;
+      let live = async {
+        if !prune {
+          return None;
+        }
+        let agents = tokio::time::timeout(LIVE_AGENTS_WAIT, registry.agents_now()).await;
+        agents.ok().flatten()?.ok()
+      };
+      let (guidance, live) = tokio::join!(registry.guidance(), live);
+      let prepared = Prepared {
+        api_key,
+        specs: registry.specs(),
+        guidance,
+        watchers: !registry.watchers().is_empty(),
+        statuses,
+        live,
+      };
+      let _ = internal.send(Internal::Prepared { generation, prepared });
+    }));
+  }
+
+  fn note_unavailable(&self, statuses: &[SourceStatus]) {
+    for status in statuses {
+      if let Err(error) = &status.result {
+        self.notice(format!("{} unavailable: {error}", status.label));
+      }
+    }
+  }
+
+  fn prepared(&mut self, generation: u64, prepared: Prepared) {
+    if generation != self.generation || self.phase() != Phase::Connecting {
+      return;
+    }
+    self.preparing = None;
+    self.note_unavailable(&prepared.statuses);
+    if let Some(live) = &prepared.live {
+      // Agents that no longer exist have nothing to tell; the others are dated by their latest activity.
+      self.digests.retain(live);
+    }
+    let mut setup = self.setup(prepared);
+    self.turns.base.clone_from(&setup.instructions);
+    setup.instructions = self.with_memory(&setup.instructions);
+    self.turns.meter.instructions(&setup.instructions);
+    self.speed = setup.speed;
+    tracing::info!(
+      tools = setup.tools.len(),
+      prompt_chars = setup.instructions.chars().count(),
+      "opening a voice session"
+    );
+    tracing::debug!(
+      provider = %self.config.provider,
+      model = %setup.model,
+      voice = %setup.voice,
+      tools = ?setup.tools.iter().map(tool_name).collect::<Vec<_>>(),
+      prompt = %setup.instructions,
+      voice_prompt = setup.delegation.as_ref().map_or("", |delegation| delegation.voice_instructions.as_str()),
+      backend_model = setup.delegation.as_ref().map_or("", |delegation| delegation.backend_model.as_str()),
+      "session opens with"
+    );
+    let provider = match self.providers.open(&self.config.provider, setup) {
+      Ok(provider) => provider,
+      Err(error) => {
+        self.teardown(Phase::Error(error));
+        return;
+      }
+    };
+    self.provider = Some(provider.clone());
+    self.feed.send_replace(Feed {
+      provider: Some(provider.clone()),
+      hold: false,
+    });
+    if let Some(audio) = &self.audio {
+      // Audio kept open between sessions may have served another provider.
+      audio.device.set_playout_lead(self.playout_lead());
+    }
+    self.last_speech = Instant::now();
+    if self.turns.opener == Opener::Watch {
+      self.announce();
+    } else {
+      self.schedule_updates();
+    }
+    if let Some(catch_up) = self.turns.catch_up_queued.take() {
+      self.ask_catch_up(catch_up);
+    }
+    self.attach(provider.connect());
+  }
+
+  /// The language an automatic message asks the model to speak ([`prompts::language_rule`]).
+  fn language_rule(&self) -> String {
+    prompts::language_rule(self.config.provider_settings().language_hint.as_deref())
+  }
+
+  /// Everything the provider needs: the prompt with its extra sections, and the tools.
+  fn setup(&self, prepared: Prepared) -> SessionSetup {
+    let settings = self.config.provider_settings();
+    // A voice model that delegates speaks by its own prompt: its backend gets the built-in prompt without the
+    // rules for speech. The person's own prompt goes to both.
+    let delegates = self.delegates();
+    let mut instructions = match self.config.instructions.as_deref().map(str::trim) {
+      None | Some("") if delegates => prompts::BACKEND_INSTRUCTIONS.to_owned(),
+      _ => self.config.instructions_or_default(),
+    };
+    if !prepared.guidance.is_empty() {
+      instructions.push_str("\n\n");
+      instructions.push_str(&prompts::tool_guidance_section(&prepared.guidance));
+    }
+    if let Some(digests) = self.digests.section() {
+      instructions.push_str("\n\n");
+      instructions.push_str(&digests);
+    }
+    if prepared.watchers {
+      instructions.push_str("\n\n");
+      instructions.push_str(if self.watch {
+        prompts::AUTOMATIC_UPDATES
+      } else {
+        prompts::UPDATES_ON_REQUEST
+      });
+    }
+    if let Some(language) = settings.language_hint.as_deref().filter(|hint| !hint.is_empty()) {
+      // Without this a session that opens by speaking first (an announcement, a catch-up) starts in English.
+      instructions.push_str("\n\n");
+      instructions.push_str(&prompts::language_section(language));
+    }
+    let tools = self.provider_tools(prepared.specs);
+    let delegation = self.delegation(&settings, &tools);
+    if delegation.is_some() {
+      instructions = format!("{}\n\n{instructions}", prompts::BACKEND_CONTEXT);
+    }
+    SessionSetup {
+      api_key: prepared.api_key,
+      model: settings.model,
+      voice: settings.voice,
+      instructions,
+      language_hint: settings.language_hint.filter(|hint| !hint.is_empty()),
+      reasoning: settings.reasoning,
+      tools,
+      speed: settings.speed,
+      delegation,
+    }
+  }
+
+  /// `base` (the session's instructions) with the memory sections as they are now.
+  fn with_memory(&self, base: &str) -> String {
+    let Some(memory) = self.memory.prompt_sections() else {
+      return base.to_owned();
+    };
+    let (memory_chars, tail_chars) = self.memory.sizes();
+    tracing::info!(
+      memory_chars,
+      tail_chars,
+      section_chars = memory.chars().count(),
+      "session prompt includes the memory and the uncompacted tail"
+    );
+    tracing::debug!(%memory, "memory in the prompt");
+    format!("{base}\n\n{memory}")
+  }
+
+  /// The backend model and the voice model's own prompt, for a provider whose voice model delegates its work.
+  fn delegation(&self, settings: &crate::config::ProviderSettings, tools: &[ProviderTool]) -> Option<Delegation> {
+    let info = crate::provider::info(&self.config.provider)?;
+    let default_model = info.backend_models.first()?;
+    let offers = |name: &str| {
+      tools
+        .iter()
+        .any(|tool| matches!(tool, ProviderTool::Function(spec) if spec.name == name))
+    };
+    let services: Vec<String> = self
+      .config
+      .enabled_servers()
+      .map(|server| server.label.clone())
+      .collect();
+    let capabilities = prompts::VoiceCapabilities {
+      agents: offers("check_agents"),
+      screen: offers(crate::tools::screen::LOOK_AT_SCREEN),
+      clipboard: offers(crate::tools::clipboard::COPY_TO_CLIPBOARD),
+      web_search: tools.contains(&ProviderTool::WebSearch),
+      services: &services,
+      agents_act: offers("start_agent"),
+    };
+    let backend_model = if settings.backend_model.trim().is_empty() {
+      (*default_model).to_owned()
+    } else {
+      settings.backend_model.clone()
+    };
+    Some(Delegation {
+      backend_model,
+      voice_instructions: prompts::voice_instructions(
+        capabilities,
+        &self.language_rule(),
+        self.config.instructions.as_deref(),
+      ),
+    })
+  }
+
+  /// The tools for the provider: `end_conversation`, the registry's functions, and the provider-hosted ones.
+  fn provider_tools(&self, specs: Vec<FunctionSpec>) -> Vec<ProviderTool> {
+    let end = FunctionSpec {
+      name: prompts::END_CONVERSATION.to_owned(),
+      description: prompts::END_CONVERSATION_DESCRIPTION.to_owned(),
+      parameters: serde_json::json!({
+        "type": "object",
+        "properties": {"reason": {"type": "string", "description": "A few words on why, such as \"the user said goodbye\"."}},
+      }),
+    };
+    let recent = FunctionSpec {
+      name: prompts::RECENT_UPDATES.to_owned(),
+      description: prompts::RECENT_UPDATES_DESCRIPTION.to_owned(),
+      parameters: serde_json::json!({"type": "object", "properties": {}}),
+    };
+    let no_arguments = serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false});
+    let watch_on = FunctionSpec {
+      name: prompts::TURN_ON_WATCH.to_owned(),
+      description: prompts::TURN_ON_WATCH_DESCRIPTION.to_owned(),
+      parameters: no_arguments.clone(),
+    };
+    let watch_off = FunctionSpec {
+      name: prompts::TURN_OFF_WATCH.to_owned(),
+      description: prompts::TURN_OFF_WATCH_DESCRIPTION.to_owned(),
+      parameters: no_arguments,
+    };
+    let builtin = [
+      prompts::END_CONVERSATION,
+      prompts::RECENT_UPDATES,
+      prompts::TURN_ON_WATCH,
+      prompts::TURN_OFF_WATCH,
+    ];
+    let mut tools: Vec<ProviderTool> = [end, recent, watch_on, watch_off]
+      .into_iter()
+      .chain(specs.into_iter().filter(|spec| !builtin.contains(&spec.name.as_str())))
+      .map(ProviderTool::Function)
+      .collect();
+    tools.extend(hosted_tools(&self.config, self.secrets.as_ref()));
+    tools
+  }
+
+  /// Ends the session at the user's request: back to watching or idle.
+  fn stop(&mut self) {
+    if matches!(self.phase(), Phase::Idle | Phase::Watching) {
+      return;
+    }
+    self.teardown(Phase::Idle);
+  }
+
+  /// Where the app rests without a session: watching or idle.
+  const fn rest_phase(&self) -> Phase {
+    if self.watch { Phase::Watching } else { Phase::Idle }
+  }
+
+  /// Shows an error. While watching it goes back to watching after a moment: an error never ends Watch.
+  fn show_error(&mut self, message: String) {
+    self.set_phase(Phase::Error(message));
+    if !self.watch {
+      return;
+    }
+    let generation = self.generation;
+    let internal = self.internal.clone();
+    self.error_hold = Some(Task::spawn(async move {
+      tokio::time::sleep(WATCH_ERROR_HOLD).await;
+      let _ = internal.send(Internal::ErrorShown { generation });
+    }));
+  }
+
+  /// Ends the session: [`Phase::Idle`] means the rest phase (watching or idle).
+  fn teardown(&mut self, phase: Phase) {
+    self.end_session(phase, false);
+  }
+
+  /// Ends the session. The tool connections and the watch loops stay up (updates are always collected); audio stays
+  /// up with `[audio] keep_ready`, or for `restart`, a session that opens again at once.
+  fn end_session(&mut self, phase: Phase, restart: bool) {
+    // With audio kept up, queued assistant audio would keep playing.
+    self.flush_playback();
+    self.end_showing();
+    self.new_turn();
+    self.generation += 1;
+    self.tools.clear();
+    self.work = BackendWork::default();
+    let turns = std::mem::take(&mut self.turns);
+    // The conversation's touched agents are forgotten: what it held to tell, and an announcement never told, is
+    // announced from now on only by Watch.
+    let held = std::mem::take(&mut self.pending);
+    let watch = self.watch;
+    for update in turns.announcing {
+      enqueue(
+        &mut self.pending,
+        Held {
+          update,
+          announce: watch,
+        },
+      );
+    }
+    for entry in held {
+      enqueue(
+        &mut self.pending,
+        Held {
+          announce: entry.announce && watch,
+          ..entry
+        },
+      );
+    }
+    self.reopen = None;
+    self.preparing = None;
+    self.forwarder = None;
+    self.tool_sync = None;
+    self.reconnect = None;
+    self.close_open_line();
+    if let Some(provider) = self.provider.take() {
+      provider.close();
+    }
+    self.feed.send_replace(Feed::default());
+    if self.memory.end() && !restart {
+      self.compact();
+    }
+    if !(restart || self.config.audio.keep_ready) {
+      self.audio = None;
+    }
+    match phase {
+      Phase::Idle => {
+        let rest = self.rest_phase();
+        tracing::info!(?rest, "session closed");
+        self.set_phase(rest);
+      }
+      Phase::Error(message) => self.show_error(message),
+      other => self.set_phase(other),
+    }
+  }
+
+  async fn shutdown(&mut self) {
+    self.config.audio.keep_ready = false;
+    self.compaction = None;
+    self.watch = false;
+    self.error_hold = None;
+    if self.phase() != Phase::Idle || self.provider.is_some() {
+      self.teardown(Phase::Idle);
+    }
+    self.watches.clear();
+    self.audio = None;
+    self.registry.close_all().await;
+  }
+
+  fn reload(&mut self, config: Config) {
+    let old = std::mem::replace(&mut self.config, config);
+    let provider_changed = old.provider != self.config.provider
+      || old.provider_settings() != self.config.provider_settings()
+      || old.instructions_or_default() != self.config.instructions_or_default();
+    let tools_changed = old.agents != self.config.agents
+      || old.mcp_servers != self.config.mcp_servers
+      || tools_window(&old) != tools_window(&self.config);
+    if old.herdr_app != self.config.herdr_app && (self.herdr.is_some() || self.phase().is_active()) {
+      self.sync_herdr_app();
+    }
+    if old.audio.io != self.config.audio.io && self.audio.is_some() {
+      self.audio = None;
+      if let Err(error) = self.ensure_audio() {
+        self.notice(format!("Audio unavailable: {error}"));
+      }
+    }
+    if old.audio.keep_ready != self.config.audio.keep_ready && !self.phase().is_active() {
+      if self.config.audio.keep_ready {
+        self.keep_ready();
+      } else {
+        self.audio = None;
+      }
+    }
+    if self.phase().is_active() {
+      if provider_changed {
+        let changed = changed_voice_settings(&old, &self.config).join(", ");
+        tracing::info!(
+          changed,
+          "voice settings changed; they apply once the conversation is quiet"
+        );
+        self.reopen_when_quiet();
+      } else if tools_changed {
+        self.sync_tools();
+      }
+    } else if tools_changed {
+      self.refresh_watches();
+    }
+  }
+
+  // MARK: The Herdr window
+
+  /// Starts, restarts, or stops the window calls to match `[herdr_app]`.
+  fn sync_herdr_app(&mut self) {
+    let settings = &self.config.herdr_app;
+    if !settings.enabled {
+      if self.herdr.take().is_some() {
+        self.showing = None;
+      }
+      return;
+    }
+    if self.herdr.as_ref().is_none_or(|herdr| herdr.settings() != settings) {
+      // Dropping the old one closes what it opened.
+      self.showing = None;
+      let internal = self.internal.clone();
+      self.herdr = Some(HerdrApp::start(settings.clone(), move |address| {
+        let _ = internal.send(Internal::Focused(address));
+      }));
+    }
+  }
+
+  /// A new turn: the person spoke or typed, or an announcement starts.
+  fn new_turn(&mut self) {
+    self.turn_about.clear();
+    self.turn_overview = false;
+  }
+
+  /// The provider's voice model hands its work to a backend model.
+  fn delegates(&self) -> bool {
+    crate::provider::info(&self.config.provider).is_some_and(|info| !info.backend_models.is_empty())
+  }
+
+  /// A tool result the model answers.
+  fn send_output(&mut self, call_id: String, output: String) {
+    self.wake("a tool result");
+    self.stir();
+    if let Some(provider) = &self.provider {
+      provider.send_function_output(call_id, output);
+    }
+  }
+
+  /// App context the model answers: a turn of its own.
+  fn send_follow_up(&mut self, text: String) {
+    self.wake("a message from the app");
+    self.stir();
+    if let Some(provider) = &self.provider {
+      provider.send_follow_up(text);
+      self.turns.meter.text();
+    }
+  }
+
+  /// The assistant said something.
+  const fn assistant_said(&mut self) {
+    self.turns.assistant_spoke = true;
+  }
+
+  fn mention(&mut self, agent: Mention) {
+    if !self.turn_about.iter().any(|known| known.address == agent.address) {
+      self.turn_about.push(agent);
+    }
+  }
+
+  /// Takes note of the agents a tool result was about; an agent `show_agent` put in front is not peeked at.
+  fn note_about(&mut self, tool: &str, result: &CallResult) {
+    if result.is_error {
+      return;
+    }
+    // A started agent takes the front of the window and its result does not name it: what is in front now is the
+    // model's own doing, not the person's.
+    if tool == "start_agent" {
+      self.check_front(true);
+    }
+    if result.about.is_empty() {
+      return;
+    }
+    if result.show {
+      if let Some(herdr) = &self.herdr {
+        herdr.shown();
+      }
+      // The person asked for it: the window shows what the model already knows.
+      self.turns.front_told = result.about.first().map(|agent| agent.address.clone());
+      return;
+    }
+    // An overview of several agents is no work with any of them.
+    let overview = tool == "check_agents" && result.about.len() > 1;
+    if overview {
+      self.turn_overview = true;
+    }
+    for agent in result.about.clone() {
+      if !overview {
+        self.touch(&agent.address);
+      }
+      self.mention(agent);
+    }
+    // The person was just told about these agents: their held updates are old news.
+    self.pending.retain(|held| {
+      !result
+        .about
+        .iter()
+        .any(|agent| held.update.address() == Some(agent.address.as_str()))
+    });
+  }
+
+  /// An assistant line starts: show the agent it is about, or list the agents of a brief.
+  fn show_for_line(&mut self, line: u64) {
+    let Some(herdr) = &self.herdr else {
+      return;
+    };
+    let agents = self.turn_about.clone();
+    let brief = match agents.as_slice() {
+      [] => return,
+      [agent] => {
+        herdr.answer(agent.clone());
+        false
+      }
+      _ if self.turn_overview => {
+        herdr.brief(agents.clone());
+        true
+      }
+      _ => return,
+    };
+    tracing::debug!(line, brief, agents = agents.len(), "showing the agents of an answer");
+    self.showing = Some(Showing {
+      line,
+      agents,
+      brief,
+      reached: None,
+    });
+  }
+
+  /// The voice moved on in `line`: mark (or focus) the brief's agent it reached.
+  fn advance_showing(&mut self, line: u64, chars: usize) {
+    let Some(showing) = self
+      .showing
+      .as_mut()
+      .filter(|showing| showing.line == line && showing.brief)
+    else {
+      return;
+    };
+    let Some(index) = herdr_app::reached(&self.speech.text, chars, &showing.agents) else {
+      return;
+    };
+    if showing.reached != Some(index) {
+      showing.reached = Some(index);
+      if let Some(herdr) = &self.herdr {
+        herdr.reached(index);
+      }
+    }
+  }
+
+  /// The answer ended or was cut: close what the window opened for it.
+  fn end_showing(&mut self) {
+    if self.showing.take().is_some()
+      && let Some(herdr) = &self.herdr
+    {
+      herdr.end();
+    }
+  }
+
+  /// Reopens the session for changed voice settings once nobody speaks, nothing plays, and no tool runs; never in the
+  /// middle of an answer. A session that speaks on its own (a brief, an announcement) keeps the old settings until
+  /// that has played.
+  fn reopen_when_quiet(&mut self) {
+    self.reopen = None;
+    let turns = &self.turns;
+    let speaking_alone = turns.speaking_alone || turns.catch_up.is_some() || turns.ending;
+    if self.provider.is_none() {
+      return;
+    }
+    let playing = self.playing();
+    let quiet = !speaking_alone
+      && self.phase() == Phase::Listening
+      && !turns.user_speaking
+      && !turns.assistant_turn_open
+      && !self.work.working
+      && self.tools.is_empty()
+      && !playing
+      && self.last_speech.elapsed() >= REOPEN_QUIET;
+    if quiet {
+      tracing::info!("reopening the session with the new voice settings");
+      self.notice("Settings changed. Reconnecting…");
+      // Keep audio and tool connections through the restart.
+      self.end_session(Phase::Idle, true);
+      self.start(Opener::Reopen);
+      return;
+    }
+    let generation = self.generation;
+    let internal = self.internal.clone();
+    self.reopen = Some(Task::spawn(async move {
+      tokio::time::sleep(UPDATE_POLL).await;
+      let _ = internal.send(Internal::ReopenCheck { generation });
+    }));
+  }
+
+  /// Syncs the tool sources of a running session and gives the provider the new list.
+  fn sync_tools(&mut self) {
+    let generation = self.generation;
+    let registry = self.registry.clone();
+    let wanted = self.sources.build(&self.config, self.secrets.as_ref());
+    let internal = self.internal.clone();
+    self.tool_sync = Some(Task::spawn(async move {
+      let statuses = registry.sync(wanted).await;
+      let _ = internal.send(Internal::ToolsSynced {
+        generation,
+        specs: registry.specs(),
+        statuses,
+      });
+    }));
+  }
+
+  fn send_text(&mut self, text: &str) {
+    let text = text.trim();
+    if text.is_empty() || !self.phase().is_active() {
+      return;
+    }
+    let Some(provider) = self.provider.clone() else {
+      return;
+    };
+    self.wake("typed text");
+    self.stir();
+    self.flush_playback();
+    self.new_turn();
+    self.join_in();
+    self.last_speech = Instant::now();
+    self.line(Role::User, text.to_owned(), true);
+    self.user_said(text);
+    self.set_phase(Phase::Thinking);
+    self.turns.front_moved = None;
+    self.check_front(false);
+    self.turns.meter.text();
+    if self.turns.front_check.is_some() {
+      self.turns.held_texts.push(text.to_owned());
+    } else {
+      provider.send_text(text.to_owned());
+    }
+  }
+
+  // MARK: The agent in front
+
+  /// Reads the agent in front in the Herdr window, after what the window task has queued, unless a check is in
+  /// flight. A `baseline` read (as the session opens) is taken as told: the prompt names that agent.
+  fn check_front(&mut self, baseline: bool) {
+    if self.turns.front_check.is_some() {
+      return;
+    }
+    let Some(herdr) = &self.herdr else {
+      return;
+    };
+    let reading = herdr.in_front();
+    let generation = self.generation;
+    let internal = self.internal.clone();
+    self.turns.front_check = Some(Task::spawn(async move {
+      let handle = reading.await.ok().flatten();
+      let _ = internal.send(Internal::Front {
+        generation,
+        step: FrontStep::Read { handle, baseline },
+      });
+    }));
+  }
+
+  /// A step of the check of the agent in front ended.
+  fn front_step(&mut self, generation: u64, step: FrontStep) {
+    if generation != self.generation {
+      return;
+    }
+    match step {
+      FrontStep::Read { handle, baseline } => self.in_front(handle, baseline),
+      FrontStep::Resolved { handle, result } => self.front_resolved(handle, result),
+    }
+  }
+
+  /// The agent in front was read: when the person put another one there, resolve it.
+  fn in_front(&mut self, handle: Option<String>, baseline: bool) {
+    tracing::debug!(handle = ?handle, baseline, "read the agent in front");
+    match handle {
+      Some(handle) if baseline => self.turns.front_told = Some(handle),
+      Some(handle) if self.turns.front_told.as_ref() != Some(&handle) => {
+        let registry = self.registry.clone();
+        let internal = self.internal.clone();
+        let generation = self.generation;
+        // Replaces the read's own task, which has ended.
+        self.turns.front_check = Some(Task::spawn(async move {
+          let result = tokio::time::timeout(FRONT_RESOLVE_WAIT, registry.resolve(&handle))
+            .await
+            .ok();
+          let _ = internal.send(Internal::Front {
+            generation,
+            step: FrontStep::Resolved { handle, result },
+          });
+        }));
+        return;
+      }
+      _ => {}
+    }
+    self.front_checked();
+  }
+
+  /// The agent in front resolved: tell the model it changed, or remember a terminal that is no agent.
+  fn front_resolved(&mut self, handle: String, result: Option<Result<Mention, String>>) {
+    match result {
+      Some(Ok(agent)) if self.turns.front_told.as_ref() != Some(&handle) => {
+        if let Some(provider) = &self.provider {
+          tracing::info!("told the model the person put another agent in front");
+          tracing::debug!(handle, label = agent.label, "the agent in front changed");
+          let note = prompts::in_front_note(&agent);
+          self.turns.meter.note(&note);
+          provider.send_context(note);
+          self.turns.front_told = Some(handle);
+          self.turns.front_moved = Some(agent);
+        }
+      }
+      Some(Ok(_)) => {}
+      Some(Err(error)) => {
+        tracing::debug!(handle, %error, "the terminal in front is not an agent; no note");
+        self.turns.front_told = Some(handle);
+      }
+      None => tracing::debug!(
+        handle,
+        "resolving the agent in front took too long; the next turn tries again"
+      ),
+    }
+    self.front_checked();
+  }
+
+  /// The check of the agent in front is over: send the texts typed while it ran.
+  fn front_checked(&mut self) {
+    self.turns.front_check = None;
+    let held = std::mem::take(&mut self.turns.held_texts);
+    if let Some(provider) = &self.provider {
+      for text in held {
+        provider.send_text(text);
+      }
+    }
+  }
+
+  // MARK: Audio
+
+  /// Opens audio once; the microphone feeds the current provider and is dropped while there is none. When the
+  /// device ends its microphone, it is dropped and audio opens again ([`Actor::audio_ended`]).
+  fn ensure_audio(&mut self) -> Result<(), String> {
+    if self.audio.is_some() {
+      return Ok(());
+    }
+    let Some(opener) = &self.audio_opener else {
+      return Ok(());
+    };
+    let (device, mic) = opener(self.config.audio.io.clone())?;
+    device.set_muted(self.muted);
+    device.set_playout_lead(self.playout_lead());
+    self.audio_opened += 1;
+    let id = self.audio_opened;
+    let feed = self.feed.subscribe();
+    let internal = self.internal.clone();
+    let ended = self.internal.clone();
+    let mic_task = Task::spawn(async move {
+      rest::feed_microphone(mic, feed, move || {
+        let _ = internal.send(Internal::Heard);
+      })
+      .await;
+      let _ = ended.send(Internal::AudioEnded { audio: id });
+    });
+    let levels_device = device.clone();
+    let events = self.events.clone();
+    let levels = Task::spawn(async move {
+      let mut every = tokio::time::interval(LEVELS_EVERY);
+      loop {
+        every.tick().await;
+        if events.receiver_count() > 0 {
+          let _ = events.send(SessionEvent::Levels(levels_device.levels()));
+        }
+      }
+    });
+    self.audio = Some(Audio {
+      id,
+      device,
+      _mic: mic_task,
+      _levels: levels,
+    });
+    Ok(())
+  }
+
+  /// The open device ended its microphone: it closed itself, as a switch to another device does (a paired phone
+  /// taking the conversation, or giving it back). What it was playing is cut there, and audio opens again through
+  /// the opener: at once in a conversation (failing it when that fails), else as `[audio] keep_ready` says.
+  fn audio_ended(&mut self, audio: u64) {
+    if self.audio.as_ref().is_none_or(|open| open.id != audio) {
+      return;
+    }
+    tracing::info!("the audio device closed; opening audio again");
+    self.flush_playback();
+    self.audio = None;
+    if !self.phase().is_active() {
+      self.keep_ready();
+    } else if let Err(error) = self.ensure_audio() {
+      self.teardown(Phase::Error(format!("Audio unavailable: {error}")));
+    }
+  }
+
+  /// How much audio playback queues before a stretch of speech, for the provider in use.
+  fn playout_lead(&self) -> Duration {
+    crate::provider::info(&self.config.provider).map_or(Duration::ZERO, |info| info.playout_lead)
+  }
+
+  fn play(&mut self, pcm: Pcm) {
+    let Some(device) = self.audio.as_ref().map(|audio| audio.device.clone()) else {
+      return;
+    };
+    if let Some(playback) = device.playback() {
+      self.next_speech();
+      self
+        .speech
+        .audio(playback.queued, u64::try_from(pcm.len()).unwrap_or(u64::MAX));
+    }
+    device.play(pcm);
+    if self.speech_tick.is_none() {
+      self.speech_tick();
+    }
+  }
+
+  /// Plays a pause of the answer being spoken: it keeps the output stream continuous and counts for nothing said.
+  fn play_pause(&mut self, pcm: Pcm) {
+    let Some(device) = self.audio.as_ref().map(|audio| audio.device.clone()) else {
+      return;
+    };
+    if let Some(playback) = device.playback() {
+      self
+        .speech
+        .gap(playback.queued, u64::try_from(pcm.len()).unwrap_or(u64::MAX));
+    }
+    device.play(pcm);
+  }
+
+  /// Plays the start tone through the open audio, wherever it plays (this machine or a paired device), while the
+  /// provider connects. It is no speech: nothing tracks it, so it neither reveals text nor holds a speaking phase.
+  fn play_start_tone(&self) {
+    let Some(audio) = &self.audio else {
+      return;
+    };
+    if let Some(pcm) = self.config.audio.start_tone.pcm() {
+      audio.device.play(pcm);
+    }
+  }
+
+  /// With `[audio] keep_ready`, opens audio between sessions so a session starts at once. A failure is shown, and
+  /// the next session tries again.
+  fn keep_ready(&mut self) {
+    if !self.config.audio.keep_ready || self.phase().is_active() {
+      return;
+    }
+    if let Err(error) = self.ensure_audio() {
+      self.show_error(format!("Audio unavailable: {error}"));
+    }
+  }
+
+  // MARK: Updates
+
+  /// Connects the sources when no session has, then starts and stops watch loops to match them.
+  fn refresh_watches(&mut self) {
+    let sync = !self.phase().is_active();
+    let registry = self.registry.clone();
+    let wanted = self.sources.build(&self.config, self.secrets.as_ref());
+    let internal = self.internal.clone();
+    self.watch_refresh = Some(Task::spawn(async move {
+      if sync {
+        registry.sync(wanted).await;
+      }
+      let _ = internal.send(Internal::Watchers(registry.watchers()));
+    }));
+  }
+
+  fn reconcile_watches(&mut self, sources: Vec<Arc<dyn ToolSource>>) {
+    self.watch_refresh = None;
+    self
+      .watches
+      .retain(|key, _| sources.iter().any(|source| source.key() == key));
+    let mut added = false;
+    for source in sources {
+      if self.watches.contains_key(source.key()) {
+        continue;
+      }
+      tracing::info!(source = source.label(), "watching for updates");
+      added = true;
+      let key = source.key().to_owned();
+      let internal = self.internal.clone();
+      self.watches.insert(
+        key,
+        Watch {
+          _task: Task::spawn(watch_loop(source, internal)),
+        },
+      );
+    }
+    if added && !self.digests.seeded && self.text_model().is_some() {
+      self.digests.seeded = true;
+      let registry = self.registry.clone();
+      let internal = self.internal.clone();
+      self.digest_seed = Some(Task::spawn(async move {
+        match registry.agents_now().await {
+          Some(Ok(agents)) => {
+            let _ = internal.send(Internal::DigestSeed(agents));
+          }
+          Some(Err(error)) => tracing::info!(%error, "could not list the agents to digest"),
+          None => {}
+        }
+      }));
+    }
+  }
+
+  /// Updates: one Watch covers or about an agent the open conversation touched is spoken (at the next pause of an
+  /// open session, or a session opens to announce it); the rest wait for the person to ask or for a catch-up.
+  /// Turning Watch on later never announces what was held before.
+  fn receive_updates(&mut self, updates: Vec<Update>) {
+    for update in &updates {
+      if let Some(agent) = &update.about {
+        self.digests.seen(agent);
+        self.digest(agent.clone());
+      }
+    }
+    let mut announced = 0_usize;
+    for update in updates {
+      let announce = self.watch || touches(&self.turns.touched, &update);
+      announced += usize::from(announce);
+      enqueue(&mut self.pending, Held { update, announce });
+    }
+    if announced == 0 {
+      tracing::info!(held = self.pending.len(), "held updates for when the person asks");
+      return;
+    }
+    if self.provider.is_some() {
+      self.schedule_updates();
+    } else if !self.phase().is_active() {
+      tracing::info!(count = announced, "watching: opening a session to announce updates");
+      self.start(Opener::Watch);
+    }
+    // While connecting, the session delivers them once its provider exists.
+  }
+
+  /// An update is held to be told without being asked.
+  fn has_announced(&self) -> bool {
+    self.pending.iter().any(|held| held.announce)
+  }
+
+  /// Takes the held updates marked to announce; the rest stay held. Their agents count as touched.
+  fn take_announced(&mut self) -> Vec<Update> {
+    let (told, kept): (Vec<Held>, Vec<Held>) = std::mem::take(&mut self.pending)
+      .into_iter()
+      .partition(|held| held.announce);
+    self.pending = kept;
+    let updates: Vec<Update> = told.into_iter().map(|held| held.update).collect();
+    for update in &updates {
+      if let Some(address) = update.address() {
+        self.touch(address);
+      }
+    }
+    updates
+  }
+
+  /// Notes that this conversation touched the agent at `address`.
+  fn touch(&mut self, address: &str) {
+    if !self.turns.touched.iter().any(|known| known == address) {
+      self.turns.touched.push(address.to_owned());
+    }
+  }
+
+  /// Held updates wait for a pause: no speech from either side for [`UPDATE_PAUSE`].
+  fn schedule_updates(&mut self) {
+    if !self.has_announced() || self.provider.is_none() || self.turns.update_timer.is_some() {
+      return;
+    }
+    let generation = self.generation;
+    let internal = self.internal.clone();
+    let at = (self.last_speech + UPDATE_PAUSE).max(Instant::now());
+    self.turns.update_timer = Some(Task::spawn(async move {
+      tokio::time::sleep_until(at).await;
+      let _ = internal.send(Internal::UpdatesDue { generation });
+    }));
+  }
+
+  /// Tells the held updates if the conversation is at a pause, else looks again later.
+  fn updates_due(&mut self) {
+    if !self.has_announced() || self.provider.is_none() {
+      return;
+    }
+    if Instant::now() < self.last_speech + UPDATE_PAUSE {
+      self.schedule_updates();
+      return;
+    }
+    let playing = self
+      .audio
+      .as_ref()
+      .is_some_and(|audio| audio.device.levels().output > QUIET_LEVEL);
+    if self.turns.user_speaking || self.turns.assistant_turn_open || self.has_foreground_tools() || playing {
+      let generation = self.generation;
+      let internal = self.internal.clone();
+      self.turns.update_timer = Some(Task::spawn(async move {
+        tokio::time::sleep(UPDATE_POLL).await;
+        let _ = internal.send(Internal::UpdatesDue { generation });
+      }));
+      return;
+    }
+    self.deliver_pending_updates();
+  }
+
+  fn deliver_pending_updates(&mut self) {
+    if self.provider.is_none() {
+      return;
+    }
+    let updates = self.take_announced();
+    if updates.is_empty() {
+      return;
+    }
+    tracing::info!(count = updates.len(), "delivering updates");
+    if let Some(log) = self.memory.log() {
+      for update in &updates {
+        log.app(&format!("update: {}", update.text));
+      }
+    }
+    self.send_follow_up(prompts::update_follow_up(&updates, &self.language_rule()));
+    for update in updates {
+      self.notice(update.text);
+    }
+  }
+
+  /// Every held update for the person, drained.
+  fn hand_over(&mut self) -> Vec<Update> {
+    std::mem::take(&mut self.pending)
+      .into_iter()
+      .map(|held| held.update)
+      .collect()
+  }
+
+  // MARK: Memory
+
+  /// The provider's text model, when there is one and its API key.
+  fn text_model(&self) -> Option<Arc<dyn TextProvider>> {
+    let provider = &self.config.provider;
+    let api_key = self
+      .secrets
+      .get(&keys::api_key(provider))
+      .map(|key| key.trim().to_owned())
+      .filter(|key| !key.is_empty())?;
+    self.providers.text(provider, api_key)
+  }
+
+  /// Takes the oldest lines out of a running record past its cap, after everything that may have added to it: into
+  /// the memory through a compaction in the background, or dropped with no text model to write it.
+  fn roll_record(&mut self) {
+    if !self.memory.overflowing() {
+      return;
+    }
+    let queue = self.text_model().is_some();
+    if !queue {
+      tracing::info!("no text model to compact the memory with; the oldest lines of the record are dropped");
+    }
+    if self.memory.roll(queue) && self.compaction.is_none() {
+      self.compact();
+    }
+  }
+
+  /// Compacts the memory and the queued transcripts in the background with the provider's text model.
+  fn compact(&mut self) {
+    let Some(text) = self.text_model() else {
+      tracing::info!("no text model to compact the memory with; the transcripts stay queued");
+      return;
+    };
+    let (input, covered) = self.memory.compaction_input();
+    self.compaction_token += 1;
+    let token = self.compaction_token;
+    let internal = self.internal.clone();
+    tracing::info!(
+      transcripts = covered,
+      input_chars = input.chars().count(),
+      "compacting the memory"
+    );
+    self.compaction = Some(Task::spawn(async move {
+      let started = std::time::Instant::now();
+      let result = text.complete(prompts::COMPACT_INSTRUCTIONS, &input).await;
+      tracing::info!(
+        ms = started.elapsed().as_millis(),
+        ok = result.is_ok(),
+        error = result.as_ref().err().map(String::as_str),
+        "compaction answered"
+      );
+      let _ = internal.send(Internal::Compacted { token, result, covered });
+    }));
+  }
+
+  fn compacted(&mut self, token: u64, result: Result<String, String>, covered: usize) {
+    if token != self.compaction_token || self.compaction.take().is_none() {
+      return;
+    }
+    match result {
+      Ok(text) if !text.trim().is_empty() => {
+        self.memory.compacted(&text, covered);
+        tracing::info!(memory = %text.trim(), "memory compacted");
+        if self.memory.queued() {
+          // The record rolled again while this one was answered.
+          self.compact();
+        }
+      }
+      Ok(_) => tracing::warn!("the compaction came back empty; the transcripts stay queued"),
+      Err(error) => tracing::warn!(%error, "compaction failed; the transcripts stay queued"),
+    }
+  }
+
+  // MARK: Digests
+
+  /// Digests the agents that exist and are not working, most recently active first, at most [`digests::SEED_MAX`].
+  fn seed_digests(&mut self, agents: Vec<Mention>) {
+    self.digest_seed = None;
+    self.digests.retain(&agents);
+    let idle: Vec<Mention> = agents
+      .into_iter()
+      .filter(|agent| agent.state != "working" && !self.digests.has(&agent.address))
+      .take(digests::SEED_MAX)
+      .collect();
+    tracing::info!(count = idle.len(), "digesting the agents that exist");
+    for agent in idle {
+      self.digest(agent);
+    }
+  }
+
+  /// Makes the digest of `agent` in the background, in place of one still being made. Nothing waits for it.
+  fn digest(&mut self, agent: Mention) {
+    let Some(text) = self.text_model() else {
+      return;
+    };
+    let token = self.digests.next_token();
+    let permits = self.digests.permits();
+    let registry = self.registry.clone();
+    let internal = self.internal.clone();
+    let address = agent.address.clone();
+    let task = Task::spawn(async move {
+      let Ok(_permit) = permits.acquire_owned().await else {
+        return;
+      };
+      let started = std::time::Instant::now();
+      let result = match registry.digest_material(&agent.address).await {
+        Ok(Some(material)) => {
+          text
+            .complete(prompts::DIGEST_INSTRUCTIONS, &prompts::digest_input(&agent, &material))
+            .await
+        }
+        Ok(None) => Err("its screen is empty".to_owned()),
+        Err(error) => Err(error),
+      };
+      let ms = started.elapsed().as_millis();
+      let _ = internal.send(Internal::Digested(Digested {
+        token,
+        agent,
+        ms,
+        result,
+      }));
+    });
+    self.digests.making(address, token, task);
+  }
+
+  fn digested(&mut self, done: Digested) {
+    let Digested {
+      token,
+      agent,
+      ms,
+      result,
+    } = done;
+    if !self.digests.done(&agent.address, token) {
+      return;
+    }
+    match result {
+      Ok(text) if !text.trim().is_empty() => {
+        let label = agent.label.clone();
+        let chars = self.digests.keep(agent, &text);
+        tracing::info!(agent = %label, chars, ms, "digest made");
+      }
+      Ok(_) => tracing::info!(agent = %agent.label, ms, "digest failed: the text model answered nothing"),
+      Err(error) => tracing::info!(agent = %agent.label, ms, %error, "digest failed"),
+    }
+  }
+
+  // MARK: Watch
+
+  /// Watch from the menu or the shortcut: turning it off also ends any open session.
+  fn set_watch(&mut self, on: bool) {
+    if self.change_watch(on) && !on && (self.phase().is_active() || self.provider.is_some()) {
+      self.teardown(Phase::Idle);
+    }
+  }
+
+  /// Turns Watch on or off and tells the observers; returns whether it changed. On announces only updates that
+  /// arrive from now on; off leaves held updates to announce only for the agents the open conversation touched. An
+  /// open session runs on; without one, the rest phase follows.
+  fn change_watch(&mut self, on: bool) -> bool {
+    if on == self.watch {
+      return false;
+    }
+    self.watch = on;
+    tracing::info!(on, "watch");
+    self.emit(SessionEvent::Watch(on));
+    if !on {
+      let touched = &self.turns.touched;
+      for held in &mut self.pending {
+        held.announce &= touches(touched, &held.update);
+      }
+    }
+    if !self.phase().is_active() {
+      self.error_hold = None;
+      self.set_phase(self.rest_phase());
+    }
+    true
+  }
+
+  /// Watch's announcement: every update to announce in one follow-up that opens as news.
+  fn announce(&mut self) {
+    if self.provider.is_none() {
+      return;
+    }
+    let updates = self.take_announced();
+    tracing::info!(count = updates.len(), "announcing updates");
+    if let Some(log) = self.memory.log() {
+      for update in &updates {
+        log.app(&format!("announced: {}", update.text));
+      }
+    }
+    self.send_follow_up(prompts::update_follow_up(&updates, &self.language_rule()));
+    self.new_turn();
+    for update in &updates {
+      if let Some(agent) = &update.about {
+        self.mention(agent.clone());
+      }
+    }
+    self.turn_overview = self.turn_about.len() > 1;
+    for update in &updates {
+      self.notice(update.text.clone());
+    }
+    self.turns.announcing = updates;
+  }
+
+  fn error_shown(&mut self, generation: u64) {
+    self.error_hold = None;
+    if generation == self.generation && self.watch && matches!(self.phase(), Phase::Error(_)) {
+      self.set_phase(Phase::Watching);
+    }
+  }
+
+  // MARK: Tools
+
+  fn has_foreground_tools(&self) -> bool {
+    self.tools.values().any(|run| !run.background)
+  }
+
+  fn run_function(&mut self, call_id: String, name: String, arguments: String) {
+    let generation = self.generation;
+    self.emit(SessionEvent::Tool {
+      name: name.clone(),
+      state: ToolState::Started {
+        id: call_id.clone(),
+        arguments: prompts::compact_arguments(&arguments),
+      },
+    });
+    self.set_phase(Phase::Thinking);
+    let registry = self.registry.clone();
+    let internal = self.internal.clone();
+    let (task_name, task_arguments, task_id) = (name.clone(), arguments.clone(), call_id.clone());
+    let task = Task::spawn(async move {
+      let result = registry.call(&task_name, &task_arguments).await;
+      let _ = internal.send(Internal::ToolDone {
+        generation,
+        call_id: task_id,
+        result,
+      });
+    });
+    let internal = self.internal.clone();
+    let deadline_id = call_id.clone();
+    let patience = if name == crate::tools::screen::LOOK_AT_SCREEN {
+      LOOK_DEADLINE
+    } else {
+      TOOL_DEADLINE
+    };
+    let deadline = Task::spawn(async move {
+      tokio::time::sleep(patience).await;
+      let _ = internal.send(Internal::ToolDeadline {
+        generation,
+        call_id: deadline_id,
+      });
+    });
+    self.tools.insert(
+      call_id,
+      ToolRun {
+        name,
+        arguments,
+        background: false,
+        _task: task,
+        deadline: Some(deadline),
+      },
+    );
+  }
+
+  /// The call is still running at the deadline: answer it now and keep it in the background.
+  fn defer_tool(&mut self, call_id: &str) {
+    if self.provider.is_none() {
+      return;
+    }
+    let Some(run) = self.tools.get_mut(call_id) else {
+      return;
+    };
+    if run.background {
+      return;
+    }
+    run.background = true;
+    run.deadline.take();
+    tracing::info!(tool = %run.name, "tool still running at the deadline; answered with the placeholder");
+    let name = run.name.clone();
+    self.emit(SessionEvent::Tool {
+      name,
+      state: ToolState::Deferred { id: call_id.to_owned() },
+    });
+    self.send_output(call_id.to_owned(), prompts::DEFERRED_OUTPUT.to_owned());
+  }
+
+  fn complete_tool(&mut self, call_id: &str, result: &CallResult) {
+    let Some(run) = self.tools.remove(call_id) else {
+      return;
+    };
+    self.note_about(&run.name, result);
+    if self.provider.is_none() {
+      return;
+    }
+    let output = if result.is_error {
+      format!("Error: {}", result.text)
+    } else {
+      result.text.clone()
+    };
+    let output = cap(output);
+    let arguments = prompts::compact_arguments(&run.arguments);
+    tracing::debug!(
+      tool = %run.name,
+      %call_id,
+      arguments = %run.arguments,
+      result = %output,
+      is_error = result.is_error,
+      background = run.background,
+      "tool result in full"
+    );
+    tracing::info!(
+      tool = %run.name,
+      arguments = arguments.as_deref().unwrap_or(""),
+      result = %shorten(&output, 300),
+      is_error = result.is_error,
+      "tool result"
+    );
+    if let Some(log) = self.memory.log() {
+      log.tool(&run.name, arguments.as_deref(), &output, result.is_error);
+    }
+    self.emit(SessionEvent::Tool {
+      name: run.name.clone(),
+      state: ToolState::Finished {
+        id: call_id.to_owned(),
+        output: shorten(&output, 160),
+        is_error: result.is_error,
+      },
+    });
+    if run.background {
+      tracing::info!(tool = %run.name, "background tool finished; following up");
+      self.send_follow_up(prompts::follow_up(
+        &run.name,
+        &run.arguments,
+        &output,
+        &self.language_rule(),
+      ));
+    } else {
+      self.send_output(call_id.to_owned(), output);
+    }
+  }
+
+  // MARK: Connection
+
+  /// Makes `events` the live stream; a stream that ends while the session runs is a drop.
+  fn attach(&mut self, mut events: mpsc::UnboundedReceiver<ProviderEvent>) {
+    self.connection += 1;
+    let connection = self.connection;
+    let internal = self.internal.clone();
+    self.forwarder = Some(Task::spawn(async move {
+      while let Some(event) = events.recv().await {
+        let closed = matches!(event, ProviderEvent::Closed(_));
+        if internal.send(Internal::Provider { connection, event }).is_err() || closed {
+          return;
+        }
+      }
+      let _ = internal.send(Internal::Provider {
+        connection,
+        event: ProviderEvent::Closed(None),
+      });
+    }));
+  }
+
+  fn connection_lost(&mut self, reason: Option<String>) {
+    if !self.phase().is_active() || self.provider.is_none() {
+      return;
+    }
+    // A wake that failed goes on as a reconnect; the microphone stays held until a connection is ready.
+    self.turns.rest.state = RestState::Awake;
+    self.turns.meter.down();
+    let reason = reason.unwrap_or_else(|| "stream ended".to_owned());
+    if let Some(current) = &mut self.reconnect {
+      current.timer = None;
+      current.in_flight = false;
+      tracing::info!(attempt = current.attempt, %reason, "reconnect attempt failed");
+      current.reason = reason;
+    } else {
+      tracing::info!(%reason, "connection lost; reconnecting");
+      self.reconnect = Some(Reconnect {
+        started: Instant::now(),
+        reason,
+        attempt: 0,
+        in_flight: false,
+        timer: None,
+      });
+      self.flush_playback();
+      self.close_open_line();
+      self.set_phase(Phase::Reconnecting);
+      self.notice("Connection lost. Reconnecting…");
+    }
+    self.schedule_reconnect();
+  }
+
+  fn schedule_reconnect(&mut self) {
+    let Some(current) = &self.reconnect else {
+      return;
+    };
+    let delay = RECONNECT_DELAYS
+      .get(current.attempt)
+      .or(RECONNECT_DELAYS.last())
+      .copied()
+      .unwrap_or(Duration::from_secs(1));
+    if current.started.elapsed() + delay > RECONNECT_WINDOW {
+      tracing::warn!(attempts = current.attempt, reason = %current.reason, "reconnect gave up");
+      let reason = current.reason.clone();
+      self.teardown(Phase::Error(format!("Connection lost: {reason}")));
+      return;
+    }
+    let generation = self.generation;
+    let internal = self.internal.clone();
+    let timer = Task::spawn(async move {
+      tokio::time::sleep(delay).await;
+      let _ = internal.send(Internal::ReconnectDue { generation });
+    });
+    if let Some(current) = &mut self.reconnect {
+      current.timer = Some(timer);
+    }
+  }
+
+  /// Reopens the same provider, which resumes the conversation.
+  fn attempt_reconnect(&mut self) {
+    let Some(provider) = self.provider.clone() else {
+      return;
+    };
+    let Some(current) = &mut self.reconnect else {
+      return;
+    };
+    if current.in_flight {
+      return;
+    }
+    current.attempt += 1;
+    current.in_flight = true;
+    tracing::info!(attempt = current.attempt, "reconnect attempt");
+    self.send_history(&provider);
+    self.attach(provider.connect());
+    let generation = self.generation;
+    let connection = self.connection;
+    let internal = self.internal.clone();
+    let timeout = Task::spawn(async move {
+      tokio::time::sleep(CONNECT_TIMEOUT).await;
+      let _ = internal.send(Internal::ConnectTimeout { generation, connection });
+    });
+    if let Some(current) = &mut self.reconnect {
+      current.timer = Some(timeout);
+    }
+  }
+
+  fn reconnected(&mut self) {
+    self.turns.rest.state = RestState::Awake;
+    if self.feed.borrow().hold {
+      tracing::debug!("the connection is ready again: the held microphone audio goes first");
+      self.feed.send_modify(|feed| feed.hold = false);
+    }
+    let Some(current) = self.reconnect.take() else {
+      return;
+    };
+    tracing::info!(
+      attempt = current.attempt,
+      seconds = current.started.elapsed().as_secs(),
+      "reconnected"
+    );
+    self.notice("Reconnected.");
+  }
+
+  // MARK: Resting
+
+  /// The provider's connection may rest while nobody speaks.
+  fn rests(&self) -> bool {
+    crate::provider::info(&self.config.provider).is_some_and(|info| info.rests)
+  }
+
+  /// The microphone carried sound: the person speaks, which wakes a resting connection.
+  fn heard(&mut self) {
+    if self.provider.is_some() {
+      self.stir();
+      self.wake("the person speaks");
+    }
+  }
+
+  /// Something happened: the quiet before a rest starts again.
+  fn stir(&mut self) {
+    if !self.rests() {
+      return;
+    }
+    self.turns.rest.stirred = Some(Instant::now());
+    if self.turns.rest.check.is_none() && matches!(self.turns.rest.state, RestState::Awake) {
+      self.schedule_rest_check(REST_AFTER);
+    }
+  }
+
+  fn schedule_rest_check(&mut self, after: Duration) {
+    let generation = self.generation;
+    let internal = self.internal.clone();
+    self.turns.rest.check = Some(Task::spawn(async move {
+      tokio::time::sleep(after).await;
+      let _ = internal.send(Internal::RestCheck { generation });
+    }));
+  }
+
+  /// Something is under way or still to come: the conversation is not quiet.
+  fn busy(&self) -> bool {
+    let turns = &self.turns;
+    self.phase() != Phase::Listening
+      || self.reconnect.is_some()
+      || turns.user_speaking
+      || turns.assistant_turn_open
+      || turns.speaking_alone
+      || turns.ending
+      || turns.finish.is_some()
+      || turns.front_check.is_some()
+      || !turns.held_texts.is_empty()
+      || !self.tools.is_empty()
+      || self.work.working
+      || self.has_announced()
+      || self.playing()
+  }
+
+  /// Rests the connection once the conversation has been quiet for [`REST_AFTER`]; looks again otherwise.
+  fn rest_check(&mut self, generation: u64) {
+    if generation != self.generation {
+      return;
+    }
+    self.turns.rest.check = None;
+    if !matches!(self.turns.rest.state, RestState::Awake) || self.provider.is_none() {
+      return;
+    }
+    if self.busy() {
+      self.turns.rest.stirred = Some(Instant::now());
+      self.schedule_rest_check(REST_POLL);
+      return;
+    }
+    let quiet = self.turns.rest.stirred.map_or(Duration::ZERO, |at| at.elapsed());
+    if quiet < REST_AFTER {
+      self.schedule_rest_check(REST_AFTER.saturating_sub(quiet));
+      return;
+    }
+    self.rest();
+  }
+
+  /// Drops the connection while nobody speaks; everything else stays as it is, and the microphone is held.
+  fn rest(&mut self) {
+    let Some(provider) = self.provider.clone() else {
+      return;
+    };
+    tracing::info!(seconds = REST_AFTER.as_secs(), "nobody spoke; the connection rests");
+    self.turns.rest.state = RestState::Resting;
+    self.feed.send_modify(|feed| feed.hold = true);
+    // The disconnect's `Closed` belongs to a connection no longer listened to: no reconnect follows.
+    self.forwarder = None;
+    self.connection += 1;
+    self.turns.meter.down();
+    provider.disconnect();
+  }
+
+  // MARK: Usage
+
+  /// Starts counting what the conversation takes, reported once a second while it is open.
+  fn open_meter(&mut self) {
+    self.turns.meter.open();
+    let generation = self.generation;
+    let internal = self.internal.clone();
+    self.turns.meter.tick = Some(Task::spawn(async move {
+      let mut every = tokio::time::interval_at(Instant::now() + USAGE_EVERY, USAGE_EVERY);
+      loop {
+        every.tick().await;
+        if internal.send(Internal::UsageTick { generation }).is_err() {
+          return;
+        }
+      }
+    }));
+  }
+
+  /// Reports what the open conversation has taken so far ([`SessionEvent::Usage`]).
+  fn report_usage(&self) {
+    if self.phase().is_active() {
+      self.emit(SessionEvent::Usage(self.usage()));
+    }
+  }
+
+  /// What the open conversation has taken so far.
+  fn usage(&self) -> Usage {
+    let prices = crate::provider::info(&self.config.provider).and_then(|info| info.voice_prices);
+    // A voice model that holds the conversation itself reports no token counts: the context is estimated from the
+    // text it was given, the conversation record capped as it is after a rest. A delegating provider's backend holds
+    // it in a way the session cannot see, so it gets no estimate.
+    let record = (!self.delegates()).then(|| self.memory.running_len());
+    let resting = !matches!(self.turns.rest.state, RestState::Awake);
+    self.turns.meter.usage(prices, record, resting)
+  }
+
+  // MARK: Context
+
+  /// What the model holds, as Markdown for a person to read ([`super::Session::context`]): built from what the
+  /// session already has, never asked of the provider. Holds no secrets: the instructions carry none.
+  fn context(&self) -> String {
+    let mut doc = String::from("# What the model holds\n\n");
+    if !self.phase().is_active() {
+      doc.push_str("No conversation is open.\n\n## What a new conversation carries over\n\n");
+      match self.memory.prompt_sections() {
+        Some(sections) => doc.push_str(&nested(&sections, 2)),
+        None => doc.push_str("Nothing: there is no memory of earlier conversations."),
+      }
+      doc.push('\n');
+      return doc;
+    }
+    let record = self.memory.running_markdown();
+    let record_bytes = record.as_ref().map_or(0, |(_, bytes)| *bytes);
+    let usage = self.usage();
+    let provider = crate::provider::info(&self.config.provider).map_or(self.config.provider.as_str(), |info| info.name);
+    let model = self.config.provider_settings().model;
+    let open = usage.open.as_secs();
+    let size = usage.context_chars.map_or_else(
+      || "no character count".to_owned(),
+      |chars| format!("{chars} characters"),
+    );
+    let connection = if usage.resting { "resting" } else { "connected" };
+    let _ = writeln!(
+      doc,
+      "{provider}, {model} · open {}:{:02} · {size} · connection {connection}\n",
+      open / 60,
+      open % 60
+    );
+    let (instructions, note) = self.turns.meter.given();
+    doc.push_str("## Instructions\n\n");
+    if instructions.is_empty() {
+      doc.push_str("Not given yet: the conversation is still opening.\n");
+    } else {
+      doc.push_str(&nested(instructions, 2));
+      doc.push('\n');
+    }
+    if let Some(note) = note {
+      doc.push_str("\n### Since this conversation opened\n\n");
+      doc.push_str(note);
+      doc.push('\n');
+    }
+    doc.push_str("\n## The conversation so far\n\n");
+    match record {
+      Some((record, _)) => {
+        doc.push_str(&record);
+        doc.push('\n');
+      }
+      None => doc.push_str("Nothing said yet.\n"),
+    }
+    if record_bytes > HISTORY_CHARS {
+      let _ = writeln!(
+        doc,
+        "\nA reconnect carries the last {HISTORY_CHARS} of these {record_bytes} characters."
+      );
+    }
+    doc
+  }
+
+  /// Starts over with nothing carried over ([`super::Session::reset_context`]): the memory and the running record
+  /// go without being compacted, a compaction under way is dropped, and an open conversation reopens empty as a new
+  /// one with the provider. Digests stay: they describe the agents.
+  fn reset_context(&mut self) {
+    tracing::info!("the conversation memory is reset");
+    self.compaction = None;
+    let open = self.phase().is_active();
+    if open {
+      // Keep audio and tool connections, as a reopen for changed voice settings does; nothing is said for it.
+      self.end_session(Phase::Idle, true);
+    }
+    self.memory.forget();
+    if open {
+      self.start(Opener::Reopen);
+    }
+  }
+
+  /// Connects a resting conversation again; `why` is for the log. The phase does not change.
+  fn wake(&mut self, why: &str) {
+    if !matches!(self.turns.rest.state, RestState::Resting) {
+      return;
+    }
+    let Some(provider) = self.provider.clone() else {
+      return;
+    };
+    tracing::info!(why, "the resting connection wakes");
+    self.send_history(&provider);
+    self.attach(provider.connect());
+    let generation = self.generation;
+    let connection = self.connection;
+    let internal = self.internal.clone();
+    self.turns.rest.state = RestState::Waking {
+      _timeout: Task::spawn(async move {
+        tokio::time::sleep(CONNECT_TIMEOUT).await;
+        let _ = internal.send(Internal::ConnectTimeout { generation, connection });
+      }),
+    };
+  }
+
+  /// Gives the provider the conversation so far, before a connection after the first: the service may not have kept
+  /// it. Once the memory was rewritten in this conversation, the instructions too, with the memory as it is now in
+  /// place of the one they opened with.
+  fn send_history(&mut self, provider: &Arc<dyn VoiceProvider>) {
+    if self.memory.rewritten() {
+      let instructions = self.with_memory(&self.turns.base);
+      self.turns.meter.instructions(&instructions);
+      provider.send_instructions(instructions);
+    }
+    if let Some(history) = self.memory.running_history() {
+      provider.send_history(history);
+    }
+  }
+
+  // MARK: Listening, catch-ups, and the end
+
+  fn apply_mute(&self) {
+    if let Some(audio) = &self.audio {
+      audio.device.set_muted(self.muted);
+    }
+  }
+
+  /// The person takes part (spoke, typed, or unmuted): a brief or an announcement becomes a normal session.
+  fn join_in(&mut self) {
+    if self.turns.speaking_alone || self.turns.catch_up == Some(CatchUp::Brief) {
+      tracing::info!("the person joined in; this is a normal session now");
+      self.turns.speaking_alone = false;
+      self.turns.catch_up = None;
+      self.turns.finish = None;
+    }
+  }
+  fn brief(&mut self) {
+    if !self.phase().is_active() {
+      self.start(Opener::Brief);
+      return;
+    }
+    if self.provider.is_some() {
+      self.ask_catch_up(CatchUp::InSession);
+    } else {
+      self.turns.catch_up_queued = Some(CatchUp::InSession);
+    }
+  }
+  fn ask_catch_up(&mut self, catch_up: CatchUp) {
+    if self.provider.is_none() {
+      return;
+    }
+    self.turns.catch_up = Some(catch_up);
+    let updates = self.hand_over();
+    if !updates.is_empty() {
+      tracing::info!(count = updates.len(), "the catch-up carries the collected updates");
+    }
+    if let Some(log) = self.memory.log() {
+      log.app("the person asked for a catch-up of their agents");
+      for update in &updates {
+        log.app(&format!("update: {}", update.text));
+      }
+    }
+    self.send_follow_up(prompts::catch_up(&updates, &self.language_rule()));
+    for update in updates {
+      self.notice(update.text);
+    }
+  }
+
+  /// A response ended: an ending, or what the assistant says on its own, waits for its audio to play out once nothing
+  /// else is running.
+  fn turn_done(&mut self) {
+    if self.turns.assistant_spoke {
+      // Watch's announcement has been told.
+      self.turns.announcing.clear();
+    }
+    if self.turns.finish.is_some() || !self.tools.is_empty() {
+      return;
+    }
+    let generation = self.generation;
+    if self.turns.ending {
+      self.turns.finish = Some(self.after_playback(FAREWELL_DRAIN, Internal::EndNow { generation }));
+    } else if self.turns.speaking_alone || self.turns.catch_up == Some(CatchUp::Brief) {
+      self.turns.finish = Some(self.after_playback(CATCH_UP_DRAIN, Internal::Played { generation }));
+    }
+  }
+
+  /// What the assistant said on its own has played: the conversation goes on as a normal one, open until the person
+  /// ends it.
+  fn played(&mut self) {
+    self.turns.finish = None;
+    self.turns.catch_up = None;
+    if std::mem::take(&mut self.turns.speaking_alone) {
+      tracing::info!("the assistant has said its piece");
+    }
+  }
+
+  /// The model ended the conversation: acknowledge the call without asking for an answer, let the farewell play,
+  /// then end as an idle return (watching or idle).
+  fn end_conversation(&mut self, call_id: String, arguments: &str) {
+    let Some(provider) = self.provider.clone() else {
+      return;
+    };
+    let reason = serde_json::from_str::<serde_json::Value>(arguments)
+      .ok()
+      .and_then(|value| {
+        value
+          .get("reason")
+          .and_then(serde_json::Value::as_str)
+          .map(str::to_owned)
+      });
+    tracing::info!(
+      reason = reason.as_deref().unwrap_or(""),
+      "the model ends the conversation"
+    );
+    self.emit(SessionEvent::Tool {
+      name: prompts::END_CONVERSATION.to_owned(),
+      state: ToolState::Started {
+        id: call_id.clone(),
+        arguments: prompts::compact_arguments(arguments),
+      },
+    });
+    provider.acknowledge_function(call_id.clone(), prompts::END_CONVERSATION_OUTPUT.to_owned());
+    self.emit(SessionEvent::Tool {
+      name: prompts::END_CONVERSATION.to_owned(),
+      state: ToolState::Finished {
+        id: call_id,
+        output: prompts::END_CONVERSATION_OUTPUT.to_owned(),
+        is_error: false,
+      },
+    });
+    if self.turns.ending {
+      return;
+    }
+    self.turns.ending = true;
+    self.turns.catch_up = None;
+    self.turns.finish = None;
+    let generation = self.generation;
+    let internal = self.internal.clone();
+    self.turns.end_fallback = Some(Task::spawn(async move {
+      tokio::time::sleep(FAREWELL_LIMIT).await;
+      let _ = internal.send(Internal::EndNow { generation });
+    }));
+  }
+
+  /// Hands the collected updates to the model, once each.
+  fn recent_updates(&mut self, call_id: String) {
+    if self.provider.is_none() {
+      return;
+    }
+    let updates = self.hand_over();
+    let output = prompts::recent_updates(&updates);
+    if let Some(log) = self.memory.log() {
+      log.tool(prompts::RECENT_UPDATES, None, &output, false);
+    }
+    self.emit(SessionEvent::Tool {
+      name: prompts::RECENT_UPDATES.to_owned(),
+      state: ToolState::Started {
+        id: call_id.clone(),
+        arguments: None,
+      },
+    });
+    self.emit(SessionEvent::Tool {
+      name: prompts::RECENT_UPDATES.to_owned(),
+      state: ToolState::Finished {
+        id: call_id.clone(),
+        output: shorten(&output, 160),
+        is_error: false,
+      },
+    });
+    for update in updates {
+      self.notice(update.text);
+    }
+    self.send_output(call_id, output);
+  }
+
+  /// `turn_on_watch` and `turn_off_watch`: Watch on or off as the person asked by voice. The conversation stays
+  /// open, and updates already held are never newly announced.
+  fn watch_tool(&mut self, call_id: String, arguments: &str, on: bool) {
+    let name = if on {
+      prompts::TURN_ON_WATCH
+    } else {
+      prompts::TURN_OFF_WATCH
+    };
+    self.emit(SessionEvent::Tool {
+      name: name.to_owned(),
+      state: ToolState::Started {
+        id: call_id.clone(),
+        arguments: prompts::compact_arguments(arguments),
+      },
+    });
+    let changed = self.change_watch(on);
+    let output = match (on, changed) {
+      (true, true) => prompts::WATCH_TURNED_ON,
+      (true, false) => prompts::WATCH_ALREADY_ON,
+      (false, true) => prompts::WATCH_TURNED_OFF,
+      (false, false) => prompts::WATCH_ALREADY_OFF,
+    };
+    self.finish_builtin(name, call_id, arguments, output.to_owned());
+  }
+
+  /// Answers a session-built-in call that ran in the actor, as [`Self::complete_tool`] answers a source's.
+  fn finish_builtin(&mut self, name: &str, call_id: String, arguments: &str, output: String) {
+    let compact = prompts::compact_arguments(arguments);
+    tracing::info!(
+      tool = name,
+      arguments = compact.as_deref().unwrap_or(""),
+      result = %shorten(&output, 300),
+      "tool result"
+    );
+    if let Some(log) = self.memory.log() {
+      log.tool(name, compact.as_deref(), &output, false);
+    }
+    self.emit(SessionEvent::Tool {
+      name: name.to_owned(),
+      state: ToolState::Finished {
+        id: call_id.clone(),
+        output: shorten(&output, 160),
+        is_error: false,
+      },
+    });
+    self.send_output(call_id, output);
+  }
+
+  /// Sends `message` once playback has been quiet for a moment, or after `limit`.
+  fn after_playback(&self, limit: Duration, message: Internal) -> Task {
+    let device = self.audio.as_ref().map(|audio| audio.device.clone());
+    let internal = self.internal.clone();
+    Task::spawn(async move {
+      let deadline = Instant::now() + limit;
+      let mut quiet_since: Option<Instant> = None;
+      loop {
+        // Audio queued and not yet heard always plays out (a flush ends it); the limit covers devices that cannot
+        // tell and sound that never settles.
+        let queued = device
+          .as_ref()
+          .and_then(|device| device.playback())
+          .is_some_and(|playback| playback.played < playback.queued);
+        let now = Instant::now();
+        if now >= deadline && (!queued || now >= deadline + PLAYOUT_CAP) {
+          break;
+        }
+        let level = device.as_ref().map_or(0.0, |device| device.levels().output);
+        if queued || level > QUIET_LEVEL {
+          quiet_since = None;
+        } else if quiet_since.get_or_insert_with(Instant::now).elapsed() >= QUIET_FOR {
+          break;
+        }
+        tokio::time::sleep(DRAIN_POLL).await;
+      }
+      let _ = internal.send(message);
+    })
+  }
+
+  // MARK: Provider events
+
+  /// More of what the assistant is saying: the open line grows.
+  fn assistant_delta(&mut self, delta: String) {
+    self.assistant_said();
+    self.turns.assistant_turn_open = true;
+    self.last_speech = Instant::now();
+    let (id, text) = if let Some((id, mut text)) = self.open_line.take() {
+      text.push_str(&delta);
+      (id, text)
+    } else {
+      self.next_line += 1;
+      self.next_speech();
+      if self.playback().is_some() {
+        // Before the text, so the panel never shows words not yet heard.
+        self.speech.line = Some(self.next_line);
+        self.speech.shown = Some(0);
+        self.emit(SessionEvent::Spoken {
+          line: self.next_line,
+          chars: 0,
+        });
+      }
+      let line = self.next_line;
+      self.show_for_line(line);
+      (line, delta)
+    };
+    if self.speech.line == Some(id) {
+      self.speech.text.clone_from(&text);
+    }
+    self.emit(SessionEvent::Transcript(TranscriptLine {
+      id,
+      role: Role::Assistant,
+      text: text.clone(),
+      is_final: false,
+    }));
+    self.open_line = Some((id, text));
+  }
+
+  /// Logs how long the audio of the answer that ended is, against its text, at debug.
+  fn log_answer_audio(&mut self) {
+    let samples = std::mem::take(&mut self.answer_samples);
+    if samples > 0 {
+      let chars = self.open_line.as_ref().map_or(0, |(_, text)| text.chars().count());
+      tracing::debug!(
+        audio_ms = samples / 24,
+        chars,
+        speed = self.speed.value(),
+        "answer audio"
+      );
+    }
+  }
+
+  fn provider_event(&mut self, event: ProviderEvent) {
+    self.stir();
+    match event {
+      ProviderEvent::Ready => {
+        self.turns.meter.up();
+        self.reconnected();
+        self.set_phase(if self.has_foreground_tools() {
+          Phase::Thinking
+        } else {
+          Phase::Listening
+        });
+      }
+      ProviderEvent::Audio(pcm) => {
+        self.answer_samples += u64::try_from(pcm.len()).unwrap_or(u64::MAX);
+        self.assistant_said();
+        self.turns.assistant_turn_open = true;
+        self.last_speech = Instant::now();
+        self.play(pcm);
+        self.set_phase(Phase::Speaking);
+      }
+      ProviderEvent::Silence(pcm) => self.play_pause(pcm),
+      ProviderEvent::UserSpeechStarted => {
+        self.new_turn();
+        self.join_in();
+        self.turns.user_speaking = true;
+        self.last_speech = Instant::now();
+        tracing::debug!(playing = self.playing(), "the user has the floor: playback is flushed");
+        self.flush_playback();
+        self.turns.front_moved = None;
+        self.check_front(false);
+        self.close_open_line();
+        self.set_phase(Phase::Listening);
+      }
+      ProviderEvent::UserSpeechStopped => {
+        self.turns.user_speaking = false;
+        self.last_speech = Instant::now();
+      }
+      ProviderEvent::UserTranscript(text) => self.user_transcript(&text),
+      ProviderEvent::AssistantDelta(delta) => self.assistant_delta(delta),
+      ProviderEvent::TurnDone => {
+        self.log_answer_audio();
+        self.close_open_line();
+        self.speech.complete();
+        self.speech_tick();
+        if self.playback().is_none() {
+          // Without playback positions the answer ends with its text.
+          self.end_showing();
+        }
+        if std::mem::take(&mut self.turns.assistant_turn_open) {
+          self.last_speech = Instant::now();
+        }
+        if !self.has_foreground_tools() {
+          self.set_phase(Phase::Listening);
+        }
+        self.turn_done();
+      }
+      ProviderEvent::FunctionCall {
+        call_id,
+        name,
+        arguments,
+      } => self.function_call(call_id, name, arguments),
+      ProviderEvent::Working(working) => self.backend_work(working),
+      ProviderEvent::HostedToolDone(name) => {
+        self.emit(SessionEvent::Tool {
+          name,
+          state: ToolState::HostedDone,
+        });
+      }
+      ProviderEvent::HostedTool(name) => {
+        tracing::debug!(tool = %name, "the provider runs a tool of its own");
+        self.set_phase(Phase::Thinking);
+        self.emit(SessionEvent::Tool {
+          name,
+          state: ToolState::Hosted,
+        });
+      }
+      ProviderEvent::Error(message) => {
+        tracing::warn!(%message, "provider error");
+        self.notice(message);
+      }
+      ProviderEvent::Closed(reason) => self.connection_lost(reason),
+    }
+  }
+}
+
+/// `text` with its Markdown headings lowered by `levels`, so they nest under a section of a larger document.
+fn nested(text: &str, levels: usize) -> String {
+  let deeper = "#".repeat(levels);
+  text
+    .lines()
+    .map(|line| {
+      if line.starts_with('#') {
+        format!("{deeper}{line}")
+      } else {
+        line.to_owned()
+      }
+    })
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
+/// Calls the source's watch, keeps the cursor, and repeats. Failures back off 5 s to 60 s without telling anyone.
+async fn watch_loop(source: Arc<dyn ToolSource>, internal: mpsc::UnboundedSender<Internal>) {
+  let mut cursor: Option<String> = None;
+  let mut backoff = WATCH_BACKOFF_START;
+  loop {
+    let error = match tokio::time::timeout(WATCH_TIMEOUT, source.watch(cursor.clone(), WATCH_WAIT)).await {
+      Ok(Ok(reply)) => {
+        cursor = Some(reply.cursor.clone());
+        backoff = WATCH_BACKOFF_START;
+        if !reply.updates.is_empty() {
+          tracing::info!(source = source.label(), count = reply.updates.len(), "watch updates");
+          if internal.send(Internal::Updates(Update::of_reply(reply))).is_err() {
+            return;
+          }
+        }
+        continue;
+      }
+      Ok(Err(error)) => error,
+      Err(_) => format!("no answer within {} s", WATCH_TIMEOUT.as_secs()),
+    };
+    tracing::info!(source = source.label(), %error, retry_seconds = backoff.as_secs(), "watch failed");
+    tokio::time::sleep(backoff).await;
+    backoff = (backoff * 2).min(WATCH_BACKOFF_MAX);
+  }
+}
+
+/// Puts `held` at the end of `queue`, or in place of an older update about the same agent.
+fn enqueue(queue: &mut Vec<Held>, held: Held) {
+  if let Some(address) = held.update.address()
+    && let Some(slot) = queue.iter_mut().find(|queued| queued.update.address() == Some(address))
+  {
+    *slot = held;
+    return;
+  }
+  queue.push(held);
+}
+
+/// `update` is about one of the `touched` agents.
+fn touches(touched: &[String], update: &Update) -> bool {
+  update
+    .address()
+    .is_some_and(|address| touched.iter().any(|known| known == address))
+}
+
+fn cap(text: String) -> String {
+  if text.chars().count() <= MAX_OUTPUT {
+    return text;
+  }
+  let head: String = text.chars().take(MAX_OUTPUT).collect();
+  format!("{head}\n…[truncated]")
+}
+
+/// What of the Herdr window the agent tools use (its program and home, while it is enabled); `auto_focus` is the
+/// window task's alone.
+fn tools_window(config: &Config) -> Option<(&str, Option<&std::path::Path>)> {
+  let settings = &config.herdr_app;
+  settings
+    .enabled
+    .then_some((settings.program.as_str(), settings.home.as_deref()))
+}
+
+/// The voice settings that differ between `old` and `new`, by name, for the log.
+fn changed_voice_settings(old: &Config, new: &Config) -> Vec<&'static str> {
+  let (before, after) = (old.provider_settings(), new.provider_settings());
+  [
+    ("provider", old.provider != new.provider),
+    ("model", before.model != after.model),
+    ("voice", before.voice != after.voice),
+    ("language", before.language_hint != after.language_hint),
+    ("reasoning", before.reasoning != after.reasoning),
+    ("web search", before.web_search != after.web_search),
+    ("x search", before.x_search != after.x_search),
+    ("speed", before.speed != after.speed),
+    (
+      "instructions",
+      old.instructions_or_default() != new.instructions_or_default(),
+    ),
+  ]
+  .into_iter()
+  .filter_map(|(name, changed)| changed.then_some(name))
+  .collect()
+}
+
+/// A tool's name for the log.
+fn tool_name(tool: &ProviderTool) -> String {
+  match tool {
+    ProviderTool::Function(spec) => spec.name.clone(),
+    ProviderTool::RemoteMcp { label, .. } => format!("mcp:{label}"),
+    ProviderTool::WebSearch => "web_search".to_owned(),
+    ProviderTool::XSearch => "x_search".to_owned(),
+  }
+}

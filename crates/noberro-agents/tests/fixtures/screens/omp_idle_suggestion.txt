@@ -1,0 +1,20 @@
+- The retry banner while the editor window is in the background.
+- A file opened from a network drive.
+- A preview opening in the browser on Linux and Windows, in the running app.
+- Sessions longer than a day.
+
+On your machine
+
+- I closed one test window while it was asking to confirm saving, so a draft copy stayed in the scratch folder until the editor removed it.
+- config.json was edited for the plugin tests and is restored; no test app is running.
+- /Applications/Quillpad.app is still 0.14.0 until it updates itself or you reinstall.
+
+2026-12-12 12:57:46  Δ 38m33s   331   1K   338K   12.8s   58.8/s
+
+※ recap: Quillpad 0.15.0, with native spell checking on macOS replacing the old engine, is reviewed, merged, and published. Next: use it on real documents and decide whether to fix the save path
+that blocks on the main thread.
+
+                                                                                                                                                                                      48.8 tok/s
+
+╭── 󰵗    Fable 5.2 · 󰪡 med    lantern    tide   󰙺 250.12 (+42.37) ───────────────────────────34%───────────────────────󰕝──󰁨────────────────────────1M ×3─ Plan the next cleanup in the app ──╮
+╰─ ok, now fix the slow save path issue, the main-thread one first                                                                                                                             ─╯

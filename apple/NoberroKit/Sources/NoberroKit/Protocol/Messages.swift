@@ -1,0 +1,183 @@
+import Foundation
+
+/// The protocol version this kit speaks.
+public let remoteProtocolVersion = 2
+
+/// How a `hello` opens the stream.
+public enum HelloStart: String, Sendable, Codable {
+  /// Opens a conversation, or takes over the one open at the computer.
+  case talk
+  /// Like `talk`, and asks for a spoken catch-up.
+  case brief
+  /// Continues the conversation this device held when its last stream dropped.
+  case resume
+}
+
+/// What the session on the computer is doing.
+public enum SessionPhase: String, Sendable, Codable {
+  /// The session is connecting to its voice provider.
+  case connecting
+  /// The session lost its voice provider and is connecting again.
+  case reconnecting
+  case listening
+  case thinking
+  case speaking
+}
+
+/// Who said a transcript line.
+public enum TranscriptRole: String, Sendable, Codable {
+  case user
+  case assistant
+}
+
+/// A line of the conversation. An assistant line streams: the same `id` comes again with more text until final.
+public struct TranscriptLine: Identifiable, Equatable, Sendable {
+  public let id: UInt64
+  public let role: TranscriptRole
+  public let text: String
+  public let isFinal: Bool
+
+  public init(id: UInt64, role: TranscriptRole, text: String, isFinal: Bool) {
+    self.id = id
+    self.role = role
+    self.text = text
+    self.isFinal = isFinal
+  }
+}
+
+/// A message from the device to the computer.
+public enum DeviceMessage: Equatable, Sendable {
+  case hello(HelloStart)
+  case mute(Bool)
+  case played(UInt64)
+  case end
+  /// How the device plays and records, after its audio starts and after every change.
+  case audioSetup(AudioSetup)
+
+  /// The JSON payload of the message frame.
+  public var payload: Data {
+    var object: [String: Any] = [:]
+    switch self {
+    case .hello(let start):
+      object = ["type": "hello", "protocol": remoteProtocolVersion, "start": start.rawValue]
+    case .mute(let muted):
+      object = ["type": "mute", "muted": muted]
+    case .played(let position):
+      object = ["type": "played", "position": position]
+    case .end:
+      object = ["type": "end"]
+    case .audioSetup(let setup):
+      object = [
+        "type": "audio_setup", "route": setup.route.rawValue, "hardware_rate": Int(setup.hardwareRate.rounded()),
+        "output_rate": Int(setup.outputRate.rounded()), "input": setup.input.wireName,
+      ]
+    }
+    // A dictionary of strings, numbers, and booleans always serializes.
+    return (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data()
+  }
+}
+
+/// Why a conversation ended, from the computer or from this device.
+public enum EndReason: String, Sendable, Codable {
+  /// A spoken farewell, or the conversation was stopped at the computer.
+  case ended
+  /// The answer to this device hanging up.
+  case hangup
+  /// Another device took the conversation.
+  case replaced
+  /// This device was unpaired.
+  case removed
+  /// A resume found no conversation to continue.
+  case gone
+  /// The session failed or refused the stream; the message says why.
+  case error
+  /// The computer could not be reached to open the conversation.
+  case unreachable
+  /// The stream dropped and could not be resumed in time.
+  case connectionLost
+  /// The microphone is not allowed for this app.
+  case microphoneDenied
+  /// Local network privacy keeps this app from reaching the computer.
+  case localNetworkDenied
+  /// The audio system could not start.
+  case audioFailed
+  /// This device is not paired with a computer.
+  case notPaired
+}
+
+extension EndReason {
+  /// The reasons the computer sends in `ended`; the others are this device's own.
+  static let fromComputer: Set<EndReason> = [.ended, .hangup, .replaced, .removed, .gone, .error]
+}
+
+/// The end of a conversation: its reason and, when there is one, a readable message.
+public struct ConversationEnd: Equatable, Sendable {
+  public let reason: EndReason
+  public let message: String?
+
+  public init(reason: EndReason, message: String? = nil) {
+    self.reason = reason
+    self.message = message
+  }
+}
+
+/// A message from the computer to the device. Unknown types decode as `unknown` and are skipped.
+public enum ServerMessage: Equatable, Sendable {
+  case ready(protocolVersion: Int, server: String)
+  case phase(SessionPhase)
+  case muted(Bool)
+  case flush
+  case transcript(TranscriptLine)
+  case tool(name: String, active: Bool)
+  case notice(String)
+  case ping
+  case ended(ConversationEnd)
+  case unknown
+
+  /// Decodes a message frame's payload. A payload that is not a JSON object with a known shape is `unknown`.
+  public init(payload: Data) {
+    guard
+      let object = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
+      let type = object["type"] as? String
+    else {
+      self = .unknown
+      return
+    }
+    self = Self.decode(type: type, object) ?? .unknown
+  }
+
+  private static func decode(type: String, _ object: [String: Any]) -> ServerMessage? {
+    switch type {
+    case "ready":
+      guard let version = object["protocol"] as? Int, let server = object["server"] as? String else { return nil }
+      return .ready(protocolVersion: version, server: server)
+    case "phase":
+      return (object["phase"] as? String).flatMap(SessionPhase.init(rawValue:)).map(ServerMessage.phase)
+    case "muted":
+      return (object["muted"] as? Bool).map(ServerMessage.muted)
+    case "flush":
+      return .flush
+    case "transcript":
+      guard
+        let id = (object["id"] as? NSNumber)?.uint64Value,
+        let role = (object["role"] as? String).flatMap(TranscriptRole.init(rawValue:)),
+        let text = object["text"] as? String,
+        let isFinal = object["final"] as? Bool
+      else { return nil }
+      return .transcript(TranscriptLine(id: id, role: role, text: text, isFinal: isFinal))
+    case "tool":
+      guard let name = object["name"] as? String, let active = object["active"] as? Bool else { return nil }
+      return .tool(name: name, active: active)
+    case "notice":
+      return (object["text"] as? String).map(ServerMessage.notice)
+    case "ping":
+      return .ping
+    case "ended":
+      let sent = (object["reason"] as? String).flatMap(EndReason.init(rawValue:))
+      let reason = sent.flatMap { EndReason.fromComputer.contains($0) ? $0 : nil } ?? .error
+      return .ended(ConversationEnd(reason: reason, message: object["message"] as? String))
+    default:
+      return nil
+    }
+  }
+}

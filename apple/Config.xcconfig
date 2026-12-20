@@ -1,0 +1,3 @@
+// Shared build settings. Signing is per machine: put `DEVELOPMENT_TEAM = <team id>` in the gitignored
+// Local.xcconfig next to this file. Simulator builds need no signing.
+#include? "Local.xcconfig"

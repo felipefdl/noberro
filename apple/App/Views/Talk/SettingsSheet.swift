@@ -1,0 +1,193 @@
+import NoberroKit
+import SwiftUI
+
+/// The selected computer's name and speaking speed, its addresses, and Unpair.
+struct SettingsSheet: View {
+  @Environment(AppModel.self) private var model
+  @Environment(\.dismiss) private var dismiss
+  @State private var rows: [HostRow] = []
+  @State private var saved: [String] = []
+  @State private var saveError: String?
+  @State private var confirmsUnpair = false
+  @State private var unpairError: String?
+  @State private var isUnpairing = false
+
+  var body: some View {
+    NavigationStack {
+      Form {
+        Section {
+          LabeledContent("Name", value: model.computerName)
+          speedRow
+        } header: {
+          Text("Computer")
+        } footer: {
+          // Two lines kept for the longest failure, so the rows below stay put when one shows.
+          Text(model.speed.saveFailure ?? SpeedSetting.footer)
+            .lineLimit(2, reservesSpace: true)
+            .accessibilityIdentifier("speedFooter")
+        }
+
+        Section {
+          ForEach($rows) { $row in
+            TextField("Name or IP address", text: $row.text)
+              .textContentType(.URL)
+              .keyboardType(.URL)
+              .textInputAutocapitalization(.never)
+              .autocorrectionDisabled()
+              .accessibilityLabel("Address")
+          }
+          .onDelete { rows.remove(atOffsets: $0) }
+          Button("Add address", systemImage: "plus") {
+            rows.append(HostRow(text: ""))
+          }
+        } header: {
+          Text("Addresses")
+        } footer: {
+          Text(addressFooter)
+        }
+
+        Section {
+          Button(role: .destructive) {
+            confirmsUnpair = true
+          } label: {
+            if isUnpairing {
+              LabeledContent("Unpairing") { ProgressView() }
+            } else {
+              Text("Unpair")
+            }
+          }
+          .disabled(isUnpairing)
+          .accessibilityIdentifier("unpair")
+        } footer: {
+          Text("To talk again after unpairing, pair with a new code.")
+        }
+      }
+      .navigationTitle("Settings")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("Cancel", role: .cancel) { dismiss() }
+        }
+        ToolbarItem(placement: .confirmationAction) {
+          Button("Save", role: .confirm) { save() }
+            .disabled(!canSave)
+        }
+      }
+      .confirmationDialog(
+        "Unpair from \(model.computerName)?", isPresented: $confirmsUnpair, titleVisibility: .visible
+      ) {
+        Button("Unpair", role: .destructive) { unpair() }
+      } message: {
+        Text("This iPhone stops talking with \(model.computerName), and the computer forgets it.")
+      }
+      .alert(
+        "Couldn't unpair",
+        isPresented: Binding {
+          unpairError != nil
+        } set: {
+          if !$0 { unpairError = nil }
+        }
+      ) {
+        Button("Forget on This iPhone", role: .destructive) {
+          if let computer = model.selected { model.forget(computer.id) }
+          dismiss()
+        }
+        Button("Cancel", role: .cancel) {}
+      } message: {
+        Text(unpairError ?? "")
+      }
+    }
+    .onAppear {
+      saved = model.selected?.hosts ?? []
+      rows = saved.map { HostRow(text: $0) }
+    }
+    // Each time Settings opens, and again if the selected computer changes while it is open.
+    .task(id: model.selected?.id) { await model.speed.load(model.selected) }
+  }
+
+  /// The speed as a menu of the computer's choices, or why there is none, in a row of one size in every state.
+  private var speedRow: some View {
+    let speed = model.speed
+    return LabeledContent("Speaking speed") {
+      ZStack(alignment: .trailing) {
+        if speed.row.canChoose {
+          // The selection is always the computer's own speed: a pick saves, and a failed save leaves it there.
+          Picker(
+            "Speaking speed",
+            selection: Binding {
+              speed.currentChoice ?? 1
+            } set: { value in
+              Task { await speed.save(value) }
+            }
+          ) {
+            ForEach(speed.choices, id: \.self) { value in
+              Text(SpeakingSpeed.label(value)).tag(value)
+            }
+          }
+          .pickerStyle(.menu)
+          .labelsHidden()
+          .disabled(speed.saving != nil)
+          .opacity(speed.saving == nil ? 1 : 0)
+          .accessibilityIdentifier("speedPicker")
+        } else {
+          Text(speed.row.detail)
+            .foregroundStyle(.secondary)
+            .accessibilityIdentifier("speedDetail")
+        }
+        if let saving = speed.saving {
+          HStack(spacing: 6) {
+            ProgressView()
+            Text(SpeakingSpeed.label(saving))
+              .foregroundStyle(.secondary)
+          }
+          .accessibilityElement(children: .combine)
+          .accessibilityLabel("Saving \(SpeakingSpeed.label(saving))")
+        }
+      }
+    }
+  }
+
+  private var addressFooter: String {
+    if let saveError { return saveError }
+    if let problem = HostList.problem(in: rows.map(\.text)), rows.map(\.text) != saved {
+      return problem.message
+    }
+    return
+      "Noberro tries these in order, starting with the last one that worked. Add a VPN address to talk away from home."
+  }
+
+  private var canSave: Bool {
+    let hosts = HostList.normalized(rows.map(\.text))
+    return hosts != saved && HostList.problem(in: hosts) == nil
+  }
+
+  private func save() {
+    guard let computer = model.selected else { return }
+    do {
+      try model.setHosts(HostList.normalized(rows.map(\.text)), for: computer.id)
+      dismiss()
+    } catch {
+      saveError = PairingMessage.text(for: error)
+    }
+  }
+
+  private func unpair() {
+    guard let computer = model.selected else { return }
+    isUnpairing = true
+    Task {
+      do {
+        try await model.unpair(computer.id)
+        dismiss()
+      } catch {
+        unpairError = "\(PairingMessage.text(for: error)) You can forget \(model.computerName) on this iPhone only."
+      }
+      isUnpairing = false
+    }
+  }
+}
+
+/// One address being edited.
+private struct HostRow: Identifiable {
+  let id = UUID()
+  var text: String
+}

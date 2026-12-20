@@ -1,0 +1,288 @@
+#if os(iOS) || os(watchOS)
+  import AVFAudio
+  import Foundation
+  import os
+
+  /// Why the audio system could not start.
+  public enum AudioError: Error, Equatable, LocalizedError {
+    case unsupportedFormat
+    case noMicrophone
+    case engine(String)
+
+    public var errorDescription: String? {
+      switch self {
+      case .unsupportedFormat: "The audio format is not supported on this device."
+      case .noMicrophone: "No microphone is available."
+      case .engine(let message): "Audio could not start: \(message)"
+      }
+    }
+  }
+
+  /// The device's audio for a conversation: the microphone through the system's voice processing (echo
+  /// cancellation, noise suppression, gain) and the assistant's voice through a small jitter cushion.
+  ///
+  /// The audio session is play-and-record in voice chat mode, so it works on the built-in speaker, Bluetooth, and
+  /// CarPlay. A route or configuration change rebuilds the engine and keeps the queued voice; an interruption
+  /// pauses it and the end of the interruption resumes it; a media services reset sets everything up again. Where
+  /// voice processing is unavailable, as in some simulators, it runs without it, and with no audio input at all it
+  /// only plays. `setup` says how it plays and records after it starts and after every route or configuration change.
+  @MainActor
+  public final class VoiceAudio: ConversationAudio {
+    private static let log = Logger(subsystem: "git.felipefdl.noberro", category: "audio")
+    private static let playbackFormat = AVAudioFormat(
+      standardFormatWithSampleRate: Double(PlaybackQueue.sampleRate), channels: 1)
+
+    private let playback = PlaybackBuffer()
+    private var engine: AVAudioEngine?
+    private var capture: MicrophoneCapture?
+    private var frames: AsyncStream<Data>.Continuation?
+    private var messageTokens: [NotificationCenter.ObservationToken] = []
+    private var observers: [any NSObjectProtocol] = []
+    private var isRunning = false
+    private var isInterrupted = false
+    private var inputMode = AudioInputMode.none
+    public private(set) var setup: AudioSetup?
+    /// How much louder than the system volume the assistant's voice plays. Off by default, which leaves the voice
+    /// untouched; a change applies at once, mid-conversation too. The meters are not affected.
+    public var boost = VoiceBoost.off {
+      didSet { playback.setBoost(boost) }
+    }
+
+    public init() {}
+
+    public func requestPermission() async -> Bool {
+      switch AVAudioApplication.shared.recordPermission {
+      case .granted: true
+      case .undetermined: await AVAudioApplication.requestRecordPermission()
+      default: false
+      }
+    }
+
+    public func start() async throws -> AsyncStream<Data> {
+      let (stream, continuation) = AsyncStream.makeStream(of: Data.self, bufferingPolicy: .bufferingNewest(50))
+      frames = continuation
+      do {
+        try configureSession()
+        try await AVAudioSession.sharedInstance().activate(options: [])
+        try startEngine()
+      } catch {
+        await stop()
+        throw (error as? AudioError) ?? .engine(error.localizedDescription)
+      }
+      isRunning = true
+      observe()
+      refreshSetup()
+      return stream
+    }
+
+    public func stop() async {
+      isRunning = false
+      isInterrupted = false
+      for token in messageTokens { NotificationCenter.default.removeObserver(token) }
+      messageTokens.removeAll()
+      for observer in observers { NotificationCenter.default.removeObserver(observer) }
+      observers.removeAll()
+      tearDownEngine()
+      frames?.finish()
+      frames = nil
+      playback.reset()
+      setup = nil
+      do {
+        try await AVAudioSession.sharedInstance().deactivate(options: [.notifyOthersOnDeactivation])
+      } catch {
+        Self.log.error("deactivating the audio session failed: \(error.localizedDescription)")
+      }
+    }
+
+    public func enqueue(_ pcm: Data) { playback.enqueue(pcm) }
+    public func skip(_ samples: Int) { playback.skip(samples) }
+    public func flush() { playback.flush() }
+    public func resetPlayback() { playback.reset() }
+    public var playedSamples: UInt64 { playback.position }
+    public var isPlaybackDrained: Bool { playback.isDrained }
+    public var levels: AudioLevels {
+      AudioLevels(input: isRunning ? capture?.level ?? 0 : 0, output: isRunning ? playback.level : 0)
+    }
+
+    // MARK: Session
+
+    private func configureSession() throws {
+      let session = AVAudioSession.sharedInstance()
+      #if os(iOS)
+        let options: AVAudioSession.CategoryOptions = [.allowBluetoothHFP, .defaultToSpeaker]
+      #else
+        let options: AVAudioSession.CategoryOptions = [.allowBluetoothHFP]
+      #endif
+      try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
+    }
+
+    /// Reads the route and formats, and logs a change.
+    private func refreshSetup() {
+      guard isRunning, let engine else { return }
+      let session = AVAudioSession.sharedInstance()
+      let current = AudioSetup(
+        route: Self.route(session.currentRoute), hardwareRate: session.sampleRate,
+        outputRate: engine.outputNode.outputFormat(forBus: 0).sampleRate, input: inputMode)
+      guard current != setup else { return }
+      setup = current
+      let route = current.route.rawValue
+      let input = current.input.rawValue
+      Self.log.notice(
+        "audio \(route, privacy: .public), \(current.hardwareRate)/\(current.outputRate) Hz, \(input, privacy: .public)"
+      )
+    }
+
+    private static func route(_ route: AVAudioSessionRouteDescription) -> AudioRoute {
+      switch route.outputs.first?.portType {
+      case .builtInSpeaker: .speaker
+      case .bluetoothHFP: .bluetoothHFP
+      case .bluetoothA2DP: .bluetoothA2DP
+      case .headphones: .wired
+      case .carAudio: .carPlay
+      default: .other
+      }
+    }
+
+    private func observe() {
+      let center = NotificationCenter.default
+      let session = AVAudioSession.sharedInstance()
+      messageTokens = [
+        center.addObserver(of: session, for: .didBecomeInactive) { [weak self] message in
+          if case .systemInterruption = message.deactivationResult { self?.interrupted() }
+        },
+        center.addObserver(of: session, for: .resumptionRecommendation) { [weak self] _ in
+          self?.resume()
+        },
+      ]
+      observers = [
+        center.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] _ in
+          MainActor.assumeIsolated { self?.configurationChanged() }
+        },
+        center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) {
+          [weak self] _ in
+          MainActor.assumeIsolated { self?.refreshSetup() }
+        },
+        center.addObserver(forName: AVAudioSession.mediaServicesWereLostNotification, object: nil, queue: .main) {
+          [weak self] _ in
+          MainActor.assumeIsolated { self?.tearDownEngine() }
+        },
+        center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) {
+          [weak self] _ in
+          MainActor.assumeIsolated { self?.mediaServicesReset() }
+        },
+      ]
+    }
+
+    private func interrupted() {
+      guard isRunning else { return }
+      isInterrupted = true
+      tearDownEngine()
+    }
+
+    /// Resumes after an interruption. A conversation is a call: it resumes whatever the system recommends.
+    private func resume() {
+      guard isRunning, isInterrupted else { return }
+      Task { await restart(configuringSession: false) }
+    }
+
+    /// The engine stops itself when the hardware configuration changes, such as on a new route. A notice while it
+    /// still runs comes from its own setup and needs nothing.
+    private func configurationChanged() {
+      guard isRunning, !isInterrupted, let engine, !engine.isRunning else { return }
+      Task { await restart(configuringSession: false) }
+    }
+
+    private func mediaServicesReset() {
+      guard isRunning else { return }
+      Task { await restart(configuringSession: true) }
+    }
+
+    private func restart(configuringSession: Bool) async {
+      tearDownEngine()
+      do {
+        if configuringSession { try configureSession() }
+        try await AVAudioSession.sharedInstance().activate(options: [])
+        guard isRunning else { return }
+        try startEngine()
+        isInterrupted = false
+        refreshSetup()
+      } catch {
+        Self.log.error("restarting audio failed: \(error.localizedDescription)")
+      }
+    }
+
+    // MARK: Engine
+
+    private func startEngine() throws {
+      guard let frames else { return }
+      var mode = AudioInputMode.voiceProcessing
+      while true {
+        do {
+          try buildEngine(frames: frames, input: mode)
+          inputMode = mode
+          return
+        } catch {
+          tearDownEngine()
+          guard let fallback = mode.fallback else { throw error }
+          Self.log.notice(
+            "audio input \(mode.rawValue) failed, trying \(fallback.rawValue): \(error.localizedDescription)")
+          mode = fallback
+        }
+      }
+    }
+
+    private func buildEngine(frames: AsyncStream<Data>.Continuation, input mode: AudioInputMode) throws {
+      guard let playbackFormat = Self.playbackFormat else { throw AudioError.unsupportedFormat }
+      let engine = AVAudioEngine()
+      self.engine = engine
+      if mode != .none {
+        // Voice processing raises an exception rather than an error on a missing input, so check first.
+        guard AVAudioSession.sharedInstance().isInputAvailable else { throw AudioError.noMicrophone }
+        let input = engine.inputNode
+        guard Self.isUsable(input.inputFormat(forBus: 0)) else { throw AudioError.noMicrophone }
+        if mode == .voiceProcessing {
+          try input.setVoiceProcessingEnabled(true)
+        }
+        let inputFormat = input.outputFormat(forBus: 0)
+        guard Self.isUsable(inputFormat) else { throw AudioError.noMicrophone }
+        let capture = try MicrophoneCapture(inputFormat: inputFormat, output: frames)
+        self.capture = capture
+        try input.installAudioTap(onBus: 0, bufferSize: 1_024, format: inputFormat) { buffer, _ in
+          capture.process(buffer)
+        }
+      }
+      let source = AVAudioSourceNode(format: playbackFormat, renderBlock: Self.renderBlock(playback))
+      engine.attach(source)
+      try engine.connectNode(source, to: engine.mainMixerNode, format: playbackFormat)
+      engine.prepare()
+      try engine.start()
+    }
+
+    private static func isUsable(_ format: AVAudioFormat) -> Bool {
+      format.sampleRate > 0 && format.channelCount > 0
+    }
+
+    private func tearDownEngine() {
+      guard let engine else { return }
+      if capture != nil {
+        engine.inputNode.removeTap(onBus: 0)
+      }
+      engine.stop()
+      self.engine = nil
+      capture = nil
+    }
+
+    /// Built outside the main actor: the render thread calls it.
+    private nonisolated static func renderBlock(_ playback: PlaybackBuffer) -> AVAudioSourceNodeRenderBlock {
+      { isSilence, _, frameCount, audioBufferList in
+        let buffers = UnsafeMutableAudioBufferListPointer(audioBufferList)
+        guard let first = buffers.first, let data = first.mData else { return noErr }
+        let samples = UnsafeMutableBufferPointer(
+          start: data.assumingMemoryBound(to: Float.self), count: Int(frameCount))
+        playback.render(into: samples)
+        isSilence.pointee = false
+        return noErr
+      }
+    }
+  }
+#endif

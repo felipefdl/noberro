@@ -1,0 +1,852 @@
+//! What the app shows, folded from session events. Pure, so the tray, the panel, and the tests read the same state.
+
+use std::time::Duration;
+
+use noberro_session::prompts::display_name;
+use noberro_session::{Phase, Role, SessionEvent, ToolState, Usage};
+
+/// How many characters of the assistant's line the panel keeps: about two lines at its width.
+pub const ASSISTANT_TAIL: usize = 96;
+
+/// How many of the last heard words the captions emphasize.
+const CURRENT_WORDS: usize = 4;
+
+/// An output level at or under this is silence.
+pub const SILENCE: f32 = 0.01;
+
+/// How many silent level samples (50 ms each) the assistant's voice outlasts: the gaps between its words.
+const OUTPUT_HOLD: u8 = 8;
+
+/// The assistant's line as the panel's captions show it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Caption {
+  /// What has been heard, cut to fit.
+  pub text: String,
+  /// The bytes of `text` before this have been heard and recede; the rest are the words being spoken now. All of
+  /// it once the voice stops.
+  pub faded: usize,
+}
+
+/// What the open conversation has taken so far, as the panel shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Meter {
+  /// How long its connections have been up, the time that is billed: [`open_label`]. It stands still while
+  /// `paused`.
+  pub connected: String,
+  /// What it has cost: [`cost_label`]; none when the provider's prices are not known.
+  pub cost: Option<String>,
+  /// How much context the model holds: [`context_label`]; none when nobody counts it.
+  pub context: Option<String>,
+  /// The limit is known, so `context` has room for one.
+  pub limited: bool,
+  /// Nothing is billed now: the connection rests until someone speaks, or it is not up yet (connecting,
+  /// reconnecting).
+  pub paused: bool,
+}
+
+/// What an event changed, so the caller redraws only what depends on it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Changes {
+  /// The phase or Watch changed: together they decide the tray, the pill, and whether the panel
+  /// shows.
+  pub phase: bool,
+  /// The last notice or error changed.
+  pub notice: bool,
+  /// What the panel shows besides the phase changed: a transcript line or a level sample.
+  pub content: bool,
+}
+
+impl Changes {
+  /// The tray depends on it (icon, menu texts, notice line).
+  pub const fn tray(self) -> bool {
+    self.phase || self.notice
+  }
+}
+
+/// The state behind the tray and the panel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppState {
+  /// What the session is doing.
+  pub phase: Phase,
+  /// The microphone is muted.
+  pub muted: bool,
+  /// Whether Watch is on, as the session reports it (never saved: the app starts with it off).
+  pub watch: bool,
+  /// The last notice or error, shown in the menu.
+  pub notice: Option<String>,
+  /// The version of an update that is installed and waits for a restart.
+  pub update: Option<String>,
+  /// The person's last line.
+  pub user_line: String,
+  /// The assistant's latest line, streaming (all of it, heard or not).
+  pub assistant_line: String,
+  /// The characters trimmed off the start of the assistant's line, which the session's heard count includes.
+  assistant_lead: usize,
+  user_id: Option<u64>,
+  assistant_id: Option<u64>,
+  /// How much of an assistant line has been heard: its id and characters.
+  spoken: Option<(u64, usize)>,
+  /// The person's level (the microphone as sent), 0..=1.
+  pub input_level: f32,
+  /// The assistant's level (what is playing), 0..=1.
+  pub output_level: f32,
+  /// The running tool, named for people: the latest of [`AppState::running`].
+  pub tool: Option<String>,
+  /// Every tool that is running, oldest first: its call id (the name of a tool the provider runs itself) and its
+  /// name for people.
+  running: Vec<(String, String)>,
+  /// Silent output samples in a row, up to [`OUTPUT_HOLD`].
+  output_quiet: u8,
+  /// What the open conversation has taken so far; none outside one.
+  usage: Option<Usage>,
+}
+
+impl AppState {
+  /// The state before any event.
+  pub const fn new() -> Self {
+    Self {
+      phase: Phase::Idle,
+      muted: false,
+      watch: false,
+      notice: None,
+      update: None,
+      user_line: String::new(),
+      assistant_line: String::new(),
+      assistant_lead: 0,
+      user_id: None,
+      assistant_id: None,
+      spoken: None,
+      input_level: 0.0,
+      output_level: 0.0,
+      tool: None,
+      running: Vec::new(),
+      output_quiet: OUTPUT_HOLD,
+      usage: None,
+    }
+  }
+
+  /// Folds one session event in.
+  pub fn apply(&mut self, event: &SessionEvent) -> Changes {
+    let mut changes = Changes::default();
+    match event {
+      SessionEvent::Phase(phase) if *phase == self.phase => {}
+      SessionEvent::Phase(phase) => {
+        if phase.is_active() && !self.phase.is_active() {
+          self.clear_conversation();
+          changes.content = true;
+        }
+        if !phase.is_active() && self.usage.take().is_some() {
+          // The conversation ended: its numbers go with it.
+          changes.content = true;
+        }
+        if let Phase::Error(message) = phase {
+          changes.notice = self.set_notice(message.clone());
+        }
+        if *phase != Phase::Thinking {
+          // A tool the provider runs itself may have no end event: the phase moving on ends it. A call the
+          // session runs stays until its own end, whatever is said meanwhile.
+          self.running.retain(|(id, _)| !id.starts_with(HOSTED));
+          self.show_running();
+        }
+        self.phase = phase.clone();
+        changes.phase = true;
+      }
+      SessionEvent::Transcript(line) if line.text.trim().is_empty() => {}
+      SessionEvent::Transcript(line) => {
+        match line.role {
+          Role::User => {
+            if self.user_id != Some(line.id) {
+              // A new turn: the previous answer no longer goes with the line above it.
+              self.user_id = Some(line.id);
+              self.assistant_line.clear();
+            }
+            line.text.trim().clone_into(&mut self.user_line);
+          }
+          Role::Assistant => {
+            self.assistant_id = Some(line.id);
+            let text = line.text.trim_end();
+            let trimmed = text.trim_start();
+            self.assistant_lead = text.chars().count() - trimmed.chars().count();
+            trimmed.clone_into(&mut self.assistant_line);
+          }
+        }
+        changes.content = true;
+      }
+      SessionEvent::Levels(levels) => {
+        self.input_level = levels.input.clamp(0.0, 1.0);
+        self.output_level = levels.output.clamp(0.0, 1.0);
+        self.output_quiet = if self.output_level > SILENCE {
+          0
+        } else {
+          self.output_quiet.saturating_add(1).min(OUTPUT_HOLD)
+        };
+        changes.content = true;
+      }
+      SessionEvent::Spoken { line, chars } => {
+        self.spoken = Some((*line, *chars));
+        changes.content = true;
+      }
+      SessionEvent::Notice(text) => changes.notice = self.set_notice(text.clone()),
+      SessionEvent::Watch(on) if *on == self.watch => {}
+      SessionEvent::Watch(on) => {
+        self.watch = *on;
+        changes.phase = true;
+      }
+      // Only while a conversation is open: one arriving late after its end would show numbers of nothing.
+      SessionEvent::Usage(usage) if !self.phase.is_active() || self.usage == Some(*usage) => {}
+      SessionEvent::Usage(usage) => {
+        self.usage = Some(*usage);
+        changes.content = true;
+      }
+      SessionEvent::Muted(muted) if *muted == self.muted => {}
+      SessionEvent::Muted(muted) => {
+        // The tray's mute item and the panel's phase line follow it, whoever muted: this app or a paired device.
+        self.muted = *muted;
+        changes.phase = true;
+      }
+      SessionEvent::Tool { name, state } => {
+        match state {
+          ToolState::Started { id, .. } => self.running.push((id.clone(), tool_label(name))),
+          ToolState::Hosted => self.running.push((format!("{HOSTED}{name}"), tool_label(name))),
+          ToolState::Deferred { id } | ToolState::Finished { id, .. } => {
+            self.running.retain(|(running, _)| running != id);
+          }
+          ToolState::HostedDone => {
+            let id = format!("{HOSTED}{name}");
+            self.running.retain(|(running, _)| *running != id);
+          }
+        }
+        self.show_running();
+        changes.content = true;
+      }
+    }
+    changes
+  }
+
+  /// Watch is on: the app may open a conversation on its own to announce any agent.
+  pub const fn watching(&self) -> bool {
+    self.watch
+  }
+
+  /// Shows the latest tool still running, or none.
+  fn show_running(&mut self) {
+    self.tool = self.running.last().map(|(_, label)| label.clone());
+  }
+
+  /// Replaces the last notice; reports whether it changed.
+  pub fn set_notice(&mut self, text: String) -> bool {
+    if self.notice.as_ref() == Some(&text) {
+      return false;
+    }
+    self.notice = Some(text);
+    true
+  }
+
+  /// The assistant's voice is being heard: the phase says so, or its audio still plays. A turn ends, and the phase
+  /// moves on, while the answer's audio is still playing out.
+  pub fn assistant_heard(&self) -> bool {
+    self.phase == Phase::Speaking || self.output_quiet < OUTPUT_HOLD
+  }
+
+  /// The end of what has been heard of the assistant's line that fits the panel, starting at a word: the words
+  /// around the spoken position follow the voice. All of it when the audio cannot tell.
+  pub fn assistant_tail(&self) -> String {
+    let heard = match self.spoken {
+      Some((line, chars)) if Some(line) == self.assistant_id => {
+        let end = self
+          .assistant_line
+          .char_indices()
+          .nth(chars.saturating_sub(self.assistant_lead))
+          .map_or(self.assistant_line.len(), |(index, _)| index);
+        self.assistant_line.get(..end).unwrap_or_default().trim_end()
+      }
+      _ => self.assistant_line.as_str(),
+    };
+    tail(heard, ASSISTANT_TAIL)
+  }
+
+  /// The captions: [`AppState::assistant_tail`], with only its last few words bright while the voice is heard,
+  /// and all of it receded once the voice stops.
+  pub fn caption(&self) -> Caption {
+    let text = self.assistant_tail();
+    let faded = if self.assistant_heard() {
+      current_words(&text, CURRENT_WORDS)
+    } else {
+      text.len()
+    };
+    Caption { text, faded }
+  }
+
+  /// The numbers of the open conversation, formatted; none outside one or before its first report.
+  pub fn meter(&self) -> Option<Meter> {
+    let usage = self.usage?;
+    Some(Meter {
+      connected: open_label(usage.connected),
+      cost: usage.cost_usd.map(cost_label),
+      context: usage
+        .context_chars
+        .map(|chars| context_label(chars, usage.context_window)),
+      limited: usage.context_window.is_some(),
+      paused: usage.resting || matches!(self.phase, Phase::Connecting | Phase::Reconnecting),
+    })
+  }
+
+  fn clear_conversation(&mut self) {
+    self.user_line.clear();
+    self.assistant_line.clear();
+    self.user_id = None;
+    self.assistant_id = None;
+    self.spoken = None;
+    self.input_level = 0.0;
+    self.output_level = 0.0;
+    self.output_quiet = OUTPUT_HOLD;
+    self.tool = None;
+    self.running.clear();
+    self.assistant_lead = 0;
+    self.usage = None;
+  }
+}
+
+/// Where the last `words` words of `text` start.
+fn current_words(text: &str, words: usize) -> usize {
+  let trimmed = text.trim_end();
+  let mut start = trimmed.len();
+  let mut seen = 0;
+  for (index, c) in trimmed.char_indices().rev() {
+    if c.is_whitespace() {
+      seen += 1;
+      if seen == words {
+        return start;
+      }
+    } else {
+      start = index;
+    }
+  }
+  0
+}
+
+/// What starts the id of a tool the provider runs itself in [`AppState::running`].
+const HOSTED: &str = "hosted:";
+
+/// A tool's function name as the panel's chip shows it: `check_agents` becomes `Check agents`.
+pub fn tool_label(name: &str) -> String {
+  let name = display_name(name);
+  let mut chars = name.chars();
+  chars
+    .next()
+    .map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+}
+
+/// The last `limit` characters of `text`, starting after a space when cut, with a leading "..." to show the cut.
+fn tail(text: &str, limit: usize) -> String {
+  let count = text.chars().count();
+  if count <= limit {
+    return text.to_owned();
+  }
+  let start = text.char_indices().nth(count - limit).map_or(0, |(index, _)| index);
+  let rest = text.get(start..).unwrap_or_default();
+  let at_word = text
+    .get(..start)
+    .is_some_and(|before| before.ends_with(char::is_whitespace));
+  let rest = if at_word {
+    rest
+  } else {
+    rest.split_once(' ').map_or(rest, |(_, after)| after)
+  };
+  format!("...{}", rest.trim_start())
+}
+
+/// How long a conversation has been open: `m:ss`, and `h:mm:ss` from an hour.
+pub fn open_label(open: Duration) -> String {
+  let seconds = open.as_secs();
+  let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+  if hours > 0 {
+    format!("{hours}:{minutes:02}:{seconds:02}")
+  } else {
+    format!("{minutes}:{seconds:02}")
+  }
+}
+
+/// A cost in dollars with cents: `$0.42`.
+pub fn cost_label(usd: f64) -> String {
+  format!("${:.2}", usd.max(0.0))
+}
+
+/// The characters of context the model holds, as the session counts them, with the limit when known: `850`,
+/// `12k/300k`.
+pub fn context_label(chars: u32, window: Option<u32>) -> String {
+  window.map_or_else(
+    || thousands(chars),
+    |window| format!("{}/{}", thousands(chars), thousands(window)),
+  )
+}
+
+/// A count rounded to thousands with a `k` from a thousand up, so it keeps to its slot however long it grows.
+fn thousands(count: u32) -> String {
+  if count < 1000 {
+    count.to_string()
+  } else {
+    format!("{}k", (u64::from(count) + 500) / 1000)
+  }
+}
+
+/// The words the panel and the tray tooltip show for a phase.
+pub const fn phase_label(phase: &Phase, muted: bool) -> &'static str {
+  match phase {
+    Phase::Watching => "Watching",
+    Phase::Idle => "Off",
+    Phase::Connecting => "Connecting",
+    Phase::Reconnecting => "Reconnecting",
+    Phase::Listening if muted => "Muted",
+    Phase::Listening => "Listening",
+    Phase::Thinking => "Thinking",
+    Phase::Speaking => "Speaking",
+    Phase::Error(_) => "Something went wrong",
+  }
+}
+
+/// The menu item that restarts into the installed update `version`.
+pub fn update_label(version: &str) -> String {
+  format!("Restart to update to {version}")
+}
+
+#[cfg(test)]
+mod tests {
+  use noberro_session::TranscriptLine;
+  use noberro_session::audio::Levels;
+
+  use super::*;
+
+  fn line(id: u64, role: Role, text: &str) -> SessionEvent {
+    SessionEvent::Transcript(TranscriptLine {
+      id,
+      role,
+      text: text.to_owned(),
+      is_final: false,
+    })
+  }
+
+  #[test]
+  fn a_mute_from_anywhere_changes_the_tray_and_the_label() {
+    let mut state = AppState::new();
+    state.apply(&SessionEvent::Phase(Phase::Listening));
+    let changes = state.apply(&SessionEvent::Muted(true));
+    assert!(state.muted && changes.tray(), "a paired device muted: the tray follows");
+    assert_eq!(phase_label(&state.phase, state.muted), "Muted");
+    assert_eq!(
+      state.apply(&SessionEvent::Muted(true)),
+      Changes::default(),
+      "no change, nothing to redraw"
+    );
+    state.apply(&SessionEvent::Muted(false));
+    assert!(!state.muted);
+  }
+
+  #[test]
+  fn a_new_user_turn_clears_the_previous_answer_and_streaming_replaces_it() {
+    let mut state = AppState::new();
+    state.apply(&SessionEvent::Phase(Phase::Listening));
+    state.apply(&line(1, Role::User, "how is the build"));
+    state.apply(&line(2, Role::Assistant, "The build"));
+    state.apply(&line(2, Role::Assistant, "The build passed."));
+    assert_eq!(state.user_line, "how is the build");
+    assert_eq!(state.assistant_line, "The build passed.");
+    // The same user line growing keeps the answer; a new one drops it.
+    state.apply(&line(1, Role::User, "how is the build going"));
+    assert_eq!(state.assistant_line, "The build passed.");
+    state.apply(&line(3, Role::User, "and the tests"));
+    assert_eq!(state.user_line, "and the tests");
+    assert_eq!(state.assistant_line, "");
+  }
+
+  #[test]
+  fn a_new_session_starts_clean_but_a_reconnect_keeps_the_conversation() {
+    let mut state = AppState::new();
+    state.apply(&SessionEvent::Phase(Phase::Listening));
+    state.apply(&line(1, Role::User, "hello"));
+    state.apply(&SessionEvent::Levels(Levels {
+      input: 0.8,
+      output: 0.0,
+      ..Levels::default()
+    }));
+    state.apply(&SessionEvent::Phase(Phase::Reconnecting));
+    state.apply(&SessionEvent::Phase(Phase::Listening));
+    assert_eq!(state.user_line, "hello");
+    state.apply(&SessionEvent::Phase(Phase::Idle));
+    let changes = state.apply(&SessionEvent::Phase(Phase::Connecting));
+    assert!(changes.phase && changes.content);
+    assert_eq!(state.user_line, "");
+    assert!(state.input_level == 0.0 && state.output_level == 0.0);
+  }
+
+  #[test]
+  fn levels_keep_each_side_apart_and_clamped() {
+    let mut state = AppState::new();
+    state.apply(&SessionEvent::Levels(Levels {
+      input: 1.7,
+      output: 0.4,
+      ..Levels::default()
+    }));
+    assert!((state.input_level - 1.0).abs() < f32::EPSILON);
+    assert!((state.output_level - 0.4).abs() < f32::EPSILON);
+  }
+
+  #[test]
+  fn a_running_tool_shows_by_its_human_name_until_it_ends_or_the_phase_moves_on() {
+    let mut state = AppState::new();
+    state.apply(&SessionEvent::Phase(Phase::Thinking));
+    state.apply(&SessionEvent::Tool {
+      name: "home__turn_on".to_owned(),
+      state: ToolState::Started {
+        id: "1".to_owned(),
+        arguments: None,
+      },
+    });
+    assert_eq!(state.tool.as_deref(), Some("Home · turn on"));
+    state.apply(&SessionEvent::Tool {
+      name: "home__turn_on".to_owned(),
+      state: ToolState::Finished {
+        id: "1".to_owned(),
+        output: String::new(),
+        is_error: false,
+      },
+    });
+    assert_eq!(state.tool, None);
+    state.apply(&SessionEvent::Tool {
+      name: "web_search".to_owned(),
+      state: ToolState::Hosted,
+    });
+    assert_eq!(state.tool.as_deref(), Some("Web search"));
+    state.apply(&SessionEvent::Phase(Phase::Speaking));
+    assert_eq!(
+      state.tool, None,
+      "a hosted tool has no end event; the phase moving on ends it"
+    );
+  }
+
+  #[test]
+  fn the_chip_follows_every_running_call_through_speech_and_other_calls_ending() {
+    let mut state = AppState::new();
+    let tool = |name: &str, state: ToolState| SessionEvent::Tool {
+      name: name.to_owned(),
+      state,
+    };
+    let started = |id: &str| ToolState::Started {
+      id: id.to_owned(),
+      arguments: None,
+    };
+    let finished = |id: &str| ToolState::Finished {
+      id: id.to_owned(),
+      output: String::new(),
+      is_error: false,
+    };
+    state.apply(&SessionEvent::Phase(Phase::Thinking));
+    state.apply(&tool("start_agent", started("1")));
+    state.apply(&tool("check_agents", started("2")));
+    assert_eq!(state.tool.as_deref(), Some("Check agents"));
+    state.apply(&tool("check_agents", finished("2")));
+    assert_eq!(
+      state.tool.as_deref(),
+      Some("Start agent"),
+      "the call still running shows again"
+    );
+    state.apply(&SessionEvent::Phase(Phase::Speaking));
+    assert_eq!(
+      state.tool.as_deref(),
+      Some("Start agent"),
+      "what is said meanwhile does not end it"
+    );
+    state.apply(&tool("web_search", ToolState::Hosted));
+    state.apply(&tool("web_search", ToolState::HostedDone));
+    assert_eq!(state.tool.as_deref(), Some("Start agent"));
+    state.apply(&tool("start_agent", finished("1")));
+    assert_eq!(state.tool, None);
+  }
+
+  #[test]
+  fn captions_mark_the_words_being_spoken() {
+    let mut state = AppState::new();
+    state.apply(&SessionEvent::Phase(Phase::Speaking));
+    state.apply(&line(
+      4,
+      Role::Assistant,
+      "Three agents finished and one is still working.",
+    ));
+    state.apply(&SessionEvent::Spoken { line: 4, chars: 47 });
+    let caption = state.caption();
+    assert_eq!(caption.text.get(caption.faded..), Some("one is still working."));
+    state.apply(&SessionEvent::Spoken { line: 4, chars: 12 });
+    let caption = state.caption();
+    assert_eq!((caption.text.as_str(), caption.faded), ("Three agents", 0));
+    // A line the audio does not follow still has only its last words bright while the voice speaks.
+    state.apply(&line(5, Role::Assistant, "Typed answer here and more words."));
+    let caption = state.caption();
+    assert_eq!(caption.text.get(caption.faded..), Some("here and more words."));
+  }
+
+  fn output(state: &mut AppState, level: f32, samples: usize) {
+    for _ in 0..samples {
+      state.apply(&SessionEvent::Levels(Levels {
+        input: 0.0,
+        output: level,
+        input_ungated: 0.0,
+      }));
+    }
+  }
+
+  #[test]
+  fn the_voice_outlasts_the_turn_and_the_caption_then_recedes_whole() {
+    // The provider finishes the turn, so the phase goes back to listening, while the answer still plays out.
+    let mut state = AppState::new();
+    state.apply(&SessionEvent::Phase(Phase::Speaking));
+    state.apply(&SessionEvent::Spoken { line: 2, chars: 0 });
+    state.apply(&line(
+      2,
+      Role::Assistant,
+      "Three agents finished and one is still working.",
+    ));
+    output(&mut state, 0.6, 3);
+    state.apply(&SessionEvent::Spoken { line: 2, chars: 29 });
+    state.apply(&SessionEvent::Phase(Phase::Listening));
+    assert!(state.assistant_heard(), "its audio still plays");
+    let caption = state.caption();
+    assert_eq!(caption.text.get(caption.faded..), Some("agents finished and one"));
+    // A pause between words does not end it.
+    output(&mut state, 0.0, 4);
+    output(&mut state, 0.5, 1);
+    state.apply(&SessionEvent::Spoken { line: 2, chars: 47 });
+    assert!(state.assistant_heard());
+    // Once the voice is over, every word recedes: none stays bright.
+    output(&mut state, 0.0, 8);
+    assert!(!state.assistant_heard());
+    let caption = state.caption();
+    assert_eq!(caption.faded, caption.text.len());
+    // The next answer is bright again only while it is heard.
+    state.apply(&SessionEvent::Phase(Phase::Speaking));
+    state.apply(&SessionEvent::Spoken { line: 3, chars: 0 });
+    state.apply(&line(3, Role::Assistant, "Done."));
+    state.apply(&SessionEvent::Spoken { line: 3, chars: 5 });
+    assert_eq!(state.caption().faded, 0);
+  }
+
+  #[test]
+  fn portuguese_captions_end_on_a_word_and_mark_whole_words() {
+    let mut state = AppState::new();
+    state.apply(&SessionEvent::Phase(Phase::Speaking));
+    state.apply(&SessionEvent::Spoken { line: 7, chars: 0 });
+    // The session counts characters of the line as it came, leading space included.
+    let text = " Três agentes terminaram. A revisão do código está em andamento, então não há ação.";
+    state.apply(&line(7, Role::Assistant, text));
+    // Heard up to the end of "andamento": the session reports word ends.
+    let end = text.find("andamento").unwrap_or_default() + "andamento".len();
+    let chars = text.get(..end).map_or(0, |heard| heard.chars().count());
+    state.apply(&SessionEvent::Spoken { line: 7, chars });
+    let caption = state.caption();
+    assert_eq!(
+      caption.text,
+      "Três agentes terminaram. A revisão do código está em andamento"
+    );
+    assert_eq!(caption.text.get(caption.faded..), Some("código está em andamento"));
+    assert_eq!(
+      caption.text.get(..caption.faded),
+      Some("Três agentes terminaram. A revisão do ")
+    );
+  }
+
+  #[test]
+  fn errors_and_notices_become_the_menu_notice_once() {
+    let mut state = AppState::new();
+    let changes = state.apply(&SessionEvent::Phase(Phase::Error("no network".to_owned())));
+    assert!(changes.phase && changes.notice);
+    assert_eq!(state.notice.as_deref(), Some("no network"));
+    let changes = state.apply(&SessionEvent::Notice("no network".to_owned()));
+    assert!(!changes.notice);
+    let changes = state.apply(&SessionEvent::Notice("Reconnected".to_owned()));
+    assert!(changes.tray());
+    assert_eq!(state.notice.as_deref(), Some("Reconnected"));
+  }
+
+  #[test]
+  fn watching_has_its_label_and_an_announcement_opens_a_clean_session() {
+    let mut state = AppState::new();
+    state.apply(&SessionEvent::Phase(Phase::Listening));
+    state.apply(&line(1, Role::User, "old question"));
+    let changes = state.apply(&SessionEvent::Phase(Phase::Watching));
+    assert!(changes.phase && changes.tray());
+    assert_eq!(phase_label(&state.phase, false), "Watching");
+    assert!(!state.phase.is_active(), "watching is not a session");
+    let changes = state.apply(&SessionEvent::Phase(Phase::Connecting));
+    assert!(changes.content);
+    assert_eq!(state.user_line, "");
+  }
+
+  #[test]
+  fn watch_follows_the_session_and_flags_the_tray() {
+    let mut state = AppState::new();
+    assert!(!state.watching());
+    let changes = state.apply(&SessionEvent::Watch(true));
+    assert!(changes.phase && changes.tray() && !changes.content);
+    assert!(state.watching());
+    let changes = state.apply(&SessionEvent::Watch(true));
+    assert_eq!(changes, Changes::default(), "the same value changes nothing");
+    let changes = state.apply(&SessionEvent::Watch(false));
+    assert!(changes.phase && changes.tray());
+    assert!(!state.watching());
+  }
+
+  #[test]
+  fn the_panel_shows_what_has_been_heard_and_follows_the_voice() {
+    let mut state = AppState::new();
+    state.apply(&SessionEvent::Phase(Phase::Speaking));
+    // The session reports nothing heard before the text arrives.
+    state.apply(&SessionEvent::Spoken { line: 4, chars: 0 });
+    state.apply(&line(
+      4,
+      Role::Assistant,
+      "Three agents finished. One is still working on the parser.",
+    ));
+    assert_eq!(state.assistant_tail(), "", "no words before they are spoken");
+    let changes = state.apply(&SessionEvent::Spoken { line: 4, chars: 22 });
+    assert!(changes.content);
+    assert_eq!(state.assistant_tail(), "Three agents finished.");
+    state.apply(&SessionEvent::Spoken { line: 4, chars: 59 });
+    assert_eq!(
+      state.assistant_line,
+      "Three agents finished. One is still working on the parser."
+    );
+    assert_eq!(
+      state.assistant_tail(),
+      "Three agents finished. One is still working on the parser."
+    );
+    // A line the audio cannot follow shows whole.
+    state.apply(&line(5, Role::Assistant, "Typed answer."));
+    assert_eq!(state.assistant_tail(), "Typed answer.");
+  }
+
+  #[test]
+  fn a_long_answer_keeps_its_end_from_a_word_boundary() {
+    assert_eq!(tail("short", 10), "short");
+    assert_eq!(tail("one two three four", 10), "...three four");
+    assert_eq!(tail("one two three four", 9), "...four");
+    assert_eq!(tail("ünïcödé wörds äre fine", 12), "...äre fine");
+    assert!(tail(&"word ".repeat(100), ASSISTANT_TAIL).chars().count() <= ASSISTANT_TAIL + 3);
+  }
+
+  #[test]
+  fn the_time_open_reads_minutes_then_hours() {
+    let open = |seconds| open_label(Duration::from_secs(seconds));
+    assert_eq!(open(0), "0:00");
+    assert_eq!(open(59), "0:59");
+    assert_eq!(open(60), "1:00");
+    assert_eq!(open(599), "9:59");
+    assert_eq!(open(600), "10:00");
+    assert_eq!(open(3599), "59:59");
+    assert_eq!(open(3600), "1:00:00");
+    assert_eq!(open(36_061), "10:01:01");
+    assert_eq!(open_label(Duration::from_millis(59_999)), "0:59");
+  }
+
+  #[test]
+  fn the_cost_reads_dollars_and_cents() {
+    assert_eq!(cost_label(0.0), "$0.00");
+    assert_eq!(cost_label(0.004), "$0.00");
+    assert_eq!(cost_label(0.42), "$0.42");
+    assert_eq!(cost_label(9.99), "$9.99");
+    assert_eq!(cost_label(9.996), "$10.00");
+    assert_eq!(cost_label(10.0), "$10.00");
+    assert_eq!(cost_label(-0.5), "$0.00");
+  }
+
+  #[test]
+  fn the_context_rounds_to_thousands_and_marks_the_estimate() {
+    assert_eq!(context_label(0, None), "0");
+    assert_eq!(context_label(999, None), "999");
+    assert_eq!(context_label(1_000, None), "1k");
+    assert_eq!(context_label(12_499, None), "12k");
+    assert_eq!(context_label(12_500, None), "13k");
+    assert_eq!(context_label(299_999, None), "300k");
+    assert_eq!(context_label(999, Some(300_000)), "999/300k");
+    assert_eq!(context_label(1_000, Some(300_000)), "1k/300k");
+    assert_eq!(context_label(12_499, Some(300_000)), "12k/300k");
+    assert_eq!(context_label(299_999, Some(300_000)), "300k/300k");
+    assert_eq!(context_label(u32::MAX, None), "4294967k");
+  }
+
+  fn usage(seconds: u64, cost: Option<f64>, chars: Option<u32>) -> SessionEvent {
+    SessionEvent::Usage(Usage {
+      open: Duration::from_secs(seconds),
+      connected: Duration::from_secs(seconds),
+      cost_usd: cost,
+      context_chars: chars,
+      context_window: None,
+      resting: false,
+    })
+  }
+
+  #[test]
+  fn the_meter_shows_only_what_is_known_and_goes_with_the_conversation() {
+    let mut state = AppState::new();
+    // Nothing before a conversation, even if a report arrives.
+    state.apply(&usage(5, Some(0.1), Some(800)));
+    assert_eq!(state.meter(), None);
+    state.apply(&SessionEvent::Phase(Phase::Connecting));
+    assert_eq!(state.meter(), None);
+    state.apply(&SessionEvent::Phase(Phase::Listening));
+    let changes = state.apply(&usage(65, None, Some(12_400)));
+    assert!(changes.content && !changes.tray());
+    assert_eq!(
+      state.meter(),
+      Some(Meter {
+        connected: "1:05".to_owned(),
+        cost: None,
+        context: Some("12k".to_owned()),
+        limited: false,
+        paused: false,
+      })
+    );
+    // The same report again changes nothing.
+    assert_eq!(state.apply(&usage(65, None, Some(12_400))), Changes::default());
+    state.apply(&SessionEvent::Usage(Usage {
+      open: Duration::from_secs(66),
+      connected: Duration::from_secs(60),
+      cost_usd: Some(0.42),
+      context_chars: None,
+      context_window: Some(300_000),
+      resting: true,
+    }));
+    let meter = state.meter().expect("a meter while open");
+    assert_eq!(
+      (meter.cost.as_deref(), meter.context, meter.paused),
+      (Some("$0.42"), None, true)
+    );
+    // The time shown is the connected time, which a rest leaves behind the time open.
+    assert_eq!(meter.connected, "1:00");
+    // A reconnect keeps the numbers; the end takes them away.
+    state.apply(&SessionEvent::Phase(Phase::Reconnecting));
+    assert!(state.meter().is_some());
+    // No connection is up while it reconnects, so the meter is paused whatever the report says.
+    state.apply(&usage(67, Some(0.42), None));
+    assert!(state.meter().is_some_and(|meter| meter.paused));
+    let changes = state.apply(&SessionEvent::Phase(Phase::Idle));
+    assert!(changes.content);
+    assert_eq!(state.meter(), None);
+    // A late report after the end shows nothing, and a new conversation starts from its own values.
+    state.apply(&usage(67, Some(0.43), None));
+    state.apply(&SessionEvent::Phase(Phase::Connecting));
+    assert_eq!(state.meter(), None);
+    state.apply(&usage(1, Some(0.0), None));
+    assert_eq!(
+      state.meter().map(|meter| (meter.connected, meter.cost)),
+      Some(("0:01".to_owned(), Some("$0.00".to_owned())))
+    );
+  }
+
+  #[test]
+  fn an_error_ends_the_meter() {
+    let mut state = AppState::new();
+    state.apply(&SessionEvent::Phase(Phase::Listening));
+    state.apply(&usage(3, Some(0.01), Some(10)));
+    state.apply(&SessionEvent::Phase(Phase::Error("dropped".to_owned())));
+    assert_eq!(state.meter(), None);
+  }
+}

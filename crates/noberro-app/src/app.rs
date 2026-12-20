@@ -1,0 +1,622 @@
+//! The app on the main thread: it folds session events into [`AppState`], keeps the tray, the shortcut, and the panel
+//! in step with it, turns clicks, menu choices, and shortcut presses into session commands, and owns the settings.
+
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
+
+use gpui_kit::{AppContext as _, Context, Entity, Task};
+use noberro_remote::{SpeedError, SpeedState};
+use noberro_session::config::Speed;
+use noberro_session::{Config, Phase, provider};
+use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
+use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
+
+use crate::context;
+use crate::controller::{Controller, UiEvent};
+use crate::hotkey::{HotkeyError, Hotkeys, Shortcut};
+use crate::hud::Hud;
+use crate::media::Media;
+use crate::platform;
+use crate::settings::{self, Focus};
+use crate::state::{AppState, Changes};
+use crate::tray::{MenuAction, Tray};
+
+/// How often the config file is checked for outside edits.
+const CONFIG_POLL: Duration = Duration::from_secs(2);
+/// The panel closes the moment a session ends.
+const HUD_LINGER: Duration = Duration::ZERO;
+/// How long the panel stays after an error, so it can be read.
+const HUD_LINGER_ERROR: Duration = Duration::from_secs(3);
+/// The confirmation Reset context asks for.
+const RESET_TITLE: &str = "Reset context?";
+const RESET_DETAIL: &str = "The conversation and its memory start over, with nothing carried over.";
+
+/// The running app.
+pub struct AppModel {
+  /// The settings as edited (the menu, the file); [`AppModel::commit`] saves and applies them.
+  config: Config,
+  /// The settings the session, the shortcut, the endpoint, and the panel run with.
+  applied: Config,
+  config_path: PathBuf,
+  /// The config file was read, so saving it loses nothing. Off while the file does not parse.
+  writable: bool,
+  config_stamp: Option<SystemTime>,
+  state: Entity<AppState>,
+  hud: Entity<Hud>,
+  controller: Controller,
+  tray: Option<Tray>,
+  hotkeys: Option<Hotkeys>,
+  /// Why the shortcut in the applied settings is not active.
+  hotkey_error: Option<HotkeyError>,
+  /// Why the catch-up shortcut is not active.
+  brief_hotkey_error: Option<HotkeyError>,
+  /// Why the Watch shortcut is not active.
+  watch_hotkey_error: Option<HotkeyError>,
+  /// The shortcut is released while Settings records a new one.
+  hotkey_paused: bool,
+  /// The built-in providers with an API key, as last read; the tray marks the others as not set up.
+  keyed: Vec<&'static str>,
+  endpoint: Option<AbortHandle>,
+  /// The listener paired devices talk to, while `[remote] enabled`.
+  remote: Option<AbortHandle>,
+  /// Which start of that listener the latest reports belong to.
+  remote_generation: u64,
+  remote_status: RemoteStatus,
+  /// Pauses other apps' media while a conversation is open (`[app] pause_media`).
+  media: Media,
+  tasks: Vec<Task<()>>,
+}
+
+impl AppModel {
+  /// The app for `config` (`load_error` says why the file could not be used), driving `controller`, with `media`
+  /// following its conversations.
+  pub fn new(
+    config: Config,
+    load_error: Option<String>,
+    controller: Controller,
+    media: Media,
+    cx: &mut Context<Self>,
+  ) -> Self {
+    let config_path = Config::path();
+    let state = cx.new(|_| AppState::new());
+    let hud = cx.new(|_| Hud::new(state.clone()));
+    let mut model = Self {
+      config_stamp: modified(&config_path),
+      applied: config.clone(),
+      config,
+      config_path,
+      writable: load_error.is_none(),
+      state,
+      hud,
+      controller,
+      tray: None,
+      hotkeys: None,
+      hotkey_error: None,
+      brief_hotkey_error: None,
+      watch_hotkey_error: None,
+      hotkey_paused: false,
+      keyed: Vec::new(),
+      endpoint: None,
+      remote: None,
+      remote_generation: 0,
+      remote_status: RemoteStatus::Off,
+      media,
+      tasks: Vec::new(),
+    };
+    if let Some(error) = load_error {
+      model.notice(format!("Using default settings: {error}"), cx);
+    }
+    model
+  }
+
+  /// Adds the tray item, registers the shortcut, serves the endpoint, and starts handling `events`.
+  pub fn start(&mut self, mut events: mpsc::UnboundedReceiver<UiEvent>, cx: &mut Context<Self>) {
+    match Tray::new(self.state.read(cx), &self.config.provider) {
+      Ok(tray) => self.tray = Some(tray),
+      Err(error) => tracing::error!(%error, "could not add the menu bar item"),
+    }
+    self.controller.check_keys();
+    match Hotkeys::new() {
+      Ok(hotkeys) => self.hotkeys = Some(hotkeys),
+      Err(error) => self.notice(error.to_string(), cx),
+    }
+    self.register_hotkey(cx);
+    self.restart_endpoint();
+    self.restart_remote(cx);
+    self.tasks.push(cx.spawn(async move |this, cx| {
+      while let Some(event) = events.recv().await {
+        if this.update(cx, |model, cx| model.handle(event, cx)).is_err() {
+          return;
+        }
+      }
+    }));
+    self.tasks.push(cx.spawn(async move |this, cx| {
+      loop {
+        cx.background_executor().timer(CONFIG_POLL).await;
+        if this.update(cx, Self::check_config_file).is_err() {
+          return;
+        }
+      }
+    }));
+  }
+
+  /// The settings as edited.
+  pub const fn config(&self) -> &Config {
+    &self.config
+  }
+
+  /// Changes the settings with `edit`, then saves and applies them.
+  pub fn edit(&mut self, edit: impl FnOnce(&mut Config), cx: &mut Context<Self>) {
+    edit(&mut self.config);
+    self.commit(true, cx);
+  }
+
+  /// The session's helpers on tokio.
+  pub const fn controller(&self) -> &Controller {
+    &self.controller
+  }
+
+  /// Reads again which providers have an API key, after Settings saved or removed one.
+  pub fn refresh_keys(&self) {
+    self.controller.check_keys();
+  }
+
+  /// Whether paired devices can connect, and where.
+  pub const fn remote_status(&self) -> &RemoteStatus {
+    &self.remote_status
+  }
+
+  /// What the session is doing.
+  pub const fn state(&self) -> &Entity<AppState> {
+    &self.state
+  }
+
+  /// Why the `which` shortcut is not active, if it is not.
+  pub const fn hotkey_error(&self, which: Shortcut) -> Option<&HotkeyError> {
+    match which {
+      Shortcut::Talk => self.hotkey_error.as_ref(),
+      Shortcut::Brief => self.brief_hotkey_error.as_ref(),
+      Shortcut::Watch => self.watch_hotkey_error.as_ref(),
+    }
+  }
+
+  /// Releases the shortcuts while Settings records a new one, so pressing an old one reaches the window; `false`
+  /// registers them again.
+  pub fn pause_hotkey(&mut self, paused: bool, cx: &mut Context<Self>) {
+    if self.hotkey_paused == paused {
+      return;
+    }
+    self.hotkey_paused = paused;
+    if paused {
+      if let Some(hotkeys) = &mut self.hotkeys {
+        for which in Shortcut::ALL {
+          if let Err(error) = hotkeys.set(which, "") {
+            tracing::warn!(%error, "could not release the shortcut");
+          }
+        }
+      }
+    } else {
+      self.register_hotkey(cx);
+    }
+  }
+
+  fn handle(&mut self, event: UiEvent, cx: &mut Context<Self>) {
+    match event {
+      UiEvent::Session(event) => {
+        let (changes, was_active, active) = self.state.update(cx, |state, cx| {
+          let was_active = state.phase.is_active();
+          let changes = state.apply(&event);
+          if changes != Changes::default() {
+            cx.notify();
+          }
+          (changes, was_active, state.phase.is_active())
+        });
+        self.media.follow(was_active, active, self.applied.app.pause_media);
+        if changes.phase {
+          self.sync_hud(cx);
+        }
+        if changes.tray() {
+          self.refresh_tray(cx);
+        }
+      }
+      UiEvent::Tray(TrayIconEvent::Click {
+        button: MouseButton::Left,
+        button_state: MouseButtonState::Up,
+        ..
+      }) => self.toggle(cx),
+      UiEvent::Tray(_) => {}
+      UiEvent::Menu(event) => match Tray::action(event.id()) {
+        Some(MenuAction::Talk) => self.toggle(cx),
+        Some(MenuAction::Brief) => self.brief(),
+        Some(MenuAction::Watch) => self.toggle_watch(cx),
+        Some(MenuAction::Mute) => self.toggle_mute(cx),
+        Some(MenuAction::ResetContext) => self.confirm_reset(cx),
+        Some(MenuAction::ShowContext) => context::open(cx.entity(), cx),
+        Some(MenuAction::Provider(id)) => self.choose_provider(id),
+        Some(MenuAction::Settings) => settings::open(cx.entity(), Focus::Start, cx),
+        Some(MenuAction::Update) => self.restart_to_update(cx),
+        Some(MenuAction::Quit) => self.quit(cx),
+        None => {}
+      },
+      UiEvent::Hotkey(event) => match self.hotkeys.as_ref().and_then(|hotkeys| hotkeys.pressed(event)) {
+        Some(Shortcut::Talk) => self.toggle(cx),
+        Some(Shortcut::Brief) => self.brief(),
+        Some(Shortcut::Watch) => self.toggle_watch(cx),
+        None => {}
+      },
+      UiEvent::NeedsKey => {
+        let provider = &self.applied.provider;
+        let name = provider::info(provider).map_or(provider.as_str(), |info| info.name);
+        self.sync_hud(cx);
+        self.notice(format!("Add your {name} API key in Settings to start talking."), cx);
+        settings::open(cx.entity(), Focus::ApiKey, cx);
+        self.controller.check_keys();
+      }
+      UiEvent::Keys(keyed) => {
+        self.keyed = keyed;
+        self.sync_providers();
+      }
+      UiEvent::ProviderChosen { provider, ready } => self.provider_chosen(provider, ready, cx),
+      UiEvent::Notice(text) => self.notice(text, cx),
+      #[cfg(target_os = "macos")]
+      UiEvent::UpdateReady(version) => {
+        self.state.update(cx, |state, cx| {
+          state.update = Some(version);
+          cx.notify();
+        });
+        self.refresh_tray(cx);
+      }
+      UiEvent::Remote { generation, listening } => {
+        if generation == self.remote_generation && self.remote.is_some() {
+          self.remote_status = match listening {
+            Ok(address) => RemoteStatus::Listening(address),
+            Err(error) => RemoteStatus::Failed(error),
+          };
+          cx.notify();
+        }
+      }
+      UiEvent::Speed { change, reply } => {
+        // A device that went away no longer waits for the answer.
+        let _ = reply.send(self.device_speed(change, cx));
+      }
+    }
+  }
+
+  /// A paired device's speaking speed: the applied one, after `change` when there is one. A change goes through
+  /// [`AppModel::edit`]'s path, as the Settings menu's speed row does, and fails when the settings could not be saved.
+  fn device_speed(&mut self, change: Option<Speed>, cx: &mut Context<Self>) -> Result<SpeedState, SpeedError> {
+    if let Some(speed) = change {
+      if !SpeedState::of(&self.applied).adjustable {
+        return Err(SpeedError::NotAdjustable);
+      }
+      settings::provider_block(&mut self.config).speed = speed;
+      if let Some(unsaved) = self.commit(true, cx) {
+        return Err(SpeedError::Failed(unsaved));
+      }
+    }
+    Ok(SpeedState::of(&self.applied))
+  }
+
+  /// A provider picked from the menu: the one in use stays, any other is checked for an API key first.
+  fn choose_provider(&self, provider: &'static str) {
+    // The menu toggled the item's check mark itself; put it back until the choice is settled.
+    self.sync_providers();
+    if provider != self.config.provider {
+      self.controller.choose_provider(provider);
+    }
+  }
+
+  /// Switches to `provider` when it has an API key, as the Provider menu in Settings does: saved, used by the next
+  /// conversation, and by an open one once it is quiet. Without a key it opens Settings instead.
+  fn provider_chosen(&mut self, provider: &'static str, ready: bool, cx: &mut Context<Self>) {
+    self.keyed.retain(|id| *id != provider);
+    if ready {
+      self.keyed.push(provider);
+      self.edit(|config| switch_provider(config, provider), cx);
+    } else {
+      let name = provider::info(provider).map_or(provider, |info| info.name);
+      self.notice(
+        format!("{name} is not set up. Choose it in Settings and add its API key."),
+        cx,
+      );
+      settings::open(cx.entity(), Focus::Voice, cx);
+    }
+    self.sync_providers();
+  }
+
+  /// The tray's Provider menu: the provider in use and which ones have a key.
+  fn sync_providers(&self) {
+    if let Some(tray) = &self.tray {
+      tray.set_providers(&self.config.provider, &self.keyed);
+    }
+  }
+
+  fn toggle(&self, cx: &mut Context<Self>) {
+    // The panel follows the click itself, not the session's later phase events; Watch keeps it up either way.
+    let state = self.state.read(cx);
+    let (active, watching) = (state.phase.is_active(), state.watching());
+    if self.applied.app.hud || watching {
+      self
+        .hud
+        .update(cx, |hud, cx| hud.sync(watching || !active, Duration::ZERO, cx));
+    }
+    self.controller.toggle(&self.applied.provider);
+  }
+
+  fn toggle_watch(&self, cx: &Context<Self>) {
+    // Watch is one switch: the item and the shortcut flip it.
+    let on = !self.state.read(cx).watching();
+    self.controller.set_watch(&self.applied.provider, on);
+  }
+
+  fn brief(&self) {
+    self.controller.brief(&self.applied.provider);
+  }
+
+  /// Resets the context once the person confirms; it cannot be undone.
+  fn confirm_reset(&self, cx: &Context<Self>) {
+    let controller = self.controller.clone();
+    // The alert runs a nested event loop: ask from a task, outside this update, so nothing holds the app meanwhile.
+    cx.spawn(async move |_, _| {
+      if platform::confirm(RESET_TITLE, RESET_DETAIL, "Reset", "Cancel") {
+        controller.reset_context();
+      }
+    })
+    .detach();
+  }
+
+  fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+    let muted = self.state.update(cx, |state, cx| {
+      state.muted = !state.muted;
+      cx.notify();
+      state.muted
+    });
+    self.controller.set_muted(muted);
+    self.refresh_tray(cx);
+  }
+
+  fn notice(&mut self, text: String, cx: &mut Context<Self>) {
+    tracing::info!(notice = %text);
+    let changed = self.state.update(cx, |state, _| state.set_notice(text));
+    if changed {
+      self.refresh_tray(cx);
+    }
+  }
+
+  fn refresh_tray(&mut self, cx: &Context<Self>) {
+    if let Some(tray) = &mut self.tray {
+      tray.update(self.state.read(cx));
+    }
+  }
+
+  /// The panel shows during a session when `[app] hud` is on, and the whole time Watch is on, since it is the
+  /// sign that the assistant may speak up.
+  fn sync_hud(&self, cx: &mut Context<Self>) {
+    let state = self.state.read(cx);
+    let (phase, watching) = (state.phase.clone(), state.watching());
+    let visible = watching || (self.applied.app.hud && phase.is_active());
+    let linger = match phase {
+      _ if !self.applied.app.hud => Duration::ZERO,
+      Phase::Error(_) => HUD_LINGER_ERROR,
+      _ => HUD_LINGER,
+    };
+    self.hud.update(cx, |hud, cx| hud.sync(visible, linger, cx));
+  }
+
+  fn register_hotkey(&mut self, cx: &mut Context<Self>) {
+    if self.hotkey_paused {
+      return;
+    }
+    let Some(hotkeys) = &mut self.hotkeys else {
+      return;
+    };
+    // The other shortcuts go first, so a talk shortcut moved onto one of their old combinations is free to register.
+    let _ = hotkeys.set(Shortcut::Brief, "");
+    let _ = hotkeys.set(Shortcut::Watch, "");
+    self.hotkey_error = hotkeys.set(Shortcut::Talk, &self.applied.hotkey).err();
+    self.brief_hotkey_error = hotkeys.set(Shortcut::Brief, &self.applied.app.brief_hotkey).err();
+    self.watch_hotkey_error = hotkeys.set(Shortcut::Watch, &self.applied.app.watch_hotkey).err();
+    cx.notify();
+    if let Some(error) = self
+      .hotkey_error
+      .as_ref()
+      .or(self.brief_hotkey_error.as_ref())
+      .or(self.watch_hotkey_error.as_ref())
+    {
+      self.notice(error.to_string(), cx);
+    }
+    if let Some(tray) = &self.tray {
+      tray.set_hotkeys(
+        &self.applied.hotkey,
+        &self.applied.app.brief_hotkey,
+        &self.applied.app.watch_hotkey,
+      );
+    }
+  }
+
+  fn restart_endpoint(&mut self) {
+    if let Some(endpoint) = self.endpoint.take() {
+      endpoint.abort();
+    }
+    if self.applied.endpoint.enabled {
+      self.endpoint = Some(self.controller.serve_endpoint(&self.applied));
+    }
+  }
+
+  /// Serves paired devices while `[remote] enabled`, with the applied bind address and hosts; stops the running
+  /// listener first.
+  fn restart_remote(&mut self, cx: &mut Context<Self>) {
+    if let Some(remote) = self.remote.take() {
+      remote.abort();
+    }
+    self.remote_generation += 1;
+    self.remote_status = if self.applied.remote.enabled {
+      self.remote = Some(self.controller.serve_remote(&self.applied, self.remote_generation));
+      RemoteStatus::Starting
+    } else {
+      RemoteStatus::Off
+    };
+    cx.notify();
+  }
+
+  /// Saves the edited settings (when `save` and the file can be written) and applies what changed: the shortcut,
+  /// the endpoint, the panel, and the session. Returns why they were not saved, when `save` asked for it and they
+  /// were not.
+  fn commit(&mut self, save: bool, cx: &mut Context<Self>) -> Option<String> {
+    if self.config == self.applied {
+      return None;
+    }
+    let mut unsaved = None;
+    if save && self.writable {
+      match self.config.save_to(&self.config_path) {
+        Ok(()) => self.config_stamp = modified(&self.config_path),
+        Err(error) => {
+          let message = format!("Could not save the settings: {error}");
+          self.notice(message.clone(), cx);
+          unsaved = Some(message);
+        }
+      }
+    } else if save {
+      unsaved = Some("The settings file has an error, so the settings were not saved.".to_owned());
+    }
+    let old = std::mem::replace(&mut self.applied, self.config.clone());
+    if old.hotkey != self.applied.hotkey
+      || old.app.brief_hotkey != self.applied.app.brief_hotkey
+      || old.app.watch_hotkey != self.applied.app.watch_hotkey
+    {
+      self.register_hotkey(cx);
+    }
+    if old.endpoint != self.applied.endpoint
+      || (self.applied.endpoint.enabled
+        && (old.agents != self.applied.agents || old.herdr_app.window() != self.applied.herdr_app.window()))
+    {
+      self.restart_endpoint();
+    }
+    if old.remote != self.applied.remote {
+      self.restart_remote(cx);
+    }
+    if old.app != self.applied.app {
+      self.sync_hud(cx);
+      crate::logs::set_debug(self.applied.app.debug_logs);
+    }
+    if old.provider != self.applied.provider {
+      self.sync_providers();
+    }
+    cx.notify();
+    self.controller.reload(self.applied.clone());
+    unsaved
+  }
+
+  /// Picks up edits made to the config file outside the app.
+  fn check_config_file(&mut self, cx: &mut Context<Self>) {
+    let stamp = modified(&self.config_path);
+    if stamp == self.config_stamp {
+      return;
+    }
+    self.config_stamp = stamp;
+    match Config::load_from(&self.config_path) {
+      Ok(config) => {
+        self.writable = true;
+        if config != self.config {
+          self.config = config;
+          self.commit(false, cx);
+        }
+      }
+      Err(error) => {
+        self.writable = false;
+        self.notice(format!("The settings file has an error: {error}"), cx);
+      }
+    }
+  }
+
+  /// Opens the installed update once this process has exited, then quits as Quit does.
+  fn restart_to_update(&mut self, cx: &mut Context<Self>) {
+    match platform::relaunch() {
+      Ok(()) => self.quit(cx),
+      Err(error) => tracing::warn!(%error, "restart failed"),
+    }
+  }
+
+  fn quit(&mut self, cx: &mut Context<Self>) {
+    self.commit(true, cx);
+    if let Some(endpoint) = self.endpoint.take() {
+      endpoint.abort();
+    }
+    if let Some(remote) = self.remote.take() {
+      remote.abort();
+    }
+    let controller = self.controller.clone();
+    let media = self.media.finish();
+    cx.spawn(async move |_, cx| {
+      controller.shutdown().await;
+      if let Some(media) = media {
+        // The conversation's paused media is resumed before the app goes.
+        let _ = controller.spawn_blocking(move || media.join()).await;
+      }
+      cx.update(|cx| cx.quit());
+    })
+    .detach();
+  }
+}
+
+/// When the file at `path` last changed; `None` when it does not exist.
+fn modified(path: &std::path::Path) -> Option<SystemTime> {
+  std::fs::metadata(path).and_then(|metadata| metadata.modified()).ok()
+}
+
+/// Makes `provider` the one in use. Only [`Config::provider`] changes: every provider keeps its own settings block
+/// and API key, so switching back finds them as they were.
+pub fn switch_provider(config: &mut Config, provider: &str) {
+  provider.clone_into(&mut config.provider);
+}
+
+/// Whether paired devices can connect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteStatus {
+  /// `[remote] enabled` is off.
+  Off,
+  /// The listener is starting.
+  Starting,
+  /// It listens; devices reach it at this address.
+  Listening(String),
+  /// It could not listen, for this reason.
+  Failed(String),
+}
+
+#[cfg(test)]
+mod tests {
+  use noberro_session::config::ProviderSettings;
+
+  use super::*;
+
+  #[test]
+  fn a_switch_persists_and_keeps_both_providers_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut config = Config::default();
+    let mut xai = ProviderSettings::default_for("xai");
+    xai.voice = "rex".to_owned();
+    let mut openai = ProviderSettings::default_for("openai");
+    openai.language_hint = Some("pt-BR".to_owned());
+    config.providers.insert("xai".to_owned(), xai.clone());
+    config.providers.insert("openai".to_owned(), openai.clone());
+    config.save_to(&path).unwrap();
+
+    let mut switched = Config::load_from(&path).unwrap();
+    switch_provider(&mut switched, "openai");
+    switched.save_to(&path).unwrap();
+    let loaded = Config::load_from(&path).unwrap();
+    assert_eq!(loaded.provider, "openai");
+    assert_eq!(loaded.provider_settings(), openai);
+    assert_eq!(loaded.providers.get("xai"), Some(&xai));
+
+    let mut back = loaded;
+    switch_provider(&mut back, "xai");
+    back.save_to(&path).unwrap();
+    let loaded = Config::load_from(&path).unwrap();
+    assert_eq!(loaded.provider, "xai");
+    assert_eq!(loaded.provider_settings(), xai);
+    assert_eq!(loaded.providers.get("openai"), Some(&openai));
+  }
+}

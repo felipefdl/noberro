@@ -1,0 +1,175 @@
+# Noberro virtual workspace. Every crate inherits [workspace.lints]; `just check` is the gate.
+
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100.0"
+version = "0.1.0"
+license = "MIT"
+repository = "https://github.com/felipefdl/noberro"
+publish = false
+
+[workspace.dependencies]
+noberro-agents = { path = "crates/noberro-agents" }
+noberro-audio = { path = "crates/noberro-audio" }
+noberro-mcp-server = { path = "crates/noberro-mcp-server" }
+noberro-remote = { path = "crates/noberro-remote" }
+noberro-session = { path = "crates/noberro-session" }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.23"
+clap = { version = "4.6", features = ["derive", "env"] }
+dirs = "7"
+getrandom = "0.4"
+# chrono, a default feature, is left out: nothing here needs it and it carries an open advisory.
+rmcp = { version = "3.13", default-features = false, features = [
+  "server",
+  "transport-io",
+  "transport-streamable-http-server",
+] }
+schemars = "1.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3.27"
+thiserror = "2"
+tokio = { version = "1.54", features = ["io-util", "net", "process", "rt", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+shell-words = "1.1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+http = "1"
+keyring = "4.2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+toml = "1.2"
+# Seeing the screen (noberro-session).
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGEvent", "CGEventTypes", "CGWindow"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+xcap = "0.10"
+# Putting text on the clipboard (noberro-session); no images, so no image stack.
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+fast_image_resize = "6.2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+# Conversation memory times (noberro-session).
+jiff = "1.1"
+# Matching misheard names (noberro-agents).
+strsim = "0.11"
+xcb = "1.7"
+# Paired devices (noberro-remote): mutual TLS over HTTP/2, the private CA, and pairing QR codes.
+bytes = "1"
+gethostname = "1.1"
+http-body-util = "0.1.5"
+hyper = { version = "1.13", features = ["http2", "server"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+if-addrs = "0.16"
+# Opus for the wire audio: libopus built from its bundled source with CMake (opusic-sys `bundled`).
+opus = "0.4"
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
+sha2 = "0.11"
+time = "0.3.55"
+tokio-rustls = { version = "0.26.6", default-features = false }
+uuid = { version = "1.29", features = ["v4"] }
+# Audio (noberro-audio).
+block2 = "0.6"
+coreaudio-rs = { version = "0.14", default-features = false, features = ["audio_unit", "core_audio"] }
+cpal = "0.18"
+hound = "3.5"
+objc2 = "0.6"
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "AVCaptureDevice", "AVMediaFormat", "block2"] }
+objc2-audio-toolbox = { version = "0.3", default-features = false, features = ["std", "AUComponent", "AudioUnitProperties"] }
+nnnoiseless = { version = "0.5", default-features = false }
+rtrb = "0.4"
+rubato = { version = "5.1", default-features = false }
+sonora = "0.3"
+# The menu bar app (noberro-app).
+global-hotkey = "0.11"
+gpui-kit = "0.13"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+  "std",
+  "NSAccessibilityProtocols",
+  "NSButton",
+  "NSControl",
+  "NSEvent",
+  "NSGraphicsContext",
+  "NSResponder",
+  "NSStatusBarButton",
+  "NSStatusItem",
+  "NSView",
+  "NSWindow",
+  "objc2-core-graphics",
+] }
+# Telling whether another app plays audio, to pause it during a conversation (noberro-app).
+objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSGeometry", "NSString", "objc2-core-foundation"] }
+objc2-service-management = { version = "0.3", default-features = false, features = ["std", "SMAppService", "objc2", "objc2-foundation"] }
+raw-window-handle = "0.6"
+# Self-update of release builds (noberro-app, macOS). Over the system's TLS: its default pulls `ring` into rustls
+# next to `aws-lc-rs`, and rustls with both and no chosen provider panics in every WebSocket connection.
+cargo-packager-updater = { version = "0.2.3", default-features = false, features = ["native-tls"] }
+sys-locale = "0.3"
+tray-icon = "0.28"
+
+# Line tables keep panic and backtrace locations for workspace code and drop the type debuginfo that dominates test
+# binary size and link time.
+[profile.dev]
+debug = "line-tables-only"
+overflow-checks = true
+
+# Dependencies rebuild only when the lockfile, their features, or the toolchain change, so optimizing them costs one
+# build and pays back on every test run. Workspace crates stay unoptimized for fast rebuilds.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+# Full debug info for workspace crates on demand: `cargo build --profile debugging`.
+[profile.debugging]
+inherits = "dev"
+debug = true
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+overflow-checks = true
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "deny"
+
+[workspace.lints.cargo]
+unused_dependencies = "deny"
+
+[workspace.lints.clippy]
+# Groups at deny (priority -1 so the individual levels below win).
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+
+# Allowed noise. Keep this list short.
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+must_use_candidate = "allow"
+# Two versions of one crate deep in the dependency tree are not ours to fix; cargo-deny reports them.
+multiple_crate_versions = "allow"
+
+# Restriction lints denied one by one (the restriction group is not enabled).
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+as_conversions = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+dbg_macro = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+allow_attributes_without_reason = "deny"

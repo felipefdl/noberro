@@ -1,0 +1,254 @@
+//! A stand-in for `hc connect` for tests: line-delimited JSON-RPC 2.0 on stdin and stdout, canned answers.
+//!
+//! `fake-hc connect [--spawn-log <file>] [--call-log <file>] [--fail]`. `--spawn-log` appends one line per start, so
+//! tests can count children; `--call-log` appends each request as `{"method", "params"}` (a `data` field shortened to
+//! its length), so tests can check what was asked and in what order; `--fail` writes an hc-style error to stderr and
+//! exits at once. Test-only methods: `fake.pid` answers
+//! this process's id, `fake.exit` exits without answering, and `fake.noise` writes unrelated lines before its answer.
+//!
+//! Terminals `quiet`, `settling`, and `busy` report no status and draw a padded full-screen program: `quiet` never
+//! changes, `settling` changes for its first three reads in this process and then stays, `busy` changes on every
+//! read.
+
+use std::io::{self, BufRead, Write};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+/// Screen reads of the terminals whose screens change, in this process.
+static READS: AtomicU32 = AtomicU32::new(0);
+
+fn main() -> io::Result<()> {
+  let args: Vec<String> = std::env::args().skip(1).collect();
+  if args.first().map(String::as_str) != Some("connect") {
+    std::process::exit(2);
+  }
+  if let Some(path) = args
+    .iter()
+    .position(|arg| arg == "--spawn-log")
+    .and_then(|at| args.get(at + 1))
+  {
+    let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(log, "{}", std::process::id())?;
+  }
+  if args.iter().any(|arg| arg == "--fail") {
+    writeln!(
+      io::stderr(),
+      r#"{{"error":{{"kind":"unavailable","message":"the core is not running","hint":""}}}}"#
+    )?;
+    std::process::exit(1);
+  }
+  let scenario_path = args
+    .iter()
+    .position(|arg| arg == "--scenario")
+    .and_then(|at| args.get(at + 1))
+    .cloned();
+  let call_log = args
+    .iter()
+    .position(|arg| arg == "--call-log")
+    .and_then(|at| args.get(at + 1))
+    .cloned();
+  let stdin = io::stdin();
+  let mut stdout = io::stdout().lock();
+  for line in stdin.lock().lines() {
+    let request: Value = serde_json::from_str(&line?).unwrap_or(Value::Null);
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    let method = request.get("method").and_then(Value::as_str).unwrap_or_default();
+    let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+    if let Some(path) = &call_log {
+      let mut logged = params.clone();
+      if let Some(data) = logged.get_mut("data") {
+        *data = json!(data.as_str().map_or(0, str::len));
+      }
+      let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+      // One write per line: children started side by side append to the same log.
+      log.write_all(format!("{}\n", json!({"method": method, "params": logged})).as_bytes())?;
+    }
+    if method == "fake.exit" {
+      writeln!(io::stderr(), "fake hc exits on request")?;
+      std::process::exit(3);
+    }
+    if method == "fake.noise" {
+      writeln!(stdout, r#"{{"jsonrpc":"2.0","method":"event","params":{{}}}}"#)?;
+      writeln!(stdout, r#"{{"jsonrpc":"2.0","id":999999,"result":{{}}}}"#)?;
+      writeln!(stdout, "not json")?;
+    }
+    let scenario: Option<Value> = scenario_path
+      .as_deref()
+      .and_then(|path| std::fs::read(path).ok())
+      .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let answered = match &scenario {
+      Some(scenario) if matches!(method, "terminal.list" | "terminal.get" | "terminal.read") => {
+        scenario_answer(scenario, method, &params)
+      }
+      _ => answer(method, &params),
+    };
+    let reply = match answered {
+      Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+      Err((code, kind, message)) => {
+        json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message, "data": {"kind": kind}}})
+      }
+    };
+    writeln!(stdout, "{reply}")?;
+    stdout.flush()?;
+  }
+  Ok(())
+}
+
+/// `--scenario <file>`: terminals, screens, and machines from a JSON file read for every request, so a test can
+/// change them between calls. With `"lean": true`, `terminal.list` leaves out what a lean core leaves out (labels,
+/// title, `status_ms`, turn) and gives status as a bare word; `terminal.get` always has everything. A terminal listed
+/// in `"unreadable"` answers `terminal.read` with an error.
+fn scenario_answer(scenario: &Value, method: &str, params: &Value) -> Answer {
+  let terminals = scenario
+    .get("terminals")
+    .and_then(Value::as_array)
+    .cloned()
+    .unwrap_or_default();
+  let wanted = params.get("terminal").and_then(Value::as_str).unwrap_or_default();
+  let find = || {
+    terminals
+      .iter()
+      .find(|terminal| terminal.get("address").and_then(Value::as_str) == Some(wanted))
+      .cloned()
+      .ok_or_else(|| (-32000, "not_found", format!("no terminal \"{wanted}\"")))
+  };
+  match method {
+    "terminal.get" => find(),
+    "terminal.read" => {
+      find()?;
+      if scenario
+        .get("unreadable")
+        .and_then(Value::as_array)
+        .is_some_and(|unreadable| unreadable.iter().any(|address| address.as_str() == Some(wanted)))
+      {
+        return Err((-32000, "unavailable", format!("cannot read \"{wanted}\"")));
+      }
+      let text = scenario
+        .get("screens")
+        .and_then(|screens| screens.get(wanted))
+        .cloned()
+        .unwrap_or_else(|| json!(""));
+      Ok(json!({"text": text, "complete": true, "how": "screen"}))
+    }
+    _ => {
+      let lean = scenario.get("lean").and_then(Value::as_bool).unwrap_or(false);
+      let listed: Vec<Value> = terminals
+        .into_iter()
+        .map(|mut terminal| {
+          if lean && let Some(fields) = terminal.as_object_mut() {
+            for field in ["labels", "title", "status_ms", "turn"] {
+              fields.remove(field);
+            }
+            let word = fields
+              .get("status")
+              .and_then(|status| status.get("state"))
+              .cloned()
+              .unwrap_or(Value::Null);
+            fields.insert("status".into(), word);
+          }
+          terminal
+        })
+        .collect();
+      let machines = scenario.get("machines").cloned().unwrap_or_else(|| json!([]));
+      Ok(json!({"terminals": listed, "machines": machines, "hidden_finished": 0}))
+    }
+  }
+}
+
+type Answer = Result<Value, (i64, &'static str, String)>;
+
+fn answer(method: &str, params: &Value) -> Answer {
+  let terminal = params.get("terminal").and_then(Value::as_str).unwrap_or_default();
+  if terminal == "missing" {
+    return Err((-32000, "not_found", "no terminal \"missing\"".to_owned()));
+  }
+  match method {
+    "fake.pid" | "fake.noise" => Ok(json!({"pid": std::process::id()})),
+    "server.status" => Ok(json!({"version": "0.0.0-fake", "live": 2, "finished": 1, "pid": 1,
+      "core": {"id": "fakecore", "name": "fake"}})),
+    "terminal.list" => Ok(list(params)),
+    "templates.list" => Ok(json!({"templates": [
+      {"name": "reviewer", "description": "Reviews code", "command": "claude"}
+    ]})),
+    "terminal.get" | "terminal.kill" => Ok(terminal_json(terminal, method == "terminal.kill")),
+    "terminal.send" => send(terminal, params),
+    "terminal.read" => Ok(json!({"text": screen(terminal), "complete": true, "how": "history"})),
+    "terminal.wait" => {
+      let seconds = params
+        .get("timeout")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .clamp(0.0, 30.0);
+      std::thread::sleep(Duration::from_secs_f64(seconds));
+      Ok(
+        json!({"terminal": terminal, "ended": false, "reason": "timeout", "status": "working", "turn": 1,
+        "children": []}),
+      )
+    }
+    "terminal.interrupt" => Ok(json!({"key": "esc", "outcome": "stopped"})),
+    "terminal.put" => {
+      let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
+      let data = params.get("data").and_then(Value::as_str).unwrap_or_default();
+      Ok(json!({"path": format!("/tmp/hc-put/{terminal}/{name}"), "bytes": data.len() / 4 * 3}))
+    }
+    _ => Err((-32601, "unknown_method", format!("unknown method \"{method}\""))),
+  }
+}
+
+/// A terminal's screen as hc returns it: 200 columns wide, padded with blank rows for the silent ones.
+fn screen(terminal: &str) -> String {
+  let body = match terminal {
+    "quiet" => "│ idle │".to_owned(),
+    "settling" => match READS.fetch_add(1, Ordering::Relaxed) {
+      read @ 0..3 => format!("│ working {read} │"),
+      _ => "│ Updated hello.py and ran it. │\n│ > _ │".to_owned(),
+    },
+    "busy" => format!("│ tick {} │", READS.fetch_add(1, Ordering::Relaxed)),
+    _ => return format!("screen of {terminal}\n> ok"),
+  };
+  let rule = format!("╭{}╮", "─".repeat(40));
+  let mut lines = vec![rule];
+  lines.extend(body.lines().map(str::to_owned));
+  lines.extend(std::iter::repeat_n(String::new(), 30));
+  lines
+    .iter()
+    .map(|line| format!("{line:<200}"))
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
+fn list(params: &Value) -> Value {
+  let terminals = if params.get("all").and_then(Value::as_bool).unwrap_or(false) {
+    vec![
+      terminal_json("t1", false),
+      terminal_json("t2", false),
+      terminal_json("t3", true),
+    ]
+  } else {
+    vec![terminal_json("t1", false), terminal_json("t2", false)]
+  };
+  json!({"terminals": terminals, "machines": [], "hidden_finished": 0})
+}
+
+fn terminal_json(address: &str, finished: bool) -> Value {
+  let silent = matches!(address, "quiet" | "settling" | "busy");
+  json!({
+    "address": address, "argv": ["claude"], "cwd": "/work", "created_ms": 1_000, "cols": 200, "rows": 120,
+    "labels": {}, "screen": "exact", "name": format!("name-{address}"),
+    "state": if finished { "finished" } else { "live" },
+    "status": if silent { Value::Null } else { json!({"app": "claude", "state": "working"}) },
+    "status_ms": 2_000, "title": "busy",
+  })
+}
+
+fn send(terminal: &str, params: &Value) -> Answer {
+  if terminal == "blocked" {
+    return Err((-32000, "blocked", format!("{terminal} is blocked")));
+  }
+  let wait = params.get("wait").and_then(Value::as_bool).unwrap_or(false).then(
+    || json!({"terminal": terminal, "ended": true, "reason": "status", "status": "done", "turn": 2, "children": []}),
+  );
+  Ok(json!({"turn": 1, "started": true, "status": "working", "wait": wait}))
+}

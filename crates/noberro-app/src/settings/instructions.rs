@@ -1,0 +1,134 @@
+//! The Instructions page: the session prompt, the built-in one until it is edited, with Reset to default.
+
+use gpui_kit::component::input::{Editor, EditorState, InputEvent};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _};
+use gpui_kit::{
+  App, AppContext as _, Context, Div, Entity, Focusable as _, IntoElement as _, ParentElement as _, Styled as _,
+  Subscription, Task, WeakEntity, Window, div, px,
+};
+
+/// How long typing pauses before the prompt is saved.
+const SAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+use noberro_session::Config;
+use noberro_session::prompts::DEFAULT_INSTRUCTIONS;
+
+use super::SettingsView;
+use super::ui::{self, Tone};
+
+/// The page's own state.
+pub struct InstructionsPane {
+  text: Entity<EditorState>,
+  /// Saves a moment after typing pauses.
+  save: Option<Task<()>>,
+}
+
+impl InstructionsPane {
+  pub fn new(config: &Config, window: &mut Window, cx: &mut Context<SettingsView>) -> Self {
+    let text = shown(config);
+    Self {
+      text: cx.new(|cx| {
+        EditorState::new(window, cx)
+          .language("markdown")
+          .line_number(false)
+          .folding(false)
+          .soft_wrap(true)
+          .default_value(text)
+      }),
+      save: None,
+    }
+  }
+}
+
+/// Saves the prompt half a second after typing pauses, and when the editor loses focus.
+pub fn subscribe(pane: &InstructionsPane, window: &Window, cx: &mut Context<SettingsView>) -> Vec<Subscription> {
+  vec![
+    cx.subscribe_in(&pane.text, window, |view, _, event: &InputEvent, _, cx| match event {
+      InputEvent::Blur => {
+        view.instructions.save = None;
+        view.commit_instructions(cx);
+      }
+      InputEvent::Change => {
+        view.instructions.save = Some(cx.spawn(async move |view, cx| {
+          cx.background_executor().timer(SAVE_DELAY).await;
+          let _ = view.update(cx, |view, cx| view.commit_instructions(cx));
+        }));
+      }
+      _ => {}
+    }),
+  ]
+}
+
+/// The text the editor shows for `config`: the configured prompt, or the built-in one.
+fn shown(config: &Config) -> String {
+  config
+    .instructions
+    .clone()
+    .unwrap_or_else(|| DEFAULT_INSTRUCTIONS.to_owned())
+}
+
+impl SettingsView {
+  /// Saves the edited prompt. Text equal to the built-in prompt, or blank, means the built-in one.
+  pub(super) fn commit_instructions(&self, cx: &mut Context<Self>) {
+    let text = self.instructions.text.read(cx).value().to_string();
+    let trimmed = text.trim();
+    let instructions = (!trimmed.is_empty() && trimmed != DEFAULT_INSTRUCTIONS.trim()).then_some(text);
+    if instructions != self.model.read(cx).config().instructions {
+      self.model.update(cx, |model, cx| {
+        model.edit(|config| config.instructions = instructions, cx);
+      });
+    }
+  }
+
+  fn reset_instructions(&self, window: &mut Window, cx: &mut Context<Self>) {
+    self
+      .instructions
+      .text
+      .update(cx, |text, cx| text.set_value(DEFAULT_INSTRUCTIONS, window, cx));
+    self
+      .model
+      .update(cx, |model, cx| model.edit(|config| config.instructions = None, cx));
+  }
+
+  /// Follows the prompt when it changes outside the editor.
+  pub(super) fn sync_instructions(&self, config: &Config, window: &mut Window, cx: &mut Context<Self>) {
+    let text = &self.instructions.text;
+    let wanted = shown(config);
+    if !text.read(cx).focus_handle(cx).is_focused(window) && text.read(cx).value() != wanted {
+      text.update(cx, |text, cx| text.set_value(wanted, window, cx));
+    }
+  }
+
+  pub(super) fn instructions_page(&self, this: &WeakEntity<Self>, cx: &App) -> Vec<Div> {
+    let custom = self.model.read(cx).config().instructions.is_some();
+    let this = this.clone();
+    let reset = ui::button("instructions-reset", "Reset to default")
+      .disabled(!custom)
+      .on_click(move |_, window, cx| {
+        let _ = this.update(cx, |view, cx| view.reset_instructions(window, cx));
+      });
+    let status = if custom {
+      "Your own instructions. Saved as you type."
+    } else {
+      "The built-in instructions. Edit them to make them yours."
+    };
+    vec![ui::group(
+      "What the assistant is told",
+      Some("Markdown: a # line starts a topic, a - line is a rule. Takes effect in the next conversation.".into()),
+      vec![ui::block(
+        "Instructions",
+        Some(ui::status(status, Tone::Muted, cx)),
+        Some(reset.into_any_element()),
+        div()
+          .pb_1()
+          .text_sm()
+          .font_family(cx.theme().mono_font_family.clone())
+          .child(
+            Editor::new(&self.instructions.text)
+              .aria_label("Instructions")
+              .h(px(440.0)),
+          ),
+      )],
+      cx,
+    )]
+  }
+}

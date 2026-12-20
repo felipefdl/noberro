@@ -1,0 +1,22 @@
+# Clippy settings for the workspace quality bar, paired with [workspace.lints] in Cargo.toml.
+
+msrv = "1.100.0"
+cognitive-complexity-threshold = 15
+too-many-arguments-threshold = 6
+too-many-lines-threshold = 100
+
+# Tests may unwrap, expect, panic, print, and index; production code may not.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-print-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-dbg-in-tests = true
+
+disallowed-methods = [
+  { path = "std::env::set_var", reason = "process-wide environment mutation is racy; pass configuration instead" },
+  { path = "std::env::remove_var", reason = "process-wide environment mutation is racy; pass configuration instead" },
+]
+
+# ".." keeps Clippy's defaults.
+doc-valid-idents = ["MCP", "JSON-RPC", ".."]

@@ -1,0 +1,146 @@
+# Noberro recipes. The gate is `just check`; CI runs the same recipe.
+
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+default:
+  @just --list
+
+# Format the workspace.
+fmt:
+  cargo fmt --all
+
+# Check formatting without writing.
+fmt-check:
+  cargo fmt --all --check
+
+# Every member crate must inherit the workspace lints.
+lints-inherit:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  fail=0
+  while IFS= read -r -d '' f; do
+    if ! grep -qF '[lints]' "$f" || ! grep -qF 'workspace = true' "$f"; then
+      echo "missing [lints] workspace = true: $f" >&2
+      fail=1
+    fi
+  done < <(find crates -name Cargo.toml -print0)
+  exit "$fail"
+
+# Advisories, licenses, bans, and sources.
+deny:
+  cargo deny check
+
+# Known vulnerabilities in the lockfile.
+audit:
+  cargo audit
+
+# Unused dependencies.
+machete:
+  cargo machete
+
+# Clippy over every target and feature, warnings as errors.
+clippy:
+  cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+# The whole test suite.
+test:
+  TZ=UTC cargo nextest run --workspace --no-tests=pass
+
+# Clippy and tests for one package, for use while a change is in progress.
+task pkg:
+  cargo clippy -p {{pkg}} --all-targets --all-features -- -D warnings
+  TZ=UTC cargo nextest run -p {{pkg}} --no-tests=pass
+
+# A filtered subset of one package's tests: `just t noberro-agents 'test(restart)'`.
+t pkg filter:
+  TZ=UTC cargo nextest run -p {{pkg}} -E '{{filter}}'
+
+# Build the menu bar app as "target/release/bundle/Noberro.app" (macOS).
+app:
+  crates/noberro-app/bundle/bundle.sh
+
+# Build the menu bar app and open it.
+run-app: app
+  open "target/release/bundle/Noberro.app"
+
+# Bump the workspace version, commit, and tag `v<version>` on a clean main. Does not push. See docs/release.md.
+release version:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  if [[ ! "{{version}}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+    echo "version must be X.Y.Z or X.Y.Z-pre" >&2
+    exit 1
+  fi
+  if [[ "$(git branch --show-current)" != main ]]; then
+    echo "release from main" >&2
+    exit 1
+  fi
+  if ! git diff --quiet || ! git diff --cached --quiet; then
+    echo "commit or stash changes first" >&2
+    exit 1
+  fi
+  # Only [workspace.package] has a top-level version line: the crates inherit it and the workspace's own path
+  # dependencies carry no version. -i with a suffix reads the same to BSD and GNU sed.
+  sed -i.bak 's/^version = "[^"]*"/version = "{{version}}"/' Cargo.toml
+  rm Cargo.toml.bak
+  cargo update -w
+  git add Cargo.toml Cargo.lock
+  git commit -m "chore(release): v{{version}}"
+  git tag "v{{version}}"
+  echo "Push with: git push origin HEAD v{{version}}"
+
+# The quality gate, cheapest step first.
+check: fmt-check lints-inherit deny audit machete clippy test
+  @echo "quality gate passed"
+
+# Apple apps (macOS with Xcode only; not part of `check`). See apple/AGENTS.md.
+
+apple_sources := "apple/NoberroKit/Package.swift apple/NoberroKit/Sources apple/NoberroKit/Tests apple/App apple/AppTests apple/AppUITests apple/Activity apple/SharedIntents apple/Watch apple/LoopbackTests"
+
+# Generate apple/Noberro.xcodeproj from apple/project.yml.
+apple-gen:
+  cd apple && xcodegen generate --quiet
+
+# NoberroKit's tests on this Mac, with the integration tests against noberro-remote's loopback listener.
+apple-test:
+  cargo build -q -p noberro-remote --example loopback
+  cd apple/NoberroKit && TZ=UTC swift test
+
+# Build every scheme for the simulators, warnings as errors.
+apple-build: apple-gen
+  #!/usr/bin/env bash
+  set -euo pipefail
+  cd apple
+  for target in "Noberro:iOS Simulator" "NoberroActivity:iOS Simulator" "NoberroWatch:watchOS Simulator"; do
+    xcodebuild -project Noberro.xcodeproj -scheme "${target%%:*}" -destination "generic/platform=${target#*:}" \
+      -derivedDataPath .derived -quiet build
+  done
+
+# Format lint, tests, and simulator builds of the Apple side.
+apple-check:
+  swift format lint --strict --recursive {{apple_sources}}
+  just apple-test
+  just apple-build
+  @echo "apple gate passed"
+
+# Pair and talk with noberro-remote's loopback listener from the app in an iOS simulator.
+apple-loopback simulator="iPhone 17": apple-gen
+  #!/usr/bin/env bash
+  set -euo pipefail
+  dir=$(mktemp -d)
+  mkfifo "$dir/in"
+  cargo build -q -p noberro-remote --example loopback
+  sleep 600 > "$dir/in" < /dev/null 2> /dev/null &
+  holder=$!
+  target/debug/examples/loopback < "$dir/in" > "$dir/out" &
+  server=$!
+  disown $holder $server
+  trap 'kill $server $holder 2>/dev/null; rm -rf "$dir"' EXIT
+  until [ -s "$dir/out" ]; do
+    kill -0 $server 2>/dev/null || { echo "the loopback listener did not start" >&2; exit 1; }
+    sleep 0.2
+  done
+  uri=$(head -1 "$dir/out" | jq -r .uri)
+  cd apple
+  TEST_RUNNER_NOBERRO_LOOPBACK_URI="$uri" xcodebuild test -project Noberro.xcodeproj -scheme Noberro \
+    -destination "platform=iOS Simulator,name={{simulator}}" -derivedDataPath .derived -quiet

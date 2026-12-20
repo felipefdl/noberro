@@ -1,0 +1,368 @@
+import Foundation
+import Observation
+
+/// One conversation with the computer, for the UI to bind to.
+///
+/// It owns the talk stream and the audio: it opens the stream with `hello`, sends the microphone while unmuted,
+/// plays the assistant's voice, reports `played` and the audio setup, applies `flush`, and when the stream drops
+/// without an end it resumes for up to 20 s. Everything it shows is observable on the main actor.
+@MainActor
+@Observable
+public final class Conversation {
+  /// Where the conversation is.
+  public private(set) var state: ConversationState = .idle
+  /// The microphone's state, as the computer last reported it.
+  public private(set) var isMuted = false
+  /// Microphone and speaker levels for meters.
+  public private(set) var levels = AudioLevels.silent
+  /// A label for the tool call in progress, for a person.
+  public private(set) var activeTool: String?
+  /// The latest notice from the computer.
+  public private(set) var notice: String?
+  /// The lines of this conversation, oldest first; an assistant line updates in place while it streams.
+  public private(set) var transcript: [TranscriptLine] = []
+  /// The computer's name: the link's until the computer names itself.
+  public private(set) var computerName: String?
+  /// The computer of the current or last conversation; nil before the first start.
+  public private(set) var computerID: PairedLink.ID?
+  /// When the conversation's session first came up on this device: its first phase past connecting.
+  public private(set) var startedAt: Date?
+
+  /// How long a dropped stream may take to resume.
+  public static let resumeWindow: Duration = .seconds(20)
+  /// A stream that brings nothing for this long is treated as dropped. The computer pings every 5 s.
+  public static let silenceLimit: Duration = .seconds(15)
+  static let retryDelay: Duration = .seconds(1)
+  static let hangupTimeout: Duration = .seconds(3)
+  static let meterInterval: Duration = .milliseconds(50)
+  static let playedInterval: Duration = .milliseconds(100)
+  static let transcriptLimit = 200
+
+  @ObservationIgnored private let transport: any TalkTransport
+  @ObservationIgnored private let audio: any ConversationAudio
+  @ObservationIgnored private let ticker: Ticker
+  @ObservationIgnored private let wallClock: @Sendable () -> Date
+  @ObservationIgnored private var task: Task<Void, Never>?
+  @ObservationIgnored private var channel: (any TalkChannel)?
+  @ObservationIgnored private var phase = SessionPhase.connecting
+  @ObservationIgnored private var lastHeard = Duration.zero
+  @ObservationIgnored private var lastPlayedSent: UInt64 = 0
+  @ObservationIgnored private var lastPlayedAt = Duration.zero
+  @ObservationIgnored private var isEnding = false
+  @ObservationIgnored private var lastSetupSent: AudioSetup?
+
+  /// - Parameters:
+  ///   - transport: Opens talk streams.
+  ///   - audio: Captures and plays.
+  ///   - clock: Drives the ping watchdog, the resume window, and the meters.
+  ///   - now: The wall clock for `startedAt`.
+  public init<C: Clock<Duration>>(
+    transport: any TalkTransport, audio: any ConversationAudio, clock: C = ContinuousClock(),
+    now: @escaping @Sendable () -> Date = { .now }
+  ) {
+    self.transport = transport
+    self.audio = audio
+    self.ticker = Ticker(clock)
+    self.wallClock = now
+  }
+
+  /// Opens a conversation with `computer`. Every stream of the conversation, resumes included, goes to that
+  /// computer. Ignored while one is open or opening. It does not change the selection: the caller selects.
+  public func start(_ mode: ConversationStart = .talk, with computer: PairedLink) {
+    guard !state.isLive else { return }
+    state = .connecting
+    computerID = computer.id
+    computerName = computer.computerName
+    isMuted = false
+    levels = .silent
+    activeTool = nil
+    notice = nil
+    transcript = []
+    startedAt = nil
+    phase = .connecting
+    isEnding = false
+    task = Task { await run(mode, with: computer.id) }
+  }
+
+  /// Hangs up: the computer ends the conversation. Ignored when there is none.
+  public func end() {
+    guard state.isLive, !isEnding else { return }
+    isEnding = true
+    if let channel {
+      channel.send(.end)
+      // The computer answers `ended`; a stream that stays open past this is closed anyway.
+      let deadline = ticker.now() + Self.hangupTimeout
+      Task { [ticker] in
+        try? await ticker.sleepUntil(deadline)
+        channel.close()
+      }
+    } else {
+      task?.cancel()
+    }
+  }
+
+  /// Mutes or unmutes the microphone. The computer confirms with the state it applied.
+  public func setMuted(_ muted: Bool) {
+    isMuted = muted
+    channel?.send(.mute(muted))
+  }
+
+  // MARK: Run
+
+  private func run(_ mode: ConversationStart, with computer: PairedLink.ID) async {
+    guard await audio.requestPermission() else {
+      await finish(ConversationEnd(reason: .microphoneDenied), stoppingAudio: false)
+      return
+    }
+    if isEnding {
+      await finish(ConversationEnd(reason: .hangup), stoppingAudio: false)
+      return
+    }
+    let microphone: AsyncStream<Data>
+    do {
+      microphone = try await audio.start()
+    } catch {
+      await finish(ConversationEnd(reason: .audioFailed, message: error.localizedDescription), stoppingAudio: false)
+      return
+    }
+    let forwarding = Task {
+      for await frame in microphone { forward(frame) }
+    }
+    let metering = Task { await meter() }
+    let end = await converse(start: mode.hello, with: computer)
+    forwarding.cancel()
+    metering.cancel()
+    await finish(end, stoppingAudio: true)
+  }
+
+  private enum Outcome {
+    case ended(ConversationEnd)
+    case dropped(wasReady: Bool)
+  }
+
+  /// Opens streams to `computer` until the conversation ends: the first with `start`, then `resume` after a drop,
+  /// for up to the resume window.
+  private func converse(start initial: HelloStart, with computer: PairedLink.ID) async -> ConversationEnd {
+    var start = initial
+    var deadline: Duration?
+    while true {
+      if isEnding { return ConversationEnd(reason: .hangup) }
+      let opened: any TalkChannel
+      do {
+        opened = try await transport.connect(start, to: computer)
+      } catch {
+        if isEnding { return ConversationEnd(reason: .hangup) }
+        let failure = Self.end(for: error)
+        guard let deadline, failure.reason == .unreachable else { return failure }
+        if ticker.now() >= deadline { return ConversationEnd(reason: .connectionLost) }
+        try? await ticker.sleepUntil(min(ticker.now() + Self.retryDelay, deadline))
+        continue
+      }
+      if isEnding {
+        opened.close()
+        return ConversationEnd(reason: .hangup)
+      }
+      let outcome = await receive(on: opened)
+      opened.close()
+      channel = nil
+      switch outcome {
+      case .ended(let end):
+        return end
+      case .dropped(let wasReady):
+        if isEnding { return ConversationEnd(reason: .hangup) }
+        if wasReady {
+          deadline = ticker.now() + Self.resumeWindow
+        } else if deadline == nil {
+          return ConversationEnd(reason: .unreachable, message: "The computer closed the conversation as it opened.")
+        }
+        start = .resume
+        state = .reconnecting
+        activeTool = nil
+        audio.resetPlayback()
+        guard let deadline, ticker.now() < deadline else { return ConversationEnd(reason: .connectionLost) }
+        if !wasReady {
+          try? await ticker.sleepUntil(min(ticker.now() + Self.retryDelay, deadline))
+        }
+      }
+    }
+  }
+
+  /// Handles one stream's events until it ends or drops.
+  private func receive(on opened: any TalkChannel) async -> Outcome {
+    lastHeard = ticker.now()
+    let watchdog = Task { await watch(opened) }
+    defer { watchdog.cancel() }
+    var wasReady = false
+    do {
+      for try await event in opened.events {
+        lastHeard = ticker.now()
+        switch event {
+        case .audio(let pcm):
+          if wasReady { audio.enqueue(pcm) }
+        case .skippedAudio(let samples):
+          if wasReady { audio.skip(samples) }
+        case .message(.ready(let version, let server)):
+          guard version == remoteProtocolVersion else {
+            return .ended(
+              ConversationEnd(
+                reason: .error, message: "The computer speaks protocol \(version), not \(remoteProtocolVersion)."))
+          }
+          wasReady = true
+          becomeReady(opened, server: server)
+        case .message(let message):
+          if let end = apply(message) { return .ended(end) }
+        }
+      }
+    } catch {
+      // A failed stream is a drop like a closed one.
+    }
+    return .dropped(wasReady: wasReady)
+  }
+
+  private func becomeReady(_ opened: any TalkChannel, server: String) {
+    channel = opened
+    computerName = server
+    markStarted()
+    lastPlayedSent = 0
+    lastPlayedAt = ticker.now()
+    state = .active(phase)
+    if isMuted { opened.send(.mute(true)) }
+    lastSetupSent = nil
+    reportSetup(on: opened)
+  }
+
+  /// Tells the computer how this device plays and records, when that changed since it was last told.
+  private func reportSetup(on channel: any TalkChannel) {
+    guard let setup = audio.setup, setup != lastSetupSent else { return }
+    channel.send(.audioSetup(setup))
+    lastSetupSent = setup
+  }
+
+  /// Starts the conversation's time once the session is up; a session still connecting has not started it.
+  private func markStarted() {
+    guard startedAt == nil, phase != .connecting, phase != .reconnecting else { return }
+    startedAt = wallClock()
+  }
+
+  private func apply(_ message: ServerMessage) -> ConversationEnd? {
+    switch message {
+    case .phase(let phase):
+      self.phase = phase
+      if case .active = state {
+        state = .active(phase)
+        markStarted()
+      }
+    case .muted(let muted):
+      isMuted = muted
+    case .flush:
+      audio.flush()
+    case .transcript(let line):
+      record(line)
+    case .tool(let name, let active):
+      if active {
+        activeTool = name
+      } else if activeTool == name {
+        activeTool = nil
+      }
+    case .notice(let text):
+      notice = text
+    case .ended(let end):
+      return end
+    case .ready, .ping, .unknown:
+      break
+    }
+    return nil
+  }
+
+  private func record(_ line: TranscriptLine) {
+    if let index = transcript.lastIndex(where: { $0.id == line.id }) {
+      transcript[index] = line
+    } else {
+      transcript.append(line)
+      if transcript.count > Self.transcriptLimit {
+        transcript.removeFirst(transcript.count - Self.transcriptLimit)
+      }
+    }
+  }
+
+  private func forward(_ frame: Data) {
+    guard let channel, !isMuted, !isEnding else { return }
+    channel.sendAudio(frame)
+  }
+
+  /// Closes a stream that has brought nothing for `silenceLimit`.
+  private func watch(_ opened: any TalkChannel) async {
+    while !Task.isCancelled {
+      do {
+        try await ticker.sleepUntil(lastHeard + Self.silenceLimit)
+      } catch {
+        return
+      }
+      if ticker.now() - lastHeard >= Self.silenceLimit {
+        opened.close()
+        return
+      }
+    }
+  }
+
+  /// Updates the meters, reports a changed audio setup, and reports `played` at least every 100 ms while it changes,
+  /// and once everything played.
+  private func meter() async {
+    while !Task.isCancelled {
+      do {
+        try await ticker.sleepUntil(ticker.now() + Self.meterInterval)
+      } catch {
+        return
+      }
+      let current = audio.levels
+      if levels != current { levels = current }
+      guard let channel else { continue }
+      reportSetup(on: channel)
+      let position = audio.playedSamples
+      let now = ticker.now()
+      if position != lastPlayedSent, now - lastPlayedAt >= Self.playedInterval || audio.isPlaybackDrained {
+        channel.send(.played(position))
+        lastPlayedSent = position
+        lastPlayedAt = now
+      }
+    }
+  }
+
+  private func finish(_ end: ConversationEnd, stoppingAudio: Bool) async {
+    channel?.close()
+    channel = nil
+    activeTool = nil
+    levels = .silent
+    if stoppingAudio { await audio.stop() }
+    isEnding = false
+    task = nil
+    state = .ended(end)
+  }
+
+  /// The end a failed open leads to.
+  static func end(for error: any Error) -> ConversationEnd {
+    switch error {
+    case PairingError.notPaired:
+      ConversationEnd(reason: .notPaired)
+    case let error as PairingError:
+      ConversationEnd(reason: .notPaired, message: error.localizedDescription)
+    case TalkError.localNetworkDenied:
+      ConversationEnd(reason: .localNetworkDenied)
+    case TalkError.rejected(status: 401, _):
+      ConversationEnd(reason: .removed)
+    case TalkError.rejected(_, let message):
+      ConversationEnd(reason: .error, message: message)
+    default:
+      ConversationEnd(reason: .unreachable, message: error.localizedDescription)
+    }
+  }
+}
+
+#if os(iOS) || os(watchOS)
+  extension Conversation {
+    /// A conversation over URLSession, with the device's voice-processed audio.
+    public convenience init(keychain: DeviceKeychain = DeviceKeychain()) {
+      self.init(transport: URLSessionTalkTransport(keychain: keychain), audio: VoiceAudio())
+    }
+  }
+#endif

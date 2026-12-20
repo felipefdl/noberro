@@ -1,0 +1,44 @@
+[package]
+name = "noberro-agents"
+description = "The herdr-core agent tools of Noberro: the hc client, the tools, and the overview and watch state"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+keywords = ["agents", "herdr", "voice"]
+categories = ["development-tools"]
+
+# A stand-in for `hc connect` that the tests drive. It is test support, not part of the product.
+[[bin]]
+name = "fake-hc"
+path = "tests/support/fake_hc.rs"
+test = false
+doc = false
+
+# A stand-in for the Herdr app's `herdr-app` command, for the start tests. Test support too.
+[[bin]]
+name = "fake-herdr-app"
+path = "tests/support/fake_herdr_app.rs"
+test = false
+doc = false
+
+[dependencies]
+base64.workspace = true
+dirs.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+shell-words.workspace = true
+strsim.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

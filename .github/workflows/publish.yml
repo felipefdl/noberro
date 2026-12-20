@@ -1,0 +1,226 @@
+name: Publish Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # The Apple Silicon build, signed and notarized by crates/noberro-app/bundle/release.sh.
+  package:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      # The workspace's rust-version, as in ci.yml.
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          key: release-aarch64-apple-darwin
+          # A failed or cancelled release still keeps the compiled dependencies for the next one.
+          cache-on-failure: true
+
+      - name: Cache cargo-packager
+        id: cache-packager
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/cargo-packager
+          key: cargo-packager-0.11.8-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install cargo-packager
+        if: steps.cache-packager.outputs.cache-hit != 'true'
+        run: cargo install cargo-packager --version 0.11.8 --locked
+
+      # Writes the third-party license notices that ship in the app and the command's tarball (licenses.sh). Its
+      # binary sits behind the cli feature.
+      - name: Cache cargo-about
+        id: cache-about
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/cargo-about
+          key: cargo-about-0.9.3-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install cargo-about
+        if: steps.cache-about.outputs.cache-hit != 'true'
+        run: cargo install cargo-about --version 0.9.3 --locked --features cli
+
+      - name: Import Apple Developer Certificate
+        uses: apple-actions/import-codesign-certs@v7
+        with:
+          p12-file-base64: ${{ secrets.APPLE_CERTIFICATE }}
+          p12-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+
+      - name: Verify codesigning identity
+        shell: bash
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${APPLE_SIGNING_IDENTITY}" ]]; then
+            echo "codesigning identity not found" >&2
+            exit 1
+          fi
+          if ! grep -F -q -- "${APPLE_SIGNING_IDENTITY}" < <(security find-identity -p codesigning -v 2>/dev/null); then
+            echo "codesigning identity not found" >&2
+            exit 1
+          fi
+
+      - name: Write Apple API key for notarization
+        shell: bash
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT }}
+        run: |
+          set -euo pipefail
+          missing=0
+          if [[ -z "${APPLE_API_KEY}" ]]; then
+            echo "APPLE_API_KEY is empty" >&2
+            missing=1
+          fi
+          if [[ -z "${APPLE_API_ISSUER}" ]]; then
+            echo "APPLE_API_ISSUER is empty" >&2
+            missing=1
+          fi
+          if [[ -z "${APPLE_API_KEY_CONTENT}" ]]; then
+            echo "APPLE_API_KEY_CONTENT is empty" >&2
+            missing=1
+          fi
+          if [[ "$missing" -ne 0 ]]; then
+            exit 1
+          fi
+          key_dir="${HOME}/private_keys"
+          mkdir -p "$key_dir"
+          umask 077
+          key_path="${key_dir}/AuthKey_${APPLE_API_KEY}.p8"
+          printf '%s\n' "$APPLE_API_KEY_CONTENT" > "$key_path"
+          if [[ ! -s "$key_path" ]] || ! grep -q '[^[:space:]]' "$key_path"; then
+            echo "Apple API key file is empty" >&2
+            exit 1
+          fi
+          echo "APPLE_API_KEY_PATH=${key_path}" >> "$GITHUB_ENV"
+
+      - name: Build, sign, and notarize
+        env:
+          NOBERRO_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          CARGO_PACKAGER_SIGN_PRIVATE_KEY: ${{ secrets.PACKAGER_SIGN_PRIVATE_KEY }}
+          CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD: ${{ secrets.PACKAGER_SIGN_PRIVATE_KEY_PASSWORD }}
+        run: ./crates/noberro-app/bundle/release.sh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: target/dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # latest.json and the draft release are made on Linux, apart from the signing keychain. The release stays a draft:
+  # a person writes its notes and publishes it, and only then does the updater's latest/download URL serve it.
+  release:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+
+      - name: Resolve version
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"])')"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            if [[ "${TAG#v}" != "${VERSION}" ]]; then
+              echo "tag does not match Cargo.toml version" >&2
+              exit 1
+            fi
+          else
+            TAG="v${VERSION}"
+          fi
+          {
+            echo "VERSION=${VERSION}"
+            echo "TAG=${TAG}"
+          } >> "$GITHUB_ENV"
+
+      # cargo-packager-updater 0.2.3 keys are {os}-{arch} and need a format on each platform. Every release asset
+      # must be there, and the updater's file needs a non-empty minisign signature.
+      - name: Validate artifacts and generate latest.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          version = os.environ["VERSION"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          base = f"https://github.com/{repo}/releases/download/{tag}"
+          dist = Path("dist")
+
+          update = f"Noberro_{version}_aarch64.app.tar.gz"
+          for name in (f"Noberro_{version}_aarch64.dmg", update, f"noberro_{version}_aarch64-apple-darwin.tar.gz"):
+              if not (dist / name).is_file():
+                  raise SystemExit(f"{name} is missing")
+          sig = dist / f"{update}.sig"
+          signature = sig.read_text().strip() if sig.is_file() else ""
+          if not signature:
+              raise SystemExit(f"{sig.name} is missing or empty")
+
+          manifest = {
+              "version": version,
+              "notes": "",
+              "pub_date": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "platforms": {
+                  "macos-aarch64": {"signature": signature, "url": f"{base}/{update}", "format": "app"},
+              },
+          }
+          (dist / "latest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+          print("latest.json platforms:", ", ".join(manifest["platforms"]))
+          PY
+
+      - name: Create the draft release
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if is_draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [[ "$is_draft" != "true" ]]; then
+              echo "release ${TAG} is published; refusing to replace assets in place" >&2
+              exit 1
+            fi
+          else
+            gh release create "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --draft \
+              --title "Noberro v${VERSION}" \
+              --notes "" \
+              --target "${GITHUB_SHA}"
+          fi
+          mapfile -t files < <(find dist -type f | sort)
+          gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          echo "draft release ${TAG}: write the notes and publish it"

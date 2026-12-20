@@ -1,0 +1,1197 @@
+//! The xAI realtime voice API: `wss://api.x.ai/v1/realtime`, audio as raw PCM16 binary frames both ways, lifecycle
+//! events as JSON. Connecting again after a drop resumes the conversation by its id.
+
+mod sequencer;
+
+use std::fmt::Write as _;
+
+use base64::Engine as _;
+use futures_util::{SinkExt as _, StreamExt as _};
+use serde_json::{Map, Value, json};
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+
+use self::sequencer::Sequencer;
+use super::responses::{self, HTTP, api_message, output_text as response_text};
+use super::{
+  CatalogError, ProviderEvent, ProviderTool, SampleText, SessionSetup, VoiceOption, VoiceProvider, WireClock,
+};
+use crate::audio::{Pcm, SAMPLE_RATE};
+use crate::util::Task;
+
+/// The realtime WebSocket endpoint.
+pub const ENDPOINT: &str = "wss://api.x.ai/v1/realtime";
+/// The REST API base.
+pub const API_BASE: &str = "https://api.x.ai/v1";
+/// The realtime voice models, the default first.
+pub const VOICE_MODELS: &[&str] = &["grok-voice-latest", "grok-voice-3.0"];
+/// The best image model, for screen captures.
+pub const VISION_MODEL: &str = "grok-4.7";
+/// How long a vision request may take.
+const VISION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// The text model for background work (compacting the conversation memory), at low reasoning.
+pub const TEXT_MODEL: &str = "grok-4.5";
+/// How long a background text request may take.
+const TEXT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+/// Most output tokens of a background text request, reasoning included.
+const TEXT_MAX_TOKENS: u32 = 4_000;
+/// Largest message accepted from the socket.
+const MAX_MESSAGE: usize = 16 << 20;
+/// After the user stops speaking, how long to wait for the server's own answer before asking for an owed response.
+const SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// One xAI realtime conversation.
+pub struct XaiProvider {
+  commands: mpsc::UnboundedSender<Command>,
+}
+
+impl XaiProvider {
+  /// A conversation set up with `setup`; nothing connects until [`VoiceProvider::connect`]. Needs a tokio runtime.
+  pub fn new(setup: SessionSetup) -> Self {
+    let (commands, receiver) = mpsc::unbounded_channel();
+    tokio::spawn(run(Client::new(setup), receiver));
+    Self { commands }
+  }
+
+  fn send(&self, command: Command) {
+    let _ = self.commands.send(command);
+  }
+}
+
+impl VoiceProvider for XaiProvider {
+  fn connect(&self) -> mpsc::UnboundedReceiver<ProviderEvent> {
+    let (events, receiver) = mpsc::unbounded_channel();
+    self.send(Command::Connect(events));
+    receiver
+  }
+
+  fn send_audio(&self, pcm: Pcm) {
+    self.send(Command::Audio(pcm));
+  }
+
+  fn send_text(&self, text: String) {
+    self.send(Command::Message { text, follow_up: false });
+  }
+
+  fn send_follow_up(&self, text: String) {
+    self.send(Command::Message { text, follow_up: true });
+  }
+
+  fn send_context(&self, text: String) {
+    self.send(Command::Context(text));
+  }
+
+  fn send_history(&self, text: String) {
+    self.send(Command::History(text));
+  }
+
+  fn send_instructions(&self, text: String) {
+    self.send(Command::Instructions(text));
+  }
+
+  fn send_function_output(&self, call_id: String, output: String) {
+    self.send(Command::FunctionOutput { call_id, output });
+  }
+
+  fn acknowledge_function(&self, call_id: String, output: String) {
+    self.send(Command::Acknowledge { call_id, output });
+  }
+
+  fn update_tools(&self, tools: Vec<ProviderTool>) {
+    self.send(Command::UpdateTools(tools));
+  }
+
+  fn disconnect(&self) {
+    self.send(Command::Disconnect);
+  }
+
+  fn close(&self) {
+    self.send(Command::Close);
+  }
+}
+
+enum Command {
+  Connect(mpsc::UnboundedSender<ProviderEvent>),
+  Audio(Pcm),
+  Message { text: String, follow_up: bool },
+  Context(String),
+  History(String),
+  Instructions(String),
+  FunctionOutput { call_id: String, output: String },
+  Acknowledge { call_id: String, output: String },
+  UpdateTools(Vec<ProviderTool>),
+  Disconnect,
+  Close,
+}
+
+/// What a socket task or timer reports, tagged with the connection it belongs to.
+enum Report {
+  Text(u64, String),
+  Binary(u64, Vec<u8>),
+  Closed(u64, Option<String>),
+  Settled(u64),
+}
+
+struct Connection {
+  id: u64,
+  out: mpsc::UnboundedSender<Message>,
+  events: mpsc::UnboundedSender<ProviderEvent>,
+  _socket: Task,
+}
+
+struct Client {
+  setup: SessionSetup,
+  /// Server-assigned id for session resumption; replayed as `?conversation_id=` on reconnect.
+  conversation_id: Option<String>,
+  /// The app's latest context ([`VoiceProvider::send_context`]), kept in the instructions, also of a resumed session.
+  context: Option<String>,
+  /// The conversation so far as text ([`VoiceProvider::send_history`]), in the instructions of later connections.
+  history: Option<String>,
+  sequencer: Sequencer,
+  connection: Option<Connection>,
+  next_id: u64,
+  settle: Option<Task>,
+  settle_token: u64,
+  /// Times the wire events for the detailed log.
+  clock: WireClock,
+  reports: mpsc::UnboundedSender<Report>,
+  report_receiver: Option<mpsc::UnboundedReceiver<Report>>,
+}
+
+async fn run(mut client: Client, mut commands: mpsc::UnboundedReceiver<Command>) {
+  let Some(mut reports) = client.report_receiver.take() else {
+    return;
+  };
+  loop {
+    tokio::select! {
+      command = commands.recv() => match command {
+        Some(Command::Close) | None => {
+          client.teardown(None);
+          return;
+        }
+        Some(command) => client.command(command),
+      },
+      Some(report) = reports.recv() => client.report(report),
+    }
+  }
+}
+
+impl Client {
+  fn new(setup: SessionSetup) -> Self {
+    let (reports, report_receiver) = mpsc::unbounded_channel();
+    Self {
+      setup,
+      conversation_id: None,
+      context: None,
+      history: None,
+      sequencer: Sequencer::default(),
+      connection: None,
+      next_id: 0,
+      settle: None,
+      settle_token: 0,
+      clock: WireClock::default(),
+      reports,
+      report_receiver: Some(report_receiver),
+    }
+  }
+
+  fn command(&mut self, command: Command) {
+    match command {
+      Command::Connect(events) => self.connect(events),
+      Command::Audio(pcm) => self.send_audio(&pcm),
+      Command::Message { text, follow_up } => {
+        if follow_up {
+          tracing::info!("follow-up added to the conversation");
+        }
+        tracing::debug!(follow_up, %text, "text for the model");
+        let out = self.sequencer.queue_message(text);
+        self.send_all(out);
+      }
+      // The answer to a spoken turn does not take in a text message added before or during it (measured: the model
+      // went by an older fact six times in six), so the context goes in the instructions, which every answer has.
+      // A newer context replaces the older one.
+      Command::Context(text) => {
+        tracing::debug!(%text, "context for the model");
+        self.context = Some(text);
+        let instructions = instructions(&self.setup, self.history.as_deref(), self.context.as_deref());
+        self.send_json(&json!({"type": "session.update", "session": {"instructions": instructions}}));
+      }
+      // Kept for the next connection's session payload: the service may have dropped the conversation it resumes.
+      Command::History(text) => {
+        tracing::debug!(chars = text.len(), "conversation so far for the next connection");
+        self.history = Some(text);
+      }
+      Command::Instructions(text) => {
+        tracing::debug!(chars = text.len(), "instructions for the next connection");
+        self.setup.instructions = text;
+      }
+      Command::FunctionOutput { call_id, output } => {
+        let out = self.sequencer.function_output(&call_id, &output);
+        self.send_all(out);
+      }
+      Command::Acknowledge { call_id, output } => {
+        let out = self.sequencer.function_acknowledged(&call_id, &output);
+        self.send_all(out);
+      }
+      Command::UpdateTools(tools) => {
+        self.setup.tools = tools;
+        let tools = tools_payload(&self.setup.tools);
+        self.send_json(&json!({"type": "session.update", "session": {"tools": tools}}));
+      }
+      Command::Disconnect => self.teardown(Some("disconnected".to_owned())),
+      Command::Close => self.teardown(None),
+    }
+  }
+
+  fn connect(&mut self, events: mpsc::UnboundedSender<ProviderEvent>) {
+    self.teardown(None);
+    self.next_id += 1;
+    let id = self.next_id;
+    let (out, out_receiver) = mpsc::unbounded_channel();
+    // Queued before the handshake finishes; the socket task sends it first.
+    let session = session_payload(&self.setup, self.history.as_deref(), self.context.as_deref());
+    let update = json!({"type": "session.update", "session": session});
+    self.clock.open();
+    self.clock.log("sent", &update);
+    let _ = out.send(Message::text(update.to_string()));
+    let url = realtime_url(&self.setup.model, self.conversation_id.as_deref());
+    let socket = Task::spawn(socket(
+      url,
+      self.setup.api_key.clone(),
+      id,
+      out_receiver,
+      self.reports.clone(),
+    ));
+    self.connection = Some(Connection {
+      id,
+      out,
+      events,
+      _socket: socket,
+    });
+  }
+
+  /// Ends the open connection, if any: its stream gets [`ProviderEvent::Closed`] and the turn state resets. Queued
+  /// messages, held items, and an owed response survive for the next connection.
+  fn teardown(&mut self, reason: Option<String>) {
+    if let Some(connection) = self.connection.take() {
+      let _ = connection.events.send(ProviderEvent::Closed(reason));
+    }
+    self.sequencer.reset();
+    self.settle = None;
+  }
+
+  fn emit(&self, event: ProviderEvent) {
+    if let Some(connection) = &self.connection {
+      if !matches!(event, ProviderEvent::Audio(_)) {
+        tracing::debug!(?event, "to the session");
+      }
+      let _ = connection.events.send(event);
+    }
+  }
+
+  fn send_json(&self, value: &Value) {
+    if let Some(connection) = &self.connection {
+      self.clock.log("sent", value);
+      let _ = connection.out.send(Message::text(value.to_string()));
+    }
+  }
+
+  fn send_all(&self, values: Vec<Value>) {
+    for value in values {
+      self.send_json(&value);
+    }
+  }
+
+  /// Mic audio while the session is not ready is dropped, not queued.
+  fn send_audio(&self, pcm: &[i16]) {
+    if !self.sequencer.is_ready() || pcm.is_empty() {
+      return;
+    }
+    if let Some(connection) = &self.connection {
+      let bytes: Vec<u8> = pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+      let _ = connection.out.send(Message::binary(bytes));
+    }
+  }
+
+  fn is_current(&self, id: u64) -> bool {
+    self.connection.as_ref().is_some_and(|connection| connection.id == id)
+  }
+
+  fn report(&mut self, report: Report) {
+    match report {
+      Report::Text(id, text) if self.is_current(id) => {
+        if let Ok(Value::Object(event)) = serde_json::from_str(&text) {
+          let audio = matches!(
+            event.get("type").and_then(Value::as_str),
+            Some("response.output_audio.delta" | "response.audio.delta")
+          );
+          if !audio && WireClock::on() {
+            self.clock.log("received", &Value::Object(event.clone()));
+          }
+          self.handle(&event);
+        }
+      }
+      Report::Binary(id, bytes) if self.is_current(id) => self.emit(ProviderEvent::Audio(pcm_from_bytes(&bytes))),
+      Report::Closed(id, reason) if self.is_current(id) => self.teardown(reason),
+      Report::Settled(token) if token == self.settle_token => {
+        self.settle = None;
+        let out = self.sequencer.pump();
+        self.send_all(out);
+      }
+      _ => {}
+    }
+  }
+
+  fn handle(&mut self, event: &Map<String, Value>) {
+    let Some(kind) = event.get("type").and_then(Value::as_str) else {
+      return;
+    };
+    tracing::trace!(kind, "realtime event");
+    let text = |key: &str| event.get(key).and_then(Value::as_str);
+    match kind {
+      "conversation.created" => {
+        if let Some(id) = event
+          .get("conversation")
+          .and_then(|c| c.get("id"))
+          .and_then(Value::as_str)
+        {
+          let resumed = self.conversation_id.as_deref() == Some(id);
+          tracing::info!(resumed, "conversation {}", if resumed { "resumed" } else { "created" });
+          self.conversation_id = Some(id.to_owned());
+        }
+      }
+      "session.updated" => {
+        if !self.sequencer.is_ready() {
+          let out = self.sequencer.ready();
+          self.emit(ProviderEvent::Ready);
+          self.send_all(out);
+        }
+      }
+      "ping" => {
+        if let Some(timestamp) = event.get("timestamp") {
+          self.send_json(&json!({"type": "pong", "timestamp": timestamp}));
+        }
+      }
+      "input_audio_buffer.speech_started" => {
+        self.sequencer.speech_started();
+        self.settle = None;
+        self.emit(ProviderEvent::UserSpeechStarted);
+      }
+      "input_audio_buffer.speech_stopped" => {
+        self.sequencer.speech_stopped();
+        // Server VAD normally answers the turn, and that answer covers owed items. If it does not (noise, an empty
+        // turn), ask for the owed response after a short pause.
+        self.settle_token += 1;
+        let token = self.settle_token;
+        let reports = self.reports.clone();
+        self.settle = Some(Task::spawn(async move {
+          tokio::time::sleep(SETTLE).await;
+          let _ = reports.send(Report::Settled(token));
+        }));
+        self.emit(ProviderEvent::UserSpeechStopped);
+      }
+      "conversation.item.input_audio_transcription.completed" => {
+        if let Some(transcript) = text("transcript").filter(|t| !t.is_empty()) {
+          self.emit(ProviderEvent::UserTranscript(transcript.to_owned()));
+        }
+      }
+      "response.created" => self.sequencer.response_created(),
+      // Only seen if the server falls back to JSON transport.
+      "response.output_audio.delta" | "response.audio.delta" => {
+        if let Some(bytes) =
+          text("delta").and_then(|delta| base64::engine::general_purpose::STANDARD.decode(delta).ok())
+        {
+          self.emit(ProviderEvent::Audio(pcm_from_bytes(&bytes)));
+        }
+      }
+      "response.output_audio_transcript.delta"
+      | "response.audio_transcript.delta"
+      | "response.output_text.delta"
+      | "response.text.delta" => {
+        if let Some(delta) = text("delta") {
+          self.emit(ProviderEvent::AssistantDelta(delta.to_owned()));
+        }
+      }
+      "response.function_call_arguments.done" => {
+        if let (Some(call_id), Some(name)) = (text("call_id"), text("name")) {
+          self.sequencer.function_called(call_id);
+          self.emit(ProviderEvent::FunctionCall {
+            call_id: call_id.to_owned(),
+            name: name.to_owned(),
+            arguments: text("arguments").unwrap_or("{}").to_owned(),
+          });
+        }
+      }
+      "response.done" => {
+        let out = self.sequencer.response_done();
+        self.emit(ProviderEvent::TurnDone);
+        self.send_all(out);
+      }
+      _ => {
+        if let Some(event) = hosted_or_error(kind, event) {
+          self.emit(event);
+        }
+      }
+    }
+  }
+}
+
+/// The events for provider-run tools and errors.
+fn hosted_or_error(kind: &str, event: &Map<String, Value>) -> Option<ProviderEvent> {
+  let failed = || error_message(event).unwrap_or_else(|| "MCP call failed".to_owned());
+  match kind {
+    "response.mcp_call_arguments.done" => Some(ProviderEvent::HostedTool(
+      event
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("MCP tool")
+        .to_owned(),
+    )),
+    // Server-side search tools surface as their own output item types.
+    "response.output_item.added" => {
+      let item = event.get("item")?;
+      let item_type = item
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|t| t.ends_with("_call") && *t != "function_call" && *t != "mcp_call")?;
+      let name = item
+        .get("name")
+        .and_then(Value::as_str)
+        .map_or_else(|| item_type.replace("_call", ""), str::to_owned);
+      Some(ProviderEvent::HostedTool(name))
+    }
+    "error" => Some(ProviderEvent::Error(
+      error_message(event).unwrap_or_else(|| "Unknown realtime error".to_owned()),
+    )),
+    "mcp_list_tools.failed" => Some(ProviderEvent::Error(format!("MCP tools unavailable: {}", failed()))),
+    "response.mcp_call.failed" => Some(ProviderEvent::Error(failed())),
+    _ => None,
+  }
+}
+
+fn error_message(event: &Map<String, Value>) -> Option<String> {
+  let message = match event.get("error") {
+    Some(Value::Object(error)) => error.get("message"),
+    _ => event.get("message"),
+  };
+  message.and_then(Value::as_str).map(str::to_owned)
+}
+
+/// Little-endian PCM16 bytes as samples; a trailing odd byte is dropped.
+fn pcm_from_bytes(bytes: &[u8]) -> Pcm {
+  bytes
+    .as_chunks::<2>()
+    .0
+    .iter()
+    .map(|pair| i16::from_le_bytes(*pair))
+    .collect()
+}
+
+fn realtime_url(model: &str, conversation_id: Option<&str>) -> String {
+  let mut url = format!("{ENDPOINT}?model={}", encode(model));
+  if let Some(id) = conversation_id {
+    let _ = write!(url, "&conversation_id={}", encode(id));
+  }
+  url
+}
+
+/// Percent-encodes everything but RFC 3986 unreserved characters.
+fn encode(text: &str) -> String {
+  let mut encoded = String::with_capacity(text.len());
+  for byte in text.bytes() {
+    if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+      encoded.push(char::from(byte));
+    } else {
+      let _ = write!(encoded, "%{byte:02X}");
+    }
+  }
+  encoded
+}
+
+/// The system prompt, then the conversation so far (on a later connection), then the app's latest context.
+fn instructions(setup: &SessionSetup, history: Option<&str>, context: Option<&str>) -> String {
+  let mut text = setup.instructions.clone();
+  if let Some(history) = history {
+    let _ = write!(
+      text,
+      "\n\n# This conversation so far\nThe record of this same conversation up to now: everything in it counts as \
+       already said.\n{history}"
+    );
+  }
+  if let Some(context) = context {
+    let _ = write!(text, "\n\n# Since this conversation opened\n{context}");
+  }
+  text
+}
+
+fn session_payload(setup: &SessionSetup, history: Option<&str>, context: Option<&str>) -> Value {
+  let format = json!({"type": "audio/pcm", "rate": SAMPLE_RATE});
+  let mut input = Map::new();
+  input.insert("format".to_owned(), format.clone());
+  input.insert("transport".to_owned(), json!("binary"));
+  if let Some(hint) = setup.language_hint.as_deref().filter(|hint| !hint.is_empty()) {
+    input.insert("transcription".to_owned(), json!({"language_hint": hint}));
+  }
+  let mut output = Map::new();
+  output.insert("format".to_owned(), format);
+  output.insert("transport".to_owned(), json!("binary"));
+  if !setup.speed.is_normal() {
+    // `audio.output.speed`: a multiplier the server applies when it speaks, 0.7 to 1.5, 1.0 by default.
+    output.insert("speed".to_owned(), json!(setup.speed.value()));
+  }
+  json!({
+    "voice": setup.voice,
+    "instructions": instructions(setup, history, context),
+    "reasoning": {"effort": if setup.reasoning { "high" } else { "none" }},
+    "turn_detection": {"type": "server_vad"},
+    "resumption": {"enabled": true},
+    "audio": {
+      "input": input,
+      "output": output,
+    },
+    "tools": tools_payload(&setup.tools),
+  })
+}
+
+fn tools_payload(tools: &[ProviderTool]) -> Vec<Value> {
+  tools.iter().map(tool_payload).collect()
+}
+
+fn tool_payload(tool: &ProviderTool) -> Value {
+  match tool {
+    ProviderTool::Function(spec) => json!({
+      "type": "function",
+      "name": spec.name,
+      "description": spec.description,
+      "parameters": spec.parameters,
+    }),
+    ProviderTool::RemoteMcp { label, url, headers } => {
+      let mut payload = Map::new();
+      payload.insert("type".to_owned(), json!("mcp"));
+      payload.insert("server_url".to_owned(), json!(url));
+      payload.insert("server_label".to_owned(), json!(label));
+      // xAI takes Authorization in its own field, as the full header value.
+      let mut others = Map::new();
+      for (name, value) in headers {
+        if name.eq_ignore_ascii_case("authorization") {
+          payload.insert("authorization".to_owned(), Value::String(value.clone()));
+        } else {
+          others.insert(name.clone(), Value::String(value.clone()));
+        }
+      }
+      if !others.is_empty() {
+        payload.insert("headers".to_owned(), Value::Object(others));
+      }
+      Value::Object(payload)
+    }
+    ProviderTool::WebSearch => json!({"type": "web_search", "enable_image_understanding": true}),
+    ProviderTool::XSearch => json!({"type": "x_search", "enable_image_understanding": true}),
+  }
+}
+
+async fn socket(
+  url: String,
+  api_key: String,
+  id: u64,
+  out: mpsc::UnboundedReceiver<Message>,
+  reports: mpsc::UnboundedSender<Report>,
+) {
+  let pump = std::panic::AssertUnwindSafe(pump_socket(&url, &api_key, id, out, &reports));
+  let reason = match futures_util::FutureExt::catch_unwind(pump).await {
+    Ok(Ok(reason)) => reason,
+    Ok(Err(error)) => Some(error),
+    Err(_) => {
+      tracing::error!("the connection task panicked");
+      Some(super::CRASHED.to_owned())
+    }
+  };
+  let _ = reports.send(Report::Closed(id, reason));
+}
+
+/// Connects, then moves messages both ways until either side ends. Returns the close reason.
+async fn pump_socket(
+  url: &str,
+  api_key: &str,
+  id: u64,
+  mut out: mpsc::UnboundedReceiver<Message>,
+  reports: &mpsc::UnboundedSender<Report>,
+) -> Result<Option<String>, String> {
+  let mut request = url.into_client_request().map_err(|error| error.to_string())?;
+  let bearer = HeaderValue::from_str(&format!("Bearer {api_key}")).map_err(|_| "the API key is not valid text")?;
+  request.headers_mut().insert(AUTHORIZATION, bearer);
+  let config = WebSocketConfig::default()
+    .max_message_size(Some(MAX_MESSAGE))
+    .max_frame_size(Some(MAX_MESSAGE));
+  let (stream, _) = tokio_tungstenite::connect_async_with_config(request, Some(config), false)
+    .await
+    .map_err(|error| connect_error(&error))?;
+  let (mut write, mut read) = stream.split();
+  loop {
+    tokio::select! {
+      outgoing = out.recv() => {
+        let Some(message) = outgoing else {
+          let _ = write.close().await;
+          return Ok(None);
+        };
+        write.send(message).await.map_err(|error| error.to_string())?;
+      }
+      incoming = read.next() => match incoming {
+        Some(Ok(Message::Text(text))) => {
+          let _ = reports.send(Report::Text(id, text.to_string()));
+        }
+        Some(Ok(Message::Binary(bytes))) => {
+          let _ = reports.send(Report::Binary(id, bytes.to_vec()));
+        }
+        Some(Ok(Message::Close(frame))) => {
+          return Ok(frame.map(|frame| frame.reason.to_string()).filter(|reason| !reason.is_empty()));
+        }
+        Some(Ok(_)) => {}
+        Some(Err(error)) => return Err(error.to_string()),
+        None => return Ok(None),
+      },
+    }
+  }
+}
+
+/// A failed handshake, with the API's own message when it sent one.
+fn connect_error(error: &WsError) -> String {
+  if let WsError::Http(response) = error {
+    let status = response.status();
+    return response
+      .body()
+      .as_deref()
+      .map(api_message)
+      .filter(|message| !message.is_empty())
+      .map_or_else(
+        || format!("xAI {status}"),
+        |message| format!("xAI {}: {message}", status.as_u16()),
+      );
+  }
+  error.to_string()
+}
+
+/// One-shot image questions to an xAI image model over the Responses API (`POST /v1/responses`).
+pub struct XaiVision {
+  api_key: String,
+  model: String,
+  /// When this model last talked to the API: a connection that recent is still open in the pool.
+  last_used: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+/// A pooled connection younger than this needs no warm-up.
+const WARM_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+/// Most visible tokens of a spoken description.
+const VISION_MAX_TOKENS: u32 = 220;
+
+impl XaiVision {
+  /// `model` with `api_key`.
+  pub const fn new(api_key: String, model: String) -> Self {
+    Self {
+      api_key,
+      model,
+      last_used: std::sync::Mutex::new(None),
+    }
+  }
+
+  fn touch(&self) -> bool {
+    let mut last = self.last_used.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let warm = last.is_some_and(|at| at.elapsed() < WARM_FOR);
+    *last = Some(std::time::Instant::now());
+    warm
+  }
+
+  async fn ask(&self, image: super::VisionImage<'_>, instructions: &str, question: &str) -> Result<String, String> {
+    self.touch();
+    let body = vision_request(&self.model, image, instructions, question);
+    let bytes = post_responses(&self.api_key, &body, VISION_TIMEOUT).await?;
+    response_text(&bytes).ok_or_else(|| "The image model returned no text.".to_owned())
+  }
+
+  /// Opens a pooled connection with a cheap request, unless one was used within [`WARM_FOR`].
+  async fn warm(&self) {
+    if self.touch() {
+      return;
+    }
+    let started = std::time::Instant::now();
+    let _ = HTTP
+      .head(format!("{API_BASE}/models"))
+      .timeout(std::time::Duration::from_secs(5))
+      .send()
+      .await;
+    tracing::debug!(warm_ms = started.elapsed().as_millis(), "image model connection warmed");
+  }
+}
+
+impl super::VisionProvider for XaiVision {
+  fn describe<'a>(
+    &'a self,
+    image: super::VisionImage<'a>,
+    instructions: &'a str,
+    question: &'a str,
+  ) -> crate::util::BoxFuture<'a, Result<String, String>> {
+    Box::pin(self.ask(image, instructions, question))
+  }
+
+  fn warm_up(&self) -> crate::util::BoxFuture<'_, ()> {
+    Box::pin(self.warm())
+  }
+}
+
+/// `POST /v1/responses` with `body` on the shared client; the answer's bytes, or why it failed.
+async fn post_responses(api_key: &str, body: &Value, timeout: std::time::Duration) -> Result<Vec<u8>, String> {
+  responses::create(API_BASE, "xAI", api_key, body, timeout).await
+}
+
+/// One-shot text requests to an xAI text model over the Responses API, at its lowest reasoning effort.
+pub struct XaiText {
+  api_key: String,
+  model: String,
+}
+
+impl XaiText {
+  /// `model` with `api_key`.
+  pub const fn new(api_key: String, model: String) -> Self {
+    Self { api_key, model }
+  }
+
+  async fn ask(&self, instructions: &str, input: &str) -> Result<String, String> {
+    let body = text_request(&self.model, instructions, input);
+    let bytes = post_responses(&self.api_key, &body, TEXT_TIMEOUT).await?;
+    response_text(&bytes).ok_or_else(|| "The text model returned no text.".to_owned())
+  }
+}
+
+impl super::TextProvider for XaiText {
+  fn complete<'a>(
+    &'a self,
+    instructions: &'a str,
+    input: &'a str,
+  ) -> crate::util::BoxFuture<'a, Result<String, String>> {
+    Box::pin(self.ask(instructions, input))
+  }
+}
+
+/// The Responses API request for text work: `input` as the user turn, output capped, reasoning at its lowest.
+fn text_request(model: &str, instructions: &str, input: &str) -> Value {
+  let mut request = json!({
+    "model": model,
+    "store": false,
+    "instructions": instructions,
+    "max_output_tokens": TEXT_MAX_TOKENS,
+    "input": [{"role": "user", "content": [{"type": "input_text", "text": input}]}],
+  });
+  if let (Some(effort), Some(fields)) = (reasoning_effort(model), request.as_object_mut()) {
+    fields.insert("reasoning".to_owned(), json!({"effort": effort}));
+  }
+  request
+}
+
+/// The lowest reasoning effort `model` accepts, or `None` when it takes no effort setting.
+fn reasoning_effort(model: &str) -> Option<&'static str> {
+  if model.contains("non-reasoning") || model.contains("multi-agent") {
+    return None;
+  }
+  if model.starts_with("grok-4.3") {
+    return Some("none");
+  }
+  ["grok-4.5", "grok-4.6", "grok-4.7"]
+    .iter()
+    .any(|prefix| model.starts_with(prefix))
+    .then_some("low")
+}
+
+/// The Responses API request: the image as an `input_image` data URL, then the question; output capped, reasoning at
+/// its lowest.
+fn vision_request(model: &str, image: super::VisionImage<'_>, instructions: &str, question: &str) -> Value {
+  let data = base64::engine::general_purpose::STANDARD.encode(image.bytes);
+  let mut request = json!({
+    "model": model,
+    "store": false,
+    "instructions": instructions,
+    "max_output_tokens": VISION_MAX_TOKENS,
+    "input": [{
+      "role": "user",
+      "content": [
+        {"type": "input_image", "image_url": format!("data:{};base64,{data}", image.mime), "detail": "high"},
+        {"type": "input_text", "text": question},
+      ],
+    }],
+  });
+  if let (Some(effort), Some(fields)) = (reasoning_effort(model), request.as_object_mut()) {
+    fields.insert("reasoning".to_owned(), json!({"effort": effort}));
+  }
+  request
+}
+
+/// The voices from `GET /v1/tts/voices`.
+pub async fn voices(api_key: &str) -> Result<Vec<VoiceOption>, CatalogError> {
+  let response = HTTP
+    .get(format!("{API_BASE}/tts/voices"))
+    .bearer_auth(api_key)
+    .send()
+    .await
+    .map_err(|error| CatalogError(error.to_string()))?;
+  let status = response.status();
+  let body = response
+    .bytes()
+    .await
+    .map_err(|error| CatalogError(error.to_string()))?;
+  if !status.is_success() {
+    return Err(CatalogError(format!("xAI {}: {}", status.as_u16(), api_message(&body))));
+  }
+  parse_voices(&body)
+}
+
+/// How long a voice sample from the TTS API may take. Measured: under a second for a sentence.
+const SAMPLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `voice` speaking `text`, from the TTS API (`POST /v1/tts`), which takes every voice `GET /v1/tts/voices` lists.
+pub async fn voice_sample(api_key: &str, voice: &str, text: &SampleText) -> Result<Pcm, CatalogError> {
+  voice_sample_at(API_BASE, api_key, voice, text).await
+}
+
+async fn voice_sample_at(base: &str, api_key: &str, voice: &str, text: &SampleText) -> Result<Pcm, CatalogError> {
+  let response = HTTP
+    .post(format!("{base}/tts"))
+    .bearer_auth(api_key)
+    .header(reqwest::header::CONTENT_TYPE, "application/json")
+    .body(tts_request(voice, text).to_string())
+    .timeout(SAMPLE_TIMEOUT)
+    .send()
+    .await
+    .map_err(|error| CatalogError(format!("xAI could not be reached: {error}")))?;
+  let status = response.status();
+  let body = response
+    .bytes()
+    .await
+    .map_err(|error| CatalogError(error.to_string()))?;
+  if !status.is_success() {
+    return Err(CatalogError(format!("xAI {}: {}", status.as_u16(), api_message(&body))));
+  }
+  let pcm = pcm_from_bytes(&body);
+  if pcm.is_empty() {
+    return Err(CatalogError(format!("xAI sent no audio for {voice}")));
+  }
+  Ok(pcm)
+}
+
+/// The TTS request: raw 16-bit PCM at the session's rate, so the sample plays as conversation audio does.
+fn tts_request(voice: &str, text: &SampleText) -> Value {
+  json!({
+    "text": text.text,
+    "voice_id": voice,
+    "language": text.language,
+    "output_format": {"codec": "pcm", "sample_rate": SAMPLE_RATE},
+  })
+}
+
+fn parse_voices(body: &[u8]) -> Result<Vec<VoiceOption>, CatalogError> {
+  #[derive(serde::Deserialize)]
+  struct Response {
+    voices: Vec<Voice>,
+  }
+  #[derive(serde::Deserialize)]
+  struct Voice {
+    #[serde(rename = "voice_id")]
+    id: String,
+    name: String,
+    language: Option<String>,
+    gender: Option<String>,
+  }
+  let response: Response = serde_json::from_slice(body).map_err(|error| CatalogError(error.to_string()))?;
+  Ok(
+    response
+      .voices
+      .into_iter()
+      .map(|voice| {
+        let summary = [voice.gender, voice.language]
+          .into_iter()
+          .flatten()
+          .map(|part| capitalize(&part))
+          .collect::<Vec<_>>()
+          .join(" · ");
+        VoiceOption {
+          id: voice.id,
+          name: voice.name,
+          summary,
+        }
+      })
+      .collect(),
+  )
+}
+
+fn capitalize(text: &str) -> String {
+  let mut chars = text.chars();
+  chars.next().map_or_else(String::new, |first| {
+    first.to_uppercase().chain(chars.flat_map(char::to_lowercase)).collect()
+  })
+}
+
+#[cfg(test)]
+mod tests {
+  use std::collections::BTreeMap;
+
+  use super::*;
+  use crate::config::Speed;
+  use crate::provider::FunctionSpec;
+
+  fn setup(tools: Vec<ProviderTool>) -> SessionSetup {
+    SessionSetup {
+      api_key: "k".to_owned(),
+      model: "grok-voice-latest".to_owned(),
+      voice: "eve".to_owned(),
+      instructions: "Be brief.".to_owned(),
+      language_hint: Some("pt-BR".to_owned()),
+      reasoning: false,
+      tools,
+      speed: Speed::NORMAL,
+      delegation: None,
+    }
+  }
+
+  #[test]
+  fn the_speed_goes_in_the_output_audio_settings_and_normal_is_left_out() {
+    let normal = session_payload(&setup(Vec::new()), None, None);
+    assert!(normal["audio"]["output"].get("speed").is_none(), "{normal}");
+    for (speed, sent) in Speed::PRESETS.into_iter().zip([0.75, 1.0, 1.25, 1.5]) {
+      let payload = session_payload(
+        &SessionSetup {
+          speed,
+          ..setup(Vec::new())
+        },
+        None,
+        None,
+      );
+      let output = &payload["audio"]["output"];
+      if speed.is_normal() {
+        assert!(output.get("speed").is_none());
+      } else {
+        assert_eq!(output["speed"], sent, "{speed:?}");
+      }
+      assert_eq!(output["format"]["rate"], 24_000, "the format stays beside it");
+    }
+  }
+
+  #[test]
+  fn the_session_payload_asks_for_binary_pcm_resumption_and_server_vad() {
+    let payload = session_payload(&setup(vec![ProviderTool::WebSearch]), None, None);
+    assert_eq!(payload["audio"]["input"]["transport"], "binary");
+    assert_eq!(payload["audio"]["output"]["format"]["rate"], 24_000);
+    assert_eq!(payload["audio"]["input"]["transcription"]["language_hint"], "pt-BR");
+    assert_eq!(payload["resumption"]["enabled"], true);
+    assert_eq!(payload["reasoning"]["effort"], "none");
+    assert_eq!(payload["turn_detection"]["type"], "server_vad");
+    assert_eq!(payload["tools"][0]["type"], "web_search");
+    assert_eq!(payload["tools"][0]["enable_image_understanding"], true);
+    assert_eq!(tool_payload(&ProviderTool::XSearch)["enable_image_understanding"], true);
+  }
+
+  #[test]
+  fn the_app_context_follows_the_instructions_also_when_a_session_is_set_up_again() {
+    let setup = setup(Vec::new());
+    assert_eq!(session_payload(&setup, None, None)["instructions"], setup.instructions);
+    let with = session_payload(&setup, None, Some("Another agent is in front."));
+    let sent = with["instructions"].as_str().unwrap();
+    assert!(sent.starts_with(&setup.instructions), "{sent}");
+    assert!(sent.ends_with("Another agent is in front."), "{sent}");
+  }
+
+  #[test]
+  fn a_later_connection_carries_the_conversation_so_far_before_the_context() {
+    let mut client = Client::new(setup(Vec::new()));
+    client.command(Command::Context("Another agent is in front.".to_owned()));
+    client.command(Command::History(
+      "User: How is web?\nAssistant: Web is working.".to_owned(),
+    ));
+    let payload = session_payload(&client.setup, client.history.as_deref(), client.context.as_deref());
+    let sent = payload["instructions"].as_str().unwrap();
+    let history = sent.find("# This conversation so far").expect("the history section");
+    let lines = sent
+      .find("User: How is web?\nAssistant: Web is working.")
+      .expect("its lines");
+    let context = sent
+      .find("# Since this conversation opened")
+      .expect("the context section");
+    assert!(sent.starts_with("Be brief."), "{sent}");
+    assert!(history < lines && lines < context, "{sent}");
+    assert!(sent.ends_with("Another agent is in front."), "{sent}");
+  }
+
+  #[test]
+  fn tool_payloads_move_authorization_to_its_own_field() {
+    let remote = ProviderTool::RemoteMcp {
+      label: "docs".to_owned(),
+      url: "https://docs.example.com/mcp".to_owned(),
+      headers: BTreeMap::from([
+        ("authorization".to_owned(), "Bearer t".to_owned()),
+        ("X-Team".to_owned(), "blue".to_owned()),
+      ]),
+    };
+    let payload = tool_payload(&remote);
+    assert_eq!(payload["authorization"], "Bearer t");
+    assert_eq!(payload["headers"], json!({"X-Team": "blue"}));
+    assert_eq!(payload["server_label"], "docs");
+    let function = tool_payload(&ProviderTool::Function(FunctionSpec {
+      name: "check_agents".to_owned(),
+      description: "Check.".to_owned(),
+      parameters: json!({"type": "object", "properties": {}}),
+    }));
+    assert_eq!(function["type"], "function");
+    assert_eq!(function["parameters"]["type"], "object");
+  }
+
+  #[test]
+  fn urls_carry_the_model_and_the_conversation_to_resume() {
+    assert_eq!(
+      realtime_url("grok-voice-latest", None),
+      "wss://api.x.ai/v1/realtime?model=grok-voice-latest"
+    );
+    assert_eq!(
+      realtime_url("grok-voice-3.0", Some("conv 1/2")),
+      "wss://api.x.ai/v1/realtime?model=grok-voice-3.0&conversation_id=conv%201%2F2"
+    );
+  }
+
+  #[test]
+  fn pcm_bytes_are_little_endian_samples() {
+    assert_eq!(pcm_from_bytes(&[0x01, 0x00, 0xFF, 0xFF, 0x07]), vec![1, -1]);
+  }
+
+  #[test]
+  fn api_errors_read_the_message() {
+    assert_eq!(api_message(br#"{"error":{"message":"bad key"}}"#), "bad key");
+    assert_eq!(api_message(br#"{"error":"nope"}"#), "nope");
+    assert_eq!(api_message(b"plain"), "plain");
+  }
+
+  #[test]
+  fn the_vision_request_sends_a_data_url_capped_with_the_lowest_reasoning() {
+    let image = crate::provider::VisionImage {
+      bytes: &[0xFF, 0xD8, 0xFF, 0xE0],
+      mime: "image/jpeg",
+    };
+    let request = vision_request("grok-4.7", image, "Be the eyes.", "What app?");
+    assert_eq!(request["model"], "grok-4.7");
+    assert_eq!(request["store"], false);
+    assert_eq!(request["instructions"], "Be the eyes.");
+    assert_eq!(request["max_output_tokens"], VISION_MAX_TOKENS);
+    assert_eq!(request["reasoning"], json!({"effort": "low"}));
+    let content = &request["input"][0]["content"];
+    assert_eq!(request["input"][0]["role"], "user");
+    assert_eq!(content[0]["type"], "input_image");
+    assert_eq!(content[0]["image_url"], "data:image/jpeg;base64,/9j/4A==");
+    assert_eq!(content[1], json!({"type": "input_text", "text": "What app?"}));
+    assert_eq!(
+      vision_request("grok-4.3", image, "", "")["reasoning"],
+      json!({"effort": "none"})
+    );
+    assert_eq!(
+      vision_request("grok-4.20-0309-non-reasoning", image, "", "").get("reasoning"),
+      None
+    );
+    let answer = br#"{"output":[{"type":"reasoning"},{"type":"message","content":[
+      {"type":"output_text","text":" A browser "},{"type":"output_text","text":"window."}]}]}"#;
+    assert_eq!(response_text(answer).as_deref(), Some("A browser window."));
+    assert_eq!(response_text(br#"{"output":[]}"#), None);
+    let text = text_request("grok-4.5", "Keep it short.", "Transcript");
+    assert_eq!(text["reasoning"]["effort"], "low");
+    assert_eq!(text["input"][0]["content"][0]["text"], "Transcript");
+  }
+
+  #[test]
+  fn voices_parse_with_a_summary() {
+    let voices = parse_voices(
+      br#"{"voices":[{"voice_id":"eve","name":"Eve","language":"en","gender":"female"},{"voice_id":"x","name":"X"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(voices[0].summary, "Female · En");
+    assert_eq!(voices[1].summary, "");
+  }
+
+  /// A one-request HTTP server on localhost answering `status` with `body`; the receiver gets the request's head
+  /// and its JSON body.
+  async fn tts_server(
+    status: &'static str,
+    body: Vec<u8>,
+  ) -> (String, tokio::sync::oneshot::Receiver<(String, Value)>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (seen, request) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+      let (mut socket, _) = listener.accept().await.unwrap();
+      let mut received = Vec::new();
+      let mut buffer = [0; 4_096];
+      let (head, length) = loop {
+        let read = socket.read(&mut buffer).await.unwrap();
+        received.extend_from_slice(&buffer[..read]);
+        let text = String::from_utf8_lossy(&received).into_owned();
+        if let Some(end) = text.find("\r\n\r\n") {
+          let length = text
+            .lines()
+            .find_map(|line| {
+              line
+                .to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .map(|n| n.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+          break (String::from_utf8_lossy(&received[..end]).into_owned(), end + 4 + length);
+        }
+      };
+      while received.len() < length {
+        let read = socket.read(&mut buffer).await.unwrap();
+        received.extend_from_slice(&buffer[..read]);
+      }
+      let json = serde_json::from_slice(&received[head.len() + 4..length]).unwrap();
+      let _ = seen.send((head, json));
+      let reply = format!(
+        "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+      );
+      socket.write_all(reply.as_bytes()).await.unwrap();
+      socket.write_all(&body).await.unwrap();
+    });
+    (base, request)
+  }
+
+  #[tokio::test]
+  async fn a_sample_asks_the_tts_api_for_pcm_in_the_voice_and_language() {
+    let (base, request) = tts_server("200 OK", vec![0x10, 0x00, 0xf0, 0xff, 0x00, 0x80]).await;
+    let text = crate::provider::sample_text("pt-BR").unwrap();
+    let pcm = voice_sample_at(&base, "k", "ara", text).await.unwrap();
+    assert_eq!(pcm, vec![16, -16, i16::MIN]);
+    let (head, body) = request.await.unwrap();
+    assert!(head.starts_with("POST /v1/tts "), "{head}");
+    assert!(head.to_ascii_lowercase().contains("authorization: bearer k"));
+    assert_eq!(
+      body,
+      json!({
+        "text": text.text,
+        "voice_id": "ara",
+        "language": "pt-BR",
+        "output_format": {"codec": "pcm", "sample_rate": 24_000},
+      })
+    );
+  }
+
+  #[tokio::test]
+  async fn a_refused_voice_is_a_readable_error() {
+    let (base, _request) = tts_server(
+      "404 Not Found",
+      br#"{"error":"TTS synthesis failed: Voice 'nobody' not found"}"#.to_vec(),
+    )
+    .await;
+    let error = voice_sample_at(&base, "k", "nobody", crate::provider::sample_text("en").unwrap())
+      .await
+      .unwrap_err();
+    assert_eq!(
+      error.to_string(),
+      "xAI 404: TTS synthesis failed: Voice 'nobody' not found"
+    );
+  }
+}

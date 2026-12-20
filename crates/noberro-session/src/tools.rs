@@ -1,0 +1,903 @@
+//! The tool registry: one list of functions for the voice model over several [`ToolSource`]s.
+//!
+//! Sources are the built-in agent, screen, and clipboard tools ([`agents::AgentsSource`], [`screen::ScreenSource`],
+//! [`clipboard::ClipboardSource`], names as they are) and MCP servers ([`mcp::McpSource`], names `<label>__<tool>`). Names are sanitized to `[a-zA-Z0-9_-]`, at most 64 characters, and
+//! made unique with `_2`, `_3`, … suffixes. A source may also watch for updates, which the session collects.
+
+pub mod agents;
+pub mod clipboard;
+pub mod import;
+pub mod mcp;
+pub mod screen;
+
+pub use noberro_agents::Mention;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use serde_json::{Map, Value};
+use tokio::task::JoinSet;
+
+use self::clipboard::{Clipboard, ClipboardSource, SystemClipboard};
+use self::screen::ScreenSource;
+use crate::config::{Config, McpRoute, McpServerConfig};
+use crate::provider::{FunctionSpec, ProviderFactory, ProviderTool};
+use crate::screen::{Capturer, SystemCapturer};
+use crate::secrets::{Secrets, keys};
+use crate::util::BoxFuture;
+
+/// Longest function name the model accepts.
+pub const MAX_NAME: usize = 64;
+/// Most characters of one source's guidance in the session prompt (external servers only).
+const MAX_GUIDANCE: usize = 2_500;
+/// How long a source's live context may take before the session opens without it.
+const CONTEXT_WAIT: Duration = Duration::from_secs(2);
+
+/// A tool as a source lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceTool {
+  /// Its own name in the source.
+  pub name: String,
+  /// What it does.
+  pub description: String,
+  /// JSON Schema of its arguments.
+  pub parameters: Value,
+}
+
+/// What a source offers.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Listing {
+  /// Its tools, the hidden ones (disabled, the watch tool) already left out.
+  pub tools: Vec<SourceTool>,
+  /// Its guidance for models, for the session prompt.
+  pub instructions: Option<String>,
+}
+
+/// What a tool call returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallResult {
+  /// Text for the model.
+  pub text: String,
+  /// The call failed; `text` says why.
+  pub is_error: bool,
+  /// Structured content, when the tool returns some.
+  pub structured: Option<Value>,
+  /// The agents the call was about, in the order its text presents them (the agent tools only).
+  pub about: Vec<Mention>,
+  /// The call put the agent in `about` in front in the Herdr window, as the person asked.
+  pub show: bool,
+}
+
+impl CallResult {
+  /// A failure with `text`.
+  pub fn error(text: impl Into<String>) -> Self {
+    Self {
+      text: text.into(),
+      is_error: true,
+      structured: None,
+      about: Vec::new(),
+      show: false,
+    }
+  }
+
+  /// A success with `text`.
+  pub fn text(text: impl Into<String>) -> Self {
+    Self {
+      text: text.into(),
+      is_error: false,
+      structured: None,
+      about: Vec::new(),
+      show: false,
+    }
+  }
+
+  /// The result of an agent tool.
+  pub fn of_agents(outcome: noberro_agents::ToolOutcome) -> Self {
+    Self {
+      text: outcome.text,
+      is_error: outcome.is_error,
+      structured: outcome.structured,
+      about: outcome.about,
+      show: false,
+    }
+  }
+}
+
+/// What a watch returned: the cursor for the next call and the updates since the last one.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct WatchReply {
+  /// Pass back on the next call.
+  pub cursor: String,
+  /// Spoken-ready updates.
+  pub updates: Vec<String>,
+  /// The agents of `updates`, in the same order, when the source knows them.
+  #[serde(skip)]
+  pub about: Vec<Mention>,
+  /// `updates` without the agent's program and session title, in the same order, when the source has them.
+  #[serde(skip)]
+  pub plain: Vec<String>,
+}
+
+/// One update a source reported: its spoken-ready text and, when the source knows it, the agent it is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Update {
+  /// The text, as the source wrote it.
+  pub text: String,
+  /// The agent it is about.
+  pub about: Option<Mention>,
+  /// The text without the agent's program and session title, for a delivery where it is the only agent of its
+  /// project.
+  pub plain: Option<String>,
+}
+
+impl Update {
+  /// The updates of `reply`, with their agents and plain texts when it has one per update.
+  pub fn of_reply(reply: WatchReply) -> Vec<Self> {
+    let count = reply.updates.len();
+    let mut about = (reply.about.len() == count).then(|| reply.about.into_iter());
+    let mut plain = (reply.plain.len() == count).then(|| reply.plain.into_iter());
+    reply
+      .updates
+      .into_iter()
+      .map(|text| Self {
+        text,
+        about: about.as_mut().and_then(Iterator::next),
+        plain: plain.as_mut().and_then(Iterator::next),
+      })
+      .collect()
+  }
+
+  /// The address of its agent, if any.
+  pub fn address(&self) -> Option<&str> {
+    self.about.as_ref().map(|agent| agent.address.as_str())
+  }
+}
+
+/// A source of tools.
+pub trait ToolSource: Send + Sync {
+  /// Identity and definition: a source with the same key is the same source, so its connection is kept.
+  fn key(&self) -> &str;
+  /// The label shown to people and used as the name prefix.
+  fn label(&self) -> &str;
+  /// Whether tool names get `<label>__`.
+  fn prefixed(&self) -> bool;
+  /// Connects when needed and lists the tools.
+  fn list(&self) -> BoxFuture<'_, Result<Listing, String>>;
+  /// Calls `tool` (its own name) with JSON object `arguments`.
+  fn call(&self, tool: String, arguments: Value) -> BoxFuture<'_, CallResult>;
+  /// Whether [`ToolSource::watch`] works.
+  fn watches(&self) -> bool;
+  /// Waits up to `wait` for updates since `cursor`.
+  fn watch(&self, cursor: Option<String>, wait: Duration) -> BoxFuture<'_, Result<WatchReply, String>>;
+  /// Drops any connection.
+  fn close(&self) -> BoxFuture<'_, ()>;
+
+  /// Whether calling `tool` (its own name) changes something outside the conversation (starts, sends, stops,
+  /// writes) instead of only reading. A source that cannot tell answers yes.
+  fn changes(&self, _tool: &str) -> bool {
+    true
+  }
+
+  /// Live context for the session prompt, read when a session opens, such as the names of the projects that exist.
+  fn context(&self) -> BoxFuture<'_, Option<String>> {
+    Box::pin(std::future::ready(None))
+  }
+
+  /// Resolves `agent` (a project, name, task words, or handle, as the agent tools take them) to the agent it means.
+  /// `None`: this source has no agents to resolve.
+  fn resolve(&self, _agent: String) -> Option<BoxFuture<'_, Result<Mention, String>>> {
+    None
+  }
+
+  /// The agents this source knows now, most recently active first, each with its state. `None`: this source has no
+  /// agents.
+  fn agents_now(&self) -> Option<BoxFuture<'_, Result<Vec<Mention>, String>>> {
+    None
+  }
+
+  /// What the agent at `address` shows, cleaned for a summary of its work (`Ok(None)` when nothing is on it).
+  /// `None`: this source has no agents.
+  fn digest_material(&self, _address: String) -> Option<BoxFuture<'_, Result<Option<String>, String>>> {
+    None
+  }
+}
+
+/// Builds the sources a config asks for.
+pub trait SourceFactory: Send + Sync {
+  /// The sources of `config`, in order. The registry keeps already connected sources with the same key.
+  fn build(&self, config: &Config, secrets: &dyn Secrets) -> Vec<Arc<dyn ToolSource>>;
+}
+
+/// The built-in agent tools and screen tools (each when enabled), the clipboard tool, and every enabled local MCP
+/// server.
+pub struct DefaultSources {
+  providers: Arc<dyn ProviderFactory>,
+  capturer: Arc<dyn Capturer>,
+  cache: Option<PathBuf>,
+  clipboard: Arc<dyn Clipboard>,
+}
+
+impl DefaultSources {
+  /// Sources whose screen tools describe captures with `providers`' image models and capture the real screen.
+  pub fn new(providers: Arc<dyn ProviderFactory>) -> Self {
+    Self {
+      providers,
+      capturer: Arc::new(SystemCapturer),
+      cache: crate::screen::cache_path(),
+      clipboard: Arc::new(SystemClipboard::default()),
+    }
+  }
+
+  /// The same sources capturing through `capturer` and saving captures to `cache`.
+  #[must_use]
+  pub fn with_capturer(mut self, capturer: Arc<dyn Capturer>, cache: Option<PathBuf>) -> Self {
+    self.capturer = capturer;
+    self.cache = cache;
+    self
+  }
+
+  /// The same sources copying through `clipboard`.
+  #[must_use]
+  pub fn with_clipboard(mut self, clipboard: Arc<dyn Clipboard>) -> Self {
+    self.clipboard = clipboard;
+    self
+  }
+
+  fn screen(&self, config: &Config, secrets: &dyn Secrets, agents: Option<&agents::AgentsSource>) -> ScreenSource {
+    let api_key = secrets
+      .get(&keys::api_key(&config.provider))
+      .map(|key| key.trim().to_owned())
+      .filter(|key| !key.is_empty());
+    let model = config.vision_model();
+    let mut hasher = DefaultHasher::new();
+    api_key.hash(&mut hasher);
+    let handoff = agents.filter(|source| !source.agents().read_only());
+    let key = format!(
+      "screen:{}:{}:{:x}:{}",
+      config.provider,
+      model.as_deref().unwrap_or_default(),
+      hasher.finish(),
+      handoff.map_or("", |source| source.key())
+    );
+    let vision = api_key
+      .zip(model)
+      .and_then(|(api_key, model)| self.providers.vision(&config.provider, api_key, model));
+    ScreenSource::new(
+      key,
+      vision,
+      handoff.map(|source| source.agents().clone()),
+      self.capturer.clone(),
+      self.cache.clone(),
+    )
+  }
+}
+
+impl fmt::Debug for DefaultSources {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("DefaultSources")
+      .field("cache", &self.cache)
+      .finish_non_exhaustive()
+  }
+}
+
+impl SourceFactory for DefaultSources {
+  fn build(&self, config: &Config, secrets: &dyn Secrets) -> Vec<Arc<dyn ToolSource>> {
+    let mut sources: Vec<Arc<dyn ToolSource>> = Vec::new();
+    let agents = config
+      .agents
+      .enabled
+      .then(|| agents::AgentsSource::from_settings(&config.agents, &config.herdr_app));
+    if config.screen.enabled {
+      sources.push(Arc::new(self.screen(config, secrets, agents.as_ref())));
+    }
+    if let Some(agents) = agents {
+      sources.insert(0, Arc::new(agents));
+    }
+    sources.push(Arc::new(ClipboardSource::new(self.clipboard.clone())));
+    for server in config
+      .enabled_servers()
+      .filter(|server| server.route == McpRoute::Local)
+    {
+      sources.push(Arc::new(mcp::McpSource::new(
+        server.clone(),
+        header_values(server, secrets),
+      )));
+    }
+    sources
+  }
+}
+
+/// The header values of `server` from `secrets`; headers without a stored value are left out.
+pub fn header_values(server: &McpServerConfig, secrets: &dyn Secrets) -> BTreeMap<String, String> {
+  server
+    .headers
+    .iter()
+    .filter_map(|name| {
+      let value = secrets.get(&keys::mcp_header(&server.label, name));
+      if value.is_none() {
+        tracing::warn!(server = %server.label, header = %name, "no stored value for this header; it is not sent");
+      }
+      value.map(|value| (name.clone(), value))
+    })
+    .collect()
+}
+
+/// The tools the provider runs itself: its searches and the MCP servers routed through it.
+pub fn hosted_tools(config: &Config, secrets: &dyn Secrets) -> Vec<ProviderTool> {
+  let settings = config.provider_settings();
+  let mut tools: Vec<ProviderTool> = config
+    .enabled_servers()
+    .filter(|server| server.route == McpRoute::Provider)
+    .filter_map(|server| {
+      let url = server.url.clone().filter(|url| !url.is_empty())?;
+      Some(ProviderTool::RemoteMcp {
+        label: server.label.clone(),
+        url,
+        headers: header_values(server, secrets),
+      })
+    })
+    .collect();
+  if settings.web_search {
+    tools.push(ProviderTool::WebSearch);
+  }
+  if settings.x_search {
+    tools.push(ProviderTool::XSearch);
+  }
+  tools
+}
+
+/// How syncing one source went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceStatus {
+  /// Its label.
+  pub label: String,
+  /// The number of tools it offers, or why it is unavailable.
+  pub result: Result<usize, String>,
+}
+
+struct Connected {
+  source: Arc<dyn ToolSource>,
+  listing: Option<Listing>,
+}
+
+struct Route {
+  source: Arc<dyn ToolSource>,
+  tool: String,
+  spec: FunctionSpec,
+}
+
+#[derive(Default)]
+struct Inner {
+  sources: Vec<Connected>,
+  routes: BTreeMap<String, Route>,
+}
+
+/// The tools of every source under one set of unique names. Cloning shares it.
+#[derive(Clone, Default)]
+pub struct Registry {
+  inner: Arc<Mutex<Inner>>,
+}
+
+impl fmt::Debug for Registry {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Registry").field("tools", &self.names()).finish()
+  }
+}
+
+impl Registry {
+  /// An empty registry.
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+    self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+  }
+
+  /// Makes `wanted` the sources, keeping already known ones with the same key (and their connections), closing
+  /// those no longer wanted, and listing every source's tools again.
+  pub async fn sync(&self, wanted: Vec<Arc<dyn ToolSource>>) -> Vec<SourceStatus> {
+    let (sources, removed) = {
+      let inner = self.lock();
+      let sources: Vec<Arc<dyn ToolSource>> = wanted
+        .into_iter()
+        .map(|source| {
+          inner
+            .sources
+            .iter()
+            .find(|known| known.source.key() == source.key())
+            .map_or(source, |known| known.source.clone())
+        })
+        .collect();
+      let removed: Vec<Arc<dyn ToolSource>> = inner
+        .sources
+        .iter()
+        .filter(|known| !sources.iter().any(|source| source.key() == known.source.key()))
+        .map(|known| known.source.clone())
+        .collect();
+      drop(inner);
+      (sources, removed)
+    };
+    for source in removed {
+      source.close().await;
+    }
+    let mut listings = JoinSet::new();
+    for (index, source) in sources.iter().enumerate() {
+      let source = source.clone();
+      listings.spawn(async move { (index, source.list().await) });
+    }
+    let mut results: Vec<Option<Result<Listing, String>>> = vec![None; sources.len()];
+    while let Some(joined) = listings.join_next().await {
+      if let Ok((index, result)) = joined
+        && let Some(slot) = results.get_mut(index)
+      {
+        *slot = Some(result);
+      }
+    }
+    let mut statuses = Vec::with_capacity(sources.len());
+    let mut connected = Vec::with_capacity(sources.len());
+    for (source, result) in sources.into_iter().zip(results) {
+      let result = result.unwrap_or_else(|| Err("listing its tools failed".to_owned()));
+      statuses.push(SourceStatus {
+        label: source.label().to_owned(),
+        result: result.as_ref().map(|listing| listing.tools.len()).map_err(Clone::clone),
+      });
+      if let Err(error) = &result {
+        tracing::warn!(source = source.label(), %error, "tool source unavailable");
+      }
+      connected.push(Connected {
+        source,
+        listing: result.ok(),
+      });
+    }
+    let mut inner = self.lock();
+    inner.routes = routes(&connected);
+    inner.sources = connected;
+    statuses
+  }
+
+  /// The functions to offer the model, by name.
+  pub fn specs(&self) -> Vec<FunctionSpec> {
+    self.lock().routes.values().map(|route| route.spec.clone()).collect()
+  }
+
+  /// The function names.
+  pub fn names(&self) -> Vec<String> {
+    self.lock().routes.keys().cloned().collect()
+  }
+
+  /// The sources' own guidance for the session prompt, one section per source that has some, each followed by the
+  /// source's live context (read now, at most [`CONTEXT_WAIT`] each).
+  pub async fn guidance(&self) -> String {
+    let connected: Vec<(Arc<dyn ToolSource>, Option<String>)> = self
+      .lock()
+      .sources
+      .iter()
+      .filter(|connected| connected.listing.is_some())
+      .map(|connected| {
+        let text = connected
+          .listing
+          .as_ref()
+          .and_then(|listing| listing.instructions.clone());
+        (connected.source.clone(), text)
+      })
+      .collect();
+    let mut sections = Vec::new();
+    for (source, text) in connected {
+      let context = tokio::time::timeout(CONTEXT_WAIT, source.context())
+        .await
+        .ok()
+        .flatten();
+      let text = text.map_or_else(String::new, |text| text.trim().to_owned());
+      let text = match context {
+        Some(context) if text.is_empty() => context,
+        Some(context) => format!("{text}\n\n{context}"),
+        None => text,
+      };
+      if text.is_empty() {
+        continue;
+      }
+      let label = source.label();
+      sections.push(if source.prefixed() {
+        let text: String = text.chars().take(MAX_GUIDANCE).collect();
+        format!("## {label} tools (names start with {label}__)\n{text}")
+      } else {
+        format!("## {label} tools\n{text}")
+      });
+    }
+    sections.join("\n\n")
+  }
+
+  /// The connected sources, in order.
+  fn connected(&self) -> Vec<Arc<dyn ToolSource>> {
+    self
+      .lock()
+      .sources
+      .iter()
+      .filter(|connected| connected.listing.is_some())
+      .map(|connected| connected.source.clone())
+      .collect()
+  }
+
+  /// The agents now, from the first connected source that has agents ([`ToolSource::agents_now`]); `None` when none
+  /// has.
+  pub async fn agents_now(&self) -> Option<Result<Vec<Mention>, String>> {
+    for source in self.connected() {
+      if let Some(listing) = source.agents_now() {
+        return Some(listing.await);
+      }
+    }
+    None
+  }
+
+  /// Digest material for the agent at `address`, from the first connected source that has agents
+  /// ([`ToolSource::digest_material`]).
+  pub async fn digest_material(&self, address: &str) -> Result<Option<String>, String> {
+    for source in self.connected() {
+      if let Some(reading) = source.digest_material(address.to_owned()) {
+        return reading.await;
+      }
+    }
+    Err("no connected source has agents".to_owned())
+  }
+
+  /// Resolves `agent` through the first connected source that resolves agents ([`ToolSource::resolve`]).
+  pub async fn resolve(&self, agent: &str) -> Result<Mention, String> {
+    for source in &self.connected() {
+      if let Some(resolving) = source.resolve(agent.to_owned()) {
+        return resolving.await;
+      }
+    }
+    Err("The agent tools are not connected, so no agent can be waited for.".to_owned())
+  }
+
+  /// The connected sources that can watch for updates.
+  pub fn watchers(&self) -> Vec<Arc<dyn ToolSource>> {
+    self
+      .lock()
+      .sources
+      .iter()
+      .filter(|connected| connected.listing.is_some() && connected.source.watches())
+      .map(|connected| connected.source.clone())
+      .collect()
+  }
+
+  /// Whether the function `name` changes something outside the conversation ([`ToolSource::changes`]). An unknown
+  /// name does not: its call fails.
+  pub fn changes(&self, name: &str) -> bool {
+    self
+      .lock()
+      .routes
+      .get(name)
+      .is_some_and(|route| route.source.changes(&route.tool))
+  }
+
+  /// Calls the function `name` with JSON `arguments` text.
+  pub async fn call(&self, name: &str, arguments: &str) -> CallResult {
+    let route = self
+      .lock()
+      .routes
+      .get(name)
+      .map(|route| (route.source.clone(), route.tool.clone()));
+    let Some((source, tool)) = route else {
+      return CallResult::error(format!("unknown tool {name}."));
+    };
+    let arguments = match parse_arguments(arguments) {
+      Ok(arguments) => arguments,
+      Err(error) => return CallResult::error(error),
+    };
+    source.call(tool, arguments).await
+  }
+
+  /// Closes every source and forgets them.
+  pub async fn close_all(&self) {
+    let sources: Vec<_> = {
+      let mut inner = self.lock();
+      inner.routes.clear();
+      inner.sources.drain(..).map(|connected| connected.source).collect()
+    };
+    for source in sources {
+      source.close().await;
+    }
+  }
+}
+
+fn parse_arguments(text: &str) -> Result<Value, String> {
+  let text = text.trim();
+  if text.is_empty() {
+    return Ok(Value::Object(Map::new()));
+  }
+  match serde_json::from_str(text) {
+    Ok(Value::Object(object)) => Ok(Value::Object(object)),
+    Ok(Value::Null) => Ok(Value::Object(Map::new())),
+    _ => Err("arguments are not a JSON object.".to_owned()),
+  }
+}
+
+/// Unique names over every listed tool, sources in order.
+fn routes(sources: &[Connected]) -> BTreeMap<String, Route> {
+  let mut routes = BTreeMap::new();
+  for connected in sources {
+    let Some(listing) = &connected.listing else {
+      continue;
+    };
+    let prefix = connected.source.prefixed().then(|| connected.source.label());
+    for tool in &listing.tools {
+      let name = unique_name(&function_name(prefix, &tool.name), |name| routes.contains_key(name));
+      let spec = FunctionSpec {
+        name: name.clone(),
+        description: if tool.description.is_empty() {
+          tool.name.clone()
+        } else {
+          tool.description.clone()
+        },
+        parameters: object_schema(&tool.parameters),
+      };
+      routes.insert(
+        name,
+        Route {
+          source: connected.source.clone(),
+          tool: tool.name.clone(),
+          spec,
+        },
+      );
+    }
+  }
+  routes
+}
+
+/// `<prefix>__<tool>` (or `tool` alone) with every character outside `[a-zA-Z0-9_-]` replaced by `_`, cut to 64.
+pub fn function_name(prefix: Option<&str>, tool: &str) -> String {
+  let raw = prefix.map_or_else(|| tool.to_owned(), |prefix| format!("{prefix}__{tool}"));
+  raw
+    .chars()
+    .map(|c| {
+      if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+        c
+      } else {
+        '_'
+      }
+    })
+    .take(MAX_NAME)
+    .collect()
+}
+
+/// `name`, or `name` cut to fit and suffixed `_2`, `_3`, … until `taken` says no.
+pub fn unique_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+  if !taken(name) {
+    return name.to_owned();
+  }
+  let mut suffix = 2_u32;
+  loop {
+    let tail = format!("_{suffix}");
+    let head: String = name.chars().take(MAX_NAME.saturating_sub(tail.len())).collect();
+    let candidate = format!("{head}{tail}");
+    if !taken(&candidate) {
+      return candidate;
+    }
+    suffix += 1;
+  }
+}
+
+/// The schema as an object schema with `type: object` and `properties`, without `$schema`.
+pub fn object_schema(schema: &Value) -> Value {
+  let mut object = schema.as_object().cloned().unwrap_or_default();
+  object.remove("$schema");
+  object.insert("type".to_owned(), Value::String("object".to_owned()));
+  if !object.get("properties").is_some_and(Value::is_object) {
+    object.insert("properties".to_owned(), Value::Object(Map::new()));
+  }
+  Value::Object(object)
+}
+
+#[cfg(test)]
+mod tests {
+  use serde_json::json;
+
+  use super::*;
+  use crate::secrets::MemorySecrets;
+
+  struct Fake {
+    key: String,
+    label: String,
+    prefixed: bool,
+    tools: Vec<&'static str>,
+    instructions: Option<String>,
+    fail: bool,
+  }
+
+  impl Fake {
+    fn shared(label: &str, prefixed: bool, tools: Vec<&'static str>) -> Arc<dyn ToolSource> {
+      Arc::new(Self {
+        key: label.to_owned(),
+        label: label.to_owned(),
+        prefixed,
+        tools,
+        instructions: Some(format!("Use {label} carefully.")),
+        fail: false,
+      })
+    }
+  }
+
+  impl ToolSource for Fake {
+    fn key(&self) -> &str {
+      &self.key
+    }
+    fn label(&self) -> &str {
+      &self.label
+    }
+    fn prefixed(&self) -> bool {
+      self.prefixed
+    }
+    fn list(&self) -> BoxFuture<'_, Result<Listing, String>> {
+      Box::pin(async move {
+        if self.fail {
+          return Err("refused".to_owned());
+        }
+        Ok(Listing {
+          tools: self
+            .tools
+            .iter()
+            .map(|name| SourceTool {
+              name: (*name).to_owned(),
+              description: String::new(),
+              parameters: json!({"$schema": "x", "type": "object"}),
+            })
+            .collect(),
+          instructions: self.instructions.clone(),
+        })
+      })
+    }
+    fn call(&self, tool: String, arguments: Value) -> BoxFuture<'_, CallResult> {
+      Box::pin(async move { CallResult::text(format!("{}:{tool}:{arguments}", self.label)) })
+    }
+    fn watches(&self) -> bool {
+      false
+    }
+    fn watch(&self, _cursor: Option<String>, _wait: Duration) -> BoxFuture<'_, Result<WatchReply, String>> {
+      Box::pin(async { Err("no".to_owned()) })
+    }
+    fn close(&self) -> BoxFuture<'_, ()> {
+      Box::pin(async {})
+    }
+  }
+
+  #[test]
+  fn names_are_sanitized_and_cut() {
+    assert_eq!(function_name(Some("home lab"), "turn.on"), "home_lab__turn_on");
+    assert_eq!(function_name(None, "check_agents"), "check_agents");
+    let long = function_name(Some(&"x".repeat(70)), "t");
+    assert_eq!(long.len(), 64);
+  }
+
+  #[test]
+  fn colliding_names_get_suffixes_within_the_limit() {
+    let taken = ["a", "a_2"];
+    assert_eq!(unique_name("a", |name| taken.contains(&name)), "a_3");
+    let long = "y".repeat(64);
+    let unique = unique_name(&long, |name| name == long);
+    assert_eq!(unique.len(), 64);
+    assert!(unique.ends_with("_2"));
+  }
+
+  #[test]
+  fn schemas_become_object_schemas() {
+    assert_eq!(
+      object_schema(&json!({"$schema": "x"})),
+      json!({"type": "object", "properties": {}})
+    );
+    assert_eq!(object_schema(&Value::Null), json!({"type": "object", "properties": {}}));
+  }
+
+  #[tokio::test]
+  async fn the_registry_prefixes_mcp_tools_resolves_collisions_and_routes_calls() {
+    let registry = Registry::new();
+    let statuses = registry
+      .sync(vec![
+        Fake::shared("agents", false, vec!["check_agents", "home__lights"]),
+        Fake::shared("home", true, vec!["lights", "lock"]),
+        Arc::new(Fake {
+          key: "home-again".to_owned(),
+          label: "home".to_owned(),
+          prefixed: true,
+          tools: vec!["lights"],
+          instructions: None,
+          fail: false,
+        }),
+      ])
+      .await;
+    assert!(statuses.iter().all(|status| status.result.is_ok()));
+    assert_eq!(
+      registry.names(),
+      [
+        "check_agents",
+        "home__lights",
+        "home__lights_2",
+        "home__lights_3",
+        "home__lock"
+      ]
+    );
+    let result = registry.call("home__lights_2", r#"{"on":true}"#).await;
+    assert_eq!(result.text, r#"home:lights:{"on":true}"#);
+    assert_eq!(registry.call("home__lock", "").await.text, "home:lock:{}");
+    assert!(registry.call("home__lock", "[1]").await.is_error);
+    assert!(registry.call("nope", "{}").await.is_error);
+    let spec = registry
+      .specs()
+      .into_iter()
+      .find(|spec| spec.name == "home__lock")
+      .unwrap();
+    assert_eq!(spec.description, "lock");
+    assert_eq!(spec.parameters, json!({"type": "object", "properties": {}}));
+  }
+
+  #[tokio::test]
+  async fn guidance_names_the_prefix_and_failed_sources_are_reported() {
+    let registry = Registry::new();
+    let broken = Arc::new(Fake {
+      key: "down".to_owned(),
+      label: "down".to_owned(),
+      prefixed: true,
+      tools: vec!["x"],
+      instructions: None,
+      fail: true,
+    });
+    let statuses = registry
+      .sync(vec![
+        Fake::shared("agents", false, vec!["a"]),
+        Fake::shared("home", true, vec!["b"]),
+        broken,
+      ])
+      .await;
+    assert_eq!(statuses[2].result, Err("refused".to_owned()));
+    assert_eq!(registry.names(), ["a", "home__b"]);
+    let guidance = registry.guidance().await;
+    assert!(guidance.contains("## agents tools\nUse agents carefully."));
+    assert!(guidance.contains("## home tools (names start with home__)\nUse home carefully."));
+  }
+
+  #[tokio::test]
+  async fn sync_keeps_known_sources_by_key() {
+    let registry = Registry::new();
+    let first = Fake::shared("home", true, vec!["a"]);
+    registry.sync(vec![first.clone()]).await;
+    registry.sync(vec![Fake::shared("home", true, vec!["other"])]).await;
+    assert_eq!(registry.names(), ["home__a"], "the known source with that key was kept");
+    registry.sync(Vec::new()).await;
+    assert_eq!(registry.names(), Vec::<String>::new());
+  }
+
+  #[test]
+  fn hosted_tools_follow_the_config_and_carry_header_secrets() {
+    let mut config = Config::default();
+    config.mcp_servers.push(McpServerConfig {
+      label: "docs".to_owned(),
+      url: Some("https://docs.example.com/mcp".to_owned()),
+      headers: vec!["Authorization".to_owned(), "X-Missing".to_owned()],
+      route: McpRoute::Provider,
+      ..McpServerConfig::default()
+    });
+    config.mcp_servers.push(McpServerConfig {
+      label: "local".to_owned(),
+      url: Some("http://10.0.0.2/mcp".to_owned()),
+      ..McpServerConfig::default()
+    });
+    let secrets = MemorySecrets::with([("mcp/docs/Authorization", "Bearer t")]);
+    let tools = hosted_tools(&config, &secrets);
+    assert_eq!(
+      tools,
+      [
+        ProviderTool::RemoteMcp {
+          label: "docs".to_owned(),
+          url: "https://docs.example.com/mcp".to_owned(),
+          headers: BTreeMap::from([("Authorization".to_owned(), "Bearer t".to_owned())]),
+        },
+        ProviderTool::WebSearch,
+        ProviderTool::XSearch,
+      ]
+    );
+  }
+}

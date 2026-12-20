@@ -1,0 +1,22 @@
+# cargo-about: the third-party license notices that ship with the release (docs/release.md).
+# `accepted` lists the same licenses as deny.toml's allow-list; deny.toml is the gate, this only renders them.
+accepted = [
+  "MIT",
+  "Apache-2.0",
+  "BSD-3-Clause",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "0BSD",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSL-1.0",
+  "CC0-1.0",
+  "ISC",
+  "Zlib",
+]
+# The release builds only for Apple Silicon Macs.
+targets = ["aarch64-apple-darwin"]
+# Test-only crates are not linked into the shipped binaries.
+ignore-dev-dependencies = true
+# Noberro's own crates (publish = false) are not third-party.
+private = { ignore = true }

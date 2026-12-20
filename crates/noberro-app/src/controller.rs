@@ -1,0 +1,443 @@
+//! The tokio side: the session, the key check, the optional MCP endpoint, and the listener paired devices talk to.
+//! Every call returns at once; results come back to the main thread as [`UiEvent`]s.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use global_hotkey::GlobalHotKeyEvent;
+use noberro_agents::hc::{HcClient, HcConfig};
+use noberro_agents::{Agents, Window};
+use noberro_mcp_server::token::TokenFile;
+use noberro_mcp_server::{McpServer, server};
+use noberro_remote::{
+  AudioSwitch, Device, Listener, ListenerOptions, Offer, OfferState, OfferTarget, SpeedError, SpeedSetting, SpeedState,
+  Store, computer_name, offer_hosts,
+};
+use noberro_session::audio::{self, system_audio};
+use noberro_session::config::{AgentsSettings, EndpointSettings, RemoteSettings, Speed};
+use noberro_session::provider::{PROVIDERS, VoiceSamples};
+use noberro_session::secrets::keys;
+use noberro_session::{BoxFuture, Config, Secrets, Session, SessionEvent};
+use tokio::runtime::Handle;
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::task::{AbortHandle, JoinHandle};
+use tray_icon::TrayIconEvent;
+use tray_icon::menu::MenuEvent;
+
+/// How long Quit waits for the session to close audio and connections.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Something for the main thread.
+#[derive(Debug)]
+pub enum UiEvent {
+  /// The session reported something.
+  Session(SessionEvent),
+  /// The tray item was clicked.
+  Tray(TrayIconEvent),
+  /// A menu item was chosen.
+  Menu(MenuEvent),
+  /// A global shortcut was pressed or released.
+  Hotkey(GlobalHotKeyEvent),
+  /// A session was asked for, but the provider has no API key.
+  NeedsKey,
+  /// The built-in providers with an API key in the secrets store.
+  Keys(Vec<&'static str>),
+  /// The person picked `provider` from the menu; `ready` says whether it has an API key.
+  ProviderChosen { provider: &'static str, ready: bool },
+  /// Something to show in the menu.
+  Notice(String),
+  /// An update is installed and waits for a restart: its version.
+  #[cfg(target_os = "macos")]
+  UpdateReady(String),
+  /// The listener of paired devices started by [`Controller::serve_remote`] call `generation` listens: the address
+  /// devices reach (`Ok`), or why it could not listen.
+  Remote {
+    generation: u64,
+    listening: Result<String, String>,
+  },
+  /// A paired device reads the speaking speed (`change` is `None`) or sets it, as the Settings menu's speed row
+  /// does. `reply` gets the speed in effect once the change has been applied, or why it was not.
+  Speed {
+    change: Option<Speed>,
+    reply: oneshot::Sender<Result<SpeedState, SpeedError>>,
+  },
+}
+
+/// Sends [`UiEvent`]s to the main thread.
+pub type UiSender = mpsc::UnboundedSender<UiEvent>;
+
+/// The session and its helpers, driven from the main thread.
+#[derive(Clone)]
+pub struct Controller {
+  runtime: Handle,
+  session: Session,
+  secrets: Arc<dyn Secrets>,
+  ui: UiSender,
+  /// The session's audio: this Mac's, or a paired device's while one holds the conversation.
+  switch: AudioSwitch,
+  samples: Arc<VoiceSamples>,
+  /// The text Show context shows instead of the session's, while a panel demo plays.
+  #[cfg(debug_assertions)]
+  demo_context: Option<&'static str>,
+}
+
+impl Controller {
+  /// Starts the session on `runtime` with the system's audio, which a paired device takes while it holds the
+  /// conversation, and forwards its events to `ui`.
+  pub fn start(runtime: Handle, config: Config, secrets: Arc<dyn Secrets>, ui: UiSender) -> Self {
+    let switch = AudioSwitch::new(audio::opener(system_audio()));
+    let session = {
+      let _entered = runtime.enter();
+      Session::builder(config, secrets.clone())
+        .audio_opener(switch.opener())
+        .spawn()
+    };
+    let mut events = session.events();
+    let forward = ui.clone();
+    runtime.spawn(async move {
+      loop {
+        match events.recv().await {
+          Ok(event) => {
+            if forward.send(UiEvent::Session(event)).is_err() {
+              return;
+            }
+          }
+          Err(broadcast::error::RecvError::Lagged(skipped)) => tracing::debug!(skipped, "session events lagged"),
+          Err(broadcast::error::RecvError::Closed) => return,
+        }
+      }
+    });
+    Self {
+      runtime,
+      session,
+      secrets,
+      ui,
+      switch,
+      samples: Arc::default(),
+      #[cfg(debug_assertions)]
+      demo_context: None,
+    }
+  }
+
+  /// Starts a session when none is open and stops the open one. Without an API key for `provider` it sends
+  /// [`UiEvent::NeedsKey`] instead of failing.
+  pub fn toggle(&self, provider: &str) {
+    let session = self.session.clone();
+    let secrets = self.secrets.clone();
+    let ui = self.ui.clone();
+    let key = keys::api_key(provider);
+    self.runtime.spawn(async move {
+      if !session.phase().is_active() && !has_key(secrets, key).await {
+        let _ = ui.send(UiEvent::NeedsKey);
+        return;
+      }
+      session.toggle().await;
+    });
+  }
+
+  /// The secrets store the session reads its keys from.
+  pub fn secrets(&self) -> Arc<dyn Secrets> {
+    self.secrets.clone()
+  }
+
+  /// The voice samples Settings plays, kept for the life of the app.
+  pub fn voice_samples(&self) -> Arc<VoiceSamples> {
+    self.samples.clone()
+  }
+
+  /// Runs `future` on tokio; await the handle from any executor.
+  pub fn spawn<T: Send + 'static>(&self, future: impl Future<Output = T> + Send + 'static) -> JoinHandle<T> {
+    self.runtime.spawn(future)
+  }
+
+  /// Runs blocking `work` (the keychain, files, opening audio) off the main thread.
+  pub fn spawn_blocking<T: Send + 'static>(&self, work: impl FnOnce() -> T + Send + 'static) -> JoinHandle<T> {
+    self.runtime.spawn_blocking(work)
+  }
+
+  /// Asks for a spoken catch-up ([`Session::brief`]). Without an API key for `provider` it sends
+  /// [`UiEvent::NeedsKey`] instead.
+  pub fn brief(&self, provider: &str) {
+    let session = self.session.clone();
+    let secrets = self.secrets.clone();
+    let ui = self.ui.clone();
+    let key = keys::api_key(provider);
+    self.runtime.spawn(async move {
+      if has_key(secrets, key).await {
+        session.brief().await;
+      } else {
+        let _ = ui.send(UiEvent::NeedsKey);
+      }
+    });
+  }
+
+  /// Turns Watch on or off ([`Session::set_watch`]); the session reports it with [`SessionEvent::Watch`]. Turning it
+  /// on without an API key for `provider` sends [`UiEvent::NeedsKey`] instead, so Watch is never on when it could
+  /// not speak.
+  pub fn set_watch(&self, provider: &str, on: bool) {
+    let session = self.session.clone();
+    let secrets = self.secrets.clone();
+    let ui = self.ui.clone();
+    let key = keys::api_key(provider);
+    self.runtime.spawn(async move {
+      if on && !has_key(secrets, key).await {
+        let _ = ui.send(UiEvent::NeedsKey);
+        return;
+      }
+      session.set_watch(on).await;
+    });
+  }
+
+  /// Reads which built-in providers have an API key and reports them with [`UiEvent::Keys`].
+  pub fn check_keys(&self) {
+    let secrets = self.secrets.clone();
+    let ui = self.ui.clone();
+    self.runtime.spawn(async move {
+      let mut keyed = Vec::new();
+      for info in PROVIDERS {
+        if has_key(secrets.clone(), keys::api_key(info.id)).await {
+          keyed.push(info.id);
+        }
+      }
+      let _ = ui.send(UiEvent::Keys(keyed));
+    });
+  }
+
+  /// Checks whether `provider`, picked from the menu, has an API key and reports it with
+  /// [`UiEvent::ProviderChosen`].
+  pub fn choose_provider(&self, provider: &'static str) {
+    let secrets = self.secrets.clone();
+    let ui = self.ui.clone();
+    self.runtime.spawn(async move {
+      let ready = has_key(secrets, keys::api_key(provider)).await;
+      let _ = ui.send(UiEvent::ProviderChosen { provider, ready });
+    });
+  }
+
+  /// Mutes or unmutes the microphone.
+  pub fn set_muted(&self, muted: bool) {
+    let session = self.session.clone();
+    self.runtime.spawn(async move { session.set_muted(muted).await });
+  }
+
+  /// What the model holds of the conversation, as Markdown for a person ([`Session::context`]).
+  pub fn context(&self) -> JoinHandle<String> {
+    #[cfg(debug_assertions)]
+    if let Some(text) = self.demo_context {
+      return self.runtime.spawn(async move { text.to_owned() });
+    }
+    let session = self.session.clone();
+    self.runtime.spawn(async move { session.context().await })
+  }
+
+  /// Starts the context over ([`Session::reset_context`]), then says so with a [`UiEvent::Notice`].
+  pub fn reset_context(&self) {
+    let session = self.session.clone();
+    let ui = self.ui.clone();
+    self.runtime.spawn(async move {
+      session.reset_context().await;
+      let _ = ui.send(UiEvent::Notice(
+        "Context reset: the conversation starts over.".to_owned(),
+      ));
+    });
+  }
+
+  /// Shows `text` as the context while a panel demo plays, which has no real conversation.
+  #[cfg(debug_assertions)]
+  pub const fn with_demo_context(mut self, text: &'static str) -> Self {
+    self.demo_context = Some(text);
+    self
+  }
+
+  /// Applies changed settings to the session.
+  pub fn reload(&self, config: Config) {
+    let session = self.session.clone();
+    self.runtime.spawn(async move { session.reload(config).await });
+  }
+
+  /// Serves the agent tools over MCP as `config` says, in the background. Abort the handle to stop serving.
+  pub fn serve_endpoint(&self, config: &Config) -> AbortHandle {
+    let endpoint = config.endpoint.clone();
+    let agents = config.agents.clone();
+    let window = config.herdr_app.window();
+    let ui = self.ui.clone();
+    self
+      .runtime
+      .spawn(async move {
+        if let Err(error) = serve(&endpoint, &agents, window).await {
+          tracing::warn!(%error, "the MCP endpoint stopped");
+          let _ = ui.send(UiEvent::Notice(format!(
+            "The agent tools endpoint on {} stopped: {error}",
+            endpoint.bind
+          )));
+        }
+      })
+      .abort_handle()
+  }
+
+  /// Serves paired devices as `config`'s `[remote]` says, in the background, and reports with [`UiEvent::Remote`]
+  /// tagged `generation`; a listener that cannot listen is also a [`UiEvent::Notice`]. Abort the handle to stop
+  /// serving.
+  pub fn serve_remote(&self, config: &Config, generation: u64) -> AbortHandle {
+    let remote = config.remote.clone();
+    let session = self.session.clone();
+    let switch = self.switch.clone();
+    let ui = self.ui.clone();
+    self
+      .runtime
+      .spawn(async move {
+        match listen(&remote, session, switch, ui.clone()).await {
+          Ok((listener, address)) => {
+            let _ = ui.send(UiEvent::Remote {
+              generation,
+              listening: Ok(address),
+            });
+            listener.serve().await;
+          }
+          Err(error) => {
+            tracing::warn!(%error, "the listener for paired devices stopped");
+            let _ = ui.send(UiEvent::Notice(format!(
+              "Paired devices cannot connect on {}: {error}",
+              remote.bind
+            )));
+            let _ = ui.send(UiEvent::Remote {
+              generation,
+              listening: Err(error),
+            });
+          }
+        }
+      })
+      .abort_handle()
+  }
+
+  /// Makes a pairing offer for the listener `config` describes.
+  pub fn make_offer(&self, config: &Config) -> JoinHandle<Result<Offer, String>> {
+    let remote = config.remote.clone();
+    self.runtime.spawn_blocking(move || {
+      let target = OfferTarget {
+        name: computer_name(),
+        port: remote.bind.port(),
+        hosts: offer_hosts(remote.bind.ip(), &remote.hosts),
+      };
+      store()?.create_offer(&target).map_err(|error| error.to_string())
+    })
+  }
+
+  /// Whether a device paired with the offer `id`.
+  pub fn offer_state(&self, id: String) -> JoinHandle<Result<OfferState, String>> {
+    self
+      .runtime
+      .spawn_blocking(move || store()?.offer_state(&id).map_err(|error| error.to_string()))
+  }
+
+  /// The paired devices.
+  pub fn paired_devices(&self) -> JoinHandle<Result<Vec<Device>, String>> {
+    self
+      .runtime
+      .spawn_blocking(|| store()?.devices().map_err(|error| error.to_string()))
+  }
+
+  /// Unpairs the device `id`: it can no longer connect, and a conversation it holds ends.
+  pub fn remove_device(&self, id: String) -> JoinHandle<Result<(), String>> {
+    self
+      .runtime
+      .spawn_blocking(move || store()?.remove_device(&id).map(drop).map_err(|error| error.to_string()))
+  }
+
+  /// Ends the session and waits for it to close, at most a few seconds.
+  pub async fn shutdown(&self) {
+    let session = self.session.clone();
+    let done = self
+      .runtime
+      .spawn(async move { tokio::time::timeout(SHUTDOWN_TIMEOUT, session.shutdown()).await });
+    if !matches!(done.await, Ok(Ok(()))) {
+      tracing::warn!("the session did not close in time");
+    }
+  }
+}
+
+/// Whether the secrets store has a non-blank `key`, read off the async threads.
+async fn has_key(secrets: Arc<dyn Secrets>, key: String) -> bool {
+  tokio::task::spawn_blocking(move || secrets.get(&key).is_some_and(|key| !key.trim().is_empty()))
+    .await
+    .unwrap_or(false)
+}
+
+/// The pairing store in the per-user configuration folder.
+fn store() -> Result<Store, String> {
+  Store::default_location().map_err(|error| error.to_string())
+}
+
+/// Binds the listener of paired devices; returns it with the address a device reaches it on: the first address a
+/// pairing code names. Devices read and set the speaking speed through the main thread, over `ui`.
+async fn listen(
+  remote: &RemoteSettings,
+  session: Session,
+  switch: AudioSwitch,
+  ui: UiSender,
+) -> Result<(Listener, String), String> {
+  let mut options = ListenerOptions::new(remote.bind);
+  options.hosts.clone_from(&remote.hosts);
+  let store = store()?;
+  let listener = Listener::bind(store, options, Arc::new(session), Arc::new(DeviceSpeed { ui }), switch)
+    .await
+    .map_err(|error| error.to_string())?;
+  let port = listener.local_addr().map_err(|error| error.to_string())?.port();
+  let (bind, hosts) = (remote.bind.ip(), remote.hosts.clone());
+  let first = tokio::task::spawn_blocking(move || offer_hosts(bind, &hosts).into_iter().next())
+    .await
+    .ok()
+    .flatten();
+  let address = first.map_or_else(|| format!("port {port}"), |host| format!("{host}:{port}"));
+  tracing::info!(%address, "paired devices connect");
+  Ok((listener, address))
+}
+
+/// The speaking speed paired devices read and set: the main thread answers from the applied settings and makes a
+/// change through [`crate::app::AppModel`], which saves, applies, and keeps Settings in step.
+struct DeviceSpeed {
+  ui: UiSender,
+}
+
+impl DeviceSpeed {
+  fn ask(&self, change: Option<Speed>) -> BoxFuture<'_, Result<SpeedState, SpeedError>> {
+    let (reply, answer) = oneshot::channel();
+    // A send that fails drops `reply`, which the answer reports.
+    let _ = self.ui.send(UiEvent::Speed { change, reply });
+    Box::pin(async move {
+      answer
+        .await
+        .unwrap_or_else(|_| Err(SpeedError::Failed("the app is closing".to_owned())))
+    })
+  }
+}
+
+impl SpeedSetting for DeviceSpeed {
+  fn speed(&self) -> BoxFuture<'_, Result<SpeedState, SpeedError>> {
+    self.ask(None)
+  }
+
+  fn set_speed(&self, speed: Speed) -> BoxFuture<'_, Result<SpeedState, SpeedError>> {
+    self.ask(Some(speed))
+  }
+}
+
+/// The CLI's `talk` endpoint: the agent tools behind the bearer token file, until it fails or is aborted.
+async fn serve(endpoint: &EndpointSettings, agents: &AgentsSettings, window: Window) -> std::io::Result<()> {
+  let token = TokenFile::default_location()?;
+  token.load_or_create()?;
+  let router = server::router(
+    McpServer::new(
+      Agents::new(
+        HcClient::new(HcConfig::new(agents.hc.clone())),
+        window,
+        agents.read_only,
+      )
+      .with_default_program(agents.default_program()),
+    ),
+    token,
+  );
+  let listener = tokio::net::TcpListener::bind(endpoint.bind).await?;
+  tracing::info!("MCP endpoint at http://{}/mcp", listener.local_addr()?);
+  server::serve_http(listener, router).await
+}

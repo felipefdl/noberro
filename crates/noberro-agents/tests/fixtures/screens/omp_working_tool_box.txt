@@ -1,0 +1,20 @@
+│ - Run only narrow checks for the crates you changed, once, at the end.                                                                                                                        │
+├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│  󰪡 anthropic/claude-opus-5-5 ColorPicker # Target Implement the swatch grid and th…  · 9  · 5 req · 8.7%/1M · $0.42                                                                         │
+│   └ bash: Reading the palette module                                                                                                                                                          │
+╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+ waiting on 1 job
+
+2026-12-12 13:18:30  Δ 1m9s   2.6K   3.8K   101K   2.5s   70.4/s
+
+Subagents · 2 running                                                                                                                                                                         󰘵 A
+ ├─  󰪡 anthropic/claude-opus-5-5 SwatchGrid: Add the swatch grid and its keyboard focus to the picker
+ │  └ bash: cargo test -p palette swatch
+ └─  󰪡 anthropic/claude-opus-5-5 ColorPicker: Add the color picker dialog and its settings to the palette  
+    └  bash: Reading the palette module and its API
+
+ 󱊷 Waiting for both slices                                                                                                                                                            69.4 tok/s
+
+╭── ⠸ 1m    Fable 5.2 · 󰪡 med    maple-sprig    tide *17   󰙺 12.03 (+9.47) ────────10%──────────────────────────────────────󰕝─󰁨──────────────────────1M─  2   Tidy the widget relay queue ──╮
+╰─                                                                                                                                                                                             ─╯

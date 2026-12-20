@@ -1,0 +1,50 @@
+import Foundation
+
+/// How a conversation opens.
+public enum ConversationStart: Sendable {
+  /// Opens a conversation, or takes over the one open at the computer.
+  case talk
+  /// Like `talk`, and asks for a spoken catch-up.
+  case brief
+
+  var hello: HelloStart {
+    switch self {
+    case .talk: .talk
+    case .brief: .brief
+    }
+  }
+}
+
+/// Where a conversation is.
+public enum ConversationState: Equatable, Sendable {
+  /// No conversation yet.
+  case idle
+  /// Opening the stream to the computer.
+  case connecting
+  /// The conversation is this device's; the session is in this phase.
+  case active(SessionPhase)
+  /// The stream dropped; resuming the conversation for up to 20 s.
+  case reconnecting
+  /// The conversation is over.
+  case ended(ConversationEnd)
+
+  /// A conversation is open or opening: `start` is ignored and `end` hangs up.
+  public var isLive: Bool {
+    switch self {
+    case .connecting, .active, .reconnecting: true
+    case .idle, .ended: false
+    }
+  }
+}
+
+/// A clock reduced to offsets from when the conversation model was made, so any `Clock<Duration>` drives it.
+struct Ticker: Sendable {
+  let now: @Sendable () -> Duration
+  let sleepUntil: @Sendable (Duration) async throws -> Void
+
+  init<C: Clock<Duration>>(_ clock: C) {
+    let origin = clock.now
+    now = { origin.duration(to: clock.now) }
+    sleepUntil = { deadline in try await clock.sleep(until: origin.advanced(by: deadline), tolerance: nil) }
+  }
+}

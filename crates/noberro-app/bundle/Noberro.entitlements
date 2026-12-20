@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Hardened-runtime entitlements for Noberro.app and the noberro command (bundle.sh, release.sh). Not sandboxed.
+
+  Only the microphone needs one: the hardened runtime blocks audio input without it, even after the person allows
+  the microphone. Nothing else is asked for, on purpose:
+  - Screen capture (the screen tool) and pressing the play/pause media key go through the privacy permissions
+    (Screen Recording, Accessibility), which have no entitlement.
+  - No Apple Events are sent, no camera is used, nothing compiles code at run time (no JIT), and no third-party
+    library is loaded, so library validation stays on.
+-->
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.device.audio-input</key>
+  <true/>
+</dict>
+</plist>

@@ -1,0 +1,271 @@
+# The Xcode project for the iPhone app, its Live Activity extension, and the Apple Watch app.
+# Generate it with `just apple-gen`; the .xcodeproj and the Info.plist files are not committed.
+name: Noberro
+
+options:
+  bundleIdPrefix: git.felipefdl.noberro
+  deploymentTarget:
+    iOS: "27.0"
+    watchOS: "27.0"
+  xcodeVersion: "27.3"
+  createIntermediateGroups: true
+  groupSortPosition: top
+
+configFiles:
+  Debug: Config.xcconfig
+  Release: Config.xcconfig
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+    SWIFT_APPROACHABLE_CONCURRENCY: YES
+    SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
+    GCC_TREAT_WARNINGS_AS_ERRORS: YES
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "5"
+    GENERATE_INFOPLIST_FILE: NO
+
+packages:
+  NoberroKit:
+    path: NoberroKit
+
+targets:
+  Noberro:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+        excludes: [Info.plist, AppIcon.icon, AppIcon.icon/**]
+      - path: App/AppIcon.icon
+        type: file
+        buildPhase: resources
+      # The Computer entity and the start choice, shared with the watch app.
+      - path: SharedIntents
+      # libopus's license, as vendored with COpus, shipped as COPYING in the app bundle.
+      - path: NoberroKit/Sources/COpus/COPYING
+        type: file
+        buildPhase: resources
+    dependencies:
+      - package: NoberroKit
+      - target: NoberroActivity
+      - target: NoberroWatch
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: git.felipefdl.noberro
+        PRODUCT_NAME: Noberro
+        TARGETED_DEVICE_FAMILY: "1"
+        # The CarPlay voice-based conversation entitlement is managed by Apple: device builds need it granted to
+        # the App ID (see AGENTS.md). Simulator builds run without the grant.
+        CODE_SIGN_ENTITLEMENTS: App/Noberro.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Noberro
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        NSMicrophoneUsageDescription: Noberro listens through the microphone while you talk with your computer.
+        NSCameraUsageDescription: Noberro uses the camera to scan the pairing code your computer shows.
+        NSLocalNetworkUsageDescription: Noberro connects to your computer on your network.
+        # The only encryption is the system's TLS, which is exempt: uploads skip the export compliance question.
+        ITSAppUsesNonExemptEncryption: false
+        # The listener's certificate chains to the pairing CA, which the app pins itself (Trust.swift). For an
+        # address that is not on the local network, such as a VPN's, App Transport Security would first require
+        # a system-trusted chain and reject it.
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+        UIBackgroundModes: [audio]
+        NSSupportsLiveActivities: true
+        CFBundleURLTypes:
+          - CFBundleURLName: git.felipefdl.noberro
+            CFBundleURLSchemes: [noberro]
+        # SwiftUI owns the window scene; CarPlay gets its template scene.
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+          UISceneConfigurations:
+            CPTemplateApplicationSceneSessionRoleApplication:
+              - UISceneClassName: CPTemplateApplicationScene
+                UISceneConfigurationName: CarPlay
+                UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).CarPlaySceneDelegate
+
+  NoberroActivity:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Activity
+        excludes: [Info.plist]
+      # The intents its buttons and control run, and the mark it draws.
+      - path: App/Shared
+      - path: SharedIntents
+    dependencies:
+      - package: NoberroKit
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: git.felipefdl.noberro.activity
+        PRODUCT_NAME: NoberroActivity
+        TARGETED_DEVICE_FAMILY: "1"
+    info:
+      path: Activity/Info.plist
+      properties:
+        CFBundleDisplayName: Noberro
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+
+  NoberroWatch:
+    type: application
+    platform: watchOS
+    sources:
+      - path: Watch/App
+      # The Computer entity and the start choice, shared with the iPhone app.
+      - path: SharedIntents
+      # The iPhone app's mark in the round watchOS form (Icon Composer, circles for watchOS).
+      - path: Watch/AppIcon.icon
+        type: file
+        buildPhase: resources
+      # libopus's license, as in the iPhone app.
+      - path: NoberroKit/Sources/COpus/COPYING
+        type: file
+        buildPhase: resources
+    dependencies:
+      - package: NoberroKit
+      - target: NoberroWatchWidget
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: git.felipefdl.noberro.watch
+        PRODUCT_NAME: NoberroWatch
+        TARGETED_DEVICE_FAMILY: "4"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    info:
+      path: Watch/Info.plist
+      properties:
+        CFBundleDisplayName: Noberro
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        WKApplication: true
+        WKCompanionAppBundleIdentifier: git.felipefdl.noberro
+        WKRunsIndependentlyOfCompanionApp: true
+        NSMicrophoneUsageDescription: Noberro listens through the microphone while you talk with your computer.
+        NSLocalNetworkUsageDescription: Noberro connects to your computer on your network.
+        # As the iPhone app: the pairing CA is the only trust, on any address.
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+        # A conversation started in front keeps its play-and-record session, and the app, running with the wrist down.
+        UIBackgroundModes: [audio]
+        # The widget opens the app with noberro://talk.
+        CFBundleURLTypes:
+          - CFBundleURLName: git.felipefdl.noberro.watch
+            CFBundleURLSchemes: [noberro]
+
+  NoberroWatchWidget:
+    type: app-extension
+    platform: watchOS
+    sources:
+      - path: Watch/Widget
+        excludes: [Info.plist]
+    dependencies:
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: git.felipefdl.noberro.watch.widget
+        PRODUCT_NAME: NoberroWatchWidget
+        TARGETED_DEVICE_FAMILY: "4"
+    info:
+      path: Watch/Widget/Info.plist
+      properties:
+        CFBundleDisplayName: Noberro
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+
+  NoberroWatchTests:
+    type: bundle.unit-test
+    platform: watchOS
+    sources: [Watch/Tests]
+    dependencies:
+      - target: NoberroWatch
+      - package: NoberroKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: git.felipefdl.noberro.watch.tests
+        GENERATE_INFOPLIST_FILE: YES
+
+  NoberroWatchUITests:
+    type: bundle.ui-testing
+    platform: watchOS
+    sources: [Watch/UITests]
+    dependencies:
+      - target: NoberroWatch
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: git.felipefdl.noberro.watch.ui-tests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_DEFAULT_ACTOR_ISOLATION: nonisolated
+        TEST_TARGET_NAME: NoberroWatch
+
+  NoberroLoopbackTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [LoopbackTests]
+    dependencies:
+      - target: Noberro
+      - package: NoberroKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: git.felipefdl.noberro.loopback-tests
+        GENERATE_INFOPLIST_FILE: YES
+
+  NoberroTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [AppTests]
+    dependencies:
+      - target: Noberro
+      - package: NoberroKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: git.felipefdl.noberro.tests
+        GENERATE_INFOPLIST_FILE: YES
+
+  NoberroUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [AppUITests]
+    dependencies:
+      - target: Noberro
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: git.felipefdl.noberro.ui-tests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_DEFAULT_ACTOR_ISOLATION: nonisolated
+        TEST_TARGET_NAME: Noberro
+
+schemes:
+  Noberro:
+    build:
+      targets:
+        Noberro: all
+    test:
+      targets: [NoberroLoopbackTests, NoberroTests, NoberroUITests]
+  NoberroActivity:
+    build:
+      targets:
+        NoberroActivity: all
+  NoberroWatch:
+    build:
+      targets:
+        NoberroWatch: all
+    test:
+      targets: [NoberroWatchTests, NoberroWatchUITests]

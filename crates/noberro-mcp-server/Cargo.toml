@@ -1,0 +1,43 @@
+[package]
+name = "noberro-mcp-server"
+description = "The Noberro agent tools as an MCP server: Streamable HTTP behind a bearer token, or stdio"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+keywords = ["mcp", "agents", "herdr"]
+categories = ["development-tools"]
+
+# The same `hc connect` stand-in as noberro-agents' tests, built here too: a test binary can only be found by
+# path (`CARGO_BIN_EXE_*`) from the package that builds it.
+[[bin]]
+name = "fake-hc-for-server"
+path = "../noberro-agents/tests/support/fake_hc.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fake-herdr-app-for-server"
+path = "../noberro-agents/tests/support/fake_herdr_app.rs"
+test = false
+doc = false
+
+[dependencies]
+axum.workspace = true
+base64.workspace = true
+dirs.workspace = true
+getrandom.workspace = true
+noberro-agents.workspace = true
+rmcp.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,389 @@
+import Foundation
+import Testing
+
+@testable import NoberroKit
+
+@MainActor
+struct ConversationTests {
+  let clock = ManualClock()
+  let transport = FakeTransport()
+  let audio = FakeAudio()
+  let started = Date(timeIntervalSince1970: 1_800_000_000)
+
+  func makeConversation() -> Conversation {
+    let started = started
+    return Conversation(transport: transport, audio: audio, clock: clock, now: { started })
+  }
+
+  /// Starts a conversation whose first stream is ready and listening.
+  func activeConversation(_ mode: ConversationStart = .talk) async -> (Conversation, FakeChannel) {
+    let channel = transport.willOpen()
+    let conversation = makeConversation()
+    conversation.start(mode, with: .studio)
+    await settle()
+    channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio"))
+    channel.emit(.phase(.listening))
+    await settle()
+    return (conversation, channel)
+  }
+
+  @Test func `talk opens with hello and becomes active on ready`() async {
+    let channel = transport.willOpen()
+    let conversation = makeConversation()
+    conversation.start(with: .studio)
+    await settle()
+    #expect(channel.sent == [.hello(.talk)])
+    #expect(conversation.state == .connecting)
+    #expect(conversation.startedAt == nil)
+
+    channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio"))
+    await settle()
+    #expect(conversation.state == .active(.connecting))
+    #expect(conversation.startedAt == nil)
+    channel.emit(.phase(.listening))
+    await settle()
+    #expect(conversation.state == .active(.listening))
+    #expect(conversation.computerName == "Studio")
+    #expect(conversation.startedAt == started)
+    #expect(audio.isRunning)
+  }
+
+  @Test func `brief asks for a catch-up`() async {
+    let (_, channel) = await activeConversation(.brief)
+    #expect(channel.sent.first == .hello(.brief))
+  }
+
+  @Test func `start is ignored while a conversation is open`() async {
+    let (conversation, _) = await activeConversation()
+    conversation.start(with: .studio)
+    await settle()
+    #expect(transport.connects == 1)
+  }
+
+  @Test func `shows phases, streaming transcript, tools, and notices`() async {
+    let (conversation, channel) = await activeConversation()
+    channel.emit(.phase(.thinking))
+    channel.emit(.transcript(TranscriptLine(id: 1, role: .user, text: "What are the agents doing?", isFinal: true)))
+    channel.emit(.transcript(TranscriptLine(id: 2, role: .assistant, text: "Two are", isFinal: false)))
+    channel.emit(.transcript(TranscriptLine(id: 2, role: .assistant, text: "Two are running tests.", isFinal: true)))
+    channel.emit(.tool(name: "Checking agents", active: true))
+    channel.emit(.notice("The voice provider reconnected."))
+    await settle()
+    #expect(conversation.state == .active(.thinking))
+    #expect(conversation.transcript.map(\.text) == ["What are the agents doing?", "Two are running tests."])
+    #expect(conversation.transcript.last?.isFinal == true)
+    #expect(conversation.activeTool == "Checking agents")
+    #expect(conversation.notice == "The voice provider reconnected.")
+
+    channel.emit(.tool(name: "Something else", active: false))
+    await settle()
+    #expect(conversation.activeTool == "Checking agents")
+    channel.emit(.tool(name: "Checking agents", active: false))
+    await settle()
+    #expect(conversation.activeTool == nil)
+  }
+
+  @Test func `sends the microphone only while ready and unmuted`() async {
+    let channel = transport.willOpen()
+    let conversation = makeConversation()
+    conversation.start(with: .studio)
+    await settle()
+    audio.speak()
+    await settle()
+    #expect(channel.audioFrames == 0)
+
+    channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio"))
+    await settle()
+    audio.speak()
+    audio.speak()
+    await settle()
+    #expect(channel.audioFrames == 2)
+
+    conversation.setMuted(true)
+    #expect(conversation.isMuted)
+    #expect(channel.sent.last == .mute(true))
+    audio.speak()
+    await settle()
+    #expect(channel.audioFrames == 2)
+
+    channel.emit(.muted(false))
+    await settle()
+    #expect(!conversation.isMuted)
+    audio.speak()
+    await settle()
+    #expect(channel.audioFrames == 3)
+  }
+
+  @Test func `plays received audio and applies flush`() async {
+    let (_, channel) = await activeConversation()
+    channel.emit(audio: Data(count: 960))
+    channel.emit(.flush)
+    await settle()
+    #expect(audio.enqueued == [Data(count: 960)])
+    #expect(audio.flushes == 1)
+  }
+
+  @Test func `reports the audio setup once ready, on every change, and on every stream`() async {
+    let speaker = AudioSetup(route: .speaker, hardwareRate: 48_000, outputRate: 48_000, input: .voiceProcessing)
+    let airPods = AudioSetup(route: .bluetoothHFP, hardwareRate: 16_000, outputRate: 16_000, input: .voiceProcessing)
+    audio.setup = speaker
+    let (_, first) = await activeConversation()
+    func setups(_ channel: FakeChannel) -> [AudioSetup] {
+      channel.sent.compactMap {
+        if case .audioSetup(let setup) = $0 { setup } else { nil }
+      }
+    }
+    #expect(setups(first) == [speaker])
+    await advance(clock, by: .milliseconds(200), step: .milliseconds(50))
+    #expect(setups(first) == [speaker])
+
+    audio.setup = airPods
+    await advance(clock, by: .milliseconds(50), step: .milliseconds(50))
+    #expect(setups(first) == [speaker, airPods])
+
+    let second = transport.willOpen()
+    first.drop()
+    await settle()
+    second.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio"))
+    await settle()
+    #expect(setups(second) == [airPods])
+  }
+
+  @Test func `reports played every 100 ms while it changes and once drained`() async {
+    let (_, channel) = await activeConversation()
+    func played() -> [UInt64] {
+      channel.sent.compactMap {
+        if case .played(let position) = $0 { position } else { nil }
+      }
+    }
+    audio.playedSamples = 1_200
+    await advance(clock, by: .milliseconds(100), step: .milliseconds(50))
+    #expect(played() == [1_200])
+
+    await advance(clock, by: .milliseconds(200), step: .milliseconds(50))
+    #expect(played() == [1_200])
+
+    audio.playedSamples = 1_440
+    audio.isPlaybackDrained = true
+    await advance(clock, by: .milliseconds(50), step: .milliseconds(50))
+    #expect(played() == [1_200, 1_440])
+  }
+
+  @Test func `an audio packet that did not decode is accounted for`() async {
+    let (_, channel) = await activeConversation()
+    channel.emit(skipped: 480)
+    await settle()
+    #expect(audio.skipped == 480)
+  }
+
+  @Test func `a hello the computer refuses shows its message`() async {
+    let channel = transport.willOpen()
+    let conversation = makeConversation()
+    conversation.start(with: .studio)
+    await settle()
+    let refusal = ConversationEnd(
+      reason: .error, message: "The Noberro app on this device is out of date. Update it to talk through this computer."
+    )
+    channel.emit(.ended(refusal))
+    await settle()
+    #expect(conversation.state == .ended(refusal))
+  }
+
+  @Test func `the computer ending the conversation ends it here`() async {
+    let (conversation, channel) = await activeConversation()
+    channel.emit(.ended(ConversationEnd(reason: .replaced)))
+    await settle()
+    #expect(conversation.state == .ended(ConversationEnd(reason: .replaced)))
+    #expect(channel.isClosed)
+    #expect(audio.stops == 1)
+  }
+
+  @Test func `hanging up sends end and waits for the answer`() async {
+    let (conversation, channel) = await activeConversation()
+    conversation.end()
+    #expect(channel.sent.last == .end)
+    await settle()
+    #expect(conversation.state.isLive)
+    channel.emit(.ended(ConversationEnd(reason: .hangup)))
+    await settle()
+    #expect(conversation.state == .ended(ConversationEnd(reason: .hangup)))
+  }
+
+  @Test func `hanging up closes a stream that never answers`() async {
+    let (conversation, channel) = await activeConversation()
+    conversation.end()
+    await advance(clock, by: .seconds(3))
+    #expect(channel.isClosed)
+    #expect(conversation.state == .ended(ConversationEnd(reason: .hangup)))
+    #expect(transport.connects == 1)
+  }
+
+  @Test func `hanging up while connecting stops at once`() async {
+    let conversation = makeConversation()
+    transport.willFail(TalkError.unreachable("down"))
+    conversation.start(with: .studio)
+    conversation.end()
+    await settle()
+    #expect(conversation.state == .ended(ConversationEnd(reason: .hangup)))
+  }
+
+  @Test func `a denied microphone is a state, without connecting`() async {
+    audio.permission = false
+    let conversation = makeConversation()
+    conversation.start(with: .studio)
+    await settle()
+    #expect(conversation.state == .ended(ConversationEnd(reason: .microphoneDenied)))
+    #expect(transport.connects == 0)
+  }
+
+  @Test func `audio that cannot start ends the conversation`() async {
+    audio.startError = AudioFailure()
+    let conversation = makeConversation()
+    conversation.start(with: .studio)
+    await settle()
+    #expect(
+      conversation.state == .ended(ConversationEnd(reason: .audioFailed, message: AudioFailure().localizedDescription)))
+  }
+
+  @Test(arguments: [
+    (TalkError.unreachable("No route to host"), ConversationEnd(reason: .unreachable, message: "No route to host")),
+    (TalkError.localNetworkDenied, ConversationEnd(reason: .localNetworkDenied)),
+    (TalkError.rejected(status: 401, message: nil), ConversationEnd(reason: .removed)),
+    (TalkError.rejected(status: 400, message: "bad hello"), ConversationEnd(reason: .error, message: "bad hello")),
+  ])
+  func `a stream that cannot open ends the conversation`(error: TalkError, end: ConversationEnd) async {
+    transport.willFail(error)
+    let conversation = makeConversation()
+    conversation.start(with: .studio)
+    await settle()
+    #expect(conversation.state == .ended(end))
+    #expect(audio.stops == 1)
+  }
+
+  @Test func `an unpaired device says so`() async {
+    transport.willFail(PairingError.notPaired)
+    let conversation = makeConversation()
+    conversation.start(with: .studio)
+    await settle()
+    #expect(conversation.state == .ended(ConversationEnd(reason: .notPaired)))
+  }
+
+  @Test func `a drop resumes the same conversation`() async {
+    let (conversation, first) = await activeConversation()
+    let second = transport.willOpen()
+    first.drop()
+    await settle()
+    #expect(conversation.state == .reconnecting)
+    #expect(audio.resets == 1)
+    #expect(second.sent == [.hello(.resume)])
+
+    second.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio"))
+    await settle()
+    #expect(conversation.state == .active(.listening))
+    #expect(conversation.startedAt == started)
+  }
+
+  @Test func `a conversation stays with its computer through resumes, and the next one goes where it is started`()
+    async
+  {
+    let first = transport.willOpen()
+    let conversation = makeConversation()
+    conversation.start(with: .office)
+    #expect(conversation.computerID == PairedLink.office.id)
+    #expect(conversation.computerName == "Office")
+    await settle()
+    first.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Office"))
+    await settle()
+
+    let resumed = transport.willOpen()
+    first.drop()
+    await settle()
+    resumed.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Office"))
+    await settle()
+    #expect(resumed.sent == [.hello(.resume)])
+    #expect(transport.computers == [PairedLink.office.id, PairedLink.office.id])
+
+    // Another start is ignored while this one is live, whichever computer it names.
+    conversation.start(with: .studio)
+    await settle()
+    #expect(conversation.computerID == PairedLink.office.id)
+    #expect(transport.connects == 2)
+
+    conversation.end()
+    resumed.emit(.ended(ConversationEnd(reason: .hangup)))
+    await settle()
+    transport.willOpen()
+    conversation.start(with: .studio)
+    await settle()
+    #expect(conversation.computerID == PairedLink.studio.id)
+    #expect(conversation.computerName == "Studio")
+    #expect(transport.computers.last == PairedLink.studio.id)
+  }
+
+  @Test func `a resume keeps trying for 20 s, then gives up`() async {
+    let (conversation, first) = await activeConversation()
+    first.drop()
+    await settle()
+    #expect(conversation.state == .reconnecting)
+    await advance(clock, by: .seconds(19))
+    #expect(conversation.state == .reconnecting)
+    #expect(transport.connects > 10)
+    await advance(clock, by: .seconds(2))
+    #expect(conversation.state == .ended(ConversationEnd(reason: .connectionLost)))
+  }
+
+  @Test func `a resume that finds nothing ends as gone`() async {
+    let (conversation, first) = await activeConversation()
+    let second = transport.willOpen()
+    first.drop()
+    await settle()
+    second.emit(.ended(ConversationEnd(reason: .gone)))
+    await settle()
+    #expect(conversation.state == .ended(ConversationEnd(reason: .gone)))
+  }
+
+  @Test func `a silent stream is dropped after 15 s and resumed`() async {
+    let (conversation, first) = await activeConversation()
+    transport.willOpen()
+    await advance(clock, by: .seconds(10))
+    first.emit(.ping)
+    await settle()
+    await advance(clock, by: .seconds(10))
+    #expect(conversation.state == .active(.listening))
+    #expect(!first.isClosed)
+
+    await advance(clock, by: .seconds(6))
+    #expect(first.isClosed)
+    #expect(conversation.state == .reconnecting)
+    #expect(transport.connects == 2)
+  }
+
+  @Test func `muting before ready is sent once ready`() async {
+    let channel = transport.willOpen()
+    let conversation = makeConversation()
+    conversation.start(with: .studio)
+    conversation.setMuted(true)
+    await settle()
+    channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio"))
+    await settle()
+    #expect(channel.sent == [.hello(.talk), .mute(true)])
+  }
+
+  @Test func `a protocol mismatch ends with an error`() async {
+    let channel = transport.willOpen()
+    let conversation = makeConversation()
+    conversation.start(with: .studio)
+    await settle()
+    channel.emit(.ready(protocolVersion: remoteProtocolVersion + 1, server: "Studio"))
+    await settle()
+    guard case .ended(let end) = conversation.state else {
+      Issue.record("expected the conversation to end, got \(conversation.state)")
+      return
+    }
+    #expect(end.reason == .error)
+  }
+}
+
+private struct AudioFailure: LocalizedError {
+  var errorDescription: String? { "The microphone is busy." }
+}

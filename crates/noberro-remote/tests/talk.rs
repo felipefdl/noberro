@@ -1,0 +1,380 @@
+//! `/v1/talk` against a real listener over TLS, driving the scripted conversation through the seam.
+#![allow(
+  clippy::unwrap_used,
+  clippy::expect_used,
+  clippy::panic,
+  clippy::indexing_slicing,
+  reason = "test helpers outside #[test] functions may unwrap, panic, and index too"
+)]
+
+#[allow(dead_code, reason = "each test file uses part of the support")]
+mod support;
+
+use std::time::Duration;
+
+use hyper::client::conn::http2::SendRequest;
+use noberro_remote::Conversation as _;
+use serde_json::{Value, json};
+use support::device::{Body, Got, Talk};
+use support::rig::{Rig, WINDOW, rig};
+
+/// A paired device's open stream after `hello` with `start`, and its connection.
+async fn open(rig: &Rig, name: &str, start: &str) -> (Talk, SendRequest<Body>) {
+  let paired = rig.device(name).await;
+  let mut send = rig.connect(&paired).await;
+  let talk = Talk::open(&mut send).await.unwrap();
+  talk.hello(start);
+  (talk, send)
+}
+
+async fn until_phase(talk: &mut Talk, phase: &str) {
+  loop {
+    let message = talk.until("phase").await;
+    if message["phase"] == phase {
+      return;
+    }
+  }
+}
+
+/// Messages (as JSON) and audio until phase `phase`, which ends the list.
+async fn through_phase(talk: &mut Talk, phase: &str) -> Vec<Got> {
+  let mut got = Vec::new();
+  loop {
+    let frame = talk.next().await.expect("the stream is open");
+    let done = matches!(&frame, Got::Message(message) if message["type"] == "phase" && message["phase"] == phase);
+    got.push(frame);
+    if done {
+      return got;
+    }
+  }
+}
+
+/// Frames of a spoken answer, until its second of audio and its final line have both come: audio goes to the device
+/// as it is played, while the session's events follow on their own path, so the two interleave.
+async fn answer(talk: &mut Talk) -> Vec<Got> {
+  let mut got = Vec::new();
+  let finished = |got: &[Got]| {
+    audio(got) >= 24_000
+      && messages(got)
+        .iter()
+        .any(|message| message["role"] == "assistant" && message["final"] == true)
+  };
+  while !finished(&got) {
+    got.push(talk.next().await.expect("the stream is open"));
+  }
+  got
+}
+
+fn messages(got: &[Got]) -> Vec<Value> {
+  got
+    .iter()
+    .filter_map(|frame| match frame {
+      Got::Message(message) => Some(message.clone()),
+      Got::Audio(_) => None,
+    })
+    .collect()
+}
+
+fn audio(got: &[Got]) -> usize {
+  got
+    .iter()
+    .map(|frame| match frame {
+      Got::Audio(samples) => *samples,
+      Got::Message(_) => 0,
+    })
+    .sum()
+}
+
+fn phase(phase: &str) -> Value {
+  json!({ "type": "phase", "phase": phase })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn talk_opens_listens_and_answers_every_second_of_audio() {
+  let rig = rig().await;
+  let (mut talk, _talk_connection) = open(&rig, "Jordan's iPhone", "talk").await;
+  let opening = through_phase(&mut talk, "listening").await;
+  assert_eq!(
+    messages(&opening),
+    [
+      json!({ "type": "ready", "protocol": 2, "server": "Studio" }),
+      json!({ "type": "muted", "muted": false }),
+      phase("listening"),
+    ]
+  );
+
+  talk.microphone(24_000, 1_000);
+  let turn = answer(&mut talk).await;
+  let said = messages(&turn);
+  assert_eq!(
+    said[..5],
+    [
+      phase("thinking"),
+      json!({ "type": "tool", "name": "Checking agents", "active": true }),
+      json!({ "type": "tool", "name": "Checking agents", "active": false }),
+      json!({ "type": "transcript", "id": 1, "role": "user", "text": "What are my agents doing?", "final": true }),
+      phase("speaking"),
+    ]
+  );
+  let lines = &said[5..];
+  assert_eq!(lines.len(), 3, "{lines:?}");
+  assert!(lines.iter().all(|line| line["id"] == 2 && line["role"] == "assistant"));
+  assert_eq!(lines[2]["text"], "Two agents are working.");
+  assert_eq!(audio(&turn), 24_000, "one second of the tone");
+
+  // Not all played: still speaking.
+  talk.send(&json!({ "type": "played", "position": 12_000 }));
+  talk.send(&json!({ "type": "mute", "muted": true }));
+  assert_eq!(
+    talk.until("muted").await["muted"],
+    true,
+    "the answer to mute, before any phase change"
+  );
+  talk.send(&json!({ "type": "played", "position": 24_000 }));
+  until_phase(&mut talk, "listening").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_response_headers_come_before_the_device_sends_anything() {
+  let rig = rig().await;
+  let paired = rig.device("Jordan's iPhone").await;
+  let mut send = rig.connect(&paired).await;
+  // The request body stays open and empty: no hello, no bytes at all.
+  let (_frames, idle) = tokio::sync::mpsc::unbounded_channel::<bytes::Bytes>();
+  let body = futures_util::stream::unfold(idle, |mut idle| async move {
+    let bytes = idle.recv().await?;
+    Some((Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(bytes)), idle))
+  });
+  let request = http::Request::builder()
+    .method(http::Method::POST)
+    .uri("https://noberro/v1/talk")
+    .body(http_body_util::BodyExt::boxed(http_body_util::StreamBody::new(body)))
+    .unwrap();
+  let response = tokio::time::timeout(Duration::from_secs(2), send.send_request(request))
+    .await
+    .expect("the headers come at once, before hello")
+    .unwrap();
+  assert_eq!(response.status(), http::StatusCode::OK);
+  assert_eq!(response.headers()["content-type"], "application/octet-stream");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn brief_speaks_at_once() {
+  let rig = rig().await;
+  let (mut talk, _talk_connection) = open(&rig, "Jordan's Watch", "brief").await;
+  let opening = answer(&mut talk).await;
+  assert_eq!(
+    messages(&opening)[..3],
+    [
+      json!({ "type": "ready", "protocol": 2, "server": "Studio" }),
+      json!({ "type": "muted", "muted": false }),
+      phase("speaking"),
+    ]
+  );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unacceptable_hellos_end_with_a_reason() {
+  let rig = rig().await;
+  let paired = rig.device("Jordan's iPhone").await;
+  let mut send = rig.connect(&paired).await;
+
+  let mut talk = Talk::open(&mut send).await.unwrap();
+  talk.hello("resume");
+  assert_eq!(
+    talk.rest().await,
+    [Got::Message(json!({ "type": "ended", "reason": "gone" }))]
+  );
+
+  let mut talk = Talk::open(&mut send).await.unwrap();
+  talk.send(&json!({ "type": "hello", "protocol": 1, "start": "talk" }));
+  let ended = talk.until("ended").await;
+  assert_eq!(ended["reason"], "error");
+  assert!(
+    ended["message"]
+      .as_str()
+      .unwrap()
+      .contains("app on this device is out of date")
+  );
+
+  let mut talk = Talk::open(&mut send).await.unwrap();
+  talk.send(&json!({ "type": "hello", "protocol": 3, "start": "talk" }));
+  let ended = talk.until("ended").await;
+  assert_eq!(ended["reason"], "error");
+  assert!(
+    ended["message"]
+      .as_str()
+      .unwrap()
+      .contains("Update Noberro on the computer")
+  );
+
+  let mut talk = Talk::open(&mut send).await.unwrap();
+  talk.send(&json!({ "type": "mute", "muted": true }));
+  assert_eq!(
+    talk.until("ended").await["reason"],
+    "error",
+    "the first frame must be hello"
+  );
+
+  let mut talk = Talk::open(&mut send).await.unwrap();
+  talk.raw(&[0x02, 0, 1, 0, 1]);
+  assert_eq!(talk.until("ended").await["reason"], "error", "an oversized frame");
+  assert!(!rig.conversation.phase().is_active(), "nothing opened");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tone_comes_through_opus_whole() {
+  let rig = rig().await;
+  let (mut talk, _connection) = open(&rig, "Jordan's iPhone", "brief").await;
+  answer(&mut talk).await;
+  let heard = &talk.heard;
+  assert_eq!(heard.len(), 24_000, "exactly one second, 50 packets of 480");
+  // The steady middle of the tone: 440 Hz (880 zero crossings a second) at a third of full scale.
+  let middle = &heard[4_800..19_200];
+  let crossings = middle.windows(2).filter(|pair| (pair[0] < 0) != (pair[1] < 0)).count();
+  let expected = 880 * middle.len() / 24_000;
+  assert!(
+    crossings.abs_diff(expected) <= expected / 50,
+    "{crossings} crossings, about {expected} expected"
+  );
+  let rms = (middle.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>()
+    / f64::from(u32::try_from(middle.len()).unwrap()))
+  .sqrt();
+  let sent = f64::from(i16::MAX) / 3.0 / std::f64::consts::SQRT_2;
+  assert!((rms / sent - 1.0).abs() < 0.15, "level {rms:.0} against {sent:.0}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_packet_that_does_not_decode_is_dropped_and_the_stream_goes_on() {
+  let rig = rig().await;
+  let (mut talk, _connection) = open(&rig, "Jordan's iPhone", "talk").await;
+  until_phase(&mut talk, "listening").await;
+  talk.packet(&[]);
+  talk.packet(&[0xff, 0xff, 0xff]);
+  // One second of good audio still makes a whole turn: the bad packets counted for nothing and ended nothing.
+  talk.microphone(24_000, 1_000);
+  let turn = answer(&mut talk).await;
+  assert_eq!(messages(&turn)[0], phase("thinking"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_frames_and_messages_are_skipped() {
+  let rig = rig().await;
+  let (mut talk, _talk_connection) = open(&rig, "Jordan's iPhone", "talk").await;
+  until_phase(&mut talk, "listening").await;
+  talk.raw(&[0x09, 0, 0, 0, 2, 1, 2]);
+  talk.send(&json!({ "type": "wave", "hand": "left" }));
+  talk.send(&json!({ "type": "mute", "muted": true }));
+  assert_eq!(talk.until("muted").await["muted"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_device_replaces_the_holder() {
+  let rig = rig().await;
+  let (mut phone, _phone_connection) = open(&rig, "Jordan's iPhone", "talk").await;
+  until_phase(&mut phone, "listening").await;
+  let (mut watch, _watch_connection) = open(&rig, "Jordan's Watch", "talk").await;
+  assert_eq!(
+    phone.rest().await,
+    [Got::Message(json!({ "type": "ended", "reason": "replaced" }))]
+  );
+  let opening = through_phase(&mut watch, "listening").await;
+  assert_eq!(
+    messages(&opening),
+    [
+      json!({ "type": "ready", "protocol": 2, "server": "Studio" }),
+      json!({ "type": "muted", "muted": false }),
+      phase("listening"),
+    ],
+    "the open conversation, as it is"
+  );
+  assert!(rig.conversation.phase().is_active());
+  assert!(rig.switch.is_remote());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hanging_up_ends_the_conversation() {
+  let rig = rig().await;
+  let (mut talk, _talk_connection) = open(&rig, "Jordan's iPhone", "talk").await;
+  until_phase(&mut talk, "listening").await;
+  talk.send(&json!({ "type": "end" }));
+  assert_eq!(
+    talk.rest().await,
+    [Got::Message(json!({ "type": "ended", "reason": "hangup" }))]
+  );
+  assert!(!rig.conversation.phase().is_active());
+  assert!(!rig.switch.is_remote());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_stream_resumes_within_the_window() {
+  let rig = rig().await;
+  let paired = rig.device("Jordan's iPhone").await;
+  let mut send = rig.connect(&paired).await;
+  let mut talk = Talk::open(&mut send).await.unwrap();
+  talk.hello("talk");
+  until_phase(&mut talk, "listening").await;
+  talk.drop_stream();
+  assert_eq!(talk.rest().await, [], "a dropped stream just closes");
+  assert!(rig.conversation.phase().is_active(), "the conversation waits");
+  assert!(rig.switch.is_remote(), "and keeps the device's audio");
+
+  let mut again = Talk::open(&mut send).await.unwrap();
+  again.hello("resume");
+  let opening = through_phase(&mut again, "listening").await;
+  assert_eq!(
+    messages(&opening),
+    [
+      json!({ "type": "ready", "protocol": 2, "server": "Studio" }),
+      json!({ "type": "muted", "muted": false }),
+      phase("listening"),
+    ]
+  );
+  tokio::time::sleep(WINDOW + Duration::from_millis(300)).await;
+  assert!(
+    rig.conversation.phase().is_active(),
+    "a resumed stream holds the conversation past the window"
+  );
+  again.microphone(24_000, 500);
+  answer(&mut again).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_the_window_the_conversation_ends_and_resume_finds_nothing() {
+  let rig = rig().await;
+  let paired = rig.device("Jordan's iPhone").await;
+  let mut send = rig.connect(&paired).await;
+  let mut talk = Talk::open(&mut send).await.unwrap();
+  talk.hello("talk");
+  until_phase(&mut talk, "listening").await;
+  talk.drop_stream();
+  talk.rest().await;
+  tokio::time::sleep(WINDOW + Duration::from_millis(400)).await;
+  assert!(!rig.conversation.phase().is_active());
+  assert!(!rig.switch.is_remote());
+  let mut again = Talk::open(&mut send).await.unwrap();
+  again.hello("resume");
+  assert_eq!(
+    again.rest().await,
+    [Got::Message(json!({ "type": "ended", "reason": "gone" }))]
+  );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_end_at_the_computer_waits_for_the_audio_to_play() {
+  let rig = rig().await;
+  let (mut talk, _talk_connection) = open(&rig, "Jordan's iPhone", "brief").await;
+  answer(&mut talk).await;
+  rig.conversation.goodbye().await;
+  let early = tokio::time::timeout(Duration::from_millis(300), talk.next()).await;
+  assert!(early.is_err(), "nothing ends while the audio plays: {early:?}");
+  talk.send(&json!({ "type": "played", "position": 24_000 }));
+  let mut rest = talk.rest().await;
+  assert_eq!(
+    rest.pop(),
+    Some(Got::Message(json!({ "type": "ended", "reason": "ended" })))
+  );
+  // The session flushes as a conversation ends; with everything played, that drops nothing.
+  assert!(rest.iter().all(|got| got.kind() == Some("flush")), "{rest:?}");
+  assert!(!rig.switch.is_remote());
+}

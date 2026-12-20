@@ -1,0 +1,63 @@
+[package]
+name = "noberro-session"
+description = "The Noberro voice session: realtime speech providers, the tool registry, config, secrets, and the session controller"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+keywords = ["voice", "realtime", "agents", "herdr"]
+categories = ["multimedia::audio"]
+
+# The `hc connect` stand-in from noberro-agents' tests, built here too so this crate's tests can find it by path
+# (`CARGO_BIN_EXE_*`). It is test support, not part of the product.
+[[bin]]
+name = "fake-hc-for-session"
+path = "../noberro-agents/tests/support/fake_hc.rs"
+test = false
+doc = false
+
+[dependencies]
+arboard.workspace = true
+base64.workspace = true
+dirs.workspace = true
+fast_image_resize.workspace = true
+futures-util.workspace = true
+noberro-agents.workspace = true
+noberro-audio.workspace = true
+http.workspace = true
+image.workspace = true
+jiff.workspace = true
+keyring.workspace = true
+reqwest.workspace = true
+rmcp = { workspace = true, features = [
+  "client",
+  "reqwest",
+  "transport-child-process",
+  "transport-streamable-http-client-reqwest",
+] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros"] }
+tokio-tungstenite.workspace = true
+toml.workspace = true
+tracing.workspace = true
+xcap.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-graphics.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true
+
+[target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
+xcb.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true

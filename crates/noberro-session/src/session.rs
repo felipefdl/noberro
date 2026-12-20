@@ -1,0 +1,361 @@
+//! The voice session: a tokio task that owns the conversation, behind the cheap [`Session`] handle.
+//!
+//! It moves microphone audio to the provider and assistant audio to the speakers, runs tool calls (answering the
+//! model with a placeholder after 6 s and following up with the late result), and reconnects with backoff. It always
+//! collects the updates of the tools that report them. An update about an agent the open conversation worked with is
+//! told at its next pause; with Watch on, every update is, and one that arrives with no conversation open opens one
+//! to announce it. The rest wait for the person to ask or for a catch-up. With `[audio] keep_ready` audio stays up
+//! between sessions.
+
+mod actor;
+mod digests;
+mod memory;
+mod rest;
+mod speech;
+mod usage;
+
+use std::sync::Arc;
+
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+
+use crate::audio::{self, AudioFactory, AudioOpener, Levels};
+use crate::config::Config;
+use crate::provider::{BuiltinProviders, ProviderFactory};
+use crate::secrets::Secrets;
+use crate::tools::{DefaultSources, SourceFactory};
+
+/// What the session is doing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Phase {
+  /// No session. Updates are still collected, and with `[audio] keep_ready` audio stays up.
+  #[default]
+  Idle,
+  /// No session; Watch is on: an update opens a session to announce it. Nothing is captured or sent.
+  Watching,
+  /// Opening a session.
+  Connecting,
+  /// The connection dropped; audio stays up while it comes back.
+  Reconnecting,
+  /// Waiting for the user.
+  Listening,
+  /// The model or a tool is working.
+  Thinking,
+  /// The assistant is speaking.
+  Speaking,
+  /// The session failed; the text says why.
+  Error(String),
+}
+
+impl Phase {
+  /// A session is open (connecting, reconnecting, or running).
+  pub const fn is_active(&self) -> bool {
+    !matches!(self, Self::Idle | Self::Watching | Self::Error(_))
+  }
+}
+
+/// Who said a transcript line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+  /// The person.
+  User,
+  /// The assistant.
+  Assistant,
+}
+
+/// One line of the conversation. Assistant lines stream: the same `id` comes again with more text until `is_final`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptLine {
+  /// Stable while the line streams.
+  pub id: u64,
+  /// Who said it.
+  pub role: Role,
+  /// The text so far.
+  pub text: String,
+  /// No more text will come.
+  pub is_final: bool,
+}
+
+/// Where a tool call is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolState {
+  /// The session started the call.
+  Started {
+    /// The call id.
+    id: String,
+    /// Compact JSON arguments, when there are any.
+    arguments: Option<String>,
+  },
+  /// Still running at the deadline: the model was told, the result follows up later.
+  Deferred {
+    /// The call id.
+    id: String,
+  },
+  /// The call ended.
+  Finished {
+    /// The call id.
+    id: String,
+    /// The start of its output.
+    output: String,
+    /// It failed.
+    is_error: bool,
+  },
+  /// A tool the provider runs itself finished.
+  HostedDone,
+  /// A tool the provider runs itself started (search, remote MCP).
+  Hosted,
+}
+
+/// What the session reports to its observers.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SessionEvent {
+  /// The phase changed.
+  Phase(Phase),
+  /// A transcript line was added or grew.
+  Transcript(TranscriptLine),
+  /// A tool call moved; `name` is the function name (see [`crate::prompts::display_name`]).
+  Tool {
+    /// The function name.
+    name: String,
+    /// Where it is.
+    state: ToolState,
+  },
+  /// How much of an assistant line has been heard: its first `chars` characters, following the audio the output
+  /// device has taken. Sent while the line plays, starting at 0 before its text, when the audio can tell; the
+  /// transcript line itself always carries the full text.
+  Spoken {
+    /// The transcript line.
+    line: u64,
+    /// Characters heard.
+    chars: usize,
+  },
+  /// Audio levels, about 20 times a second while audio runs.
+  Levels(Levels),
+  /// Something worth showing: a server that is unavailable, a reconnect, an update.
+  Notice(String),
+  /// Watch turned on (`true`: the app may open a conversation on its own to announce any agent) or off, by
+  /// [`Session::set_watch`]. Sent only when it changes.
+  Watch(bool),
+  /// What the open conversation has taken so far; once a second while one is open.
+  Usage(Usage),
+  /// The microphone was muted (`true`) or unmuted, whoever changed it ([`Session::set_muted`] from the app, the
+  /// CLI, or a paired device). Sent only when the state changes.
+  Muted(bool),
+}
+
+/// What an open conversation has taken so far, for a person watching it.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Usage {
+  /// How long the conversation has been open.
+  pub open: std::time::Duration,
+  /// How long its connections have been up, the time the cost counts: it stands still while the connection rests
+  /// or is down.
+  pub connected: std::time::Duration,
+  /// What it has cost so far in US dollars by the provider's published prices: an estimate, never the bill. `None`
+  /// when the provider's prices are not known.
+  pub cost_usd: Option<f64>,
+  /// How many characters of this conversation the model holds, counted from the text the session gave it. `None`
+  /// when the session cannot see what the model holds.
+  pub context_chars: Option<u32>,
+  /// The most characters the model can hold, when the provider publishes a limit.
+  pub context_window: Option<u32>,
+  /// The connection rests ([`crate::provider::ProviderInfo::rests`]): nothing is billed until someone speaks.
+  pub resting: bool,
+}
+
+enum Command {
+  Talk,
+  Stop,
+  Toggle,
+  Brief,
+  Watch(bool),
+  Muted(bool),
+  Text(String),
+  Context(oneshot::Sender<String>),
+  ResetContext,
+  Reload(Box<Config>),
+  Shutdown,
+}
+
+/// A handle to the running session. Cloning is cheap; the session ends with [`Session::shutdown`] or when every
+/// handle is dropped.
+#[derive(Clone)]
+pub struct Session {
+  commands: mpsc::UnboundedSender<(Command, oneshot::Sender<()>)>,
+  events: broadcast::Sender<SessionEvent>,
+  phase: watch::Receiver<Phase>,
+}
+
+impl Session {
+  /// Starts the session task with the built-in providers and tool sources; audio opens through `audio` when a
+  /// session needs it (at once with `[audio] keep_ready`), and the tools that report updates are watched from the
+  /// start. Needs a tokio runtime.
+  pub fn spawn(config: Config, secrets: Arc<dyn Secrets>, audio: AudioFactory) -> Self {
+    SessionBuilder::new(config, secrets).audio(audio).spawn()
+  }
+
+  /// A builder for other providers, tool sources, or no audio.
+  pub fn builder(config: Config, secrets: Arc<dyn Secrets>) -> SessionBuilder {
+    SessionBuilder::new(config, secrets)
+  }
+
+  /// Every event from now on.
+  pub fn events(&self) -> broadcast::Receiver<SessionEvent> {
+    self.events.subscribe()
+  }
+
+  /// The current phase.
+  pub fn phase(&self) -> Phase {
+    self.phase.borrow().clone()
+  }
+
+  /// Waits for the phase to change and returns the new one, or `None` once the session task ended.
+  pub async fn phase_changed(&mut self) -> Option<Phase> {
+    self.phase.changed().await.ok()?;
+    Some(self.phase())
+  }
+
+  async fn request(&self, command: Command) {
+    let (ack, done) = oneshot::channel();
+    if self.commands.send((command, ack)).is_ok() {
+      let _ = done.await;
+    }
+  }
+
+  /// Opens a voice session (from idle or watching). It stays open, however long it is quiet, until the person ends it:
+  /// [`Session::stop`], [`Session::toggle`], or a spoken farewell (the model's `end_conversation`). In a session that
+  /// is already open (a brief, Watch's announcement) the person joins in, which makes it theirs the same way.
+  pub async fn talk(&self) {
+    self.request(Command::Talk).await;
+  }
+
+  /// Ends the session at once: back to watching or idle.
+  pub async fn stop(&self) {
+    self.request(Command::Stop).await;
+  }
+
+  /// Talks when no session is open, stops when one is.
+  pub async fn toggle(&self) {
+    self.request(Command::Toggle).await;
+  }
+
+  /// A spoken catch-up. Without an open session it opens one and asks for the catch-up at once; the microphone is
+  /// open throughout, and the conversation then stays open like any other. In an open session it only asks for the
+  /// catch-up.
+  pub async fn brief(&self) {
+    self.request(Command::Brief).await;
+  }
+
+  /// Turns Watch on or off. While on, the session rests in [`Phase::Watching`] instead of idle, and a finished,
+  /// blocked, or failed agent opens a session that announces it with the microphone open, and stays open like any
+  /// other conversation; what finished before Watch turned on is never announced. Turning it off ends any open
+  /// session. Reported as [`SessionEvent::Watch`]. Not part of [`Config`]: Watch always starts off.
+  pub async fn set_watch(&self, on: bool) {
+    self.request(Command::Watch(on)).await;
+  }
+
+  /// Mutes or unmutes the microphone.
+  pub async fn set_muted(&self, muted: bool) {
+    self.request(Command::Muted(muted)).await;
+  }
+
+  /// Sends a typed user turn to the open session.
+  pub async fn send_text(&self, text: String) {
+    self.request(Command::Text(text)).await;
+  }
+
+  /// What the model holds of the conversation, as Markdown for a person to read: the instructions as last given to
+  /// the provider and the running record of what was said and done. With no conversation open, what a new one would
+  /// carry over.
+  pub async fn context(&self) -> String {
+    let (reply, text) = oneshot::channel();
+    self.request(Command::Context(reply)).await;
+    text.await.unwrap_or_default()
+  }
+
+  /// Starts over with nothing carried over: drops the running record and the memory of earlier conversations
+  /// without compacting anything. An open conversation reopens empty.
+  pub async fn reset_context(&self) {
+    self.request(Command::ResetContext).await;
+  }
+
+  /// Applies changed settings: provider changes reopen the session, tool changes update its tools, audio changes
+  /// reopen audio; a healthy session is otherwise left alone.
+  pub async fn reload(&self, config: Config) {
+    self.request(Command::Reload(Box::new(config))).await;
+  }
+
+  /// Ends everything: the session, Watch, audio, and tool connections. Returns once they are closed.
+  pub async fn shutdown(&self) {
+    self.request(Command::Shutdown).await;
+  }
+}
+
+/// Builds a [`Session`].
+pub struct SessionBuilder {
+  config: Config,
+  secrets: Arc<dyn Secrets>,
+  audio: Option<AudioOpener>,
+  providers: Arc<dyn ProviderFactory>,
+  sources: Option<Arc<dyn SourceFactory>>,
+}
+
+impl SessionBuilder {
+  fn new(config: Config, secrets: Arc<dyn Secrets>) -> Self {
+    Self {
+      config,
+      secrets,
+      audio: None,
+      providers: Arc::new(BuiltinProviders),
+      sources: None,
+    }
+  }
+
+  /// Opens audio through the audio crate's factory. Without audio the session runs on typed turns only.
+  #[must_use]
+  pub fn audio(self, factory: AudioFactory) -> Self {
+    self.audio_opener(audio::opener(factory))
+  }
+
+  /// Opens audio through any [`crate::audio::AudioDevice`].
+  #[must_use]
+  pub fn audio_opener(mut self, opener: AudioOpener) -> Self {
+    self.audio = Some(opener);
+    self
+  }
+
+  /// Opens conversations through `providers`.
+  #[must_use]
+  pub fn providers(mut self, providers: Arc<dyn ProviderFactory>) -> Self {
+    self.providers = providers;
+    self
+  }
+
+  /// Builds tool sources through `sources` instead of [`DefaultSources`] over the providers.
+  #[must_use]
+  pub fn sources(mut self, sources: Arc<dyn SourceFactory>) -> Self {
+    self.sources = Some(sources);
+    self
+  }
+
+  /// The tool sources: the ones given, else [`DefaultSources`] over the providers.
+  fn source_factory(&self) -> Arc<dyn SourceFactory> {
+    self
+      .sources
+      .clone()
+      .unwrap_or_else(|| Arc::new(DefaultSources::new(self.providers.clone())))
+  }
+
+  /// Starts the session task. Needs a tokio runtime.
+  pub fn spawn(self) -> Session {
+    let (commands, receiver) = mpsc::unbounded_channel();
+    let (events, _) = broadcast::channel(1_024);
+    let (phase_tx, phase) = watch::channel(Phase::Idle);
+    let actor = actor::Actor::new(self, events.clone(), phase_tx);
+    tokio::spawn(actor.run(receiver));
+    Session {
+      commands,
+      events,
+      phase,
+    }
+  }
+}
