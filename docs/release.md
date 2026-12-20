@@ -1,34 +1,53 @@
 # Releasing Noberro
 
-How a release is built, signed, and published, and how the menu bar app updates itself. Releases are for macOS on Apple Silicon only. The iPhone and Apple Watch apps ship separately through TestFlight and keep their own version in `apple/project.yml`.
+How a release is built, signed, and published, and how the menu bar app updates itself. Releases on GitHub are for macOS on Apple Silicon only. The iPhone and Apple Watch apps ship through TestFlight instead; see [Apple apps](#apple-apps). The rules every release follows are in [AGENTS.md](../AGENTS.md#release).
 
 ## Cutting a release
 
-1. On a clean `main`, run `just release <version>`. It checks the version (`X.Y.Z` or `X.Y.Z-pre`), bumps `[workspace.package].version` in `Cargo.toml`, runs `cargo update -w`, commits `chore(release): v<version>`, and tags `v<version>`. It does not push.
-2. Push the commit and the tag: `git push origin HEAD v<version>`. The tag starts the publish workflow.
-3. When the workflow finishes, open the draft release on GitHub, write its notes, and publish it.
-
-Nothing reaches users until the draft is published: the updater reads `latest.json` from the latest published release.
+- `just release <version>` is the whole release. It checks the version (`X.Y.Z` or `X.Y.Z-pre`), a clean `main`, and that the tag `v<version>` does not exist yet, here or on `origin`.
+- A stable version needs its `## <version> - <YYYY-MM-DD>` section in `CHANGELOG.md` first, or `just release` refuses.
+- It bumps `[workspace.package].version` in `Cargo.toml`, runs `cargo update -w`, commits `chore(release): v<version>`, tags `v<version>`, and pushes the commit and the tag together. The tag starts the publish workflow.
+- Releasing the version `Cargo.toml` already holds makes no commit and tags `HEAD`.
+- A version with a `-` (`0.2.0-rc1`) makes a draft prerelease to test by hand, with no Homebrew update.
+- The push is atomic: when `origin/main` has moved on, neither the commit nor the tag is pushed. Delete the local tag (`git tag -d v<version>`), rebase, and run `just release` again.
 
 ## The publish workflow
 
-`.github/workflows/publish.yml` runs on every `v*` tag, or by hand (`workflow_dispatch`), which releases the version in `Cargo.toml`.
+`.github/workflows/publish.yml` runs on every `v*` tag.
 
-- One run per ref at a time; a second run waits instead of cancelling the first.
-- The `package` job runs on `macos-26` with the workspace's pinned Rust, cargo-packager 0.11.8, and cargo-about 0.9.3 (both cached).
-- It imports the Developer ID certificate, checks that the signing identity is in the keychain, writes the App Store Connect key, then runs `crates/noberro-app/bundle/release.sh`.
-- The `release` job runs on Linux. It checks that the tag matches the `Cargo.toml` version, writes `latest.json`, and creates the draft release `Noberro v<version>` with empty notes and every asset.
-- A missing asset or a missing or empty `.sig` fails the run.
-- Running again for a tag whose release is still a draft replaces its assets. A published release is never touched: the run fails instead.
+- One run per tag at a time; a second run waits instead of cancelling the first.
+- A failed run is re-run from the Actions page. A release that is still a draft gets its notes and files again. A published release is never modified: the run fails instead.
 
-### release.sh
+### The prepare job
+
+Runs on Linux and refuses the release before anything is built:
+
+- The tag must match the `Cargo.toml` version.
+- The tag's release must not be published already.
+- It writes the release notes with `scripts/release_notes.py`. A stable tag without its `CHANGELOG.md` section fails here.
+
+The notes are the version's `CHANGELOG.md` section, then the conventional commits since the latest published release, grouped as Breaking changes, Security, Features, Fixes, Performance, and Other. `chore(release)` commits are left out, and so is the commit list when nothing else is left. A prerelease uses its own section, else the section of the version it leads to, else only the commits.
+
+Preview the notes before a release with `scripts/release_notes.py v<version>`: for a tag that does not exist yet, the commits run up to `HEAD`.
+
+### The package job
+
+Runs on `macos-26` with the workspace's pinned Rust, cargo-packager 0.11.8, and cargo-about 0.9.3 (both cached). It imports the Developer ID certificate, checks that the signing identity is in the keychain, writes the App Store Connect key, then runs `crates/noberro-app/bundle/release.sh`:
 
 - Writes the third-party license notices first with `crates/noberro-app/bundle/licenses.sh` (see [Third-party notices](#third-party-notices)). Without cargo-about the release stops there.
 - Builds `noberro-app` and `noberro-cli` for `aarch64-apple-darwin` with `NOBERRO_UPDATES=1` and `MACOSX_DEPLOYMENT_TARGET=13.0`.
 - Wraps the app with `bundle.sh`, which copies the notices to `Noberro.app/Contents/Resources/THIRD-PARTY-LICENSES.txt` and signs it with the Developer ID identity, the hardened runtime, a secure timestamp, and `crates/noberro-app/bundle/Noberro.entitlements`.
 - Puts the app in a dmg, signs the dmg, and notarizes it once. The ticket covers the app inside, so both the dmg and the app are stapled.
-- Tars the stapled app and signs the tarball with minisign (`cargo packager signer sign`).
+- Tars the stapled app with no AppleDouble (`._*`) entries or extended attributes, checks that `Noberro.app/` is the archive's first entry, and signs the tarball with minisign (`cargo packager signer sign`).
 - Signs the `noberro` binary the same way and notarizes it on its own, as a zip, since it ships outside the dmg. A bare binary cannot be stapled, so Gatekeeper fetches its ticket online the first time it runs. Its tarball holds `noberro` and `THIRD-PARTY-LICENSES.txt`.
+
+### The publish job
+
+Runs on Linux after the package job. It:
+
+1. Writes `latest.json`. A missing asset or a missing or empty `.sig` fails the run.
+2. Creates the release `Noberro v<version>` as a draft first, with the notes and every asset, so it is never public without its files.
+3. Publishes a stable tag as the latest release. A tag with a `-` stays a draft prerelease.
 
 ### Assets
 
@@ -57,6 +76,15 @@ The binaries redistribute third-party code, and its licenses (BSD-3-Clause for l
 
 `Noberro.entitlements` holds only `com.apple.security.device.audio-input`: under the hardened runtime the microphone stays closed without it. Screen capture and the media key go through the Screen Recording and Accessibility permissions, which need no entitlement. Nothing sends Apple Events, uses the camera, or compiles code at run time. Local bundles (`just app`) use the same entitlements, signed ad hoc or with `NOBERRO_SIGNING_IDENTITY`.
 
+## Homebrew
+
+- Stable releases then run `.github/workflows/homebrew.yml`, called from `publish.yml` in the same run.
+- It writes only `Casks/noberro.rb` in the shared `felipefdl/homebrew-tap`, with the deploy key `HOMEBREW_TAP_DEPLOY_KEY`. People install with `brew install --cask felipefdl/tap/noberro`.
+- It is called, not triggered by the release event, because a release published with the workflow token triggers no other workflow.
+- For a release that is already published, run it by hand (`workflow_dispatch`) with the tag. It refuses a prerelease tag and a release that is not published.
+- The cask installs `Noberro.app` from the dmg on Apple Silicon and macOS 13 or later, with `auto_updates true` since the app updates itself. Its `zap` removes `~/Library/Application Support/noberro` (config, MCP token, paired devices, agent state), `~/Library/Caches/noberro`, and `~/Library/Logs/noberro`. The API keys stay in the keychain.
+- The `noberro` command is not in the dmg, so the cask does not put it on `PATH`; it ships as its own tarball.
+
 ## Secrets
 
 | Secret | Used for |
@@ -69,6 +97,7 @@ The binaries redistribute third-party code, and its licenses (BSD-3-Clause for l
 | `APPLE_API_KEY_CONTENT` | App Store Connect API key file |
 | `PACKAGER_SIGN_PRIVATE_KEY` | minisign key that signs the update tarball (`.sig`) |
 | `PACKAGER_SIGN_PRIVATE_KEY_PASSWORD` | that key's password |
+| `HOMEBREW_TAP_DEPLOY_KEY` | private half of a deploy key with write access on `felipefdl/homebrew-tap` |
 
 The minisign public key in `crates/noberro-app/src/updater/` must match `PACKAGER_SIGN_PRIVATE_KEY`, or no update verifies.
 
@@ -77,5 +106,12 @@ The minisign public key in `crates/noberro-app/src/updater/` must match `PACKAGE
 The updater lives in `crates/noberro-app/src/updater/`.
 
 - There is no setting. Only builds made with `NOBERRO_UPDATES=1` check for updates, so local builds never update.
-- It reads `https://github.com/felipefdl/noberro/releases/latest/download/latest.json`, downloads the tarball for a newer version, and checks its minisign signature.
+- It reads `https://github.com/felipefdl/noberro/releases/latest/download/latest.json`, downloads the tarball for a newer version, and checks its minisign signature. Drafts and prereleases are never the latest release, so only a published stable release reaches it.
 - When an update is ready, the tray menu shows `Restart to update to <version>`. By then the new bundle is installed over the running one; choosing the item quits Noberro and opens the new version.
+- A bundle that cannot be replaced without a password is not updated: a dmg run in place or a translocated copy, a folder or bundle the user cannot write, or a volume other than the temporary folder's. It downloads nothing and logs `update skipped: <reason>` once per run, in `~/Library/Logs/noberro/app.log`.
+
+## Apple apps
+
+- The iPhone and Apple Watch apps ship through TestFlight. Xcode Cloud archives every push to `main` with the workflow `TestFlight` of the product `Noberro`, after `apple/ci_scripts/ci_post_clone.sh` generates the Xcode project with XcodeGen.
+- Their version is `MARKETING_VERSION` in `apple/project.yml`, apart from the Rust workspace's version. The build number comes from Xcode Cloud.
+- Details: [apple/AGENTS.md](../apple/AGENTS.md).

@@ -65,7 +65,13 @@ xcrun stapler staple "$dmg"
 xcrun stapler staple "$app"
 
 tarball="$dist/Noberro_${version}_aarch64.app.tar.gz"
-tar -C "$(dirname "$app")" -czf "$tarball" Noberro.app
+# No AppleDouble (._*) entries: the updater drops the first path component, and a ._Noberro.app entry fails to unpack.
+COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs -C "$(dirname "$app")" -czf "$tarball" Noberro.app
+entries="$(tar -tzf "$tarball")"
+if grep -qE '(^|/)\._' <<<"$entries" || [[ "$(head -1 <<<"$entries")" != "Noberro.app/" ]]; then
+  echo "$tarball must hold only Noberro.app, with no ._ entries" >&2
+  exit 1
+fi
 cargo packager signer sign "$tarball"
 
 # The command ships outside the dmg, so it is notarized on its own, as a zip (notarytool takes no bare binary). A

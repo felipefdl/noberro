@@ -63,12 +63,21 @@ app:
 run-app: app
   open "target/release/bundle/Noberro.app"
 
-# Bump the workspace version, commit, and tag `v<version>` on a clean main. Does not push. See docs/release.md.
+# Bump the version, commit, tag, and push. The tag runs .github/workflows/publish.yml: build, sign, and notarize for
+# Apple Silicon, write the notes from CHANGELOG.md and the commits, publish the release, and update the Homebrew
+# cask. A version with a "-" (0.2.0-rc1) becomes a draft prerelease instead, with no cask update. Releasing the
+# version Cargo.toml already holds skips the commit and tags HEAD. See docs/release.md.
 release version:
   #!/usr/bin/env bash
   set -euo pipefail
-  if [[ ! "{{version}}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+  version="{{version}}"
+  if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
     echo "version must be X.Y.Z or X.Y.Z-pre" >&2
+    exit 1
+  fi
+  # A stable release needs its section in CHANGELOG.md, which opens the release notes.
+  if [[ "$version" != *-* ]] && ! awk -v heading="## $version - " 'index($0, heading) == 1 { found = 1 } END { exit !found }' CHANGELOG.md; then
+    echo "CHANGELOG.md has no '## $version - <YYYY-MM-DD>' section: write it first" >&2
     exit 1
   fi
   if [[ "$(git branch --show-current)" != main ]]; then
@@ -79,15 +88,22 @@ release version:
     echo "commit or stash changes first" >&2
     exit 1
   fi
+  if git rev-parse -q --verify "refs/tags/v$version" >/dev/null || git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
+    echo "tag v$version already exists" >&2
+    exit 1
+  fi
   # Only [workspace.package] has a top-level version line: the crates inherit it and the workspace's own path
   # dependencies carry no version. -i with a suffix reads the same to BSD and GNU sed.
-  sed -i.bak 's/^version = "[^"]*"/version = "{{version}}"/' Cargo.toml
+  sed -i.bak "s/^version = \"[^\"]*\"/version = \"$version\"/" Cargo.toml
   rm Cargo.toml.bak
   cargo update -w
-  git add Cargo.toml Cargo.lock
-  git commit -m "chore(release): v{{version}}"
-  git tag "v{{version}}"
-  echo "Push with: git push origin HEAD v{{version}}"
+  if ! git diff --quiet Cargo.toml Cargo.lock; then
+    git add Cargo.toml Cargo.lock
+    git commit -m "chore(release): v$version"
+  fi
+  git tag "v$version"
+  # Atomic: a rejected main (behind origin) pushes no tag either.
+  git push --atomic origin HEAD "v$version"
 
 # The quality gate, cheapest step first.
 check: fmt-check lints-inherit deny audit machete clippy test

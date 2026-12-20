@@ -1,0 +1,105 @@
+name: Update Homebrew Cask
+
+# A stable release writes Casks/noberro.rb in the shared felipefdl/homebrew-tap.
+# The tap holds every felipefdl app, so this job touches only this app's cask.
+
+on:
+  # Called by publish.yml after it publishes a stable release.
+  workflow_call:
+    inputs:
+      tag:
+        description: Published release tag (vX.Y.Z)
+        required: true
+        type: string
+  # Manual fallback for a release that is already published.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag (vX.Y.Z)
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: homebrew-tap
+  cancel-in-progress: false
+
+jobs:
+  cask:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Resolve release
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "the cask follows stable releases only (vX.Y.Z), not ${TAG}" >&2
+            exit 1
+          fi
+          if [[ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" != "false" ]]; then
+            echo "release ${TAG} is not published" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          DMG="Noberro_${VERSION}_aarch64.dmg"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$DMG" --dir "$RUNNER_TEMP"
+          SHA256="$(sha256sum "$RUNNER_TEMP/$DMG" | cut -d' ' -f1)"
+          {
+            echo "VERSION=${VERSION}"
+            echo "SHA256=${SHA256}"
+          } >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v7
+        with:
+          repository: felipefdl/homebrew-tap
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          path: tap
+
+      # The dmg holds only Noberro.app, so the cask installs the app; the noberro command ships in its own tarball.
+      # The zap list is what the app and the command write: config.toml, the MCP token, and the paired devices
+      # (remote/) under Application Support/noberro, with state.json; the screen capture in Caches; the logs.
+      - name: Write and push the cask
+        shell: bash
+        working-directory: tap
+        run: |
+          set -euo pipefail
+          mkdir -p Casks
+          cat > Casks/noberro.rb <<RUBY
+          cask "noberro" do
+            version "${VERSION}"
+            sha256 "${SHA256}"
+
+            url "https://github.com/felipefdl/noberro/releases/download/v#{version}/Noberro_#{version}_aarch64.dmg"
+            name "Noberro"
+            desc "Voice coworker for coding agents"
+            homepage "https://github.com/felipefdl/noberro"
+
+            auto_updates true
+            depends_on arch: :arm64
+            depends_on macos: :ventura
+
+            app "Noberro.app"
+
+            uninstall quit: "git.felipefdl.noberro"
+
+            zap trash: [
+              "~/Library/Application Support/noberro",
+              "~/Library/Caches/noberro",
+              "~/Library/Logs/noberro",
+            ]
+          end
+          RUBY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git add Casks/noberro.rb
+          if git diff --cached --quiet; then
+            echo "cask already at ${VERSION}"
+            exit 0
+          fi
+          git commit -m "noberro ${VERSION}"
+          git push origin HEAD:main

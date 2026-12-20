@@ -1,9 +1,10 @@
 name: Publish Release
 
+# `just release <version>` pushes the tag that runs this. Re-run a failed run from the Actions page: a release that is
+# still a draft gets its notes and files again, and a published one is never touched.
 on:
   push:
     tags: ["v*"]
-  workflow_dispatch:
 
 permissions:
   contents: write
@@ -16,8 +17,76 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Everything that can refuse the release runs first, on Linux, before the Mac build: the tag must match Cargo.toml,
+  # its release must not be published yet, and a stable version needs its CHANGELOG.md section, which opens the notes.
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      stable: ${{ steps.version.outputs.stable }}
+    steps:
+      # Full history and tags: the notes span the commits since the previous release.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"])')"
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${TAG#v}" != "${VERSION}" ]]; then
+            echo "tag ${TAG} does not match Cargo.toml version ${VERSION}" >&2
+            exit 1
+          fi
+          STABLE=true
+          [[ "$TAG" == *-* ]] && STABLE=false
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "stable=${STABLE}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Refuse a published release
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if is_draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null) \
+            && [[ "$is_draft" != "true" ]]; then
+            echo "release ${TAG} is published; refusing to replace it" >&2
+            exit 1
+          fi
+
+      - name: Write release notes
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # The latest published release, so tags that never shipped are covered by this one.
+          previous="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null || true)"
+          [[ "$previous" == "$TAG" ]] && previous=""
+          python3 scripts/release_notes.py "$TAG" "$previous" > notes.md
+          cat notes.md
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: notes
+          path: notes.md
+          if-no-files-found: error
+          retention-days: 1
+
   # The Apple Silicon build, signed and notarized by crates/noberro-app/bundle/release.sh.
   package:
+    needs: prepare
     runs-on: macos-26
     timeout-minutes: 90
     steps:
@@ -130,38 +199,27 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # latest.json and the draft release are made on Linux, apart from the signing keychain. The release stays a draft:
-  # a person writes its notes and publishes it, and only then does the updater's latest/download URL serve it.
-  release:
-    needs: package
+  # latest.json and the release are made on Linux, apart from the signing keychain. A stable tag is published as the
+  # latest release, which the updater's latest/download URL serves; a tag with a "-" (v0.2.0-rc1) stays a draft
+  # prerelease to test by hand.
+  publish:
+    needs: [prepare, package]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      STABLE: ${{ needs.prepare.outputs.stable }}
     steps:
-      - uses: actions/checkout@v7
-
       - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist
 
-      - name: Resolve version
-        shell: bash
-        run: |
-          set -euo pipefail
-          VERSION="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"])')"
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            TAG="${GITHUB_REF_NAME}"
-            if [[ "${TAG#v}" != "${VERSION}" ]]; then
-              echo "tag does not match Cargo.toml version" >&2
-              exit 1
-            fi
-          else
-            TAG="v${VERSION}"
-          fi
-          {
-            echo "VERSION=${VERSION}"
-            echo "TAG=${TAG}"
-          } >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v8
+        with:
+          name: notes
+          path: .
 
       # cargo-packager-updater 0.2.3 keys are {os}-{arch} and need a format on each platform. Every release asset
       # must be there, and the updater's file needs a non-empty minisign signature.
@@ -202,25 +260,47 @@ jobs:
           print("latest.json platforms:", ", ".join(manifest["platforms"]))
           PY
 
-      - name: Create the draft release
+      - name: Create and publish the release
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          mapfile -t files < <(find dist -type f | sort)
           if is_draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null); then
             if [[ "$is_draft" != "true" ]]; then
-              echo "release ${TAG} is published; refusing to replace assets in place" >&2
+              echo "release ${TAG} is published; refusing to replace it" >&2
               exit 1
             fi
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
+            gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$TAG" \
+            prerelease=()
+            [[ "$STABLE" == "true" ]] || prerelease=(--prerelease)
+            # A draft first, so the release is never public without its files.
+            gh release create "$TAG" "${files[@]}" \
               --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
               --draft \
-              --title "Noberro v${VERSION}" \
-              --notes "" \
-              --target "${GITHUB_SHA}"
+              "${prerelease[@]}" \
+              --title "Noberro ${TAG}" \
+              --notes-file notes.md
           fi
-          mapfile -t files < <(find dist -type f | sort)
-          gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
-          echo "draft release ${TAG}: write the notes and publish it"
+          if [[ "$STABLE" == "true" ]]; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+            echo "published ${TAG}"
+          else
+            echo "draft prerelease ${TAG}"
+          fi
+
+  # The Homebrew cask, for stable releases. A release published by this workflow's token does not trigger
+  # homebrew.yml's own events, so the same run calls it.
+  homebrew:
+    needs: [prepare, publish]
+    if: needs.prepare.outputs.stable == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/homebrew.yml
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
+    secrets: inherit
