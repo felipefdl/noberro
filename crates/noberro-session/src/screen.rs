@@ -143,6 +143,7 @@ pub struct SystemCapturer;
 impl Capturer for SystemCapturer {
   fn capture(&self) -> Result<Shot, CaptureError> {
     let started = Instant::now();
+    #[cfg(target_os = "macos")]
     check_permission()?;
     let permission = started.elapsed();
     let pointer = pointer::position();
@@ -198,7 +199,8 @@ impl Capturer for SystemCapturer {
   }
 }
 
-/// On macOS, asks for Screen Recording once (the system shows its prompt) and refuses until it is granted.
+/// On macOS, asks for Screen Recording once (the system shows its prompt) and refuses until it is granted. Other
+/// systems have no such permission.
 #[cfg(target_os = "macos")]
 fn check_permission() -> Result<(), CaptureError> {
   use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
@@ -208,11 +210,6 @@ fn check_permission() -> Result<(), CaptureError> {
   // Shows the system prompt the first time; afterwards the person changes it in System Settings.
   let _ = CGRequestScreenCaptureAccess();
   Err(CaptureError::Permission(PERMISSION_MESSAGE.to_owned()))
-}
-
-#[cfg(not(target_os = "macos"))]
-const fn check_permission() -> Result<(), CaptureError> {
-  Ok(())
 }
 
 type Area = (f64, f64, f64, f64);
