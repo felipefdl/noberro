@@ -24,13 +24,20 @@ final class TalkFlowUITests: XCTestCase {
     // The volume control is there only while a conversation is open.
     let volume = app.descendants(matching: .any)["volume"]
     XCTAssertFalse(volume.exists, "no volume control while idle")
+    // Catch me up shows while ready, in the top corner across from where End will be.
+    let catchUp = app.buttons["catch-up"].firstMatch
+    XCTAssertTrue(catchUp.exists && catchUp.isHittable, "Catch me up shows while ready")
+    XCTAssertEqual(catchUp.label, "Catch me up")
+    let catchUpFrame = catchUp.frame
     attachScreenshot(named: "ready")
     talk.tap()
 
     let status = app.staticTexts["status"]
     XCTAssertTrue(waitForLabel(of: status, toStartWith: "Listening", timeout: 15))
     attachScreenshot(named: "listening")
-    XCTAssertTrue(volume.waitForExistence(timeout: 5), "the volume control shows while listening")
+    XCTAssertFalse(catchUp.exists && catchUp.isHittable, "Catch me up is gone while a conversation is open")
+    // At rest the volume control is invisible but in place, so the crown still reaches it.
+    XCTAssertTrue(volume.waitForExistence(timeout: 5), "the volume control is in place while listening")
     XCTAssertEqual(volume.label, "Volume")
     XCTAssertTrue(app.frame.contains(volume.frame), "the volume control is fully on screen")
 
@@ -45,6 +52,9 @@ final class TalkFlowUITests: XCTestCase {
       XCTAssertGreaterThanOrEqual(control.width, 44)
       XCTAssertFalse(control.intersects(volume.frame), "the volume control overlaps a control")
     }
+    // A second tap after Catch me up never lands on End.
+    XCTAssertFalse(catchUpFrame.intersects(endFrame), "Catch me up sits where End does")
+
     // The computer keeps the mute across conversations, so flip it and expect the computer to confirm the other one.
     let before = mute.value as? String ?? ""
     mute.tap()
@@ -56,20 +66,18 @@ final class TalkFlowUITests: XCTestCase {
     end.tap()
     XCTAssertTrue(talk.waitForExistence(timeout: 10), "the conversation did not end")
     XCTAssertTrue(volume.waitForNonExistence(timeout: 5), "the volume control goes with the conversation")
+    XCTAssertEqual(catchUp.frame, catchUpFrame, "Catch me up comes back in its place")
     attachScreenshot(named: "ready after end")
 
-    // A catch-up start speaks at once, then listens. The pairing from above is kept. (The simulator does not open
-    // custom URLs, so the widget's noberro://catch-up link is stood in for by a launch argument.)
-    app.terminate()
-    app.launchArguments = ["-NoberroStart", "brief"]
-    app.launch()
-    // The loopback speaks for one second, so sample the status quickly rather than waiting for one label.
+    // A catch-up start speaks at once, then listens. The loopback speaks for one second, so sample the status
+    // quickly rather than waiting for one label.
+    catchUp.tap()
     let seen = phases(of: status, until: "Listening", timeout: 20)
     XCTAssertTrue(seen.contains("Speaking"), "phases seen: \(seen)")
     app.buttons["end"].tap()
     XCTAssertTrue(talk.waitForExistence(timeout: 10))
 
-    // The always-on look while listening, with the volume control dimmed like the ring.
+    // The always-on look while listening: dimmed, with the volume control hidden.
     app.terminate()
     app.launchArguments = ["-NoberroStart", "talk", "-NoberroLuminanceReduced", "YES"]
     app.launch()

@@ -68,6 +68,24 @@ struct TalkLookTests {
     #expect(look.meter(1).glow == 0)
   }
 
+  @Test func `the catch-up button shows only while no conversation is open`() {
+    #expect(look(TalkStatus(.idle)).showsCatchUp)
+    #expect(look(TalkStatus(.ended(ConversationEnd(reason: .gone)))).showsCatchUp)
+    #expect(!look(TalkStatus(.connecting)).showsCatchUp)
+    #expect(!look(live).showsCatchUp)
+  }
+
+  @Test func `the volume control shows while the crown turns, or under VoiceOver, never in Always On`() {
+    let open = look(live)
+    #expect(!open.showsVolume(isTurning: false, isVoiceOverRunning: false))
+    #expect(open.showsVolume(isTurning: true, isVoiceOverRunning: false))
+    #expect(open.showsVolume(isTurning: false, isVoiceOverRunning: true))
+    #expect(!look(live, isLuminanceReduced: true).showsVolume(isTurning: true, isVoiceOverRunning: true))
+    #expect(!look(TalkStatus(.idle)).showsVolume(isTurning: true, isVoiceOverRunning: true))
+    #expect(open.fadesVolume)
+    #expect(!look(live, reduceMotion: true).fadesVolume)
+  }
+
   @Test(arguments: TalkStatus.Tone.allCases)
   func `each tone stays above 7 to 1 on black and under its own tint`(tone: TalkStatus.Tone) {
     let color = Palette.rgb(tone)

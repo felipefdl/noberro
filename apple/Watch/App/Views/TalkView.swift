@@ -1,8 +1,9 @@
 import NoberroKit
 import SwiftUI
 
-/// The paired screen: one control that starts a conversation; while one is open, what the session is doing, a
-/// meter, mute, and end. Three fixed rows (title, orb, controls) keep their size through every state.
+/// The paired screen: the orb that starts a conversation and, in the top corner, Catch me up; while one is open,
+/// what the session is doing, a meter, mute, end, and the volume control while the crown turns it. Three fixed rows
+/// (title, orb, controls) keep their size through every state.
 struct TalkView: View {
   @Bindable var model: WatchModel
 
@@ -14,8 +15,16 @@ struct TalkView: View {
   /// whether the control is there or not. The system draws the control at its own size, about 38 points, whatever
   /// frame it gets; the slot is that plus a margin from the display's rounded edge.
   private let volumeSlot = 44.0
+  /// The diameter of the round corner buttons, Settings and Catch me up.
+  @ScaledMetric(relativeTo: .body) private var cornerButtonSize = 32.0
   @Environment(\.isLuminanceReduced) private var isLuminanceReduced
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.accessibilityVoiceOverEnabled) private var isVoiceOverRunning
+  /// The crown turning the volume, seen as changes of the output volume.
+  @State private var outputVolume = OutputVolume()
+  @State private var reveal = VolumeReveal<ContinuousClock.Instant>()
+  /// The volume control shows now, as `reveal` says; updated when the volume changes and when it is due to hide.
+  @State private var isTurning = false
 
   var body: some View {
     let conversation = model.conversation
@@ -41,9 +50,33 @@ struct TalkView: View {
     .toolbar {
       ToolbarItem(placement: .topBarLeading) {
         NavigationLink(value: Route.settings) {
-          Label("Settings", systemImage: "gearshape")
+          cornerLabel("Settings", systemImage: "gearshape", isShown: true)
         }
+        .buttonStyle(.plain)
         .accessibilityIdentifier("settings")
+      }
+      // The top trailing corner, across the screen from End, so a second tap after starting never ends what it
+      // started; its place stays while a conversation is open, empty.
+      ToolbarItem(placement: .topBarTrailing) {
+        catchUp(look)
+      }
+    }
+    .onChange(of: outputVolume.changes) {
+      reveal.volumeChanged(at: .now)
+      isTurning = true
+    }
+    .task(id: reveal.hidesAt) {
+      guard let hidesAt = reveal.hidesAt else { return }
+      do { try await ContinuousClock().sleep(until: hidesAt) } catch { return }
+      isTurning = reveal.isShown(at: .now)
+    }
+    .onChange(of: status.isLive, initial: true) { _, isLive in
+      if isLive {
+        outputVolume.observe()
+      } else {
+        outputVolume.stop()
+        reveal = VolumeReveal()
+        isTurning = false
       }
     }
   }
@@ -69,16 +102,46 @@ struct TalkView: View {
   }
 
   /// The system's volume control while a conversation is open, when the audio session is active: the crown turns
-  /// the conversation's volume. Absent otherwise, so the crown does nothing.
+  /// the conversation's volume. It shows only while the crown turns it (and under VoiceOver); at rest it is
+  /// transparent but still there, so it keeps the crown. Absent while no conversation is open, so the crown does
+  /// nothing.
   @ContentBuilder
   private func volume(_ look: TalkLook) -> some View {
     if look.status.isLive {
+      let isShown = look.showsVolume(isTurning: isTurning, isVoiceOverRunning: isVoiceOverRunning)
       VolumeControl(tint: Palette.color(look.status.tone).opacity(look.emphasis))
         .frame(width: volumeSlot - 6, height: volumeSlot - 6)
         .padding(.trailing, 6)
+        .opacity(isShown ? 1 : 0)
+        .animation(look.fadesVolume ? .easeInOut(duration: 0.3) : nil, value: isShown)
         .accessibilityLabel("Volume")
         .accessibilityIdentifier("volume")
     }
+  }
+
+  /// Starts a conversation that opens with what happened while the person was away. Shown while ready; while a
+  /// conversation is open its place stays, empty and inert.
+  private func catchUp(_ look: TalkLook) -> some View {
+    Button {
+      model.start(.brief)
+    } label: {
+      cornerLabel("Catch me up", systemImage: "text.bubble", isShown: look.showsCatchUp)
+    }
+    .buttonStyle(.plain)
+    .disabled(!look.showsCatchUp)
+    .accessibilityHidden(!look.showsCatchUp)
+    .accessibilityHint("Starts a conversation that begins with what happened while you were away.")
+    .accessibilityIdentifier("catch-up")
+  }
+
+  /// A round glass corner button's face. The two corner buttons draw their own glass, one size for both, because
+  /// the toolbar's glass would stay behind a button that hides.
+  private func cornerLabel(_ title: LocalizedStringKey, systemImage: String, isShown: Bool) -> some View {
+    Label(title, systemImage: systemImage)
+      .labelStyle(.iconOnly)
+      .frame(width: cornerButtonSize, height: cornerButtonSize)
+      .opacity(isShown ? 1 : 0)
+      .glassEffect(isShown ? .regular.interactive() : .identity, in: .circle)
   }
 
   @ContentBuilder
