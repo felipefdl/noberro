@@ -130,6 +130,17 @@ fn read_lines(path: &Path) -> Vec<Value> {
     .collect()
 }
 
+/// Where an agent with no project starts, and the name of the space made for it: `/tmp` on Unix, the system's temp
+/// folder elsewhere.
+fn scratch() -> (String, String) {
+  #[cfg(unix)]
+  let folder = "/tmp".to_owned();
+  #[cfg(not(unix))]
+  let folder = std::env::temp_dir().to_string_lossy().into_owned();
+  let name = Path::new(&folder).file_name().unwrap().to_string_lossy().into_owned();
+  (name, folder)
+}
+
 /// An open window showing space `s1` ("api", on `folder`), with one tab.
 fn open_window(folder: &str) -> Value {
   json!({"open": true, "shown": "s1", "spaces": [
@@ -199,8 +210,9 @@ async fn a_folder_no_space_has_gets_a_new_space_named_after_it() {
 
 #[tokio::test]
 async fn no_project_reuses_the_tmp_space_found_through_ls_when_the_reply_has_no_terminal() {
-  // The window lists /tmp by its real path (/private/tmp on macOS); real paths are compared.
-  let tmp = std::fs::canonicalize("/tmp").unwrap();
+  // The window lists the scratch folder by its real path (/private/tmp on macOS); real paths are compared.
+  let (_, scratch) = scratch();
+  let tmp = std::fs::canonicalize(&scratch).unwrap();
   let mut state = open_window("/elsewhere");
   state["spaces"]
     .as_array_mut()
@@ -217,7 +229,7 @@ async fn no_project_reuses_the_tmp_space_found_through_ls_when_the_reply_has_no_
     rig.window_actions(),
     [(
       "tab.new".to_owned(),
-      json!({"space": "s2", "name": "claude", "folder": "/tmp", "argv": ["/opt/bin/claude", "--verbose"],
+      json!({"space": "s2", "name": "claude", "folder": scratch, "argv": ["/opt/bin/claude", "--verbose"],
         "task": null, "focus": true})
     )]
   );
@@ -232,6 +244,7 @@ async fn no_project_reuses_the_tmp_space_found_through_ls_when_the_reply_has_no_
 
 #[tokio::test]
 async fn no_project_and_no_tmp_space_makes_one_and_never_uses_the_shown_space() {
+  let (name, folder) = scratch();
   let rig = Rig::new(&open_window("/elsewhere"));
   let outcome = rig
     .agents(None)
@@ -242,7 +255,7 @@ async fn no_project_and_no_tmp_space_makes_one_and_never_uses_the_shown_space() 
     rig.window_actions(),
     [(
       "space.new".to_owned(),
-      json!({"name": "tmp", "folder": "/tmp", "tab": "omp", "argv": ["omp"], "task": "search for flights",
+      json!({"name": name, "folder": folder, "tab": "omp", "argv": ["omp"], "task": "search for flights",
         "focus": true})
     )]
   );
@@ -394,6 +407,7 @@ async fn a_terminal_that_never_appears_is_an_error() {
 
 #[tokio::test]
 async fn the_default_template_starts_its_command_with_its_instructions_then_the_task() {
+  let (name, folder) = scratch();
   let rig = Rig::new(&open_window("/elsewhere"));
   let agents = rig.agents(Some("reviewer"));
   let outcome = agents.call("start_agent", json!({"task": "look at the tests"})).await;
@@ -402,7 +416,7 @@ async fn the_default_template_starts_its_command_with_its_instructions_then_the_
     rig.window_actions(),
     [(
       "space.new".to_owned(),
-      json!({"name": "tmp", "folder": "/tmp", "tab": "reviewer", "argv": ["claude"],
+      json!({"name": name, "folder": folder, "tab": "reviewer", "argv": ["claude"],
         "task": "Review carefully.\n\nlook at the tests", "focus": true})
     )]
   );
