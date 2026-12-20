@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use noberro_session::audio::{AudioDevice, AudioOpener, Levels, Pcm};
-use noberro_session::config::{Config, HerdrAppSettings, McpServerConfig};
+use noberro_session::config::{Config, McpServerConfig};
 use noberro_session::prompts::{
   AUTOMATIC_UPDATES, BACKEND_CONTEXT, BACKEND_INSTRUCTIONS, DEFAULT_INSTRUCTIONS, DEFERRED_OUTPUT, DIGEST_INSTRUCTIONS,
   UPDATES_ON_REQUEST,
@@ -2288,6 +2288,8 @@ fn mention(project: &str) -> Mention {
 /// A fake `herdr-app` is a shell script.
 #[cfg(unix)]
 mod herdr_window {
+  use noberro_session::config::HerdrAppSettings;
+
   use super::*;
 
   /// A stand-in for `herdr-app` that records its calls and keeps a list of overlays, so no test touches a real window.
