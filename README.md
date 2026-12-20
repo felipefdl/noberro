@@ -209,6 +209,15 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 You need Rust 1.100 or later, CMake with a C compiler (libopus, the audio codec of paired devices, is built from source), Xcode's command line tools, and [just](https://github.com/casey/just).
 
+On Linux, where the `noberro` command and the libraries build, install the development packages they link first (Debian and Ubuntu names):
+
+```sh
+sudo apt-get install pkg-config clang libclang-dev libasound2-dev libgtk-3-dev libayatana-appindicator3-dev \
+  libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libxcb-randr0-dev libxcb-render0-dev libxcb-shm0-dev \
+  libxcb-xfixes0-dev libwayland-dev libegl-dev libgbm-dev libdrm-dev libpipewire-0.3-dev libspa-0.2-dev \
+  libfontconfig-dev libfreetype-dev libvulkan-dev
+```
+
 ```sh
 git clone https://github.com/felipefdl/noberro.git
 cd noberro

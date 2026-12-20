@@ -53,7 +53,7 @@ The hc core on a development machine is in use. When testing against it:
 
 - Commit subjects are conventional, `type(scope): description` with `!` before the colon for a breaking change, because the publish workflow turns the commits since the last published release into its release notes.
 - `main` always builds for iOS and watchOS: Xcode Cloud archives every push to `main` for TestFlight (workflow `TestFlight`, product `Noberro`), so a Swift or `apple/project.yml` change passes `just apple-check` before it lands.
-- `just release <version>` is the whole desktop release. A stable version (`X.Y.Z`) needs its `CHANGELOG.md` section first; a version with a `-` (`0.3.0-rc.1`) needs none and stays a draft prerelease.
+- `just release <version>` is the whole desktop release. A stable version (`X.Y.Z`) needs its `CHANGELOG.md` section first; a version with a `-` (`0.3.0-rc.1`) needs none and stays a draft prerelease. A published release is never modified: fix forward with a new version.
 - Told to release:
   1. Pick the version from the commits since the latest published release (`gh release view --json tagName --jq .tagName`, then `git log --oneline <tag>..main`): a `feat` or a `!` raises the minor version, anything else the patch. With no published release yet, the version is the one `[workspace.package]` already holds, and `just release` tags `HEAD` without a bump commit.
   2. Unless `CHANGELOG.md` already has it, add `## <version> - <YYYY-MM-DD>` (today's date) at the top with one `- ` line per user-visible change, in user terms (the section opens the GitHub release notes), and commit it as `docs(changelog): <version>`.
