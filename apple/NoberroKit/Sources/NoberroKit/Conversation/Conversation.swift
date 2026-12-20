@@ -15,6 +15,8 @@ public final class Conversation {
   public private(set) var isMuted = false
   /// Microphone and speaker levels for meters.
   public private(set) var levels = AudioLevels.silent
+  /// Where the assistant's voice plays, once the conversation's audio has started; it follows every route change.
+  public private(set) var route: AudioRoute?
   /// A label for the tool call in progress, for a person.
   public private(set) var activeTool: String?
   /// The latest notice from the computer.
@@ -75,6 +77,7 @@ public final class Conversation {
     computerName = computer.computerName
     isMuted = false
     levels = .silent
+    route = nil
     activeTool = nil
     notice = nil
     transcript = []
@@ -305,7 +308,7 @@ public final class Conversation {
     }
   }
 
-  /// Updates the meters, reports a changed audio setup, and reports `played` at least every 100 ms while it changes,
+  /// Updates the meters and the route, reports a changed audio setup, and reports `played` at least every 100 ms while it changes,
   /// and once everything played.
   private func meter() async {
     while !Task.isCancelled {
@@ -316,6 +319,8 @@ public final class Conversation {
       }
       let current = audio.levels
       if levels != current { levels = current }
+      let currentRoute = audio.setup?.route
+      if route != currentRoute { route = currentRoute }
       guard let channel else { continue }
       reportSetup(on: channel)
       let position = audio.playedSamples
@@ -333,6 +338,7 @@ public final class Conversation {
     channel = nil
     activeTool = nil
     levels = .silent
+    route = nil
     if stoppingAudio { await audio.stop() }
     isEnding = false
     task = nil

@@ -22,7 +22,8 @@
   /// cancellation, noise suppression, gain) and the assistant's voice through a small jitter cushion.
   ///
   /// The audio session is play-and-record in voice chat mode, so it works on the built-in speaker, Bluetooth, and
-  /// CarPlay. A route or configuration change rebuilds the engine and keeps the queued voice; an interruption
+  /// CarPlay. On an iPhone the voice plays on the speaker rather than the receiver unless the person picks the
+  /// receiver (`SpeakerPreference`). A route or configuration change rebuilds the engine and keeps the queued voice; an interruption
   /// pauses it and the end of the interruption resumes it; a media services reset sets everything up again. Where
   /// voice processing is unavailable, as in some simulators, it runs without it, and with no audio input at all it
   /// only plays. `setup` says how it plays and records after it starts and after every route or configuration change.
@@ -41,6 +42,7 @@
     private var isRunning = false
     private var isInterrupted = false
     private var inputMode = AudioInputMode.none
+    private var speaker = SpeakerPreference()
     public private(set) var setup: AudioSetup?
     /// How much louder than the system volume the assistant's voice plays. Off by default, which leaves the voice
     /// untouched; a change applies at once, mid-conversation too. The meters are not affected.
@@ -70,6 +72,8 @@
         throw (error as? AudioError) ?? .engine(error.localizedDescription)
       }
       isRunning = true
+      speaker = SpeakerPreference()
+      keepSpeaker(after: .start)
       observe()
       refreshSetup()
       return stream
@@ -135,10 +139,33 @@
     private static func route(_ route: AVAudioSessionRouteDescription) -> AudioRoute {
       switch route.outputs.first?.portType {
       case .builtInSpeaker: .speaker
+      case .builtInReceiver: .receiver
       case .bluetoothHFP: .bluetoothHFP
       case .bluetoothA2DP: .bluetoothA2DP
       case .headphones: .wired
       case .carAudio: .carPlay
+      default: .other
+      }
+    }
+
+    /// Moves the voice to the speaker where `SpeakerPreference` says so. iPhone only: a watch has no receiver.
+    private func keepSpeaker(after cause: SpeakerPreference.Cause) {
+      #if os(iOS)
+        let session = AVAudioSession.sharedInstance()
+        guard speaker.usesSpeaker(on: Self.route(session.currentRoute), after: cause) else { return }
+        do {
+          try session.overrideOutputAudioPort(.speaker)
+        } catch {
+          Self.log.error("moving the voice to the speaker failed: \(error.localizedDescription)")
+        }
+      #endif
+    }
+
+    /// Why the route changed, from a route change's reason.
+    private nonisolated static func cause(_ reason: UInt?) -> SpeakerPreference.Cause {
+      switch reason.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:)) {
+      case .oldDeviceUnavailable: .deviceGone
+      case .override: .choice
       default: .other
       }
     }
@@ -159,8 +186,12 @@
           MainActor.assumeIsolated { self?.configurationChanged() }
         },
         center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) {
-          [weak self] _ in
-          MainActor.assumeIsolated { self?.refreshSetup() }
+          [weak self] notification in
+          let cause = Self.cause(notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt)
+          MainActor.assumeIsolated {
+            self?.keepSpeaker(after: cause)
+            self?.refreshSetup()
+          }
         },
         center.addObserver(forName: AVAudioSession.mediaServicesWereLostNotification, object: nil, queue: .main) {
           [weak self] _ in
@@ -205,6 +236,7 @@
         guard isRunning else { return }
         try startEngine()
         isInterrupted = false
+        keepSpeaker(after: .start)
         refreshSetup()
       } catch {
         Self.log.error("restarting audio failed: \(error.localizedDescription)")

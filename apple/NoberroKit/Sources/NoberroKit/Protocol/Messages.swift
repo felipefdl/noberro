@@ -68,7 +68,7 @@ public enum DeviceMessage: Equatable, Sendable {
       object = ["type": "end"]
     case .audioSetup(let setup):
       object = [
-        "type": "audio_setup", "route": setup.route.rawValue, "hardware_rate": Int(setup.hardwareRate.rounded()),
+        "type": "audio_setup", "route": setup.route.wireName, "hardware_rate": Int(setup.hardwareRate.rounded()),
         "output_rate": Int(setup.outputRate.rounded()), "input": setup.input.wireName,
       ]
     }

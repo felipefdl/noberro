@@ -4,6 +4,8 @@ import Foundation
 public enum AudioRoute: String, Sendable, Equatable {
   /// The device's own speaker.
   case speaker
+  /// The iPhone's receiver, the earpiece held to the ear.
+  case receiver
   /// Bluetooth hands-free (headset) audio.
   case bluetoothHFP = "bluetooth_hfp"
   /// Bluetooth stereo audio, played while the device's own microphone records.
@@ -12,8 +14,16 @@ public enum AudioRoute: String, Sendable, Equatable {
   case wired
   /// A car through CarPlay.
   case carPlay = "carplay"
-  /// Anything else: the iPhone's receiver, line out, USB, HDMI, Bluetooth LE.
+  /// Anything else: line out, USB, HDMI, Bluetooth LE.
   case other
+
+  /// Its name in `audio_setup`, which has no receiver: the receiver goes as `other`.
+  var wireName: String {
+    switch self {
+    case .receiver: AudioRoute.other.rawValue
+    default: rawValue
+    }
+  }
 }
 
 /// How the engine takes the microphone. Each mode falls back to the next when it cannot start.

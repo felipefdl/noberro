@@ -149,6 +149,21 @@ struct ConversationTests {
     #expect(setups(second) == [airPods])
   }
 
+  @Test func `the route follows the audio and clears when the conversation ends`() async {
+    let (conversation, channel) = await activeConversation()
+    #expect(conversation.route == nil)
+    audio.setup = AudioSetup(route: .speaker, hardwareRate: 48_000, outputRate: 48_000, input: .voiceProcessing)
+    await advance(clock, by: .milliseconds(50), step: .milliseconds(50))
+    #expect(conversation.route == .speaker)
+    audio.setup = AudioSetup(route: .receiver, hardwareRate: 48_000, outputRate: 48_000, input: .voiceProcessing)
+    await advance(clock, by: .milliseconds(50), step: .milliseconds(50))
+    #expect(conversation.route == .receiver)
+
+    channel.emit(.ended(ConversationEnd(reason: .hangup)))
+    await settle()
+    #expect(conversation.route == nil)
+  }
+
   @Test func `reports played every 100 ms while it changes and once drained`() async {
     let (_, channel) = await activeConversation()
     func played() -> [UInt64] {

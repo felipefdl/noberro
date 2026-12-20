@@ -65,6 +65,8 @@ struct MessageTests {
         "type": "audio_setup", "route": "speaker", "hardware_rate": 48_000, "output_rate": 44_100,
         "input": "voice_processing",
       ])
+    let receiver = AudioSetup(route: .receiver, hardwareRate: 48_000, outputRate: 48_000, input: .voiceProcessing)
+    #expect(try object(.audioSetup(receiver))["route"] as? String == "other")
   }
 
   @Test func `decodes every computer message`() {
