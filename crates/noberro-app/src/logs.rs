@@ -89,22 +89,22 @@ fn open(dir: &Path, now: SystemTime) -> Option<File> {
 
 /// A build that kept only the last run wrote it to `app.log` itself: that file gets a launch name of its own
 /// before the name is reused, so its run is kept too.
+#[cfg(unix)]
 fn keep_single_run_log(current: &Path) {
-  #[cfg(unix)]
+  use std::os::unix::fs::MetadataExt as _;
+  let Ok(metadata) = std::fs::metadata(current) else {
+    return;
+  };
+  if metadata.nlink() == 1
+    && let Ok(modified) = metadata.modified()
   {
-    use std::os::unix::fs::MetadataExt as _;
-    let Ok(metadata) = std::fs::metadata(current) else {
-      return;
-    };
-    if metadata.nlink() == 1
-      && let Ok(modified) = metadata.modified()
-    {
-      let _ = std::fs::rename(current, current.with_file_name(format!("app-{}.log", stamp(modified))));
-    }
+    let _ = std::fs::rename(current, current.with_file_name(format!("app-{}.log", stamp(modified))));
   }
-  #[cfg(not(unix))]
-  let _ = current;
 }
+
+/// Only Unix tells how many names a file has; elsewhere the old build's log is replaced.
+#[cfg(not(unix))]
+const fn keep_single_run_log(_current: &Path) {}
 
 /// Removes the launch logs in `dir` last written more than [`KEEP`] before `now`.
 fn prune(dir: &Path, now: SystemTime) {
