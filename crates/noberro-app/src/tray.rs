@@ -192,9 +192,13 @@ impl Tray {
     let glyph = Glyph::for_phase(&state.phase, state.muted);
     let mut images = HashMap::new();
     let image = image(&mut images, glyph)?;
-    let icon = TrayIconBuilder::new()
-      .with_id(APP_NAME)
-      .with_icon_templated(image)
+    let builder = TrayIconBuilder::new().with_id(APP_NAME);
+    // A template image follows the menu bar's light or dark look on macOS; other systems draw the icon as it is.
+    #[cfg(target_os = "macos")]
+    let builder = builder.with_icon_templated(image);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.with_icon(image);
+    let icon = builder
       .with_menu(Box::new(menu.clone()))
       .with_menu_on_left_click(false)
       .with_tooltip(tooltip(state))
@@ -249,7 +253,11 @@ impl Tray {
     if glyph != self.glyph {
       match image(&mut self.images, glyph) {
         Ok(image) => {
-          if let Err(error) = self.icon.set_icon_templated(Some(image)) {
+          #[cfg(target_os = "macos")]
+          let result = self.icon.set_icon_templated(Some(image));
+          #[cfg(not(target_os = "macos"))]
+          let result = self.icon.set_icon(Some(image));
+          if let Err(error) = result {
             tracing::warn!(%error, "could not change the tray icon");
           }
           self.glyph = glyph;
