@@ -475,12 +475,16 @@ fn fan(samples: usize, seed: &mut u32, state: &mut f32) -> Vec<i16> {
     .collect()
 }
 
-/// Feeds `seconds` of fan noise in 20 ms frames, as a device does, on paused time.
+/// Feeds `seconds` of fan noise in 20 ms frames on paused time and, as a device does, reports its playback as it
+/// goes: the start tone the conversation opens with plays out instead of keeping the conversation busy.
 async fn quiet_room(device: &RemoteDevice, seconds: u32) {
   let (mut seed, mut state) = (0x9e37_79b9_u32, 0.0f32);
+  let mut position = 0;
   for _ in 0..seconds * 50 {
     device.microphone(&fan(480, &mut seed, &mut state));
     tokio::time::sleep(Duration::from_millis(20)).await;
+    position += 480;
+    device.played(position);
   }
 }
 
