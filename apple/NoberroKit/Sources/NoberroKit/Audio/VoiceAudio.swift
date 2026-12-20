@@ -25,8 +25,9 @@
   /// The device's audio for a conversation: the microphone through the system's voice processing (echo
   /// cancellation, noise suppression, gain) and the assistant's voice through a small jitter cushion.
   ///
-  /// The audio session is play-and-record in voice chat mode, so it works on the built-in speaker, Bluetooth, and
-  /// CarPlay. On an iPhone the voice plays on the speaker unless the person picks the receiver, and moves to the
+  /// The audio session is play-and-record, so it works on the built-in speaker, Bluetooth, and CarPlay: in video chat
+  /// mode, the system's speakerphone mode, while an iPhone plays on its speaker, and in voice chat mode otherwise.
+  /// On an iPhone the voice plays on the speaker unless the person picks the receiver, and moves to the
   /// receiver while the phone is held to the ear, where the system turns the screen off (`SpeakerPreference`). A route
   /// or configuration change rebuilds the engine and keeps the queued voice; an interruption pauses it and the end of the interruption resumes it; a media services reset sets everything up again. Where
   /// voice processing is unavailable, as in some simulators, it runs without it, and with no audio input at all it
@@ -130,15 +131,19 @@
 
     private func configureSession() throws {
       let session = AVAudioSession.sharedInstance()
+      // On iPhone the mode owns the route: video chat is the system's speakerphone mode, with voice processing
+      // tuned for the speaker, and voice chat is its receiver mode.
       #if os(iOS)
+        let mode: AVAudioSession.Mode = defaultsToSpeaker ? .videoChat : .voiceChat
         let options: AVAudioSession.CategoryOptions =
           defaultsToSpeaker ? [.allowBluetoothHFP, .defaultToSpeaker] : [.allowBluetoothHFP]
       #else
+        let mode = AVAudioSession.Mode.voiceChat
         let options: AVAudioSession.CategoryOptions = [.allowBluetoothHFP]
       #endif
-      guard session.category != .playAndRecord || session.mode != .voiceChat || session.categoryOptions != options
+      guard session.category != .playAndRecord || session.mode != mode || session.categoryOptions != options
       else { return }
-      try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
+      try session.setCategory(.playAndRecord, mode: mode, options: options)
     }
 
     /// Reads the route and formats, and logs a change.
@@ -152,8 +157,18 @@
       setup = current
       let route = current.route.rawValue
       let input = current.input.rawValue
+      // The ports with their channel counts and the engine's own channel count tell a voice that plays on one
+      // speaker of a pair from one on the wrong route.
+      let ports = session.currentRoute.outputs
+        .map { "\($0.portType.rawValue) x\($0.channels?.count ?? 0)" }
+        .joined(separator: ", ")
+      let channels = engine.outputNode.outputFormat(forBus: 0).channelCount
       Self.log.notice(
-        "audio \(route, privacy: .public), \(current.hardwareRate)/\(current.outputRate) Hz, \(input, privacy: .public)"
+        """
+        audio \(route, privacy: .public), \(current.hardwareRate)/\(current.outputRate) Hz, \(input, privacy: .public), \
+        mode \(session.mode.rawValue, privacy: .public), ports \(ports, privacy: .public), \
+        engine channels \(channels)
+        """
       )
     }
 
