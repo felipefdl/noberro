@@ -1,7 +1,7 @@
 //! Self-update. Release builds check GitHub for a newer version, install it over the running bundle, and send
 //! [`UiEvent::UpdateReady`] so the menu offers a restart. There is no setting: every release build updates itself.
 //! Local builds never update, because `NOBERRO_UPDATES` is set only by the release workflow. Only macOS has an
-//! updater; `macos.rs` installs the downloaded bundle.
+//! updater; `macos.rs` installs the downloaded bundle, and only where that needs no password or dialog.
 
 mod macos;
 
@@ -31,13 +31,22 @@ pub fn start(controller: &Controller, ui: UiSender) {
   let work = controller.clone();
   controller.spawn(async move {
     tokio::time::sleep(FIRST_CHECK).await;
+    let mut told = false;
     loop {
       match work.spawn_blocking(check_and_install).await {
-        Ok(Ok(Some(version))) => {
+        Ok(Ok(Outcome::Ready(version))) => {
+          tracing::info!(%version, "update installed; it waits for a restart");
           let _ = ui.send(UiEvent::UpdateReady(version));
           return;
         }
-        Ok(Ok(None)) => {}
+        Ok(Ok(Outcome::Current)) => tracing::debug!("no newer version is published"),
+        // Once per run: the reason holds until the person moves the app, and the loop keeps checking.
+        Ok(Ok(Outcome::Blocked(reason))) => {
+          if !told {
+            tracing::warn!("update skipped: {reason}");
+            told = true;
+          }
+        }
         Ok(Err(error)) => tracing::warn!(%error, "update failed"),
         Err(error) => tracing::warn!(%error, "update check stopped"),
       }
@@ -46,9 +55,21 @@ pub fn start(controller: &Controller, ui: UiSender) {
   });
 }
 
-/// Checks the manifest and, when a newer version exists, downloads, verifies, and installs it. The installed
-/// version, or `None` when nothing newer is published.
-fn check_and_install() -> Result<Option<String>, String> {
+/// What one check came to.
+enum Outcome {
+  /// This version is installed over the running bundle.
+  Ready(String),
+  /// Nothing newer is published.
+  Current,
+  /// The running bundle cannot be replaced without asking, so nothing was downloaded; the reason says why.
+  Blocked(String),
+}
+
+/// Checks the manifest and, when a newer version exists, downloads, verifies, and installs it.
+fn check_and_install() -> Result<Outcome, String> {
+  if let Some(reason) = macos::blocked() {
+    return Ok(Outcome::Blocked(reason));
+  }
   let current: Version = env!("CARGO_PKG_VERSION").parse().map_err(|error| format!("{error}"))?;
   let config = Config {
     endpoints: vec![ENDPOINT.parse().map_err(|error| format!("{error}"))?],
@@ -60,12 +81,13 @@ fn check_and_install() -> Result<Option<String>, String> {
     .build()
     .map_err(|error| error.to_string())?;
   let Some(mut update) = updater.check().map_err(|error| error.to_string())? else {
-    return Ok(None);
+    return Ok(Outcome::Current);
   };
   update.timeout = Some(DOWNLOAD_TIMEOUT);
   let version = update.version.clone();
+  tracing::info!(%version, url = %update.download_url, "downloading update");
   macos::install(&update)?;
-  Ok(Some(version))
+  Ok(Outcome::Ready(version))
 }
 
 #[cfg(test)]
