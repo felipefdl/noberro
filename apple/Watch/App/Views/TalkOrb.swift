@@ -28,6 +28,60 @@ struct TalkOrb: View {
     .aspectRatio(1, contentMode: .fit)
     .accessibilityHidden(true)
   }
+
+  private func live(_ color: Color, side: Double) -> some View {
+    let meter = look.meter(level)
+    return ZStack {
+      Circle()
+        .fill(
+          EllipticalGradient(
+            colors: [color.opacity(meter.fill), color.opacity(meter.fill * 0.4)], endRadiusFraction: 0.5)
+        )
+        .scaleEffect(meter.scale)
+      Circle()
+        .strokeBorder(color.opacity(look.emphasis), lineWidth: 3)
+        .shadow(color: color.opacity(0.6 * meter.glow), radius: 8)
+      glyph
+        .font(.system(size: side * 0.32, weight: .semibold))
+        .foregroundStyle(color.opacity(look.emphasis))
+    }
+    .animation(look.animates ? .linear(duration: 0.1) : nil, value: meter)
+  }
+
+  @ContentBuilder
+  private func ready(_ color: Color, side: Double) -> some View {
+    if look.isLuminanceReduced {
+      Circle()
+        .strokeBorder(color.opacity(look.emphasis), lineWidth: 3)
+      label(side: side)
+        .foregroundStyle(color.opacity(look.emphasis))
+    } else {
+      Circle()
+        .fill(color.gradient)
+      label(side: side)
+        .foregroundStyle(Palette.onFill)
+    }
+  }
+
+  private func label(side: Double) -> some View {
+    VStack(spacing: side * 0.02) {
+      glyph
+        .font(.system(size: side * 0.28, weight: .semibold))
+      Text(look.status.title)
+        .font(.system(size: side * 0.2, weight: .semibold, design: .rounded))
+    }
+  }
+
+  /// The phase's symbol, changing with a replace effect and moving as the phase says while the screen animates.
+  private var glyph: some View {
+    let motion = look.symbolMotion
+    return Image(systemName: look.status.symbol)
+      .contentTransition(.symbolEffect(.replace))
+      .symbolEffect(.variableColor.iterative, options: .repeat(.continuous), isActive: motion == .progress)
+      .symbolEffect(.rotate, options: .repeat(.continuous), isActive: motion == .rotate)
+      .symbolEffect(.breathe, options: .repeat(.continuous), isActive: motion == .breathe)
+      .animation(look.animates ? .smooth : nil, value: look.status.symbol)
+  }
 }
 
 #Preview("Listening") {
