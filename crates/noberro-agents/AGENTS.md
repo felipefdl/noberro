@@ -1,13 +1,38 @@
 # crates/noberro-agents
 
-The herdr-core agent tools with no transport: the `hc connect` client, the tools behind the `Agents` API, output shaping, and the overview and watch state. Transports (the MCP server, the voice session) adapt `Agents` to their protocol.
+The herdr-core agent tools with no transport. `Agents` (`src/tools.rs`) is the whole API; the MCP server and the voice session adapt it to their protocols.
+
+## Modules
+
+- `hc/`: the `HcClient` pool of `hc connect` children (`client.rs`, `conn.rs`), `HcError`, and the typed methods' params and results (`types.rs`).
+- `tools.rs` and `tools/`: `Agents`, its `dispatch`, the catalog of names, descriptions, schemas, and hints (`tools/catalog.rs`), the overview tools (`tools/checks.rs`), `watch_agents` (`tools/watch.rs`), and what the session's digests read (`tools/digests.rs`).
+- `shape.rs`: tool output, capped at `shape::MAX_CHARS`. `overview.rs`: `check_agents` text. `memory.rs`: the check and ignore state file. `names.rs`: misheard names to known ones. `voice.rs`: the refusal of text that reports on the person.
+- `window.rs`: `Window`, the only code that runs `herdr-app`.
 
 ## Conventions
 
-- `tools/digests.rs` gives clients what an agent digest needs, never a tool: `Agents::agents_now` (live agents, most recently active first) and `Agents::digest_material` (the visible screen only, cleaned: a background read never reads history, which scrolls a full-screen program in the person's window). No model runs in this crate; the session summarizes.
-- No transport dependencies here: no `rmcp`, no `axum`. A tool is a catalog entry in `src/tools/catalog.rs` plus an arm in `Agents::dispatch`; its arguments are a `Deserialize + JsonSchema` struct.
-- Text a tool types into an agent (`send_message`'s `text`, `start_agent`'s `task`) is in the person's own voice, as if they typed it. Before touching hc or the window, both tools refuse a report about the person (a sentence beginning "The user" or "The person" and a reporting word such as "wants" or "asked"); `voice::reports_on_person` in `src/voice.rs` is the check, kept narrow so text about a product's users passes.
-- New hc methods get typed params and results in `src/hc/types.rs` that keep only the fields read; unknown fields are ignored.
-- Every tool behavior needs a `fake-hc` answer for it in `tests/support/fake_hc.rs`; tests never reach the real hc. Window behavior (starts) is driven against `fake-herdr-app` (`tests/support/fake_herdr_app.rs`); tests never reach a real window, and tools that do not start pass a `Window` whose program does not exist.
-- `fake-hc` and `fake-herdr-app` are `[[bin]]`s of this crate so tests can use `CARGO_BIN_EXE_*`; `noberro-mcp-server` builds the same files as `fake-hc-for-server` and `fake-herdr-app-for-server` for its own tests. They are test support, not product.
-- `window.rs` is the only code that runs `herdr-app`. Placement (real paths compared, local spaces only): a new tab in the first match of the space on the folder; a space where one of hc's terminals (foreground `cwd`) works in the folder (`Window::start` gets them as `Place::workers`; window.rs never talks to hc); the same for the repository root (nearest `.git`, below the home folder) and, for a linked worktree, the main checkout's root. Never a space on some other ancestor. Ties: the space whose matching terminal was active last, else the first listed. No match: a new space named after the folder. The folder is the project the person named (`cwd`: an existing absolute or `~` path, else a name matched against the window's spaces and the projects and folders agents work in; no match is an error, never a guess), or `/tmp` when no project was named. There is no "tab in the shown space". Starts wait up to `Pace::launch` per step; the voice session's peeks pass their own short timeout. `start_agent` builds the argv (a template's `command`, with its file's body ahead of the task as the first message; a command line split into words; a line with shell operators as `sh -c`), and the window runs it in the person's login shell. The search-path lookup (`with_search_path`) serves only the settings list and keeps a real command from being matched to a template name.
+- `HcClient` keeps one request in flight per child, because hc answers a connection's requests in order and a slow `terminal.wait` would hold up everything queued behind it. Concurrent calls take another child.
+- A tool is a catalog entry in `tools/catalog.rs` plus an arm in `Agents::dispatch`; its arguments are a `Deserialize + JsonSchema` struct beside its handler (`tools.rs` or `tools/`).
+- `send_message`'s description keeps its `wait_seconds` sentence last, starting ` With wait_seconds`: the voice session cuts the description there (`WAIT_SENTENCE` in `crates/noberro-session/src/tools/agents.rs`), and no test catches a reworded one.
+- An hc failure is a `ToolOutcome` with `is_error` and the `HcError` Display text, never a JSON-RPC or MCP error.
+- Waits are capped at `MAX_WAIT_SECONDS` (50 s) per call.
+- A new hc method gets typed params and results in `hc/types.rs` that keep only the fields read.
+- Every agent `start_agent` starts gets a tab in the Herdr window through `Window::start`, which opens the window when it is closed. When the window cannot be opened or `herdr-app` is missing, nothing starts and the tool says why; there is no detached start through hc, and `[herdr_app] enabled` does not change this.
+- `window.rs` never talks to hc: callers pass hc's terminals in as `Place::workers`. Which space a start goes to is documented on `space_for`; an unmatched project name is an error, never a guess.
+- `tools/digests.rs` reads only an agent's visible screen, never its history: a background history read scrolls a full-screen program in the person's window. No model runs in this crate.
+
+## Tests
+
+- `fake-hc` (`tests/support/fake_hc.rs`) stands in for `hc connect`; its module doc lists its flags and canned terminals. Give every new tool behavior a `fake-hc` answer rather than mocking `HcClient`.
+- `fake-herdr-app` (`tests/support/fake_herdr_app.rs`) stands in for `herdr-app` with a state file in `$HERDR_APP_HOME`. Tools that do not start agents get a `Window` whose program does not exist.
+- Both are `[[bin]]`s here so tests find them through `CARGO_BIN_EXE_*`. `noberro-mcp-server` builds both files and `noberro-session` builds `fake_hc.rs` under their own names, and their tests list and call the tools: after a change to a fake's flags or to the catalog, also run `just task noberro-mcp-server` and `just task noberro-session`.
+- Screen text fixtures live in `tests/fixtures/screens/`.
+
+```sh
+just task noberro-agents
+just t noberro-agents 'binary(start_agent)'
+```
+
+## Rules (from actual mistakes)
+
+1. Text a tool types into an agent (`send_message`'s `text`, `start_agent`'s `task`) is in the person's own voice. Both tools refuse a report about the person ("The user wants ...") before touching hc or the window; `voice::reports_on_person` is the check, kept narrow so text about a product's users passes.

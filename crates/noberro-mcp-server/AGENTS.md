@@ -1,8 +1,17 @@
 # crates/noberro-mcp-server
 
-The agent tools as an MCP server: `McpServer` adapts `noberro_agents::Agents` to rmcp, `server.rs` serves it over Streamable HTTP or stdio, and `auth.rs`, `token.rs`, and `setup.rs` cover the bearer token and client setup.
+`noberro_agents::Agents` as an MCP server: `mcp.rs` adapts it to rmcp, `server.rs` serves Streamable HTTP or stdio, `auth.rs` and `token.rs` guard the HTTP routes, and `setup.rs` prints the commands that add the server to agent harnesses.
 
 ## Conventions
 
-- Keep the adapter thin: tool names, descriptions, schemas, hints, and instructions come from `Agents`; do not restate them here.
-- The implementation name reported to clients is `noberro`; `setup` registers the server under the name `herdr`.
+- The adapter stays thin: tool names, descriptions, schemas, hints, and instructions come from `Agents`.
+- The implementation name reported to clients is `noberro` (`IMPLEMENTATION_NAME`); harnesses register the server as `herdr` (`setup::SERVER_NAME`).
+- The token file is read on every request, so a rotation applies at once. The token arrives as an `Authorization: Bearer` header or as the last path segment (`/mcp/<token>`) for clients that cannot send a header, so a request path is as secret as the token.
+
+## Tests
+
+`tests/http.rs` runs a real listener on an ephemeral port with `fake-hc-for-server` and `fake-herdr-app-for-server`, this crate's builds of the `noberro-agents` fakes.
+
+```sh
+just task noberro-mcp-server
+```
