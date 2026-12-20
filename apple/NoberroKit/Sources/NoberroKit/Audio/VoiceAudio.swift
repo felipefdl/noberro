@@ -27,9 +27,11 @@
   ///
   /// The audio session is play-and-record, so it works on the built-in speaker, Bluetooth, and CarPlay: in video chat
   /// mode, the system's speakerphone mode, while an iPhone plays on its speaker, and in voice chat mode otherwise.
-  /// On an iPhone the voice plays on the speaker unless the person picks the receiver, and moves to the
-  /// receiver while the phone is held to the ear, where the system turns the screen off (`SpeakerPreference`). A route
-  /// or configuration change rebuilds the engine and keeps the queued voice; an interruption pauses it and the end of the interruption resumes it; a media services reset sets everything up again. Where
+  /// On an iPhone the voice plays on the speaker unless the person chooses the receiver or a device from `outputs`, and
+  /// moves to the receiver while the phone is held to the ear, where the system turns the screen off
+  /// (`SpeakerPreference`). A route or configuration change rebuilds the engine and keeps the queued voice; an
+  /// interruption pauses it and the end of the interruption resumes it; a media services reset sets everything up
+  /// again. Where
   /// voice processing is unavailable, as in some simulators, it runs without it, and with no audio input at all it
   /// only plays. `setup` says how it plays and records after it starts and after every route or configuration change.
   @MainActor
@@ -56,6 +58,8 @@
       private var proximityToken: NotificationCenter.ObservationToken?
     #endif
     public private(set) var setup: AudioSetup?
+    public private(set) var outputs: [AudioOutput] = []
+    public private(set) var currentOutput: AudioOutput?
     /// How much louder than the system volume the assistant's voice plays. Off by default, which leaves the voice
     /// untouched; a change applies at once, mid-conversation too. The meters are not affected.
     public var boost = VoiceBoost.off {
@@ -85,12 +89,14 @@
       }
       isRunning = true
       speaker = SpeakerPreference()
+      refreshOutputs()
       routeOutput(after: .start)
       observe()
       #if os(iOS)
         watchProximity()
       #endif
       refreshSetup()
+      refreshOutputs()
       return stream
     }
 
@@ -110,6 +116,8 @@
       frames = nil
       playback.reset()
       setup = nil
+      outputs = []
+      currentOutput = nil
       do {
         try await AVAudioSession.sharedInstance().deactivate(options: [.notifyOthersOnDeactivation])
       } catch {
@@ -184,12 +192,98 @@
       }
     }
 
+    public func select(_ output: AudioOutput) {
+      #if os(iOS)
+        guard isRunning else { return }
+        Self.log.notice("choosing \(output.kind.rawValue, privacy: .public)")
+        let session = AVAudioSession.sharedInstance()
+        let inputs = session.availableInputs ?? []
+        // A call's route follows its input: the built-in microphone for the iPhone's own outputs, the device's own
+        // for a device.
+        let input =
+          output.isBuiltIn
+          ? inputs.first { $0.portType == .builtInMic } : inputs.first { $0.uid == output.id }
+        switch output.kind {
+        case .speaker: speaker.choice = .speaker
+        case .receiver: speaker.choice = .receiver
+        default: speaker.choice = .external
+        }
+        do {
+          if !output.isBuiltIn {
+            // A speaker override would keep the voice on the speaker whatever the input.
+            defaultsToSpeaker = true
+            try configureSession()
+            try session.overrideOutputAudioPort(.none)
+          }
+          try session.setPreferredInput(input)
+        } catch {
+          Self.log.error("choosing \(output.kind.rawValue, privacy: .public) failed: \(error.localizedDescription)")
+        }
+        refreshOutputs()
+        routeOutput(after: .choice)
+        refreshOutputs()
+      #endif
+    }
+
+    /// Reads the outputs to choose from and the one in use.
+    private func refreshOutputs() {
+      #if os(iOS)
+        guard isRunning else { return }
+        let session = AVAudioSession.sharedInstance()
+        let devices = (session.availableInputs ?? []).compactMap(Self.device)
+        let route = session.currentRoute
+        let current: AudioOutput
+        switch Self.route(route) {
+        case .speaker: current = .speaker
+        case .receiver: current = .receiver
+        case let kind:
+          let ports = Set(route.inputs.map(\.uid) + route.outputs.map(\.uid))
+          current =
+            devices.first { ports.contains($0.id) }
+            ?? AudioOutput(
+              id: route.outputs.first?.uid ?? kind.rawValue, kind: kind, name: route.outputs.first?.portName ?? "")
+        }
+        var available = [AudioOutput.speaker, .receiver] + devices
+        if !available.contains(current) { available.append(current) }
+        speaker.hasDevices = !devices.isEmpty
+        if outputs != available { outputs = available }
+        if currentOutput != current { currentOutput = current }
+      #endif
+    }
+
+    #if os(iOS)
+      /// A device a conversation can choose by its input port; nil for the iPhone's own microphone.
+      private static func device(_ port: AVAudioSessionPortDescription) -> AudioOutput? {
+        let kind: AudioRoute
+        switch port.portType {
+        case .builtInMic: return nil
+        case .bluetoothHFP: kind = .bluetoothHFP
+        case .headsetMic: kind = .wired
+        case .carAudio: kind = .carPlay
+        default: kind = .other
+        }
+        return AudioOutput(id: port.uid, kind: kind, name: port.portName)
+      }
+    #endif
+
     /// Moves the voice between the speaker and the receiver where `SpeakerPreference` says so. iPhone only: a watch
     /// has no receiver.
-    private func routeOutput(after event: SpeakerPreference.Event) {
+    /// - Parameter reason: The route change's reason, for the log.
+    private func routeOutput(after event: SpeakerPreference.Event, reason: UInt? = nil) {
       #if os(iOS)
         let session = AVAudioSession.sharedInstance()
-        guard let move = speaker.move(on: Self.route(session.currentRoute), after: event) else { return }
+        let output = Self.route(session.currentRoute)
+        guard let move = speaker.move(on: output, after: event) else {
+          if let wanted = speaker.wanted(on: output) {
+            Self.log.notice(
+              """
+              leaving the voice on the \(output.rawValue, privacy: .public) after \
+              \(String(describing: event), privacy: .public) (reason \(reason.map(String.init) ?? "none", privacy: .public)): \
+              moves to the \(wanted == .speaker ? "speaker" : "receiver", privacy: .public) did not hold
+              """)
+          }
+          return
+        }
         defaultsToSpeaker = move == .speaker
         do {
           try configureSession()
@@ -237,9 +331,8 @@
     /// Why the route changed, from a route change's reason.
     private nonisolated static func cause(_ reason: UInt?) -> SpeakerPreference.Event {
       switch reason.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:)) {
-      case .oldDeviceUnavailable: .deviceGone
-      case .override: .choice
-      default: .other
+      case .newDeviceAvailable, .oldDeviceUnavailable: .deviceChange
+      default: .routeChange
       }
     }
 
@@ -260,9 +353,10 @@
         },
         center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) {
           [weak self] notification in
-          let cause = Self.cause(notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt)
+          let reason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
           MainActor.assumeIsolated {
-            self?.routeOutput(after: cause)
+            self?.refreshOutputs()
+            self?.routeOutput(after: Self.cause(reason), reason: reason)
             self?.refreshSetup()
           }
         },
@@ -309,8 +403,10 @@
         guard isRunning else { return }
         try startEngine()
         isInterrupted = false
-        routeOutput(after: .start)
+        refreshOutputs()
+        routeOutput(after: .rebuild)
         refreshSetup()
+        refreshOutputs()
       } catch {
         Self.log.error("restarting audio failed: \(error.localizedDescription)")
       }

@@ -91,7 +91,8 @@ struct LoopbackTests {
     try await eventually("listening after the tone played") {
       transport.messages.last == .phase(.listening) && transport.messages.count > 3
     }
-    let turn = Array(transport.messages.dropFirst(3))
+    // The computer's confirmation of the mute state the device sends once ready lands anywhere in the turn.
+    let turn = transport.messages.dropFirst(3).filter { if case .muted = $0 { false } else { true } }
     #expect(turn.first == .phase(.thinking))
     #expect(
       turn.filter { if case .tool = $0 { true } else { false } } == [

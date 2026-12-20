@@ -11,12 +11,15 @@ import Observation
 public final class Conversation {
   /// Where the conversation is.
   public private(set) var state: ConversationState = .idle
-  /// The microphone's state, as the computer last reported it.
+  /// The microphone's state: the device's last request, until the computer changes it from its side. A conversation
+  /// starts unmuted.
   public private(set) var isMuted = false
   /// Microphone and speaker levels for meters.
   public private(set) var levels = AudioLevels.silent
-  /// Where the assistant's voice plays, once the conversation's audio has started; it follows every route change.
-  public private(set) var route: AudioRoute?
+  /// The outputs the voice can play on now, once the conversation's audio has started.
+  public private(set) var outputs: [AudioOutput] = []
+  /// The output the voice plays on, once the conversation's audio has started; it follows every route change.
+  public private(set) var output: AudioOutput?
   /// A label for the tool call in progress, for a person.
   public private(set) var activeTool: String?
   /// The latest notice from the computer.
@@ -52,6 +55,9 @@ public final class Conversation {
   @ObservationIgnored private var lastPlayedAt = Duration.zero
   @ObservationIgnored private var isEnding = false
   @ObservationIgnored private var lastSetupSent: AudioSetup?
+  /// The mute states sent on this stream that the computer has not confirmed yet, oldest first: the computer confirms
+  /// each in order, and what it reports until the last is an echo of an earlier request.
+  @ObservationIgnored private var pendingMutes: [Bool] = []
 
   /// - Parameters:
   ///   - transport: Opens talk streams.
@@ -77,7 +83,8 @@ public final class Conversation {
     computerName = computer.computerName
     isMuted = false
     levels = .silent
-    route = nil
+    outputs = []
+    output = nil
     activeTool = nil
     notice = nil
     transcript = []
@@ -85,6 +92,20 @@ public final class Conversation {
     phase = .connecting
     isEnding = false
     task = Task { await run(mode, with: computer.id) }
+  }
+
+  /// Moves the voice to one of `outputs`. Ignored when no conversation is open.
+  public func select(_ output: AudioOutput) {
+    guard state.isLive else { return }
+    audio.select(output)
+    refreshOutputs()
+  }
+
+  private func refreshOutputs() {
+    let available = audio.outputs
+    if outputs != available { outputs = available }
+    let current = audio.currentOutput
+    if output != current { output = current }
   }
 
   /// Hangs up: the computer ends the conversation. Ignored when there is none.
@@ -104,10 +125,13 @@ public final class Conversation {
     }
   }
 
-  /// Mutes or unmutes the microphone. The computer confirms with the state it applied.
+  /// Mutes or unmutes the microphone, at once on this device; the computer confirms with the state it applied. Before
+  /// the stream is ready, the state goes once it is.
   public func setMuted(_ muted: Bool) {
     isMuted = muted
-    channel?.send(.mute(muted))
+    guard let channel else { return }
+    pendingMutes.append(muted)
+    channel.send(.mute(muted))
   }
 
   // MARK: Run
@@ -168,6 +192,7 @@ public final class Conversation {
       let outcome = await receive(on: opened)
       opened.close()
       channel = nil
+      pendingMutes = []
       switch outcome {
       case .ended(let end):
         return end
@@ -212,6 +237,9 @@ public final class Conversation {
           }
           wasReady = true
           becomeReady(opened, server: server)
+        case .message(.muted) where !wasReady:
+          // The computer's mute from before this device sent its own state.
+          break
         case .message(let message):
           if let end = apply(message) { return .ended(end) }
         }
@@ -229,7 +257,10 @@ public final class Conversation {
     lastPlayedSent = 0
     lastPlayedAt = ticker.now()
     state = .active(phase)
-    if isMuted { opened.send(.mute(true)) }
+    // The device's state wins: a new conversation starts unmuted whatever the computer's session last had, and a
+    // resume keeps the device's.
+    pendingMutes = [isMuted]
+    opened.send(.mute(isMuted))
     lastSetupSent = nil
     reportSetup(on: opened)
   }
@@ -256,7 +287,11 @@ public final class Conversation {
         markStarted()
       }
     case .muted(let muted):
-      isMuted = muted
+      if let first = pendingMutes.first {
+        if first == muted { pendingMutes.removeFirst() }
+      } else {
+        isMuted = muted
+      }
     case .flush:
       audio.flush()
     case .transcript(let line):
@@ -308,7 +343,7 @@ public final class Conversation {
     }
   }
 
-  /// Updates the meters and the route, reports a changed audio setup, and reports `played` at least every 100 ms while it changes,
+  /// Updates the meters and the outputs, reports a changed audio setup, and reports `played` at least every 100 ms while it changes,
   /// and once everything played.
   private func meter() async {
     while !Task.isCancelled {
@@ -319,8 +354,7 @@ public final class Conversation {
       }
       let current = audio.levels
       if levels != current { levels = current }
-      let currentRoute = audio.setup?.route
-      if route != currentRoute { route = currentRoute }
+      refreshOutputs()
       guard let channel else { continue }
       reportSetup(on: channel)
       let position = audio.playedSamples
@@ -336,9 +370,11 @@ public final class Conversation {
   private func finish(_ end: ConversationEnd, stoppingAudio: Bool) async {
     channel?.close()
     channel = nil
+    pendingMutes = []
     activeTool = nil
     levels = .silent
-    route = nil
+    outputs = []
+    output = nil
     if stoppingAudio { await audio.stop() }
     isEnding = false
     task = nil

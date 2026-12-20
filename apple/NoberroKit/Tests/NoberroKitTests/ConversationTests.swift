@@ -106,6 +106,9 @@ struct ConversationTests {
     await settle()
     #expect(channel.audioFrames == 2)
 
+    // The computer confirms the state sent when ready and the mute, then unmutes from its side.
+    channel.emit(.muted(false))
+    channel.emit(.muted(true))
     channel.emit(.muted(false))
     await settle()
     #expect(!conversation.isMuted)
@@ -149,19 +152,101 @@ struct ConversationTests {
     #expect(setups(second) == [airPods])
   }
 
-  @Test func `the route follows the audio and clears when the conversation ends`() async {
+  @Test func `the outputs follow the audio and clear when the conversation ends`() async {
     let (conversation, channel) = await activeConversation()
-    #expect(conversation.route == nil)
-    audio.setup = AudioSetup(route: .speaker, hardwareRate: 48_000, outputRate: 48_000, input: .voiceProcessing)
+    #expect(conversation.outputs.isEmpty)
+    #expect(conversation.output == nil)
+    let headset = AudioOutput(id: "headset-1", kind: .bluetoothHFP, name: "Jordan's Headset")
+    audio.outputs = [.speaker, .receiver, headset]
+    audio.currentOutput = .speaker
     await advance(clock, by: .milliseconds(50), step: .milliseconds(50))
-    #expect(conversation.route == .speaker)
-    audio.setup = AudioSetup(route: .receiver, hardwareRate: 48_000, outputRate: 48_000, input: .voiceProcessing)
+    #expect(conversation.outputs == [.speaker, .receiver, headset])
+    #expect(conversation.output == .speaker)
+    audio.currentOutput = headset
     await advance(clock, by: .milliseconds(50), step: .milliseconds(50))
-    #expect(conversation.route == .receiver)
+    #expect(conversation.output == headset)
 
     channel.emit(.ended(ConversationEnd(reason: .hangup)))
     await settle()
-    #expect(conversation.route == nil)
+    #expect(conversation.outputs.isEmpty)
+    #expect(conversation.output == nil)
+  }
+
+  @Test func `choosing an output reaches the audio at once, in any phase and muted`() async {
+    let (conversation, channel) = await activeConversation()
+    audio.outputs = [.speaker, .receiver]
+    audio.currentOutput = .speaker
+    conversation.select(.receiver)
+    #expect(audio.selections == [.receiver])
+    #expect(conversation.output == .receiver)
+
+    conversation.setMuted(true)
+    channel.emit(.phase(.speaking))
+    await settle()
+    conversation.select(.speaker)
+    #expect(audio.selections == [.receiver, .speaker])
+    #expect(conversation.output == .speaker)
+  }
+
+  @Test func `choosing an output is ignored without a conversation`() async {
+    let conversation = makeConversation()
+    conversation.select(.receiver)
+    #expect(audio.selections.isEmpty)
+  }
+
+  @Test func `a conversation starts unmuted although the computer reports muted after ready`() async {
+    let channel = transport.willOpen()
+    let conversation = makeConversation()
+    conversation.start(with: .studio)
+    await settle()
+    channel.emit(.muted(true))
+    channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio"))
+    channel.emit(.muted(true))
+    await settle()
+    #expect(channel.sent == [.hello(.talk), .mute(false)])
+    #expect(!conversation.isMuted)
+    channel.emit(.muted(false))
+    await settle()
+    #expect(!conversation.isMuted)
+  }
+
+  @Test func `quick mutes and unmutes end where the last tap left them, with the echoes late and in order`() async {
+    let (conversation, channel) = await activeConversation()
+    var shown: [Bool] = []
+    for muted in [true, false, true, false] {
+      conversation.setMuted(muted)
+      shown.append(conversation.isMuted)
+    }
+    #expect(shown == [true, false, true, false])
+    for echo in [false, true, false, true, false] {
+      channel.emit(.muted(echo))
+      await settle()
+      #expect(!conversation.isMuted, "after the echo \(echo)")
+    }
+  }
+
+  @Test func `a mute from the computer with nothing pending applies`() async {
+    let (conversation, channel) = await activeConversation()
+    channel.emit(.muted(false))
+    await settle()
+    channel.emit(.muted(true))
+    await settle()
+    #expect(conversation.isMuted)
+  }
+
+  @Test func `a resume keeps the device's mute`() async {
+    let (conversation, first) = await activeConversation()
+    conversation.setMuted(true)
+    let second = transport.willOpen()
+    first.drop()
+    await settle()
+    #expect(conversation.isMuted)
+    second.emit(.muted(false))
+    second.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio"))
+    second.emit(.muted(false))
+    await settle()
+    #expect(second.sent == [.hello(.resume), .mute(true)])
+    #expect(conversation.isMuted)
   }
 
   @Test func `reports played every 100 ms while it changes and once drained`() async {
@@ -315,7 +400,7 @@ struct ConversationTests {
     await settle()
     resumed.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Office"))
     await settle()
-    #expect(resumed.sent == [.hello(.resume)])
+    #expect(resumed.sent == [.hello(.resume), .mute(false)])
     #expect(transport.computers == [PairedLink.office.id, PairedLink.office.id])
 
     // Another start is ignored while this one is live, whichever computer it names.

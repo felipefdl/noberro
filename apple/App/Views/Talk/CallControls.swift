@@ -11,52 +11,70 @@ struct CallControls: View {
     let conversation = model.conversation
     let isMuted = conversation.isMuted
     let diameter = min(scaledDiameter, 96)
-    let route = AudioRouteLabel(conversation.route)
-    GlassEffectContainer {
-      HStack(alignment: .top, spacing: 0) {
-        CallControl(title: "Audio") {
+    let route = AudioRouteLabel(conversation.output)
+    HStack(alignment: .top, spacing: 0) {
+      CallControl(title: "Audio") {
+        Menu {
+          Picker("Audio", selection: outputSelection) {
+            ForEach(conversation.outputs) { output in
+              let label = AudioRouteLabel(output)
+              Label(label.name, systemImage: label.symbol).tag(output.id)
+            }
+          }
+          .pickerStyle(.inline)
+        } label: {
           Image(systemName: route.symbol)
             .contentTransition(.symbolEffect(.replace))
-            .frame(width: diameter, height: diameter)
-            .glassEffect(.regular, in: .circle)
-            .overlay { RoutePicker() }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Audio")
-            .accessibilityValue(route.name)
-            .accessibilityHint("Chooses where the voice plays.")
-            .accessibilityAddTraits(.isButton)
-            .accessibilityIdentifier("audio")
         }
-
-        CallControl(title: "End") {
-          Button {
-            model.end()
-          } label: {
-            Image(systemName: "phone.down.fill")
-          }
-          .buttonStyle(CallButtonStyle(glass: .regular.tint(.red), diameter: diameter))
-          .foregroundStyle(.white)
-          .accessibilityLabel("End conversation")
-          .accessibilityIdentifier("end")
-        }
-
-        CallControl(title: "Mute") {
-          Button {
-            model.setMuted(!isMuted)
-          } label: {
-            Image(systemName: isMuted ? "mic.slash.fill" : "mic.fill")
-              .contentTransition(.symbolEffect(.replace))
-          }
-          // Muted is a white disc with a black glyph in both appearances, as on a phone call.
-          .buttonStyle(CallButtonStyle(glass: isMuted ? .regular.tint(.white) : .regular, diameter: diameter))
-          .foregroundStyle(isMuted ? Color.black : Color.primary)
-          .accessibilityLabel("Mute")
-          .accessibilityValue(isMuted ? "On" : "Off")
-          .accessibilityIdentifier("mute")
-        }
+        .menuStyle(.button)
+        .menuIndicator(.hidden)
+        .buttonStyle(CallButtonStyle(glass: .regular, diameter: diameter))
+        .foregroundStyle(Color.primary)
+        .accessibilityLabel("Audio")
+        .accessibilityValue(route.name)
+        .accessibilityHint("Chooses where the voice plays.")
+        .accessibilityIdentifier("audio")
       }
-      .font(.title2)
-      .frame(maxWidth: 360)
+
+      CallControl(title: "End") {
+        Button {
+          model.end()
+        } label: {
+          Image(systemName: "phone.down.fill")
+        }
+        .buttonStyle(CallButtonStyle(glass: .regular.tint(.red), diameter: diameter))
+        .foregroundStyle(.white)
+        .accessibilityLabel("End conversation")
+        .accessibilityIdentifier("end")
+      }
+
+      CallControl(title: "Mute") {
+        Button {
+          model.setMuted(!isMuted)
+        } label: {
+          Image(systemName: isMuted ? "mic.slash.fill" : "mic.fill")
+            .contentTransition(.symbolEffect(.replace))
+        }
+        // Muted is a white disc with a black glyph in both appearances, as on a phone call.
+        .buttonStyle(CallButtonStyle(glass: isMuted ? .regular.tint(.white) : .regular, diameter: diameter))
+        .foregroundStyle(isMuted ? Color.black : Color.primary)
+        .accessibilityLabel("Mute")
+        .accessibilityValue(isMuted ? "On" : "Off")
+        .accessibilityIdentifier("mute")
+      }
+    }
+    .font(.title2)
+    .frame(maxWidth: 360)
+  }
+
+  /// The output in use, and choosing another.
+  private var outputSelection: Binding<String> {
+    let conversation = model.conversation
+    return Binding {
+      conversation.output?.id ?? ""
+    } set: { id in
+      guard let output = conversation.outputs.first(where: { $0.id == id }) else { return }
+      conversation.select(output)
     }
   }
 }

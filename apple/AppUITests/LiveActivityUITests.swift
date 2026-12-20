@@ -95,7 +95,7 @@ final class LiveActivityUITests: XCTestCase {
     // A tap while the app is still coming forward lands on nothing.
     XCTAssertTrue(app.wait(for: .runningForeground, timeout: 5))
     sleep(1)
-    // The computer's session keeps its mute into the next conversation, so the test leaves it unmuted.
+    // The app unmutes what the activity muted.
     app.buttons["mute"].tap()
     poll(phase, label: "Listening", timeout: 5)
     app.buttons["end"].tap()

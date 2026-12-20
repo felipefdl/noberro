@@ -120,7 +120,7 @@ Audio frames are the microphone, already echo-cancelled by the device, one packe
 | `type` | Fields | Meaning |
 | --- | --- | --- |
 | `hello` | `protocol: 2`, `start: "talk" \| "brief" \| "resume"` | The first frame, required. `talk` opens a conversation, or takes over the one open at the computer. `brief` does the same and asks for a spoken catch-up. `resume` continues the conversation this device held when its last stream dropped. |
-| `mute` | `muted: bool` | Mutes or unmutes the microphone. |
+| `mute` | `muted: bool` | Mutes or unmutes the microphone. Sent with the device's state once the stream is ready, on a new conversation (unmuted) and on a resume alike, then on every change; the device's state wins over the computer's from before. |
 | `played` | `position: u64` | How many samples of this stream's audio frames (480 a frame) the device has played or dropped so far. Sent at least every 100 ms while it changes, and once more when everything received has played. |
 | `end` | | The person hung up. The computer ends the conversation and answers `ended`. |
 | `audio_setup` | `route: "speaker" \| "bluetooth_hfp" \| "bluetooth_a2dp" \| "wired" \| "carplay" \| "other"`, `hardware_rate: u32`, `output_rate: u32`, `input: "voice_processing" \| "plain" \| "none"` | How the device plays and records: where it plays, the hardware's sample rate and its output's in Hz, and how it takes the microphone. Sent after `ready` and after every route or configuration change. The computer logs it. |

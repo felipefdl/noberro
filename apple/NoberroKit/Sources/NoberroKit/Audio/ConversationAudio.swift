@@ -27,10 +27,20 @@ public protocol ConversationAudio: AnyObject {
   var levels: AudioLevels { get }
   /// How the device plays and records now, once audio has started; it changes with the route.
   var setup: AudioSetup? { get }
+  /// The outputs the voice can play on now, once audio has started; it changes with the devices around. Empty where
+  /// there is nothing to choose, as on a watch.
+  var outputs: [AudioOutput] { get }
+  /// The output the voice plays on now, once audio has started.
+  var currentOutput: AudioOutput? { get }
+  /// Moves the voice to one of `outputs`.
+  func select(_ output: AudioOutput)
 }
 
 extension ConversationAudio {
   public var setup: AudioSetup? { nil }
+  public var outputs: [AudioOutput] { [] }
+  public var currentOutput: AudioOutput? { nil }
+  public func select(_ output: AudioOutput) {}
 }
 
 /// A `PlaybackQueue` and the boost after it, shared between the main actor and the render thread.

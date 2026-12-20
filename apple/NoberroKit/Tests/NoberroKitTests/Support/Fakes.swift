@@ -87,6 +87,10 @@ final class FakeAudio: ConversationAudio {
   var isPlaybackDrained = false
   var levels = AudioLevels.silent
   var setup: AudioSetup?
+  var outputs: [AudioOutput] = []
+  var currentOutput: AudioOutput?
+  /// The outputs chosen, in order; choosing one makes it the current one.
+  private(set) var selections: [AudioOutput] = []
   private(set) var enqueued: [Data] = []
   private(set) var flushes = 0
   private(set) var resets = 0
@@ -118,6 +122,11 @@ final class FakeAudio: ConversationAudio {
   func resetPlayback() {
     resets += 1
     playedSamples = 0
+  }
+
+  func select(_ output: AudioOutput) {
+    selections.append(output)
+    currentOutput = output
   }
 
   func speak() { microphone?.yield(Data(count: 960)) }
