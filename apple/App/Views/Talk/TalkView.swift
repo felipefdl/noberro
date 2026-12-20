@@ -9,21 +9,32 @@ struct TalkView: View {
 
   var body: some View {
     let conversation = model.conversation
-    FillingScrollView {
-      VStack(spacing: 0) {
-        header
-        Spacer(minLength: 32)
-        VoiceControl()
-          .frame(width: 216, height: 216)
-        StatusText()
-          .padding(.top, 28)
-        Spacer(minLength: 32)
-        controls
+    // The tile and the controls sit on the screen's centerline, as on a call screen; only the header keeps clear of
+    // what the system draws at the sides, such as the status items beside a camera at the display's edge.
+    GeometryReader { proxy in
+      let insets = proxy.safeAreaInsets
+      FillingScrollView {
+        VStack(spacing: 0) {
+          ViewThatFits(in: .horizontal) {
+            header(showsCatchUpTitle: true)
+            header(showsCatchUpTitle: false)
+          }
+          .padding(.leading, insets.leading)
+          .padding(.trailing, insets.trailing)
+          Spacer(minLength: 32)
+          VoiceControl()
+            .frame(width: 216, height: 216)
+          StatusText()
+            .padding(.top, 28)
+          Spacer(minLength: 32)
+          controls
+        }
+        .padding(.horizontal, 24)
+        .padding(.vertical, 16)
+        .frame(maxWidth: 560 + insets.leading + insets.trailing)
+        .frame(maxWidth: .infinity)
       }
-      .padding(.horizontal, 24)
-      .padding(.vertical, 16)
-      .frame(maxWidth: 560)
-      .frame(maxWidth: .infinity)
+      .ignoresSafeArea(.container, edges: .horizontal)
     }
     .background { WaveBackground() }
     .sheet(isPresented: $showsSettings) {
@@ -34,26 +45,36 @@ struct TalkView: View {
     }
   }
 
-  /// The computer, then Catch me up while no conversation is open, and Settings. The computer's name gives way first.
-  private var header: some View {
+  /// The computer, then Catch me up while no conversation is open, and Settings. Catch me up drops its title to keep
+  /// the computer's name whole; which form fits depends on the name and the width, never on the conversation.
+  private func header(showsCatchUpTitle: Bool) -> some View {
     let isLive = model.conversation.state.isLive
     return HStack(alignment: .center, spacing: 8) {
       ComputerSwitcher()
+        .fixedSize(horizontal: showsCatchUpTitle, vertical: false)
       Spacer(minLength: 8)
       Button {
         model.start(.brief)
       } label: {
-        Label("Catch me up", systemImage: "text.bubble")
-          .font(.subheadline.weight(.semibold))
-          .lineLimit(1)
-          .frame(minHeight: 44)
+        if showsCatchUpTitle {
+          Label("Catch me up", systemImage: "text.bubble")
+            .font(.subheadline.weight(.semibold))
+            .lineLimit(1)
+            .frame(minHeight: 30)
+        } else {
+          Image(systemName: "text.bubble")
+            .font(.title3)
+            .frame(minWidth: 30, minHeight: 30)
+        }
       }
       .buttonStyle(.glass)
+      .buttonBorderShape(showsCatchUpTitle ? .capsule : .circle)
       .fixedSize()
       .layoutPriority(1)
       .opacity(isLive ? 0 : 1)
       .allowsHitTesting(!isLive)
       .accessibilityHidden(isLive)
+      .accessibilityLabel("Catch me up")
       .accessibilityHint("Starts a conversation that begins with what happened while you were away.")
       .accessibilityIdentifier("catch-up")
 
@@ -62,7 +83,7 @@ struct TalkView: View {
       } label: {
         Image(systemName: "gearshape")
           .font(.title3)
-          .frame(minWidth: 44, minHeight: 44)
+          .frame(minWidth: 30, minHeight: 30)
       }
       .buttonStyle(.glass)
       .buttonBorderShape(.circle)
