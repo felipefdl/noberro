@@ -37,6 +37,18 @@ jobs:
         with:
           tool: just,cargo-nextest,cargo-deny,cargo-audit,cargo-machete
 
+      # The menu bar app (GPUI, the GTK tray), audio (ALSA), and screen capture (xcap: X11, Wayland, PipeWire, EGL,
+      # GBM) link system libraries on Linux; bindgen needs libclang.
+      - name: Install Linux system packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config clang libclang-dev libasound2-dev libgtk-3-dev libayatana-appindicator3-dev \
+            libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libxcb-randr0-dev libxcb-render0-dev libxcb-shm0-dev \
+            libxcb-xfixes0-dev libwayland-dev libegl-dev libgbm-dev libdrm-dev libpipewire-0.3-dev \
+            libspa-0.2-dev libfontconfig-dev libfreetype-dev libvulkan-dev
+
       - name: Quality gate
         shell: bash
         run: just check
