@@ -1,0 +1,3 @@
+# CI runs every test and reports every failure at once; a failure still fails the gate.
+[profile.ci]
+fail-fast = false
