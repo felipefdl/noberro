@@ -5633,7 +5633,7 @@ dependencies = [
 
 [[package]]
 name = "noberro-agents"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "dirs 7.0.0",
@@ -5650,7 +5650,7 @@ dependencies = [
 
 [[package]]
 name = "noberro-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "cargo-packager-updater",
@@ -5681,7 +5681,7 @@ dependencies = [
 
 [[package]]
 name = "noberro-audio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "block2 0.6.2",
  "coreaudio-rs",
@@ -5703,7 +5703,7 @@ dependencies = [
 
 [[package]]
 name = "noberro-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "jiff 1.1.1",
@@ -5720,7 +5720,7 @@ dependencies = [
 
 [[package]]
 name = "noberro-mcp-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -5736,7 +5736,7 @@ dependencies = [
 
 [[package]]
 name = "noberro-remote"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -5769,7 +5769,7 @@ dependencies = [
 
 [[package]]
 name = "noberro-session"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arboard",
  "base64 0.23.1",
