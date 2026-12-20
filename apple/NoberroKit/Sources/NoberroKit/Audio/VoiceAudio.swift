@@ -3,6 +3,10 @@
   import Foundation
   import os
 
+  #if os(iOS)
+    import UIKit
+  #endif
+
   /// Why the audio system could not start.
   public enum AudioError: Error, Equatable, LocalizedError {
     case unsupportedFormat
@@ -22,9 +26,9 @@
   /// cancellation, noise suppression, gain) and the assistant's voice through a small jitter cushion.
   ///
   /// The audio session is play-and-record in voice chat mode, so it works on the built-in speaker, Bluetooth, and
-  /// CarPlay. On an iPhone the voice plays on the speaker rather than the receiver unless the person picks the
-  /// receiver (`SpeakerPreference`). A route or configuration change rebuilds the engine and keeps the queued voice; an interruption
-  /// pauses it and the end of the interruption resumes it; a media services reset sets everything up again. Where
+  /// CarPlay. On an iPhone the voice plays on the speaker unless the person picks the receiver, and moves to the
+  /// receiver while the phone is held to the ear, where the system turns the screen off (`SpeakerPreference`). A route
+  /// or configuration change rebuilds the engine and keeps the queued voice; an interruption pauses it and the end of the interruption resumes it; a media services reset sets everything up again. Where
   /// voice processing is unavailable, as in some simulators, it runs without it, and with no audio input at all it
   /// only plays. `setup` says how it plays and records after it starts and after every route or configuration change.
   @MainActor
@@ -43,6 +47,13 @@
     private var isInterrupted = false
     private var inputMode = AudioInputMode.none
     private var speaker = SpeakerPreference()
+    /// The session's options include `.defaultToSpeaker`. Off while the voice is on the receiver for the ear: with it,
+    /// removing the speaker override leaves the voice on the speaker.
+    private var defaultsToSpeaker = true
+    #if os(iOS)
+      /// Follows the proximity sensor while audio runs, and after it stops until the sensor reads far.
+      private var proximityToken: NotificationCenter.ObservationToken?
+    #endif
     public private(set) var setup: AudioSetup?
     /// How much louder than the system volume the assistant's voice plays. Off by default, which leaves the voice
     /// untouched; a change applies at once, mid-conversation too. The meters are not affected.
@@ -73,8 +84,11 @@
       }
       isRunning = true
       speaker = SpeakerPreference()
-      keepSpeaker(after: .start)
+      routeOutput(after: .start)
       observe()
+      #if os(iOS)
+        watchProximity()
+      #endif
       refreshSetup()
       return stream
     }
@@ -86,6 +100,10 @@
       messageTokens.removeAll()
       for observer in observers { NotificationCenter.default.removeObserver(observer) }
       observers.removeAll()
+      #if os(iOS)
+        stopWatchingProximity()
+      #endif
+      defaultsToSpeaker = true
       tearDownEngine()
       frames?.finish()
       frames = nil
@@ -113,10 +131,13 @@
     private func configureSession() throws {
       let session = AVAudioSession.sharedInstance()
       #if os(iOS)
-        let options: AVAudioSession.CategoryOptions = [.allowBluetoothHFP, .defaultToSpeaker]
+        let options: AVAudioSession.CategoryOptions =
+          defaultsToSpeaker ? [.allowBluetoothHFP, .defaultToSpeaker] : [.allowBluetoothHFP]
       #else
         let options: AVAudioSession.CategoryOptions = [.allowBluetoothHFP]
       #endif
+      guard session.category != .playAndRecord || session.mode != .voiceChat || session.categoryOptions != options
+      else { return }
       try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
     }
 
@@ -148,21 +169,58 @@
       }
     }
 
-    /// Moves the voice to the speaker where `SpeakerPreference` says so. iPhone only: a watch has no receiver.
-    private func keepSpeaker(after cause: SpeakerPreference.Cause) {
+    /// Moves the voice between the speaker and the receiver where `SpeakerPreference` says so. iPhone only: a watch
+    /// has no receiver.
+    private func routeOutput(after event: SpeakerPreference.Event) {
       #if os(iOS)
         let session = AVAudioSession.sharedInstance()
-        guard speaker.usesSpeaker(on: Self.route(session.currentRoute), after: cause) else { return }
+        guard let move = speaker.move(on: Self.route(session.currentRoute), after: event) else { return }
+        defaultsToSpeaker = move == .speaker
         do {
-          try session.overrideOutputAudioPort(.speaker)
+          try configureSession()
+          try session.overrideOutputAudioPort(move == .speaker ? .speaker : .none)
         } catch {
-          Self.log.error("moving the voice to the speaker failed: \(error.localizedDescription)")
+          let target = move == .speaker ? "speaker" : "receiver"
+          Self.log.error("moving the voice to the \(target, privacy: .public) failed: \(error.localizedDescription)")
         }
       #endif
     }
 
+    #if os(iOS)
+      /// Turns the proximity sensor on: the phone at the ear moves the voice to the receiver.
+      private func watchProximity() {
+        let device = UIDevice.current
+        device.isProximityMonitoringEnabled = true
+        if proximityToken == nil {
+          proximityToken = NotificationCenter.default.addObserver(of: device, for: .proximityStateDidChange) {
+            [weak self] _ in
+            self?.proximityChanged()
+          }
+        }
+        if device.proximityState { routeOutput(after: .near) }
+      }
+
+      private func proximityChanged() {
+        let isNear = UIDevice.current.proximityState
+        if isRunning {
+          routeOutput(after: isNear ? .near : .far)
+        } else if !isNear {
+          stopWatchingProximity()
+        }
+      }
+
+      /// Turns the proximity sensor off, once it reads far: turned off while near, its state stays near.
+      private func stopWatchingProximity() {
+        let device = UIDevice.current
+        guard !device.proximityState else { return }
+        device.isProximityMonitoringEnabled = false
+        if let proximityToken { NotificationCenter.default.removeObserver(proximityToken) }
+        proximityToken = nil
+      }
+    #endif
+
     /// Why the route changed, from a route change's reason.
-    private nonisolated static func cause(_ reason: UInt?) -> SpeakerPreference.Cause {
+    private nonisolated static func cause(_ reason: UInt?) -> SpeakerPreference.Event {
       switch reason.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:)) {
       case .oldDeviceUnavailable: .deviceGone
       case .override: .choice
@@ -189,7 +247,7 @@
           [weak self] notification in
           let cause = Self.cause(notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt)
           MainActor.assumeIsolated {
-            self?.keepSpeaker(after: cause)
+            self?.routeOutput(after: cause)
             self?.refreshSetup()
           }
         },
@@ -236,7 +294,7 @@
         guard isRunning else { return }
         try startEngine()
         isInterrupted = false
-        keepSpeaker(after: .start)
+        routeOutput(after: .start)
         refreshSetup()
       } catch {
         Self.log.error("restarting audio failed: \(error.localizedDescription)")
