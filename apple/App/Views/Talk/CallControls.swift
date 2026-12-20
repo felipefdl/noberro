@@ -47,8 +47,9 @@ struct CallControls: View {
             Image(systemName: isMuted ? "mic.slash.fill" : "mic.fill")
               .contentTransition(.symbolEffect(.replace))
           }
-          .buttonStyle(CallButtonStyle(glass: isMuted ? .regular.tint(.primary) : .regular, diameter: diameter))
-          .foregroundStyle(isMuted ? AnyShapeStyle(.background) : AnyShapeStyle(.primary))
+          // Muted is a white disc with a black glyph in both appearances, as on a phone call.
+          .buttonStyle(CallButtonStyle(glass: isMuted ? .regular.tint(.white) : .regular, diameter: diameter))
+          .foregroundStyle(isMuted ? Color.black : Color.primary)
           .accessibilityLabel("Mute")
           .accessibilityValue(isMuted ? "On" : "Off")
           .accessibilityIdentifier("mute")
