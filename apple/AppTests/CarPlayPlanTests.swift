@@ -43,6 +43,7 @@ struct CarPlayPlanTests {
   @Test func `the voice template offers mute or unmute, then end`() {
     #expect(plan(.active(.listening)).voice?.buttons == [.mute, .end])
     #expect(plan(.active(.speaking), muted: true).voice?.buttons == [.unmute, .end])
+    #expect(CarPlayPlan.Button.end.symbol == "phone.down.fill")
   }
 
   @Test func `the list starts again and says why the last conversation ended`() {

@@ -6,7 +6,6 @@ import UIKit
 struct TalkView: View {
   @Environment(AppModel.self) private var model
   @State private var showsSettings = false
-  @ScaledMetric(relativeTo: .title3) private var controlsHeight = 56.0
 
   var body: some View {
     let conversation = model.conversation
@@ -20,13 +19,13 @@ struct TalkView: View {
           .padding(.top, 28)
         Spacer(minLength: 32)
         controls
-          .frame(minHeight: controlsHeight)
       }
       .padding(.horizontal, 24)
       .padding(.vertical, 16)
       .frame(maxWidth: 560)
       .frame(maxWidth: .infinity)
     }
+    .background { WaveBackground() }
     .sheet(isPresented: $showsSettings) {
       SettingsSheet()
     }
@@ -35,10 +34,29 @@ struct TalkView: View {
     }
   }
 
+  /// The computer, then Catch me up while no conversation is open, and Settings. The computer's name gives way first.
   private var header: some View {
-    HStack(alignment: .firstTextBaseline) {
+    let isLive = model.conversation.state.isLive
+    return HStack(alignment: .center, spacing: 8) {
       ComputerSwitcher()
-      Spacer(minLength: 16)
+      Spacer(minLength: 8)
+      Button {
+        model.start(.brief)
+      } label: {
+        Label("Catch me up", systemImage: "text.bubble")
+          .font(.subheadline.weight(.semibold))
+          .lineLimit(1)
+          .frame(minHeight: 44)
+      }
+      .buttonStyle(.glass)
+      .fixedSize()
+      .layoutPriority(1)
+      .opacity(isLive ? 0 : 1)
+      .allowsHitTesting(!isLive)
+      .accessibilityHidden(isLive)
+      .accessibilityHint("Starts a conversation that begins with what happened while you were away.")
+      .accessibilityIdentifier("catch-up")
+
       Button {
         showsSettings = true
       } label: {
@@ -48,75 +66,40 @@ struct TalkView: View {
       }
       .buttonStyle(.glass)
       .buttonBorderShape(.circle)
+      .fixedSize()
+      .layoutPriority(1)
       .accessibilityLabel("Settings")
       .accessibilityIdentifier("settings")
     }
   }
 
-  /// Mute and End while a conversation is open, otherwise the catch-up start, in the same reserved row.
+  /// Audio, End, and Mute while a conversation is open; when the microphone was refused, the way to Settings; in the
+  /// same reserved slot.
   private var controls: some View {
-    let conversation = model.conversation
-    let isLive = conversation.state.isLive
+    let isLive = model.conversation.state.isLive
+    let showsSettingsLink = !isLive && isMicrophoneDenied
     return ZStack {
-      HStack(spacing: 16) {
-        Button {
-          model.setMuted(!conversation.isMuted)
-        } label: {
-          Label(
-            conversation.isMuted ? "Unmute" : "Mute",
-            systemImage: conversation.isMuted ? "mic.slash.fill" : "mic.fill"
-          )
-          .frame(maxWidth: .infinity)
-        }
-        .buttonStyle(.glass)
-        .accessibilityLabel("Mute")
-        .accessibilityValue(conversation.isMuted ? "On" : "Off")
-        .accessibilityIdentifier("mute")
+      CallControls()
+        .opacity(isLive ? 1 : 0)
+        .allowsHitTesting(isLive)
+        .accessibilityHidden(!isLive)
 
-        Button(role: .destructive) {
-          model.end()
-        } label: {
-          Label("End", systemImage: "xmark")
-            .frame(maxWidth: .infinity)
-        }
-        .buttonStyle(.glassProminent)
-        .tint(.red)
-        .accessibilityLabel("End conversation")
-        .accessibilityIdentifier("end")
-      }
-      .opacity(isLive ? 1 : 0)
-      .allowsHitTesting(isLive)
-      .accessibilityHidden(!isLive)
-
-      idleAction
-        .opacity(isLive ? 0 : 1)
-        .allowsHitTesting(!isLive)
-        .accessibilityHidden(isLive)
-    }
-    .controlSize(.large)
-    .font(.headline)
-  }
-
-  @ViewBuilder private var idleAction: some View {
-    if case .ended(let end) = model.conversation.state, end.reason == .microphoneDenied {
       Button {
         if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
       } label: {
         Label("Open Settings", systemImage: "gear")
-          .frame(maxWidth: .infinity)
+          .font(.headline)
       }
       .buttonStyle(.glass)
-    } else {
-      Button {
-        model.start(.brief)
-      } label: {
-        Label("Catch me up", systemImage: "text.bubble")
-          .frame(maxWidth: .infinity)
-      }
-      .buttonStyle(.glass)
-      .accessibilityHint("Starts a conversation that begins with what happened while you were away.")
-      .accessibilityIdentifier("catch-up")
+      .controlSize(.large)
+      .opacity(showsSettingsLink ? 1 : 0)
+      .allowsHitTesting(showsSettingsLink)
+      .accessibilityHidden(!showsSettingsLink)
     }
+  }
+
+  private var isMicrophoneDenied: Bool {
+    if case .ended(let end) = model.conversation.state { end.reason == .microphoneDenied } else { false }
   }
 
   private func announce(from old: ConversationState, to new: ConversationState) {

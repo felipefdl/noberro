@@ -37,7 +37,7 @@ struct CarPlayPlan: Equatable {
       switch self {
       case .mute: "mic.fill"
       case .unmute: "mic.slash.fill"
-      case .end: "xmark"
+      case .end: "phone.down.fill"
       }
     }
   }
