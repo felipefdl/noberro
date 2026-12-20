@@ -2,6 +2,10 @@
 
 What changed in each release of Noberro, newest first, written for the people who use it. Each release has a `## <version> - <YYYY-MM-DD>` heading, then one `- ` line for each change. A change may start with a short `**title.**` in bold; the rest is plain text. A release's section opens its notes on GitHub.
 
+## 0.1.1 - 2026-12-20
+
+- Nothing changes in how Noberro works. This release confirms that a copy installed from 0.1.0 updates itself: it installs in the background, then the menu offers Restart to update.
+
 ## 0.1.0 - 2026-12-20
 
 - **Noberro is a voice coworker for coding agents.** It lives in the menu bar, listens, and talks back like a colleague looking at the same screen. It can look at your screen when you ask, and it sees what every coding agent under herdr-core is doing: it reads their screens, sends them work, starts new ones in the Herdr window, and tells you when one is ready.
