@@ -185,6 +185,13 @@ pub const fn label_status_item(_icon: &tray_icon::TrayIcon, _label: &str) {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoginItem {
   /// It opens at login.
+  #[cfg_attr(
+    not(target_os = "macos"),
+    expect(
+      dead_code,
+      reason = "only macOS reads the login item, and other systems never report one on"
+    )
+  )]
   On,
   /// It does not.
   Off,
