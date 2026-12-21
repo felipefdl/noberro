@@ -1,18 +1,33 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 440" font-family="-apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="17" fill="#182e27">
   <title>A voice conversation on Mac</title>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      svg { color: #f0f8f5; fill: currentColor; }
+      #panel stop:first-child { stop-color: #1c3233; }
+      #panel stop:last-child { stop-color: #0e2022; }
+      #window { stroke: #c3f3df; stroke-opacity: .38; }
+      #divider { stroke: #38504e; }
+      #waveform { stroke: #9ff3c8; }
+      #timer, #composer text { fill: #b2c8c2; }
+      #mic { fill: #354e4d; }
+      #transcript rect { fill: #215344; }
+      #composer rect { fill: #1b3334; stroke: #486562; }
+      #composer circle { fill: #526e69; }
+    }
+  </style>
   <defs>
     <linearGradient id="panel" x2=".3" y2="1">
       <stop stop-color="#fff"/>
       <stop offset="1" stop-color="#f5faf7"/>
     </linearGradient>
   </defs>
-  <rect x="49" y="73" width="422" height="294" rx="25" fill="url(#panel)" stroke="#143527" stroke-opacity=".2"/>
+  <rect id="window" x="49" y="73" width="422" height="294" rx="25" fill="url(#panel)" stroke="#143527" stroke-opacity=".2"/>
   <g id="call">
-    <path d="M49 139h422" stroke="#dbe3df"/>
-    <path d="M72 105v3m6-9v15m6-21v27m6-22v17m6-11v5m6-8v11m6-15v19m6-16v13m6-9v5" stroke="#268661" stroke-width="3.7" stroke-linecap="round"/>
+    <path id="divider" d="M49 139h422" stroke="#dbe3df"/>
+    <path id="waveform" d="M72 105v3m6-9v15m6-21v27m6-22v17m6-11v5m6-8v11m6-15v19m6-16v13m6-9v5" stroke="#268661" stroke-width="3.7" stroke-linecap="round"/>
     <text x="137" y="112" font-weight="550">Listening</text>
-    <text x="216" y="112" font-size="15" fill="#617269">0:12</text>
-    <circle cx="335" cy="106" r="19" fill="#eef2ef"/>
+    <text id="timer" x="216" y="112" font-size="15" fill="#617269">0:12</text>
+    <circle id="mic" cx="335" cy="106" r="19" fill="#eef2ef"/>
     <circle cx="388" cy="106" r="19" fill="#f95449"/>
     <g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
       <rect x="332" y="96" width="6" height="13" rx="3"/>

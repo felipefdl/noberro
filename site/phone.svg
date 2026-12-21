@@ -1,26 +1,41 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 440" font-family="-apple-system, BlinkMacSystemFont, Arial, sans-serif" fill="#152b22">
   <title>Following up in Chat on iPhone</title>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      svg { color: #f0f8f5; fill: currentColor; }
+      #buttons { stroke: #92a7a2; }
+      #bezel { fill: #050b0c; }
+      #screen { fill: #102224; }
+      #wifi { stroke: currentColor; }
+      #chevron { stroke: #b2c8c2; }
+      #header circle, #history rect { fill: #215344; }
+      #waveform { stroke: #9ff3c8; }
+      #composer rect { fill: #1b3334; stroke: #486562; }
+      #composer text { fill: #b2c8c2; }
+      #composer circle { fill: #526e69; }
+    }
+  </style>
   <defs>
     <linearGradient id="titanium" x2=".7" y2="1">
       <stop stop-color="#5a6760"/><stop offset=".2" stop-color="#c6cfcc"/><stop offset=".46" stop-color="#667067"/><stop offset=".8" stop-color="#c0c9c7"/><stop offset="1" stop-color="#59695f"/>
     </linearGradient>
   </defs>
   <g id="frame">
-    <path d="M121 152v21m0 25v40m0 16v40m278-89v65" stroke="#57645c" stroke-width="5" stroke-linecap="round"/>
-    <rect x="122" y="33" width="276" height="564" rx="50" stroke="url(#titanium)" stroke-width="4" fill="#101513"/>
-    <rect x="131" y="42" width="258" height="546" rx="42" fill="#fcfcfa"/>
+    <path id="buttons" d="M121 152v21m0 25v40m0 16v40m278-89v65" stroke="#57645c" stroke-width="5" stroke-linecap="round"/>
+    <rect id="bezel" x="122" y="33" width="276" height="564" rx="50" stroke="url(#titanium)" stroke-width="4" fill="#101513"/>
+    <rect id="screen" x="131" y="42" width="258" height="546" rx="42" fill="#fcfcfa"/>
     <rect x="221" y="49" width="78" height="23" rx="12" fill="#0a0c0a"/>
     <circle cx="287" cy="60.5" r="4" fill="#152020"/>
     <text x="161" y="66" font-size="12" font-weight="bold">9:41</text>
     <path d="M321 64l7-7v7zm27-6h14v7h-14z"/>
-    <path d="M332 59q6-5 12 0m-10 3q4-3 8 0m-6 2q2-1 4 0" stroke="#152b22" fill="none" stroke-width="1.8"/>
+    <path id="wifi" d="M332 59q6-5 12 0m-10 3q4-3 8 0m-6 2q2-1 4 0" stroke="#152b22" fill="none" stroke-width="1.8"/>
   </g>
   <g id="header" font-size="13">
     <text x="149" y="106" font-weight="bold">Studio</text>
-    <path d="m197 100 4 4 4-4" fill="none" stroke="#75867e" stroke-width="1.8"/>
+    <path id="chevron" d="m197 100 4 4 4-4" fill="none" stroke="#75867e" stroke-width="1.8"/>
     <text x="235" y="105">Catch me up</text>
     <circle cx="356" cy="100" r="15" fill="#e2efe7"/>
-    <path d="M350 100v1m3-4v7m3-10v13m3-10v7m3-4v1" stroke="#0f6b4a" stroke-linecap="round" stroke-width="1.8"/>
+    <path id="waveform" d="M350 100v1m3-4v7m3-10v13m3-10v7m3-4v1" stroke="#0f6b4a" stroke-linecap="round" stroke-width="1.8"/>
   </g>
   <g id="history" font-size="15.5">
     <rect x="172" y="130" width="203" height="57" rx="17" fill="#e5f0e8"/>

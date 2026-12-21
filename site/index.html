@@ -2,13 +2,15 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
+    <meta name="color-scheme" content="light dark" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Noberro | Talk to your coding agents</title>
     <meta
       name="description"
       content="Direct your Herdr coding agents by voice or chat. Start tasks, catch blockers, and pick up the same conversation on Mac, iPhone, and Apple Watch."
     />
-    <meta name="theme-color" content="#f7f9f4" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f7f9f4" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#091b26" />
     <link rel="canonical" href="https://felipefdl.github.io/noberro/" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Noberro" />
@@ -41,6 +43,10 @@
           stroke-linecap="round"
         />
       </symbol>
+      <symbol id="microphone" viewBox="0 0 24 24">
+        <rect x="9" y="2.5" width="6" height="12" rx="3" />
+        <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3.5M9 21.5h6" />
+      </symbol>
       <symbol id="external" viewBox="0 0 16 16">
         <path
           d="M3 13 13 3M4 3h9v9"
@@ -58,7 +64,10 @@
     </svg>
     <a class="skip" href="#main">Skip to content</a>
     <div class="panorama">
-      <img class="forest" src="./forest.svg" alt="" fetchpriority="high" />
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="./.art/forest-dark.svg" />
+        <img class="forest" src="./.art/forest-light.svg" alt="" fetchpriority="high" />
+      </picture>
       <header class="masthead wrap">
         <a class="brand" href="#top" aria-label="Noberro home">
           <span class="tile"
@@ -130,9 +139,10 @@
               <span>Play demo</span>
             </button>
             <div class="track">
-              <input type="range" min="0" max="14" step="0.1" value="0" aria-label="Demo position" />
+              <svg aria-hidden="true" preserveAspectRatio="none"></svg>
+              <input type="range" min="0" max="15" step="0.1" value="0" aria-label="Demo position" />
             </div>
-            <span id="clock" aria-hidden="true">0:14</span>
+            <span id="clock" aria-hidden="true">0:15</span>
             <button id="mute" aria-label="Mute" type="button">
               <svg class="line" viewBox="0 0 24 24" aria-hidden="true">
                 <path d="M3 9h4l5-4v14l-5-4H3Z" />
@@ -143,20 +153,40 @@
           </div>
           <div class="transcript">
             <div class="exchange">
-              <p class="question"><span class="sr">You: </span>Which agents need me?</p>
-              <p class="answer">
-                <svg aria-hidden="true"><use href="#wave-mark" /></svg
-                ><span
-                  ><span class="sr">Noberro: </span>Billing is waiting on a decision. Should it retry failed
-                  payments?</span
+              <p class="question" data-levels="000578775400000057765431677666767776646654454000">
+                <span class="speaker"
+                  ><svg class="line" aria-hidden="true"><use href="#microphone" /></svg>You</span
                 >
+                Hey, is anyone waiting on me?
+              </p>
+              <p
+                class="answer"
+                data-levels="000000098697778877885687633473742565113433341000000000033387770367763316767776106777664000667765300000000000"
+              >
+                <span class="speaker"
+                  ><svg aria-hidden="true"><use href="#wave-mark" /></svg>Noberro</span
+                >
+                The billing agent has a question. Should it retry failed payments?
               </p>
             </div>
             <div class="exchange">
-              <p class="question"><span class="sr">You: </span>Tell it to retry twice, then email the customer.</p>
-              <p class="answer">
-                <svg aria-hidden="true"><use href="#wave-mark" /></svg
-                ><span><span class="sr">Noberro: </span>Sent to the billing agent. It's updating the tests now.</span>
+              <p
+                class="question"
+                data-levels="000000000488763100000025667676346763454763031077644322110000022886500677766644023532011000000000"
+              >
+                <span class="speaker"
+                  ><svg class="line" aria-hidden="true"><use href="#microphone" /></svg>You</span
+                >
+                Yeah, have it retry twice, then email the customer.
+              </p>
+              <p
+                class="answer"
+                data-levels="000000000048753310210000000798378877727655544433332330000000000795588405887888854576300002654331000000000000"
+              >
+                <span class="speaker"
+                  ><svg aria-hidden="true"><use href="#wave-mark" /></svg>Noberro</span
+                >
+                Got it. I told the billing agent. It’s updating the tests now.
               </p>
             </div>
           </div>
@@ -227,22 +257,28 @@
           ></a>
         </div>
         <div class="stage">
-          <img
-            loading="lazy"
-            class="mac"
-            src="./mac.svg"
-            width="520"
-            height="440"
-            alt="Noberro on Mac. You: Ask billing to fix the failing test. Noberro: I sent it to the billing agent."
-          />
-          <img
-            loading="lazy"
-            class="phone"
-            src="./phone.svg"
-            width="520"
-            height="440"
-            alt="Chat on iPhone. You: What did it find? Noberro: The test used the wrong currency. It's passing now."
-          />
+          <picture>
+            <source media="(prefers-color-scheme: dark)" srcset="./.art/mac-dark.svg" />
+            <img
+              loading="lazy"
+              class="mac"
+              src="./.art/mac-light.svg"
+              width="520"
+              height="440"
+              alt="Noberro on Mac. You: Ask billing to fix the failing test. Noberro: I sent it to the billing agent."
+            />
+          </picture>
+          <picture>
+            <source media="(prefers-color-scheme: dark)" srcset="./.art/phone-dark.svg" />
+            <img
+              loading="lazy"
+              class="phone"
+              src="./.art/phone-light.svg"
+              width="520"
+              height="440"
+              alt="Chat on iPhone. You: What did it find? Noberro: The test used the wrong currency. It's passing now."
+            />
+          </picture>
           <img
             loading="lazy"
             class="watch"

@@ -109,13 +109,17 @@ release version:
 check: fmt-check lints-inherit deny audit machete clippy test
   @echo "quality gate passed"
 
+[working-directory: 'site']
+_site-art:
+  bun ./illustrations.js
+
 # Serve the site with Bun's HTML dev server.
-site:
+site: _site-art
   cd site && bun ./index.html
 
 # Bundle the site for GitHub Pages.
 [working-directory: 'site']
-site-build:
+site-build: _site-art
   rm -rf dist
   # Keep the preloaded font out of the CSS bundle.
   bun build ./index.html --minify --public-path=./ --external=./dm-sans.woff2 --outdir=dist

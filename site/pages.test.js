@@ -13,7 +13,7 @@ test("links and assets resolve under the GitHub Pages project path", async () =>
         const id = element.getAttribute("id");
         if (id) ids.add(id);
 
-        const reference = element.getAttribute("src") ?? element.getAttribute("href");
+        const reference = element.getAttribute("src") ?? element.getAttribute("srcset") ?? element.getAttribute("href");
         if (reference) {
           const url = new URL(reference, PAGE);
           if (element.tagName !== "a" || url.origin === PAGE.origin) urls.add(url.href);
