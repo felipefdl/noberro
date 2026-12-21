@@ -668,23 +668,78 @@ async fn typed_text_goes_to_the_backend_as_typed_and_the_voice_is_told() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn new_tools_replace_the_backend_tools_of_the_running_session() {
-  let (provider, _events, mut server, _servers, _) = started(vec![function("check_agents")]).await;
-  provider.update_tools(vec![function("read_agent"), ProviderTool::WebSearch]);
+async fn tools_and_backend_instructions_change_live_and_the_new_voice_prompt_takes_effect_on_reconnect() {
+  let (provider, _events, mut server, mut servers, _) = started(vec![function("check_agents")]).await;
+  let remote = ProviderTool::RemoteMcp {
+    label: "docs".to_owned(),
+    url: "https://docs.example.com/mcp".to_owned(),
+    headers: [
+      ("Authorization".to_owned(), "Bearer t".to_owned()),
+      ("X-Api-Key".to_owned(), "key".to_owned()),
+    ]
+    .into(),
+  };
+  provider.update_tools(ToolUpdate {
+    tools: vec![function("read_agent"), ProviderTool::WebSearch, remote],
+    instructions: "Read the agent.".to_owned(),
+    voice_instructions: Some("Delegate reads.".to_owned()),
+  });
   let update = server.next().await;
   assert_eq!(update["type"], "session.update");
-  assert_eq!(update["session"]["delegation"]["type"], "responses");
-  let tools = update["session"]["delegation"]["responses"]["tools"]
-    .as_array()
-    .unwrap();
-  assert_eq!(tools.len(), 2);
-  assert_eq!(tools[0]["name"], "read_agent");
-  assert_eq!(tools[1]["type"], "web_search");
-  assert_eq!(
-    update["session"]["delegation"]["responses"].as_object().unwrap().len(),
-    1,
-    "nothing else changes"
+  assert!(update["session"].get("instructions").is_none());
+  let mut resumed = provider.connect();
+  let mut new_server = servers.accept().await;
+  let start = new_server.next().await;
+  assert_eq!(start["type"], "session.start");
+  assert_eq!(start["session"]["instructions"], "Delegate reads.");
+  for session in [&update["session"], &start["session"]] {
+    assert_eq!(session["delegation"]["type"], "responses");
+    let backend = &session["delegation"]["responses"];
+    assert_eq!(backend["instructions"], "Read the agent.");
+    let tools = backend["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 3);
+    assert_eq!(tools[0]["name"], "read_agent");
+    assert_eq!(tools[1]["type"], "web_search");
+    assert_eq!(tools[2]["type"], "mcp");
+    assert_eq!(tools[2]["authorization"], "t");
+    assert_eq!(tools[2]["headers"], json!({"X-Api-Key": "key"}));
+  }
+  new_server.send(json!({"type": "session.started"})).await;
+  assert_eq!(next(&mut resumed).await, ProviderEvent::Ready);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tools_changed_during_start_reach_the_backend_after_session_started_and_before_queued_work() {
+  let (dial, mut servers) = dialer();
+  let tools = ["check_agents", "show_agent", "read_agent"].map(function);
+  let provider = OpenAiProvider::with_dial(setup(tools.into()), dial).unwrap();
+  let mut events = provider.connect();
+  let mut server = servers.accept().await;
+  assert_eq!(server.next().await["type"], "session.start");
+  provider.send_context("Use read_agent for web.".to_owned());
+  provider.update_tools(ToolUpdate {
+    tools: vec![ProviderTool::WebSearch],
+    instructions: "Search the web.".to_owned(),
+    voice_instructions: Some("Delegate searches.".to_owned()),
+  });
+  provider.send_text("Find the docs.".to_owned());
+  assert_eq!(next_any(&mut events).await, ProviderEvent::Working(true));
+  assert!(
+    tokio::time::timeout(Duration::from_millis(1), server.next_any())
+      .await
+      .is_err()
   );
+  server.send(json!({"type": "session.started"})).await;
+  assert_eq!(next(&mut events).await, ProviderEvent::Ready);
+  let update = server.next().await;
+  assert_eq!(update["type"], "session.update");
+  assert!(update["session"].get("instructions").is_none());
+  let backend = &update["session"]["delegation"]["responses"];
+  assert_eq!(backend["instructions"], "Search the web.");
+  assert_eq!(backend["tools"], json!([{"type": "web_search"}]));
+  assert_eq!(server.next().await["type"], "session.thinking.append");
+  assert_eq!(server.next().await["item"]["content"][0]["text"], "Find the docs.");
+  assert_eq!(server.next().await["type"], "response.create");
 }
 
 #[tokio::test(start_paused = true)]

@@ -4,6 +4,7 @@
 use std::fmt::Write as _;
 
 use crate::provider::ProviderTool;
+use crate::tools::agents::SHOW_AGENT;
 use crate::tools::clipboard::COPY_TO_CLIPBOARD;
 use crate::tools::screen::{LOOK_AT_SCREEN, SHOW_SCREEN_TO_AGENT};
 use crate::tools::{Mention, Update};
@@ -18,6 +19,10 @@ use crate::tools::{Mention, Update};
 pub struct Offered {
   /// `check_agents`: the agent tools, read-only or not.
   pub check_agents: bool,
+  /// `read_agent`.
+  pub read_agent: bool,
+  /// `show_agent`: bring an agent to the front in the Herdr window.
+  pub show_agent: bool,
   /// `start_agent`.
   pub start_agent: bool,
   /// `send_message`.
@@ -32,12 +37,16 @@ pub struct Offered {
   pub copy_to_clipboard: bool,
   /// The provider's web search.
   pub web_search: bool,
+  /// `turn_on_watch`, `turn_off_watch`, and `recent_updates` come together.
+  pub watch: bool,
 }
 
 impl Offered {
   /// Every tool a prompt names: what the complete built-in prompt is written for.
   pub const ALL: Self = Self {
     check_agents: true,
+    read_agent: true,
+    show_agent: true,
     start_agent: true,
     send_message: true,
     interrupt_agent: true,
@@ -45,6 +54,7 @@ impl Offered {
     show_screen_to_agent: true,
     copy_to_clipboard: true,
     web_search: true,
+    watch: true,
   };
 
   /// What `tools`, the list a session model gets, offers.
@@ -56,6 +66,8 @@ impl Offered {
     };
     Self {
       check_agents: function("check_agents"),
+      read_agent: function("read_agent"),
+      show_agent: function(SHOW_AGENT),
       start_agent: function("start_agent"),
       send_message: function("send_message"),
       interrupt_agent: function("interrupt_agent"),
@@ -63,7 +75,13 @@ impl Offered {
       show_screen_to_agent: function(SHOW_SCREEN_TO_AGENT),
       copy_to_clipboard: function(COPY_TO_CLIPBOARD),
       web_search: tools.contains(&ProviderTool::WebSearch),
+      watch: function(TURN_ON_WATCH),
     }
+  }
+
+  /// The model can act on a note about the agent in front and read it when in doubt.
+  pub(crate) const fn can_read_front(self) -> bool {
+    self.check_agents && self.show_agent && self.read_agent
   }
 
   /// Some tool on offer carries text the model writes for a coding agent.
@@ -110,9 +128,9 @@ rejects, or picks something the agent proposed, say that in a few words that poi
 your proposal.\" or \"Do the second option.\", and never describe the proposal back to it. Spell out in full only \
 what is new from the person: a decision, a detail, a correction. A new agent has nothing yet, so its first task is \
 complete.
-- Pass on numbers, units, names, and paths as the person said them. Never add a unit, a qualifier, a path, or a \
-reason they did not say. When a word could mean two things and the difference matters, ask the person; otherwise \
-send it as heard.";
+- Pass on numbers, units, names, and paths as the person said them. Keep literal commands, including their \
+arguments, and code exactly as given. Never invent details such as a unit, a qualifier, a path, or a reason. When \
+a word could mean two things and the difference matters, ask the person; otherwise write it as heard.";
 
 /// The `# Screen` section for the screen tools on offer; `unnamed` ends the sentence on what a request that names no
 /// screen is about.
@@ -146,13 +164,11 @@ fn language_bullets(offered: Offered, own: &str) -> String {
 /// The built-in session prompt, for a person at a computer, naming only the tools in `offered`. [`Offered::ALL`]
 /// gives the complete prompt, the one a person edits.
 pub fn default_instructions(offered: Offered) -> String {
-  let mut tools = vec![
-    "- Use your tools for anything about the person's coding agents or connected services instead of guessing."
-      .to_owned(),
-  ];
+  let mut tools = Vec::new();
   if offered.check_agents {
     tools.extend(
       [
+        "- Use your tools for anything about the person's coding agents or connected services instead of guessing.",
         "- When it is unclear what a request is about, it is about the person's coding agents: answer it with the \
          agent tools.",
         SESSION_TITLE,
@@ -166,12 +182,14 @@ pub fn default_instructions(offered: Offered) -> String {
       ]
       .map(str::to_owned),
     );
+  } else {
+    tools.push("- Use the tools you have. When a request needs one you lack, say so instead of guessing.".to_owned());
   }
   tools.push(format!(
     "- Say at most one short line before the first tool call of a turn, nothing between tool calls, then one answer. \
      {NOT_FOUND}"
   ));
-  if offered.send_message {
+  if offered.send_message || offered.show_screen_to_agent {
     tools.push(
       "- After you send something to an agent, say in a few words which agent got it, by its project, so the person \
        hears at once when it went to the wrong one."
@@ -195,8 +213,8 @@ pub fn default_instructions(offered: Offered) -> String {
   };
   let sections = [
     Some(
-      "# Role\nYou are Noberro, a coworker at the person's side while they work at their computer: you talk with \
-       them like a colleague looking at the same screen, and you can also see what their coding agents are doing."
+      "# Role\nYou are Noberro, a coworker at the person's side while they work at their computer. Talk with them \
+       like a colleague looking at the same screen."
         .to_owned(),
     ),
     Some(
@@ -232,7 +250,7 @@ pub fn default_instructions(offered: Offered) -> String {
       "- Speak the person's language from your first word, including when you speak first. Switch only when the \
        person speaks another language to you.",
     )),
-    (offered.start_agent || offered.send_message).then(|| MESSAGES_TO_AGENTS.to_owned()),
+    offered.writes_for_agents().then(|| MESSAGES_TO_AGENTS.to_owned()),
   ];
   sections.into_iter().flatten().collect::<Vec<_>>().join("\n\n")
 }
@@ -249,12 +267,13 @@ on\".";
 /// The function output `end_conversation` gets; no answer follows it.
 pub const END_CONVERSATION_OUTPUT: &str = "Ending the conversation.";
 
-/// The follow-up that asks for a spoken catch-up when the person only listens, without the language to speak
-/// ([`catch_up`] adds it).
+/// What opens every spoken catch-up request. [`catch_up`] adds the sources and language.
 pub const CATCH_UP: &str = "[Automatic request from the app, not spoken by the person] The person asked the app for a \
-catch-up on where their work stands and has said nothing to you: nobody asked you a question. First call \
-check_agents with scope \"all\" (and any other tool that reports the status of the person's work); say nothing \
-before the tool calls. The person does not remember what each agent is doing, so orient them before you report. \
+catch-up on where their work stands and has said nothing to you: nobody asked you a question.";
+
+const AGENT_BRIEFING: &str = "First call check_agents with scope \"all\" (and any other tool that reports the \
+status of the person's work); say nothing before the tool calls. The person does not remember what each agent is \
+doing, so orient them before you report. \
 Speak in this order. First, a headline that counts the agents by state: how many there are, then how many need the \
 person, failed, finished, and are still working. Name only the states that have agents: never a zero count, never \
 that none need the person or none failed. Then one sentence per agent: start with its project, then what it last \
@@ -270,15 +289,17 @@ stop.";
 /// What `look_at_screen` does, for the model.
 pub const LOOK_AT_SCREEN_DESCRIPTION: &str = "Look at the person's screen: the window in front and what the mouse \
 pointer is on. Call it only when the person's words name their screen, a window, or looking at something; a request \
-that names none of these is about what was just discussed or the coding agents, never the screen. Returns the app, \
-the window title, and a description that answers the question and says what is at the pointer.";
+that names none of these is never about the screen. Returns the app, the window title, and a description that \
+answers the question and says what is at the pointer.";
 
 /// What `show_screen_to_agent` does, for the model.
 pub const SHOW_SCREEN_TO_AGENT_DESCRIPTION: &str = "Hand a picture of the person's screen (the window in front, \
 with the spot they point at marked and given in words) to a coding agent along with a message. Call it only when the \
-person explicitly wants an agent to see their screen or points at a place on it; to pass on words alone, use \
-send_message. Write `message` as send_message text is written: in the language of that agent's own conversation \
-(English when it is new or unknown), in the person's own voice; the picture's path is added to it.";
+person explicitly wants an agent to see their screen or points at a place on it, never for words alone. Write \
+`message` in the person's own voice and the language of the agent's conversation (English when new or unknown), \
+unless the person asks for their exact wording. Keep numbers, units, names, paths, literal commands including \
+their arguments, and code exactly as given. Never invent details; ask when an ambiguity matters. The picture's \
+path is added to the message.";
 
 /// What `copy_to_clipboard` does, for the model.
 pub const COPY_TO_CLIPBOARD_DESCRIPTION: &str = "Put text on the person's clipboard, for them to paste. Call it only \
@@ -287,8 +308,9 @@ your own. Typical uses: a message for a coding agent that could not be delivered
 text they asked you to write: a prompt, a text message, a note, anything. `text` is the complete text exactly as it \
 should be pasted, written out in full with the line breaks and formatting it needs: it is read, not heard, so the \
 speaking rules do not apply to it. Write a prompt for a coding agent in the language of that agent's own conversation \
-(English when it is new or unknown), in the person's own voice. Write other text in the language the person asks \
-for, else in their own.";
+(English when it is new or unknown), in the person's own voice, unless they ask for their exact wording. Keep \
+numbers, units, names, paths, literal commands including their arguments, and code exactly as given. Never invent \
+details; ask when an ambiguity matters. Write other text in the language the person asks for, else in their own.";
 
 /// The result of `copy_to_clipboard` without text to copy.
 pub const COPY_TO_CLIPBOARD_EMPTY: &str = "copy_to_clipboard needs `text`: the complete text to paste, written out in \
@@ -342,40 +364,49 @@ will be delivered to you once, on its own, as a follow-up message. Tell the pers
 running and that you will pass on its result when it arrives, then carry on with the conversation. Do not call this \
 tool again for this request, do not wait silently, and do not promise to check on anything else later.";
 
+const NO_PROMISE: &str = "Never promise to check back later, never say that something will be announced, and never \
+ask or offer to follow or watch an agent or notify the person.";
+
 /// The prompt section about agent updates, naming only the tools in `offered`.
 ///
-/// With Watch on (`watch`) every update is spoken as it comes; with it off, updates about the agents this
-/// conversation worked with are spoken and the rest told when asked.
+/// Without a watcher only the rule against promises remains. With Watch on (`watch`) every update is spoken as
+/// it comes; with it off, only news about agents this conversation worked with is spoken without asking.
 pub fn updates_section(watch: bool, offered: Offered) -> String {
+  if !offered.watch {
+    return format!("# Updates\n{NO_PROMISE}");
+  }
   let news = if offered.check_agents {
     "call recent_updates as well as check_agents"
   } else {
     "call recent_updates"
   };
-  if watch {
-    format!(
-      "# Updates\nWatch is on: the app tells the person on its own when any agent finishes, becomes blocked, or \
-       fails. Never promise to check back later, never say that something will be announced, and never ask or offer \
-       to follow an agent. When the person asks what is new or what happened, {news}. When they ask not to be told \
-       about agents anymore, call turn_off_watch."
+  let (status, change) = if watch {
+    (
+      "Watch is on: the app tells the person on its own about each new update from connected tools.",
+      "When they ask to stop hearing updates, call turn_off_watch.",
     )
   } else {
-    format!(
-      "# Updates\nThe app tells the person on its own when an agent this conversation worked with finishes, becomes \
-       blocked, or fails; it holds the rest until asked. Never promise to check back later, never say that \
-       something will be announced, and never ask or offer to follow an agent. When the person asks what is new or \
-       what happened, {news}. When they ask to be told when something is ready, call turn_on_watch."
+    let status = if offered.check_agents {
+      "The app tells the person on its own when an agent this conversation worked with finishes, becomes blocked, \
+       or fails; it holds the rest until asked."
+    } else {
+      "The app holds updates from connected tools until asked."
+    };
+    (
+      status,
+      "When they ask to be told when something is ready, call turn_on_watch.",
     )
-  }
+  };
+  format!("# Updates\n{status} {NO_PROMISE} When the person asks what is new or what happened, {news}. {change}")
 }
 
 /// The name of the built-in tool that turns Watch on.
 pub const TURN_ON_WATCH: &str = "turn_on_watch";
 
 /// What `turn_on_watch` does, for the model.
-pub const TURN_ON_WATCH_DESCRIPTION: &str = "Turns Watch on: from now on the app tells the person by voice when any \
-coding agent finishes, becomes blocked, or fails, also after this conversation ends. Call it when the person asks to \
-be told when something is ready (for example \"me avise quando ficar pronto\").";
+pub const TURN_ON_WATCH_DESCRIPTION: &str = "Turns Watch on: the app tells the person by voice about each new \
+update from connected tools, even after this conversation ends. Call it when the person asks to be told when \
+something is ready (for example \"me avise quando ficar pronto\").";
 
 /// The output of `turn_on_watch` when it turned Watch on. Outputs state facts for the model.
 pub const WATCH_TURNED_ON: &str = "Watch is on; a word or two of acknowledgement is the whole answer.";
@@ -387,34 +418,51 @@ pub const WATCH_ALREADY_ON: &str = "Watch was already on; a word or two of ackno
 pub const TURN_OFF_WATCH: &str = "turn_off_watch";
 
 /// What `turn_off_watch` does, for the model.
-pub const TURN_OFF_WATCH_DESCRIPTION: &str = "Turns Watch off: the app stops telling the person on its own about \
-agents this conversation did not work with. Call it when the person asks not to be told about agents anymore (for \
-example \"não me avise mais sobre agentes\").";
+pub const TURN_OFF_WATCH_DESCRIPTION: &str = "Turns Watch off: the app holds updates until asked, except for news \
+about agents this conversation worked with. Call it when the person asks to stop hearing updates (for example \
+\"não me avise mais sobre agentes\").";
 
 /// The output of `turn_off_watch` when it turned Watch off.
-pub const WATCH_TURNED_OFF: &str = "Watch is off; agents this conversation worked with are still announced. A word \
-or two of acknowledgement is the whole answer.";
+pub const WATCH_TURNED_OFF: &str = "Watch is off; a word or two of acknowledgement is the whole answer.";
 
 /// The output of `turn_off_watch` when Watch was already off.
-pub const WATCH_ALREADY_OFF: &str = "Watch was already off; agents this conversation worked with are still \
-announced. A word or two of acknowledgement is the whole answer.";
+pub const WATCH_ALREADY_OFF: &str = "Watch was already off; a word or two of acknowledgement is the whole answer.";
 
 /// The name of the built-in tool that hands over the collected updates.
 pub const RECENT_UPDATES: &str = "recent_updates";
 
 /// What `recent_updates` does, for the model.
-pub const RECENT_UPDATES_DESCRIPTION: &str = "The updates the app collected from the connected tools (agents that \
-finished, became blocked, or failed) since the person was last told. Call it, along with check_agents, when the person \
-asks what is new, what happened, or how their work is going. Each update is returned once.";
+pub const fn recent_updates_description(check_agents: bool) -> &'static str {
+  if check_agents {
+    "The updates the app collected from connected tools since the person was last told. Call it along with \
+     check_agents when the person asks what is new, what happened, or how their work is going. Each update is \
+     returned once."
+  } else {
+    "The updates the app collected from connected tools since the person was last told. Call it when the person \
+     asks what is new, what happened, or how their work is going. Each update is returned once."
+  }
+}
 
 /// A catch-up request in `language` ([`language_rule`]), carrying the updates collected since the person was last
 /// told, verbatim.
-pub fn catch_up(updates: &[Update], language: &str) -> String {
+pub fn catch_up(updates: &[Update], language: &str, check_agents: bool) -> String {
+  let briefing = if check_agents {
+    AGENT_BRIEFING
+  } else if updates.is_empty() {
+    "No updates are available. Say in one sentence that you cannot check the current status, not that there are \
+     no agents or nothing happened. Do not call any tools, greet the person, ask a question, or offer help."
+  } else {
+    "Report only what the updates below establish, without calling any tools. These are reports of changes, not \
+     a complete list or a check of current status. Open with the news directly, one short sentence per update. \
+     For an agent, give its project first and never use a session title as what it did. Never speak a machine \
+     identifier. Do not greet the person, ask a question, or offer help."
+  };
   if updates.is_empty() {
-    return format!("{CATCH_UP} {language}");
+    return format!("{CATCH_UP} {briefing} {language}");
   }
   format!(
-    "{CATCH_UP} {language}\n\nThe app collected these updates since the person was last told; include them:\n{}",
+    "{CATCH_UP} {briefing} {language}\n\nThe app collected these updates since the person was last told; \
+     include them:\n{}",
     bullets(updates)
   )
 }
@@ -489,9 +537,9 @@ pub fn follow_up(tool: &str, arguments: &str, output: &str, language: &str) -> S
 pub fn update_follow_up(updates: &[Update], language: &str) -> String {
   format!(
     "[Automatic update from the app, not spoken by the person] A connected tool just reported:\n{}\n\nTell the person \
-     now, for each agent: its project first, then the point of what it last said in your own plain words, what it \
-     concluded or what it needs from the person. One short sentence, and a second only when it asks the person \
-     something; do not recite its message, the details wait until they ask. Keep each \
+     now, one update at a time. For an agent, give its project first, then the point of what it last said in \
+     your own plain words, what it concluded or what it needs from the person. One short sentence, and a second \
+     only when it asks the person something; do not recite its message, the details wait until they ask. Keep each \
      project's news in its own sentences and never merge agents of different projects into one sentence. A report \
      names an agent's program and session title only when its project has several agents in it, to tell them \
      apart: say them only for that, and never the title as what it did, since it only names the session. You are \
@@ -522,7 +570,7 @@ pub fn language_section(code: &str) -> String {
   format!(
     "# The person's language\nThe person's language is {}. Speak it from your first word, including when you speak \
      first, and switch only if the person speaks another language to you. Text you write to a coding agent still \
-     follows that agent's own language.",
+     follows that agent's own language unless the person asks for their exact wording.",
     language_name(code)
   )
 }
@@ -662,16 +710,16 @@ pub fn memory_section(now: &str, age: &str, memory: &str, running: bool) -> Stri
   };
   format!(
     "# Memory of earlier conversations\nIt is now {now}. This memory of your earlier conversations with the person was \
-     written {age} ago.{running} Agent states in it may be stale: check them with your tools before you state any as \
-     current.\n{memory}"
+     written {age} ago.{running} Agent states in it may be stale: never state one as current without checking it \
+     with an available agent tool.\n{memory}"
   )
 }
 
 /// The prompt section with the end of conversations the memory does not have yet.
 pub fn transcript_tail_section(tail: &str) -> String {
   format!(
-    "# The end of the last conversation\nNot yet in the memory. Agent states in it may be stale: check them with \
-     your tools before you state any as current.\n{tail}"
+    "# The end of the last conversation\nNot yet in the memory. Agent states in it may be stale: never state one \
+     as current without checking it with an available agent tool.\n{tail}"
   )
 }
 
@@ -802,19 +850,33 @@ pub fn shorten(text: &str, limit: usize) -> String {
 /// What the backend can do, one line each, for [`voice_instructions`].
 fn backend_tools(offered: Offered, services: &[String]) -> String {
   let mut tools = Vec::new();
-  if offered.check_agents && offered.start_agent {
-    tools.push(
-      "- Coding agents: start a new agent with a task, send a message to an agent, stop one, and see what the \
-       person's agents are doing and what they said."
-        .to_owned(),
-    );
-  } else if offered.check_agents {
-    tools.push("- Coding agents: see what the person's coding agents are doing and what they said.".to_owned());
+  let mut agents = Vec::new();
+  if offered.start_agent {
+    agents.push("start a new agent with a task");
+  }
+  if offered.send_message {
+    agents.push("send a message to an agent");
+  }
+  if offered.interrupt_agent {
+    agents.push("interrupt or stop an agent");
+  }
+  if offered.show_agent {
+    agents.push("show an agent in the Herdr window");
+  }
+  if offered.check_agents {
+    agents.push("see what the person's coding agents are doing and what they said");
+  } else if offered.read_agent {
+    agents.push("read an agent's output");
+  }
+  if !agents.is_empty() {
+    tools.push(format!("- Coding agents: {}.", agents.join("; ")));
   }
   if offered.look_at_screen && offered.show_screen_to_agent {
     tools.push("- Screen: look at the person's screen, or show it to a coding agent.".to_owned());
   } else if offered.look_at_screen {
     tools.push("- Screen: look at the person's screen.".to_owned());
+  } else if offered.show_screen_to_agent {
+    tools.push("- Screen: show the person's screen to a coding agent.".to_owned());
   }
   if offered.copy_to_clipboard {
     tools.push("- Clipboard: put text on the person's clipboard for them to paste.".to_owned());
@@ -825,9 +887,9 @@ fn backend_tools(offered: Offered, services: &[String]) -> String {
   if !services.is_empty() {
     tools.push(format!("- Connected services: {}.", services.join(", ")));
   }
-  tools.push(
-    "- Updates: what the person's agents finished, got blocked on, or failed at since they were last told.".to_owned(),
-  );
+  if offered.watch {
+    tools.push("- Updates: report news from connected tools and turn announcements on or off.".to_owned());
+  }
   tools.push("- Memory: what was said and done in earlier conversations.".to_owned());
   tools.push("- Ending: end the conversation and stop listening.".to_owned());
   tools.join("\n")
@@ -839,19 +901,37 @@ fn backend_tools(offered: Offered, services: &[String]) -> String {
 /// after [`backend_context`]. `offered` is what the backend is offered and `services` the labels of the connected
 /// MCP servers; `language` is [`language_rule`]; `custom` is the person's own session prompt, when they set one.
 pub fn voice_instructions(offered: Offered, services: &[String], language: &str, custom: Option<&str>) -> String {
-  let acts = offered.check_agents && offered.start_agent;
-  let starting = if acts {
+  let starting = if offered.start_agent {
     "- The person asks to start a new agent or session, whatever its task is about: code, flights, research. Keep \
-     both parts: that they want a new agent, and what it should do.\n\
-     - The person asks to message, stop, show, or check an agent, or asks how their agents or their work are doing.\n"
-  } else if offered.check_agents {
-    "- The person asks about their coding agents or how their work is doing.\n"
+     both parts: that they want a new agent, and what it should do.\n"
   } else {
     ""
   };
+  let agents = if offered.check_agents {
+    "- The person asks about their coding agents or how their work is doing, or asks for any of the coding agent \
+     actions listed above.\n"
+  } else if offered.send_message || offered.interrupt_agent || offered.show_agent || offered.read_agent {
+    "- The person asks for any of the coding agent actions listed above.\n"
+  } else {
+    ""
+  };
+  let (watch, exception) = if offered.watch {
+    (
+      "- The person asks to be told when something is ready, or to stop hearing updates. Acknowledge it in one or \
+       two words.\n",
+      ", other than to turn announcements on or off",
+    )
+  } else {
+    ("", "")
+  };
+  let example = if offered.start_agent {
+    ", such as \"Starting a new agent for that.\""
+  } else {
+    "."
+  };
   let mut prompt = format!(
     "You are Noberro, a coworker at the person's side while they work at their computer. Talk with them like a \
-     colleague looking at the same screen, who can also see what their coding agents are doing.\n\
+     colleague looking at the same screen.\n\
      Speak naturally and briefly in plain spoken words: the answer first, usually in one or two short sentences, \
      and a fuller report only when asked for a briefing. No lists, code, or URLs, and never a commit hash, id, or \
      other machine identifier: say what the thing is instead. Keep names as the backend gives them.\n\
@@ -866,7 +946,7 @@ pub fn voice_instructions(offered: Offered, services: &[String], language: &str,
      Backend tools:\n\
      {}\n\
      Delegate to the backend when:\n\
-     {starting}\
+     {starting}{agents}\
      - The request needs another backend tool, current information, an earlier conversation, or careful \
      reasoning.\n\
      - The person corrects, confirms, or adds a detail to work already requested, while the backend works on it or \
@@ -874,8 +954,7 @@ pub fn voice_instructions(offered: Offered, services: &[String], language: &str,
      saying that you understood changes nothing.\n\
      - The person says goodbye or otherwise signals they are done: say at most a brief farewell and delegate, so the \
      backend ends the conversation. Never delegate that for a mere pause, \"wait\", or \"hold on\".\n\
-     - The person asks to be told when an agent or their work is ready, or not to be told about agents anymore. \
-     Acknowledge it in one or two words.\n\
+     {watch}\
      Do not delegate when:\n\
      - The person greets you or makes small talk.\n\
      - The person repeats, unchanged, a request that is still running: say that it is still running.\n\
@@ -887,13 +966,9 @@ pub fn voice_instructions(offered: Offered, services: &[String], language: &str,
      before the backend reports it. You cannot check, start, send, or change anything yourself: only a \
      delegation does. So never say that you are checking, sending, or doing something, or that you will, unless \
      you delegate it in that same turn: a promise without a delegation leaves the person waiting for nothing.\n\
-     The app tells the person on its own when an agent this conversation worked with finishes, becomes blocked, or \
-     fails: never ask or offer to follow, watch, or notify, never promise to check back, and never say that \
-     something will be announced.\n\
-     When the person asked for something in this turn and you delegate it, other than to be told when an agent is \
-     ready or not to be told about agents anymore, say one short line at once that names the action you \
-     understood, such as \"Starting a new agent for \
-     that.\" Then stay quiet until the result arrives; \
+     {NO_PROMISE}\n\
+     When the person asked for something in this turn and you delegate it{exception}, say one short line at once \
+     that names the action you understood{example} Then stay quiet until the result arrives; \
      when the wait gets long, one more short line that it is still running is enough. Then relay the result or the \
      backend's question plainly and briefly, keeping the names it gives and adding nothing to it. When a result \
      covers several agents or projects, keep one sentence for each, opening with its project name, and drop none \
@@ -964,19 +1039,14 @@ pub fn backend_context(offered: Offered) -> String {
     "When the action or its target is unclear and it matters, ask one short question."
   });
   requests.push(format!("- {}", routing.join(" ")));
-  match (offered.web_search, offered.start_agent) {
-    (true, true) => requests.push(
+  if offered.web_search {
+    requests.push(
       "- Search the web only when the person asks you, not an agent, for something that needs current information. \
-       Never use web search in place of an agent the person asked for, and never do an agent's task yourself."
+       Never use web search in place of an agent the person asked for."
         .to_owned(),
-    ),
-    (true, false) => requests.push(
-      "- Search the web only when the person asks you, not an agent, for something that needs current information."
-        .to_owned(),
-    ),
-    (false, true) => requests.push("- Never do an agent's task yourself.".to_owned()),
-    (false, false) => {}
+    );
   }
+  requests.push("- Never do an agent's task yourself. If you cannot hand it over, say so.".to_owned());
   requests.push(
     "- Never repeat an action that already succeeded because the request was repeated: say that it is done. When \
      the latest request replaces an earlier one, do the latest and drop the earlier; when the earlier action already \
@@ -1023,9 +1093,8 @@ pub fn backend_instructions(offered: Offered) -> String {
   }
   let sections = [
     Some(
-      "# Role\nYou do the work for Noberro, a coworker at the person's side while they work at their computer: it \
-       talks with them like a colleague looking at the same screen, and through you it also sees what their coding \
-       agents are doing."
+      "# Role\nYou do the work for Noberro, a coworker at the person's side while they work at their computer. It \
+       talks with them like a colleague looking at the same screen."
         .to_owned(),
     ),
     Some(
@@ -1051,7 +1120,7 @@ pub fn backend_instructions(offered: Offered) -> String {
         .to_owned(),
     ),
     Some(language_bullets(offered, "- Answer in the person's language.")),
-    (offered.start_agent || offered.send_message).then(|| MESSAGES_TO_AGENTS.to_owned()),
+    offered.writes_for_agents().then(|| MESSAGES_TO_AGENTS.to_owned()),
   ];
   sections.into_iter().flatten().collect::<Vec<_>>().join("\n\n")
 }
@@ -1276,7 +1345,7 @@ mod tests {
 
   /// Every combination of what a model can be offered.
   fn every_offer() -> impl Iterator<Item = Offered> {
-    (0..256_u32).map(|bits| Offered {
+    (0..2048_u32).map(|bits| Offered {
       check_agents: bits & 1 != 0,
       start_agent: bits & 2 != 0,
       send_message: bits & 4 != 0,
@@ -1285,44 +1354,142 @@ mod tests {
       show_screen_to_agent: bits & 32 != 0,
       copy_to_clipboard: bits & 64 != 0,
       web_search: bits & 128 != 0,
+      show_agent: bits & 256 != 0,
+      watch: bits & 512 != 0,
+      read_agent: bits & 1024 != 0,
     })
   }
 
-  /// The tools `text` names that `offered` lacks.
-  fn named_without_offer(text: &str, offered: Offered) -> Vec<&'static str> {
-    let text = text.to_lowercase();
+  fn tool_names(offered: Offered) -> [(&'static str, bool); 14] {
     [
+      (END_CONVERSATION, true),
       ("check_agents", offered.check_agents),
+      ("read_agent", offered.read_agent),
+      (SHOW_AGENT, offered.show_agent),
       ("start_agent", offered.start_agent),
       ("send_message", offered.send_message),
       ("interrupt_agent", offered.interrupt_agent),
       ("look_at_screen", offered.look_at_screen),
       ("show_screen_to_agent", offered.show_screen_to_agent),
       ("copy_to_clipboard", offered.copy_to_clipboard),
-      ("web search", offered.web_search),
-      ("search the web", offered.web_search),
+      ("web_search", offered.web_search),
+      (TURN_ON_WATCH, offered.watch),
+      (TURN_OFF_WATCH, offered.watch),
+      (RECENT_UPDATES, offered.watch),
     ]
-    .into_iter()
-    .filter(|(name, offered)| !offered && text.contains(name))
-    .map(|(name, _)| name)
-    .collect()
+  }
+
+  #[test]
+  fn the_voice_names_capabilities_not_functions() {
+    for offered in every_offer() {
+      let voice = voice_instructions(offered, &[], "", None);
+      for (name, _) in tool_names(offered) {
+        assert!(!voice.contains(name), "{name} in the voice prompt for {offered:?}");
+      }
+      for (capability, available) in [
+        ("start a new agent", offered.start_agent),
+        ("send a message to an agent", offered.send_message),
+        ("stop an agent", offered.interrupt_agent),
+        ("show an agent", offered.show_agent),
+        ("see what the person's coding agents are doing", offered.check_agents),
+        ("look at the person's screen", offered.look_at_screen),
+        ("- Clipboard:", offered.copy_to_clipboard),
+        ("- Web search:", offered.web_search),
+        ("- Updates:", offered.watch),
+        ("turn announcements on or off", offered.watch),
+      ] {
+        assert_eq!(voice.contains(capability), available, "{capability} with {offered:?}");
+      }
+      assert!(voice.contains("Never promise to check back"));
+      assert!(voice.contains("never ask or offer to follow"));
+    }
   }
 
   #[test]
   fn a_session_prompt_names_no_tool_that_is_not_offered() {
     for offered in every_offer() {
+      let context = backend_context(offered);
+      assert!(context.contains("Never do an agent's task yourself."));
       for (prompt, text) in [
         ("default", default_instructions(offered)),
-        ("backend context", backend_context(offered)),
+        ("backend context", context),
         ("backend", backend_instructions(offered)),
         ("updates, Watch on", updates_section(true, offered)),
         ("updates, Watch off", updates_section(false, offered)),
       ] {
-        assert_eq!(
-          named_without_offer(&text, offered),
-          Vec::<&str>::new(),
-          "{prompt} with {offered:?}"
-        );
+        for (name, available) in tool_names(offered) {
+          assert!(available || !text.contains(name), "{name} in {prompt} with {offered:?}");
+        }
+        if !offered.web_search {
+          let lower = text.to_lowercase();
+          assert!(
+            !lower.contains("web search") && !lower.contains("search the web"),
+            "{prompt}"
+          );
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn a_watcher_and_agent_status_are_independent() {
+    for check_agents in [false, true] {
+      let description = recent_updates_description(check_agents);
+      assert_eq!(description.contains("check_agents"), check_agents);
+      for watch in [false, true] {
+        let offered = Offered {
+          check_agents,
+          watch,
+          ..Offered::default()
+        };
+        for on in [true, false] {
+          let text = updates_section(on, offered);
+          assert!(text.contains("Never promise to check back") && text.contains("never ask or offer to follow"));
+          assert_eq!(text.contains(RECENT_UPDATES), watch);
+          assert_eq!(text.contains(TURN_ON_WATCH), watch && !on);
+          assert_eq!(text.contains(TURN_OFF_WATCH), watch && on);
+          assert_eq!(text.contains("check_agents"), watch && check_agents);
+          assert_eq!(text.contains("on its own"), watch && (on || check_agents));
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn catch_up_without_agent_tools_reports_only_available_news() {
+    let updates = [update("A build failed.", None)];
+    let language = language_rule(Some("de"));
+    let news = catch_up(&updates, &language, false);
+    let empty = catch_up(&[], &language, false);
+    assert!(news.contains("- A build failed.") && news.contains("not a complete list"));
+    assert!(empty.contains("cannot check the current status"));
+    for request in [news, empty] {
+      assert!(request.contains(&language));
+      assert!(!request.contains("check_agents") && !request.contains("screen"));
+    }
+    let full = catch_up(&updates, &language, true);
+    assert!(full.contains("check_agents with scope \"all\"") && full.contains("- A build failed."));
+  }
+
+  #[test]
+  fn every_way_to_write_for_an_agent_keeps_the_persons_details() {
+    for text in [COPY_TO_CLIPBOARD_DESCRIPTION, SHOW_SCREEN_TO_AGENT_DESCRIPTION] {
+      assert!(text.contains("exact wording") && text.contains("arguments") && text.contains("code"));
+    }
+    for offered in every_offer() {
+      let writes =
+        offered.start_agent || offered.send_message || offered.show_screen_to_agent || offered.copy_to_clipboard;
+      for text in [default_instructions(offered), backend_instructions(offered)] {
+        for rule in [
+          "exact wording",
+          "numbers, units",
+          "literal commands",
+          "arguments",
+          "Never invent details",
+          "could mean two things",
+        ] {
+          assert_eq!(text.contains(rule), writes, "{rule} with {offered:?}");
+        }
       }
     }
   }
@@ -1355,7 +1522,7 @@ mod tests {
     );
     assert!(reading.contains("Names you hear") && reading.contains("call check_agents"));
     assert!(
-      reading.contains("Text you write to a coding agent") && !reading.contains("# Messages to agents"),
+      reading.contains("Text you write to a coding agent") && reading.contains("# Messages to agents"),
       "a prompt for an agent can still go to the clipboard: {reading}"
     );
     let nothing = default_instructions(Offered::default());

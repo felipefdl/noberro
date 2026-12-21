@@ -596,7 +596,7 @@ async fn the_api_lists_tools_by_mode_and_refuses_what_it_does_not_offer() {
     looking.iter().any(|tool| tool.name == "watch_agents") && !looking.iter().any(|tool| tool.name == "stop_agent"),
     "{looking:?}"
   );
-  let stop = all.into_iter().find(|tool| tool.name == "stop_agent").unwrap();
+  let stop = all.iter().find(|tool| tool.name == "stop_agent").unwrap();
   assert!(stop.destructive && !stop.read_only);
   assert_eq!(stop.input_schema["required"], json!(["agent"]));
 
@@ -605,10 +605,38 @@ async fn the_api_lists_tools_by_mode_and_refuses_what_it_does_not_offer() {
   assert!(client.agents.instructions().contains("read-only"));
   let (error, guide) = client.call("skill", json!({})).await;
   assert!(
-    !error && guide.contains("- check_agents: ") && guide.contains("read-only") && !guide.contains("- stop_agent: "),
+    !error && guide.contains("read-only") && guide.contains("untrusted"),
     "{guide}"
   );
-  assert!(!guide.contains("- skill"), "the guide does not list itself: {guide}");
+  assert!(
+    guide.contains("check_agents") && guide.contains("latest=true") && guide.contains("scope \"all\""),
+    "{guide}"
+  );
+  assert!(
+    guide
+      .lines()
+      .any(|line| line.contains("list_templates") && line.contains("roles")),
+    "{guide}"
+  );
+  assert!(!guide.contains("skill"), "the guide does not list itself: {guide}");
+  for hidden in all {
+    if looking.iter().any(|tool| tool.name == hidden.name) {
+      continue;
+    }
+    assert!(
+      !guide.contains(hidden.name),
+      "{} in read-only guide: {guide}",
+      hidden.name
+    );
+    for tool in &looking {
+      assert!(
+        !tool.description.contains(hidden.name),
+        "{}: {}",
+        tool.name,
+        tool.description
+      );
+    }
+  }
   let (error, text) = client.call("stop_agent", json!({"agent": "t1"})).await;
   assert!(error && text == "There is no tool named stop_agent.", "{text}");
   let (error, text) = client.call("no_such_tool", json!({})).await;
@@ -704,8 +732,8 @@ async fn the_known_names_add_the_agent_in_front_in_the_herdr_window() {
   let (_, paragraph) = known.split_once("\n\n").expect("a paragraph about the agent in front");
   assert!(
     paragraph.starts_with(
-      "The agent in front in the person's Herdr window when this conversation opened is the omp agent in working \
-       (session \"Task of t1\") [handle t1]. On its screen now: \"Running the test suite now.\" A request that names"
+      "The agent in front in the person's Herdr window is the omp agent in working (session \"Task of t1\") \
+       [handle t1]. On its screen now: \"Running the test suite now.\" A request that names"
     ),
     "{paragraph}"
   );

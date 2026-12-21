@@ -12,13 +12,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use noberro_session::audio::{AudioDevice, AudioOpener, Levels, Pcm};
-use noberro_session::config::{Config, McpServerConfig};
+use noberro_session::config::{Config, McpRoute, McpServerConfig};
 use noberro_session::prompts::{
   DEFERRED_OUTPUT, DIGEST_INSTRUCTIONS, Offered, backend_context, backend_instructions, default_instructions,
   updates_section,
 };
 use noberro_session::provider::{
-  ProviderEvent, ProviderFactory, ProviderTool, SessionSetup, TextProvider, VoiceProvider,
+  ProviderEvent, ProviderFactory, ProviderTool, SessionSetup, TextProvider, ToolUpdate, VoiceProvider,
 };
 use noberro_session::tone::StartTone;
 use noberro_session::tools::{CallResult, Listing, Mention, SourceFactory, SourceTool, ToolSource, WatchReply};
@@ -40,7 +40,7 @@ enum Sent {
     call_id: String,
     output: String,
   },
-  Tools(Vec<String>),
+  Tools,
   /// The conversation so far, before a later connection.
   History(String),
   /// The system prompt again, before a later connection.
@@ -59,6 +59,8 @@ struct FakeProvider {
   setup: SessionSetup,
   mode: Arc<AtomicU8>,
   sent: Mutex<Vec<Sent>>,
+  tool_updates: mpsc::UnboundedSender<ToolUpdate>,
+  updates: tokio::sync::Mutex<mpsc::UnboundedReceiver<ToolUpdate>>,
   connects: Mutex<Vec<(Instant, mpsc::UnboundedSender<ProviderEvent>)>>,
   /// The first sample of every microphone chunk received, with whether a connection was open.
   audio: Mutex<Vec<(bool, i16)>>,
@@ -73,6 +75,13 @@ impl FakeProvider {
 
   fn sent(&self) -> Vec<Sent> {
     self.sent.lock().unwrap().clone()
+  }
+
+  async fn next_tool_update(&self) -> ToolUpdate {
+    tokio::time::timeout(Duration::from_secs(5), self.updates.lock().await.recv())
+      .await
+      .expect("the provider received the new tools and prompts")
+      .unwrap()
   }
 
   fn emit(&self, event: ProviderEvent) {
@@ -137,8 +146,9 @@ impl VoiceProvider for FakeProvider {
     self.record(Sent::Output { call_id, output });
   }
 
-  fn update_tools(&self, tools: Vec<ProviderTool>) {
-    self.record(Sent::Tools(tool_names(&tools)));
+  fn update_tools(&self, update: ToolUpdate) {
+    self.record(Sent::Tools);
+    self.tool_updates.send(update).unwrap();
   }
 
   fn send_history(&self, text: String) {
@@ -267,10 +277,13 @@ impl FakeProviders {
 impl ProviderFactory for FakeProviders {
   fn open(&self, provider: &str, setup: SessionSetup) -> Result<Arc<dyn VoiceProvider>, String> {
     assert!(["xai", "openai"].contains(&provider), "{provider}");
+    let (tool_updates, updates) = mpsc::unbounded_channel();
     let fake = Arc::new(FakeProvider {
       setup,
       mode: self.mode.clone(),
       sent: Mutex::new(Vec::new()),
+      tool_updates,
+      updates: tokio::sync::Mutex::new(updates),
       connects: Mutex::new(Vec::new()),
       audio: Mutex::new(Vec::new()),
       connected: AtomicBool::new(false),
@@ -304,9 +317,10 @@ struct FakeTool {
 
 struct FakeSource {
   key: String,
-  label: &'static str,
+  label: String,
   prefixed: bool,
   tools: Vec<FakeTool>,
+  list_error: Option<&'static str>,
   instructions: &'static str,
   updates: Option<tokio::sync::Mutex<mpsc::UnboundedReceiver<Vec<String>>>>,
   /// The agents that exist, most recently active first (the agents source only).
@@ -319,7 +333,7 @@ impl ToolSource for FakeSource {
   }
 
   fn label(&self) -> &str {
-    self.label
+    &self.label
   }
 
   fn prefixed(&self) -> bool {
@@ -327,6 +341,9 @@ impl ToolSource for FakeSource {
   }
 
   fn list(&self) -> BoxFuture<'_, Result<Listing, String>> {
+    if let Some(error) = self.list_error {
+      return Box::pin(std::future::ready(Err(error.to_owned())));
+    }
     let listing = Listing {
       tools: self
         .tools
@@ -470,19 +487,30 @@ struct FakeSources(Vec<Arc<dyn ToolSource>>);
 impl SourceFactory for FakeSources {
   fn build(&self, config: &Config, _secrets: &dyn Secrets) -> Vec<Arc<dyn ToolSource>> {
     let mut sources = self.0.clone();
-    // A changed MCP list adds a source, so reload has something to sync.
-    for server in &config.mcp_servers {
+    sources.retain(|source| config.agents.enabled || source.key() != "agents");
+    // Each local server has one tool unless hidden. A missing address fails the listing.
+    for server in config
+      .enabled_servers()
+      .filter(|server| server.route == McpRoute::Local)
+    {
+      let ping = FakeTool {
+        name: "ping",
+        delay: Duration::ZERO,
+        output: "pong",
+      };
       sources.push(Arc::new(FakeSource {
         key: format!("extra:{}", server.label),
-        label: "extra",
+        label: server.label.clone(),
         prefixed: true,
-        tools: vec![FakeTool {
-          name: "ping",
-          delay: Duration::ZERO,
-          output: "pong",
-        }],
+        tools: std::iter::once(ping)
+          .filter(|tool| !server.disabled_tools.iter().any(|name| name == tool.name))
+          .collect(),
+        list_error: server.url.is_none().then_some("no address"),
         instructions: "",
-        updates: None,
+        updates: server
+          .watch_tool
+          .as_ref()
+          .map(|_| tokio::sync::Mutex::new(mpsc::unbounded_channel().1)),
         agents: Vec::new(),
       }));
     }
@@ -606,22 +634,24 @@ fn harness(options: Options) -> Harness {
   agent_tools.extend(options.tools);
   let agents: Arc<dyn ToolSource> = Arc::new(FakeSource {
     key: "agents".to_owned(),
-    label: "agents",
+    label: "agents".to_owned(),
     prefixed: false,
     tools: agent_tools,
+    list_error: None,
     instructions: "Agents are coding programs.",
     updates: Some(tokio::sync::Mutex::new(updates_rx)),
     agents: options.agents,
   });
   let home: Arc<dyn ToolSource> = Arc::new(FakeSource {
     key: "home".to_owned(),
-    label: "home",
+    label: "home".to_owned(),
     prefixed: true,
     tools: vec![FakeTool {
       name: "lights",
       delay: Duration::ZERO,
       output: "on",
     }],
+    list_error: None,
     instructions: "Lights are in rooms.",
     updates: None,
     agents: Vec::new(),
@@ -1247,26 +1277,27 @@ async fn reload_updates_tools_in_place_and_reopens_for_voice_changes() {
     ..McpServerConfig::default()
   });
   h.session.reload(config.clone()).await;
-  settle().await;
+  let update = provider.next_tool_update().await;
+  tokio::time::sleep(Duration::from_secs(6)).await;
+  assert_eq!(provider.connect_times().len(), 1, "xAI updates the open connection");
+  assert_eq!(provider.sent(), [Sent::Tools]);
   assert_eq!(
-    provider.sent(),
-    [Sent::Tools(
-      [
-        "end_conversation",
-        "recent_updates",
-        "turn_on_watch",
-        "turn_off_watch",
-        "check_agents",
-        "extra__ping",
-        "home__lights",
-        "list_agents",
-        "web_search",
-        "x_search"
-      ]
-      .map(str::to_owned)
-      .to_vec()
-    )]
+    tool_names(&update.tools),
+    [
+      "end_conversation",
+      "recent_updates",
+      "turn_on_watch",
+      "turn_off_watch",
+      "check_agents",
+      "extra__ping",
+      "home__lights",
+      "list_agents",
+      "web_search",
+      "x_search"
+    ]
   );
+  assert!(update.instructions.contains("## agents tools"));
+  assert!(update.voice_instructions.is_none());
   assert_eq!(h.providers.opened().len(), 1);
 
   config.providers.get_mut("xai").unwrap().voice = "ara".to_owned();
@@ -1806,6 +1837,10 @@ async fn turn_on_watch_turns_it_on_once_and_announces_any_agent_from_then_on() {
   watch_is(&mut h, true).await;
   settle().await;
   assert_eq!(output(&provider, "w1"), noberro_session::prompts::WATCH_TURNED_ON);
+  let update = provider.next_tool_update().await;
+  assert!(update.instructions.contains("Watch is on:"));
+  assert!(update.instructions.contains("turn_off_watch"));
+  assert!(!update.instructions.contains("turn_on_watch"));
   call(&provider, "w2", "turn_on_watch", &json!({}));
   settle().await;
   assert_eq!(output(&provider, "w2"), noberro_session::prompts::WATCH_ALREADY_ON);
@@ -1831,6 +1866,10 @@ async fn turn_off_watch_keeps_the_conversation_and_its_touched_agents() {
   watch_is(&mut h, false).await;
   settle().await;
   assert_eq!(output(&provider, "w1"), noberro_session::prompts::WATCH_TURNED_OFF);
+  let update = provider.next_tool_update().await;
+  assert!(!update.instructions.contains("Watch is on:"));
+  assert!(update.instructions.contains("turn_on_watch"));
+  assert!(!update.instructions.contains("turn_off_watch"));
   call(&provider, "w2", "turn_off_watch", &json!({}));
   settle().await;
   assert_eq!(output(&provider, "w2"), noberro_session::prompts::WATCH_ALREADY_OFF);
@@ -1857,50 +1896,16 @@ async fn turn_off_watch_keeps_the_conversation_and_its_touched_agents() {
 }
 
 #[tokio::test]
-async fn the_voice_model_gets_no_blocking_waits() {
+async fn the_agents_source_refuses_a_direct_wait_call() {
   let agents = noberro_agents::Agents::new(
-    noberro_agents::hc::HcClient::new(noberro_agents::hc::HcConfig::new(env!(
-      "CARGO_BIN_EXE_fake-hc-for-session"
-    ))),
+    noberro_agents::hc::HcClient::new(noberro_agents::hc::HcConfig::new(FAKE_HC)),
     noberro_agents::Window::new("/nonexistent/herdr-app", None),
     false,
   );
-  let source = Arc::new(noberro_session::tools::agents::AgentsSource::new(agents));
+  let source = noberro_session::tools::agents::AgentsSource::new(agents);
   let refused = source.call("wait_agent".to_owned(), json!({"agent": "web"})).await;
   assert!(refused.is_error);
   assert!(!refused.text.contains("wait_agent"), "{}", refused.text);
-  let providers = Arc::new(FakeProviders::default());
-  let secrets: Arc<dyn Secrets> = Arc::new(MemorySecrets::with([("api-key/xai", "test-key")]));
-  let session = Session::builder(base_config(), secrets)
-    .providers(providers.clone())
-    .sources(Arc::new(FakeSources(vec![source])))
-    .spawn();
-  let mut h = Harness {
-    events: session.events(),
-    session,
-    providers,
-    updates: mpsc::unbounded_channel().0,
-  };
-  let provider = h.talk().await;
-  let names = tool_names(&provider.setup.tools);
-  assert!(names.contains(&"send_message".to_owned()), "{names:?}");
-  assert!(!names.contains(&"wait_agent".to_owned()), "{names:?}");
-  for tool in &provider.setup.tools {
-    if let ProviderTool::Function(spec) = tool {
-      let text = format!("{} {}", spec.description, spec.parameters);
-      assert!(
-        !text.contains("wait_agent") && !text.contains("wait_seconds"),
-        "{}: {text}",
-        spec.name
-      );
-    }
-  }
-  let prompt = &provider.setup.instructions;
-  assert!(
-    !prompt.contains("wait_agent") && !prompt.contains("wait_seconds"),
-    "{prompt}"
-  );
-  h.session.shutdown().await;
 }
 
 /// A screen that is never captured: the screen tools are only listed.
@@ -1949,10 +1954,10 @@ struct OfferCase {
 /// The agent tools here run over this stand-in for hc.
 const FAKE_HC: &str = env!("CARGO_BIN_EXE_fake-hc-for-session");
 
-fn offer_cases() -> [OfferCase; 5] {
+fn offer_cases() -> [OfferCase; 6] {
   [
     OfferCase {
-      name: "everything on",
+      name: "writable agents without the Herdr window",
       set: |_| {},
       clipboard: true,
       gone: &[],
@@ -1961,7 +1966,29 @@ fn offer_cases() -> [OfferCase; 5] {
       name: "read-only agent tools",
       set: |config| config.agents.read_only = true,
       clipboard: true,
-      gone: &["start_agent", "send_message", "interrupt_agent", "show_screen_to_agent"],
+      gone: &[
+        "start_agent",
+        "send_message",
+        "interrupt_agent",
+        "stop_agent",
+        "show_screen_to_agent",
+      ],
+    },
+    OfferCase {
+      name: "agents off, no other watcher",
+      set: |config| config.agents.enabled = false,
+      clipboard: true,
+      gone: &[
+        "check_agents",
+        "read_agent",
+        "list_agents",
+        "start_agent",
+        "send_message",
+        "show_screen_to_agent",
+        "turn_on_watch",
+        "turn_off_watch",
+        "recent_updates",
+      ],
     },
     OfferCase {
       name: "screen tools off",
@@ -1988,12 +2015,14 @@ fn offer_cases() -> [OfferCase; 5] {
   ]
 }
 
-/// A conversation with `provider_id` opened over the sources the settings of `case` build.
-async fn opened_for(provider_id: &str, case: &OfferCase) -> (Harness, Arc<FakeProvider>) {
+fn settings_config(provider_id: &str) -> Config {
   let mut config = base_config();
   provider_id.clone_into(&mut config.provider);
   FAKE_HC.clone_into(&mut config.agents.hc);
-  (case.set)(&mut config);
+  config
+}
+
+fn settings_harness(config: Config, clipboard: bool) -> Harness {
   let providers = Arc::new(FakeProviders::default());
   let secrets: Arc<dyn Secrets> = Arc::new(MemorySecrets::with([
     ("api-key/xai", "test-key"),
@@ -2003,23 +2032,21 @@ async fn opened_for(provider_id: &str, case: &OfferCase) -> (Harness, Arc<FakePr
     built: noberro_session::tools::DefaultSources::new(providers.clone())
       .with_capturer(Arc::new(NoScreen), None)
       .with_clipboard(Arc::new(NoClipboard)),
-    clipboard: case.clipboard,
+    clipboard,
   };
   let session = Session::builder(config, secrets)
     .providers(providers.clone())
     .sources(Arc::new(sources))
     .spawn();
-  let mut h = Harness {
+  Harness {
     events: session.events(),
     session,
     providers,
     updates: mpsc::unbounded_channel().0,
-  };
-  let provider = h.talk().await;
-  (h, provider)
+  }
 }
 
-/// Every tool some model can be offered, by name. `skill` is left out: it is also a plain word.
+/// The complete catalog, including MCP-only names and the argument that is never offered here.
 fn known_tools() -> Vec<&'static str> {
   noberro_agents::Agents::new(
     noberro_agents::hc::HcClient::new(noberro_agents::hc::HcConfig::new(FAKE_HC)),
@@ -2030,13 +2057,88 @@ fn known_tools() -> Vec<&'static str> {
   .iter()
   .map(|tool| tool.name)
   .chain([
+    "wait_seconds",
+    "end_conversation",
+    "recent_updates",
+    "turn_on_watch",
+    "turn_off_watch",
+    "web_search",
+    "x_search",
     "show_agent",
     "look_at_screen",
     "show_screen_to_agent",
     "copy_to_clipboard",
   ])
-  .filter(|name| name.contains('_'))
   .collect()
+}
+
+fn assert_only_offered(text: &str, known: &[&str], offered: &[String], what: &str) {
+  for word in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+    assert!(
+      !known.contains(&word) || offered.iter().any(|tool| tool == word),
+      "{what}: names unavailable {word}: {text}"
+    );
+  }
+}
+
+fn assert_model_tools(known: &[&str], tools: &[ProviderTool], instructions: &str, voice: Option<&str>, what: &str) {
+  let offered = tool_names(tools);
+  let has = |name: &str| offered.iter().any(|tool| tool == name);
+  for excluded in ["skill", "watch_agents", "wait_agent"] {
+    assert!(!has(excluded), "{what}: {excluded} is offered");
+  }
+  assert_only_offered(instructions, known, &offered, what);
+  for tool in tools {
+    if let ProviderTool::Function(spec) = tool {
+      let function = format!("{what}, {}", spec.name);
+      assert_only_offered(&spec.description, known, &offered, &function);
+      assert_only_offered(&spec.parameters.to_string(), known, &offered, &function);
+    }
+  }
+  for prompt in [Some(instructions), voice].into_iter().flatten() {
+    let lower = prompt.to_ascii_lowercase();
+    assert!(
+      has("web_search") || !(lower.contains("web search") || lower.contains("search the web")),
+      "{what}: advertises web search: {prompt}"
+    );
+    assert!(lower.contains("never promise to check back"), "{what}: {prompt}");
+    if !has("recent_updates") {
+      assert!(
+        !lower.contains("the app tells the person on its own"),
+        "{what}: {prompt}"
+      );
+    }
+  }
+  if let Some(voice) = voice {
+    // The Live model has no functions, not even those offered to the backend.
+    assert_only_offered(voice, known, &[], what);
+    for (line, tool) in [
+      ("- Coding agents:", "check_agents"),
+      ("send a message to an agent", "send_message"),
+      ("interrupt or stop an agent", "interrupt_agent"),
+      ("show an agent in the Herdr window", "show_agent"),
+      ("- Screen:", "look_at_screen"),
+      ("show it to a coding agent", "show_screen_to_agent"),
+      ("- Clipboard:", "copy_to_clipboard"),
+      ("- Web search:", "web_search"),
+      ("- Updates:", "recent_updates"),
+      ("start a new agent with a task", "start_agent"),
+    ] {
+      assert_eq!(
+        voice.contains(line),
+        has(tool),
+        "{what}: {line:?} in the voice prompt: {voice}"
+      );
+    }
+    for tool in tools {
+      if let ProviderTool::Function(spec) = tool {
+        assert!(!voice.contains(&spec.name), "{what}: Live names {}: {voice}", spec.name);
+      }
+    }
+    if !has("start_agent") {
+      assert!(!voice.contains("Starting a new agent"), "{what}: {voice}");
+    }
+  }
 }
 
 #[tokio::test]
@@ -2044,16 +2146,25 @@ async fn a_prompt_names_only_the_tools_its_model_is_offered() {
   let known = known_tools();
   for provider_id in ["xai", "openai"] {
     for case in &offer_cases() {
-      let (h, provider) = opened_for(provider_id, case).await;
+      let mut config = settings_config(provider_id);
+      (case.set)(&mut config);
+      let mut h = settings_harness(config, case.clipboard);
+      let provider = h.talk().await;
       let setup = &provider.setup;
       let offered = tool_names(&setup.tools);
       let has = |name: &str| offered.iter().any(|tool| tool == name);
       let what = format!("{provider_id}, {}", case.name);
+      assert!(!has("show_agent"), "{what}: the Herdr window is off");
       for gone in case.gone {
         assert!(!has(gone), "{what}: {gone} is still offered: {offered:?}");
       }
       if case.gone.is_empty() {
         for tool in [
+          "check_agents",
+          "send_message",
+          "turn_on_watch",
+          "turn_off_watch",
+          "recent_updates",
           "start_agent",
           "interrupt_agent",
           "show_screen_to_agent",
@@ -2071,42 +2182,288 @@ async fn a_prompt_names_only_the_tools_its_model_is_offered() {
       let voice = setup
         .delegation
         .as_ref()
-        .map(|delegation| &delegation.voice_instructions);
+        .map(|delegation| delegation.voice_instructions.as_str());
       assert_eq!(voice.is_some(), provider_id == "openai", "{what}");
-      for (model, prompt) in [
-        ("the session model", Some(&setup.instructions)),
-        ("the voice model", voice),
-      ] {
-        let Some(prompt) = prompt else { continue };
-        for name in &known {
-          assert!(
-            !prompt.contains(name) || has(name),
-            "{what}: the prompt of {model} names {name}, which it is not offered: {prompt}"
-          );
-        }
-        let lower = prompt.to_lowercase();
-        assert!(
-          !(lower.contains("web search") || lower.contains("search the web")) || has("web_search"),
-          "{what}: the prompt of {model} names web search, which it is not offered: {prompt}"
-        );
-      }
-      if let Some(voice) = voice {
-        for (line, tool) in [
-          ("- Screen:", "look_at_screen"),
-          ("show it to a coding agent", "show_screen_to_agent"),
-          ("- Clipboard:", "copy_to_clipboard"),
-          ("start a new agent with a task", "start_agent"),
-        ] {
-          assert_eq!(
-            voice.contains(line),
-            has(tool),
-            "{what}: {line:?} in the voice prompt: {voice}"
-          );
-        }
+      assert_model_tools(&known, &setup.tools, &setup.instructions, voice, &what);
+      if !has("check_agents") {
+        assert!(!setup.instructions.contains("## agents tools"), "{what}");
+        h.session.brief().await;
+        let told = follow_ups(&provider);
+        assert_eq!(told.len(), 1, "{what}: {told:?}");
+        assert!(told[0].contains("catch-up"), "{what}: {told:?}");
+        assert_only_offered(&told[0], &known, &offered, &what);
       }
       h.session.shutdown().await;
     }
   }
+}
+
+#[tokio::test]
+async fn read_only_changes_the_tools_and_both_prompts_in_the_open_conversation() {
+  let known = known_tools();
+  for provider_id in ["xai", "openai"] {
+    let mut config = settings_config(provider_id);
+    let mut h = settings_harness(config.clone(), true);
+    let provider = h.talk().await;
+    assert!(provider.setup.instructions.contains("send_message"));
+    for read_only in [true, false] {
+      config.agents.read_only = read_only;
+      h.session.reload(config.clone()).await;
+      let update = provider.next_tool_update().await;
+      let voice = update.voice_instructions.as_deref();
+      assert_eq!(voice.is_some(), provider_id == "openai");
+      assert_model_tools(&known, &update.tools, &update.instructions, voice, provider_id);
+      assert!(update.instructions.contains("check_agents"));
+      let names = tool_names(&update.tools);
+      assert!(names.iter().any(|name| name == "list_templates"));
+      for name in [
+        "start_agent",
+        "send_message",
+        "interrupt_agent",
+        "stop_agent",
+        "show_screen_to_agent",
+      ] {
+        assert_eq!(
+          names.iter().any(|tool| tool == name),
+          !read_only,
+          "{provider_id}: {name}"
+        );
+      }
+      assert!(update.instructions.contains("## agents tools"));
+      assert_eq!(update.instructions.contains("read-only"), read_only);
+      assert_eq!(update.instructions.contains("send_message"), !read_only);
+      let context = h.session.context().await;
+      assert_eq!(context.contains("send_message"), !read_only, "{context}");
+    }
+    assert_eq!(h.providers.opened().len(), 1);
+    h.session.shutdown().await;
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_voice_lists_only_services_that_reach_the_backend() {
+  let mut config = base_config();
+  config.provider = "openai".to_owned();
+  let server = |label: &str| McpServerConfig {
+    label: label.to_owned(),
+    url: Some("https://studio.example.com/mcp".to_owned()),
+    ..McpServerConfig::default()
+  };
+  config.mcp_servers = vec![
+    server("calendar"),
+    McpServerConfig {
+      url: None,
+      ..server("offline")
+    },
+    McpServerConfig {
+      disabled_tools: vec!["ping".to_owned()],
+      ..server("hidden")
+    },
+    McpServerConfig {
+      route: McpRoute::Provider,
+      ..server("weather")
+    },
+    McpServerConfig {
+      route: McpRoute::Provider,
+      url: None,
+      ..server("unrouted")
+    },
+  ];
+  let mut h = harness(Options {
+    config: config.clone(),
+    ..Options::default()
+  });
+  let provider = h.talk().await;
+  let names = tool_names(&provider.setup.tools);
+  assert!(names.iter().any(|name| name == "calendar__ping"));
+  assert!(names.iter().any(|name| name == "remote:weather"));
+  let voice = &provider.setup.delegation.as_ref().unwrap().voice_instructions;
+  let services = voice.lines().find(|line| line.contains("Connected services:")).unwrap();
+  assert!(
+    services.contains("calendar") && services.contains("weather"),
+    "{services}"
+  );
+  for missing in ["offline", "hidden", "unrouted"] {
+    assert!(!services.contains(missing), "{services}");
+  }
+  config.mcp_servers.clear();
+  h.session.reload(config).await;
+  let update = provider.next_tool_update().await;
+  let voice = update.voice_instructions.unwrap();
+  assert!(!voice.contains("calendar") && !voice.contains("weather"), "{voice}");
+}
+
+async fn live_conversation() -> (Harness, Arc<FakeProvider>) {
+  let mut h = harness(Options {
+    config: settings_config("openai"),
+    ..Options::default()
+  });
+  let provider = h.talk().await;
+  (h, provider)
+}
+
+/// Replace the extra services with one that changes the voice model's delegation instructions.
+async fn offer_service(h: &Harness, provider: &FakeProvider, label: &str) {
+  let mut config = settings_config("openai");
+  config.mcp_servers.push(McpServerConfig {
+    label: label.to_owned(),
+    url: Some("https://studio.example.com/mcp".to_owned()),
+    ..McpServerConfig::default()
+  });
+  h.session.reload(config).await;
+  let update = provider.next_tool_update().await;
+  assert!(tool_names(&update.tools).contains(&format!("{label}__ping")));
+  let voice = update.voice_instructions.unwrap();
+  assert!(voice.contains(label), "{voice}");
+  assert_ne!(voice, provider.setup.delegation.as_ref().unwrap().voice_instructions);
+}
+
+fn assert_first_connection(h: &Harness, provider: &FakeProvider) {
+  assert_eq!(h.providers.opened().len(), 1);
+  assert_eq!(provider.connect_times().len(), 1);
+  assert!(!provider.sent().contains(&Sent::Disconnect));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_live_voice_prompt_change_waits_for_the_tool_and_the_speaker_then_resumes_with_history() {
+  let (mut h, provider) = live_conversation().await;
+  call(&provider, "list", "list_agents", &json!({"about": ["web"]}));
+  h.phase(Phase::Thinking).await;
+  offer_service(&h, &provider, "calendar").await;
+  // Once deferred, the tool still runs even though the conversation is listening again.
+  tokio::time::sleep(Duration::from_secs(7)).await;
+  assert_eq!(output(&provider, "list"), DEFERRED_OUTPUT);
+  provider.emit(ProviderEvent::TurnDone);
+  h.phase(Phase::Listening).await;
+  tokio::time::sleep(Duration::from_secs(5)).await;
+  assert_first_connection(&h, &provider);
+
+  provider.emit(ProviderEvent::UserSpeechStarted);
+  tokio::time::sleep(Duration::from_secs(15)).await;
+  assert!(follow_ups(&provider).iter().any(|text| text.contains("It finished.")));
+  assert_first_connection(&h, &provider);
+  provider.emit(ProviderEvent::UserSpeechStopped);
+  exchange(&mut h, &provider, "How is web?", "Web is working.").await;
+  tokio::time::sleep(Duration::from_secs(1)).await;
+  assert_first_connection(&h, &provider);
+  tokio::time::sleep(Duration::from_secs(6)).await;
+  assert_eq!(h.providers.opened().len(), 1);
+  assert_eq!(provider.connect_times().len(), 2);
+  assert!(provider.sent().iter().any(|sent| {
+    matches!(sent, Sent::History(text) if text.contains("User: How is web?\nAssistant: Web is working."))
+  }));
+  h.updates.send(vec!["web: Ada finished.".to_owned()]).unwrap();
+  tokio::time::sleep(Duration::from_secs(8)).await;
+  assert!(
+    follow_ups(&provider)
+      .iter()
+      .any(|text| text.contains("web: Ada finished."))
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_watch_commands_change_the_backend_prompt_without_reconnecting() {
+  let (mut h, provider) = live_conversation().await;
+  let voice = &provider.setup.delegation.as_ref().unwrap().voice_instructions;
+  for (on, name) in [(true, "turn_on_watch"), (false, "turn_off_watch")] {
+    call(&provider, name, name, &json!({}));
+    watch_is(&mut h, on).await;
+    let update = provider.next_tool_update().await;
+    assert_eq!(update.voice_instructions.as_ref(), Some(voice));
+    assert!(
+      update
+        .instructions
+        .contains(&updates_section(on, Offered::of(&update.tools)))
+    );
+    assistant_says(&provider, "Done.");
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_first_connection(&h, &provider);
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn restoring_the_live_voice_prompt_mid_answer_cancels_the_reconnect() {
+  let (h, provider) = live_conversation().await;
+  provider.emit(ProviderEvent::AssistantDelta("Web is working.".to_owned()));
+  settle().await;
+  offer_service(&h, &provider, "calendar").await;
+  tokio::time::sleep(Duration::from_secs(5)).await;
+  assert_first_connection(&h, &provider);
+  h.session.reload(settings_config("openai")).await;
+  let restored = provider.next_tool_update().await;
+  assert_eq!(
+    restored.voice_instructions.as_ref(),
+    Some(&provider.setup.delegation.as_ref().unwrap().voice_instructions)
+  );
+  provider.emit(ProviderEvent::TurnDone);
+  tokio::time::sleep(Duration::from_secs(8)).await;
+  assert_first_connection(&h, &provider);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_network_reconnect_picks_up_the_latest_live_voice_prompt_once() {
+  let (mut h, provider) = live_conversation().await;
+  exchange(&mut h, &provider, "How is web?", "Web is working.").await;
+  offer_service(&h, &provider, "calendar").await;
+  provider.emit(ProviderEvent::Closed(None));
+  h.phase(Phase::Reconnecting).await;
+  offer_service(&h, &provider, "weather").await;
+  assert_eq!(
+    provider.connect_times().len(),
+    1,
+    "the new prompt arrived before the retry"
+  );
+  h.phase(Phase::Listening).await;
+  tokio::time::sleep(Duration::from_secs(8)).await;
+  assert_eq!(h.providers.opened().len(), 1);
+  assert_eq!(
+    provider.connect_times().len(),
+    2,
+    "no extra refresh after the network retry"
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn disabling_agents_drops_their_digests_but_keeps_an_independent_watcher() {
+  let mut config = base_config();
+  config.provider = "openai".to_owned();
+  config.instructions = Some("Keep answers short.".to_owned());
+  let mut h = harness(Options {
+    config: config.clone(),
+    agents: vec![agent("web", "done")],
+    ..Options::default()
+  });
+  settle().await;
+  let provider = h.talk().await;
+  assert!(digest_section(&provider.setup.instructions).is_some());
+  config.agents.enabled = false;
+  config.mcp_servers.push(McpServerConfig {
+    label: "studio".to_owned(),
+    url: Some("https://studio.example.com/mcp".to_owned()),
+    watch_tool: Some("watch".to_owned()),
+    ..McpServerConfig::default()
+  });
+  h.session.reload(config).await;
+  let update = provider.next_tool_update().await;
+  let names = tool_names(&update.tools);
+  assert!(names.iter().any(|name| name == "recent_updates"));
+  assert!(!names.iter().any(|name| name == "check_agents"));
+  assert!(digest_section(&update.instructions).is_none());
+  assert!(update.instructions.contains("Keep answers short."));
+  assert!(!update.instructions.contains("## agents tools"));
+  let voice = update.voice_instructions.as_deref().unwrap();
+  assert!(voice.contains("Keep answers short."));
+  assert_model_tools(
+    &known_tools(),
+    &update.tools,
+    &update.instructions,
+    Some(voice),
+    "MCP watcher",
+  );
+  h.session.brief().await;
+  let told = follow_ups(&provider);
+  assert_eq!(told.len(), 1);
+  assert!(!told[0].contains("check_agents"), "{told:?}");
 }
 
 /// Watch opened a session, announced, and the person answered it.
@@ -3843,6 +4200,10 @@ async fn a_long_conversation_folds_its_oldest_lines_into_the_memory_and_a_reconn
     .answer_compactions(TextMode::Answer("Last conversation: many questions.".to_owned()));
   let provider = h.talk().await;
   assert!(provider.setup.instructions.contains("an old talk."));
+  h.session.set_watch(true).await;
+  let update = provider.next_tool_update().await;
+  assert!(update.instructions.contains("Watch is on:"));
+  assert!(update.instructions.contains("an old talk."));
   let history = history_after_a_long_talk(&mut h, &provider).await;
   let compactions = h.providers.compactions();
   assert_eq!(compactions.len(), 2, "one compaction while the conversation is open");
@@ -3866,7 +4227,7 @@ async fn a_long_conversation_folds_its_oldest_lines_into_the_memory_and_a_reconn
       _ => None,
     })
     .expect("the instructions again");
-  let (base, _) = provider.setup.instructions.split_once(MEMORY).unwrap();
+  let (base, _) = update.instructions.split_once(MEMORY).unwrap();
   assert!(instructions.starts_with(base), "{instructions}");
   assert_eq!(instructions.matches(MEMORY).count(), 1, "{instructions}");
   assert!(

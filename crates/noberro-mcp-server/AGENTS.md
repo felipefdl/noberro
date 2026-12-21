@@ -5,7 +5,7 @@
 ## Conventions
 
 - The adapter stays thin: tool names, descriptions, schemas, hints, and instructions come from `Agents`.
-- The `instructions` of `initialize` are `Agents::intro`, a few sentences that send the model to the `skill` tool: clients cut long instructions or never show them, and a tool result reaches every model whole.
+- Keep `initialize` instructions short (`Agents::intro`): clients may cut or omit them. Both the intro and `skill`'s description tell the model to call `skill` before any other tool.
 - The implementation name reported to clients is `noberro` (`IMPLEMENTATION_NAME`); harnesses register the server as `herdr` (`setup::SERVER_NAME`).
 - The token file is read on every request, so a rotation applies at once. The token arrives as an `Authorization: Bearer` header or as the last path segment (`/mcp/<token>`) for clients that cannot send a header, so a request path is as secret as the token.
 

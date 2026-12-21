@@ -122,12 +122,12 @@ Work is asynchronous: start or send, then wait or read later. Agents started thr
 | `skill` | The guide to the tools below: what each one is for and how to work with agents through them. The server's instructions and the tool's own description tell a model to call it before any other tool. | yes |
 | `check_agents` | An overview for "check my agents": a headline counting agents by state, then each recent agent with its project, state, and the end of its screen. By default only the agents that changed since the last check. | yes |
 | `read_agent` | The last lines of an agent's screen and history: 40 by default, up to 200. | yes |
-| `list_agents` | Live agent terminals: project, name, status (`working`, `blocked`, `done`, `idle`, `error`, `none`, `finished`), program, folder, session title, and a handle. `all` adds the ones that exited. | yes |
+| `list_agents` | Live terminals, including shells: project, name, status (`working`, `blocked`, `done`, `idle`, `error`, `none`, `finished`), program, folder, session title, and a handle. `all` adds the ones that exited. | yes |
 | `list_templates` | hc templates: ready-made agent roles by name and description. | yes |
 | `start_agent` | Starts a template or a command line in a tab of the Herdr window, with an optional first task, project (`cwd`), and tab name. | |
 | `send_message` | Types a message into an agent, and with `wait_seconds` (up to 50) waits for the turn to end. `agent` takes a project, a name, words of the session title, or a handle. | |
 | `wait_agent` | Waits up to 50 seconds for an agent to stop working and says whether it did. | |
-| `interrupt_agent` | Presses the agent's stop key to end its current turn. | |
+| `interrupt_agent` | Presses the stop key to try to cancel the current turn and reports what happened. The program may exit, keep working, or give no indication either way. | |
 | `stop_agent` | Ends the agent's program. | |
 | `ignore_agents` | Hides agents, or every agent in a project, from `check_agents` until they change, or with `until: "forever"` until shown again. | yes |
 | `unignore_agents` | Shows ignored agents again. | yes |

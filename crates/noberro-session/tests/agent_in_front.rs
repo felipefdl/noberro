@@ -160,13 +160,9 @@ async fn a_session_opens_knowing_the_agent_in_front_in_the_herdr_window() {
   let window = FakeWindow::new("t1");
   let guidance = guidance(&window).await;
   assert!(guidance.contains("Projects with agents now"), "{guidance}");
-  assert!(
-    guidance.contains(
-      "The agent in front in the person's Herdr window when this conversation opened is the claude agent in work \
-       (session \"busy\") [handle t1]."
-    ),
-    "{guidance}"
-  );
+  let front = guidance.lines().find(|line| line.contains("in front")).unwrap();
+  assert!(front.contains("the claude agent in work"), "{front}");
+  assert!(front.contains("[handle t1]"), "{front}");
 }
 
 #[tokio::test]

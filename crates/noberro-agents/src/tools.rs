@@ -136,7 +136,7 @@ templates, and read an agent's screen.";
 
 const CATCH_UP: &str = "### Catch the person up\n\
 check_agents answers \"check my agents\" and every question about how agents are doing: it lists recent work and \
-only counts older agents. Default to recent work and never recite old agents unless the person asks for them \
+only counts older agents. Default to recent work and never list old agents unless the person asks for them \
 (within_hours widens the window). For \"my last agent\", \"the last one\", \"did it finish\", or \"what did it \
 say\", pass latest=true; \"that one\" means the agent just discussed. For a question about one project (\"what did \
 the one in X do\"), pass project X with scope \"all\". Project names are folder names and can be ordinary words: a \
@@ -154,13 +154,16 @@ Work is asynchronous: start_agent and send_message hand over a task and return q
 own. Tell the person that the task was handed over, naming the agent that got it by its project, so they notice at \
 once when it went to the wrong one. Write what you send to an agent (a start_agent task, a send_message text) in \
 the language of that agent's own conversation, and in English when the agent is new or its language is unknown, \
-whatever language the person uses with you; the two tools say how to word it.";
+whatever language the person uses with you. Translate what they want unless they ask for their exact wording. \
+Keep names, paths, code, and commands (including their arguments) exactly as given.";
 
 const FOLLOW_UP: &str = "### Follow up and stop\n\
-Check on an agent you handed work to only when the person asks to wait or to hear the answer, or when you need the \
-answer to carry on; read_agent shows what it printed. Interrupt or stop an agent only when the person asks to stop \
-or cancel its work: interrupt_agent cuts off its current turn and the agent keeps running, stop_agent ends its \
-program and loses what is unsaved.";
+Check on an agent you handed work to only when the person asks you to wait for it or asks for its answer, or when \
+you need the answer to carry on; read_agent shows what it printed. Interrupt or stop an agent only when the person \
+asks to stop or cancel its work, never for \"wait\" or \"hold on\". To cancel the current turn, interrupt_agent \
+presses the stop key. Report only what the result confirms: the turn may stop, the program may exit or keep \
+working, or the outcome may be unknown. Use stop_agent only when asked to end the program for good: anything \
+unsaved is lost.";
 
 const NAMING: &str = "### Name an agent\n\
 Wherever a tool asks for `agent`, pass the project (enough when it has one agent), the agent's name, words of its \
@@ -220,9 +223,9 @@ pub struct ListAgentsArgs {
 /// `start_agent` arguments.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct StartAgentArgs {
-  /// A template name from `list_templates`, or a command line such as `claude` or `codex --no-daemon`. Leave it out
-  /// when the person did not name a program, and never choose one yourself: the default program starts, or with
-  /// none set the tool answers that you must ask the person which program.
+  /// A template name from `list_templates` to start that role with its own instructions, or a command line such as
+  /// `claude` or `codex --no-daemon`. Leave it out when the person did not name a program, and never choose one
+  /// yourself: the default program starts, or with none set the tool answers that you must ask the person which program.
   #[serde(default)]
   pub program: Option<String>,
   /// The first task. It goes to the agent as its first message; with a template, after the template's own
@@ -859,7 +862,7 @@ impl Agents {
     }
     text.push_str(
       " The window shows it now and the agent works on its own: tell the person that it started. Check on it only \
-       when they ask to wait for it or to hear its answer, or when you need its answer to carry on.",
+       when they ask you to wait for it or ask for its answer, or when you need its answer to carry on.",
     );
     Ok((text, vec![Mention::of(&terminal)]))
   }
@@ -1300,7 +1303,7 @@ fn describe(terminal: &Terminal) -> String {
 /// screen when it was read.
 fn in_front_paragraph(agent: &Mention, said: Option<&str>) -> String {
   let mut text = format!(
-    "The agent in front in the person's Herdr window when this conversation opened is {} {}.",
+    "The agent in front in the person's Herdr window is {} {}.",
     agent.label,
     overview::handle(&agent.address)
   );

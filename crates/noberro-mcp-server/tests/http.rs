@@ -138,6 +138,34 @@ async fn call(server: &Server, tool: &str, arguments: &Value) -> (bool, String) 
   (result["isError"].as_bool().unwrap_or(false), text)
 }
 
+async fn skill_guide(server: &Server, tools: &[Value]) -> String {
+  let skill = &tools[0];
+  assert_eq!(skill["name"], "skill");
+  let description = skill["description"].as_str().unwrap();
+  assert!(
+    description.contains("must call this before any other tool"),
+    "{description}"
+  );
+  assert_eq!(skill["annotations"]["readOnlyHint"], true);
+  assert_eq!(skill["annotations"]["idempotentHint"], true);
+  assert_eq!(skill["annotations"]["openWorldHint"], false);
+  assert!(skill["annotations"].get("destructiveHint").is_none());
+
+  let (error, guide) = call(server, "skill", &json!({})).await;
+  assert!(!error && guide.contains("untrusted"), "{guide}");
+  assert!(
+    guide
+      .lines()
+      .any(|line| line.contains("list_templates") && line.contains("roles")),
+    "{guide}"
+  );
+  assert!(
+    guide.contains("check_agents") && guide.contains("latest=true"),
+    "{guide}"
+  );
+  guide
+}
+
 #[tokio::test]
 async fn health_is_public_and_says_only_ok() {
   let server = start(false).await;
@@ -203,6 +231,10 @@ async fn initialize_list_and_call_work_without_a_session() {
   let init = mcp(&server, &initialize()).await;
   let instructions = init["result"]["instructions"].as_str().unwrap();
   assert!(instructions.contains("untrusted"), "{instructions}");
+  assert!(
+    instructions.contains("must call skill before any other tool"),
+    "{instructions}"
+  );
 
   let listed = mcp(&server, &rpc(2, "tools/list", &json!({}))).await;
   let tools = listed["result"]["tools"].as_array().unwrap();
@@ -238,6 +270,16 @@ async fn initialize_list_and_call_work_without_a_session() {
   assert_eq!(
     tool("send_message")["inputSchema"]["required"],
     json!(["agent", "text"])
+  );
+
+  let guide = skill_guide(&server, tools).await;
+  assert!(
+    guide.contains("start_agent") && guide.contains("send_message"),
+    "{guide}"
+  );
+  assert!(
+    guide.contains("interrupt_agent") && guide.contains("stop key"),
+    "{guide}"
   );
 
   let (error, text) = call(&server, "list_agents", &json!({})).await;
@@ -299,13 +341,15 @@ async fn tools_shape_hc_answers_and_report_hc_errors_as_tool_errors() {
 #[tokio::test]
 async fn read_only_offers_only_the_list_and_read_tools() {
   let server = start(true).await;
+  let init = mcp(&server, &initialize()).await;
+  let instructions = init["result"]["instructions"].as_str().unwrap();
+  assert!(
+    instructions.contains("read-only") && instructions.contains("must call skill"),
+    "{instructions}"
+  );
   let listed = mcp(&server, &rpc(2, "tools/list", &json!({}))).await;
-  let mut names: Vec<&str> = listed["result"]["tools"]
-    .as_array()
-    .unwrap()
-    .iter()
-    .map(|tool| tool["name"].as_str().unwrap())
-    .collect();
+  let tools = listed["result"]["tools"].as_array().unwrap();
+  let mut names: Vec<&str> = tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect();
   names.sort_unstable();
   assert_eq!(
     names,
@@ -320,6 +364,19 @@ async fn read_only_offers_only_the_list_and_read_tools() {
       "watch_agents"
     ]
   );
+  let guide = skill_guide(&server, tools).await;
+  assert!(guide.contains("read-only"), "{guide}");
+  for tool in noberro_agents::tool_defs(false) {
+    if names.contains(&tool.name) {
+      continue;
+    }
+    assert!(!guide.contains(tool.name), "{} in read-only guide: {guide}", tool.name);
+    assert!(!instructions.contains(tool.name), "{} in {instructions}", tool.name);
+    for shown in tools {
+      let description = shown["description"].as_str().unwrap();
+      assert!(!description.contains(tool.name), "{} in {description}", tool.name);
+    }
+  }
   let refused = mcp(
     &server,
     &rpc(

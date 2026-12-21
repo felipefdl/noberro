@@ -59,6 +59,12 @@ impl Meter {
     self.note = Some(text.to_owned());
   }
 
+  /// The agent in front no longer belongs in the provider's context.
+  pub fn clear_note(&mut self) {
+    self.note = None;
+    self.note_chars = 0;
+  }
+
   /// What the provider was last given: its instructions and the latest context.
   pub fn given(&self) -> (&str, Option<&str>) {
     (&self.instructions, self.note.as_deref())

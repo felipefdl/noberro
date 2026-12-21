@@ -42,10 +42,11 @@ fn terminal_tools() -> Vec<ToolDef> {
   vec![
     ToolDef {
       name: "list_agents",
-      summary: Some("every terminal as a raw list, shells included; for how agents are doing, use check_agents."),
-      description: "The raw list of terminals on this computer and connected machines, one per line: project, \
-    name, status word (working, blocked, done, idle, error, none, finished), seconds since the status last changed, \
-    the program, its folder, its session title, and its handle for tool calls. Use it for terminals that are not \
+      summary: Some("list live terminals, including shells; all=true adds exited ones. For status, use check_agents."),
+      description: "List live terminals on this computer and connected machines, including shells. With all=true, \
+    include terminals that exited. Each line gives the project, name, status word (working, blocked, done, idle, \
+    error, none, finished), seconds since the status last changed, program, folder, session title, and handle for \
+    tool calls. Use it for terminals that are not \
     agents, such as shells, which it marks NOT AN AGENT. For how agents or projects are doing, use check_agents. \
     Never use it to find an agent by a name the person gave: check_agents and the `agent` argument match names to \
     the agents.",
@@ -58,9 +59,8 @@ fn terminal_tools() -> Vec<ToolDef> {
     },
     ToolDef {
       name: "list_templates",
-      summary: Some("the ready-made agent roles start_agent can start."),
-      description: "List the templates: ready-made agent roles, each with a name and what it is for. Pass a template \
-    name as start_agent's program to start that role with its own instructions.",
+      summary: Some("list the ready-made agent roles by name and purpose."),
+      description: "List the templates: ready-made agent roles, each with a name and what it is for.",
       input_schema: json!({"type": "object", "properties": {}}),
       output_schema: None,
       read_only: true,
@@ -74,11 +74,12 @@ fn terminal_tools() -> Vec<ToolDef> {
       description: "Start an agent in the Herdr window, the person's window of agents, and show it there: a new tab \
     in its project's space, or a new space when the project has none; the window opens first when it is closed. Put \
     the first task in task rather than sending it afterwards: a message sent while an agent boots can be lost. Write \
-    the task in English, whatever language the person uses, unless they ask for their exact wording: translate what \
-    they want and keep code, paths, and names as they are. Write it in the person's own voice, as if they typed it \
-    themselves: a direct request, never a report of what the person asked or wants, and never a mention of the \
-    person in the third person or of yourself. Not \"The user wants the tests fixed.\" but \"Fix the tests.\" or \"I \
-    want the tests fixed.\" A task that reports on the person is refused and nothing starts.",
+    the task in English, translating what the person wants unless they ask for their exact wording. Keep names, \
+    paths, code, and commands (including their arguments) exactly as given. Write it in \
+    the person's own voice, as if they typed it themselves: a direct request, never a report of what the person \
+    asked or wants, and never a mention of the person in the third person or of yourself. Not \"The user wants the \
+    tests fixed.\" but \"Fix the tests.\" or \"I want the tests fixed.\" A task that reports on the person is refused \
+    and nothing starts.",
       input_schema: input_schema::<StartAgentArgs>(),
       output_schema: None,
       read_only: false,
@@ -91,16 +92,17 @@ fn terminal_tools() -> Vec<ToolDef> {
       summary: Some("type a message into an agent, and wait for its answer when asked to."),
       description: "Type a message into an agent and press Enter, as a person at its keyboard would. Write it in the \
     language of that agent's own conversation (English when it is unknown), whatever language the person uses: \
-    translate what they want and keep code, paths, and names as they are; send their own words only when the agent's \
-    conversation is in their language or they ask for their exact wording. Write it in the person's own voice, as \
-    if they typed it themselves: a direct request or question, never a report of what the person asked or wants, \
-    and never a mention of the person in the third person or of yourself. Not \"The user wants the tests fixed.\" \
-    but \"Fix the tests.\" or \"I want the tests fixed.\" A text that reports on the person is refused and nothing \
-    is sent. Send only what the agent does not already have: to accept, reject, or pick something it proposed, say \
-    so in a few words rather than describing it back, and spell out only what is new from the person. Keep numbers, \
-    units, names, and paths as the person gave them, adding none. Refused too while the agent is blocked on a \
-    question or permission prompt. With wait_seconds, also wait for the agent to finish the turn and return its \
-    status and the end of its screen; without it, the call returns at once and wait_agent waits later.",
+    translate what they want, keeping names, paths, code, and commands (including their arguments) exactly as given. \
+    Send their own words only when the agent's conversation is in their language or they ask for their exact wording. \
+    Write it in the person's own voice, as if they typed it themselves: a direct request or question, never a report \
+    of what the person asked or wants, and never a mention of the person in the third person or of yourself. Not \
+    \"The user wants the tests fixed.\" but \"Fix the tests.\" or \"I want the tests fixed.\" A text that reports on \
+    the person is refused and nothing is sent. Send only what the agent does not already have: to accept, reject, \
+    or pick something it proposed, reply in a few words rather than describing it back, and spell out only what is \
+    new from the person. Keep numbers, units, names, and paths as the person gave them, adding none. Refused too \
+    while the agent is blocked on a question or permission prompt. With wait_seconds, also wait for the agent to \
+    finish the turn and return its status and the end of its screen; without it, the call returns at once and \
+    wait_agent waits later.",
       input_schema: input_schema::<SendMessageArgs>(),
       output_schema: None,
       read_only: false,
@@ -129,11 +131,11 @@ fn turn_tools() -> Vec<ToolDef> {
     },
     ToolDef {
       name: "interrupt_agent",
-      summary: Some("cut off an agent's current turn; the agent keeps running."),
-      description: "Interrupt an agent's current turn by pressing its stop key (Esc for agents, Ctrl+C for plain \
-    programs). The agent keeps running and can take a new message, but the work of its turn is cut off: call it \
-    only when the person asks to stop or cancel what an agent is doing, never because they told you to wait or hold \
-    on.",
+      summary: Some("press an agent's stop key and report what happened."),
+      description: "Press the stop key (Esc for agents, Ctrl+C for plain programs) to try to cancel the current \
+    turn. The result reports what happened: the turn may stop, the program may exit or keep working, or the outcome \
+    may be unknown. Use only when the person asks to stop or cancel the work, never for \"wait\" or \"hold on\". \
+    To end the program for good at the person's request, use stop_agent.",
       input_schema: input_schema::<AgentArgs>(),
       output_schema: None,
       read_only: false,
@@ -144,8 +146,9 @@ fn turn_tools() -> Vec<ToolDef> {
     ToolDef {
       name: "stop_agent",
       summary: Some("end an agent's program for good."),
-      description: "Stop an agent for good: its program is ended and anything unsaved in it is lost. Its terminal \
-    stays listed under list_agents all=true.",
+      description: "End an agent's program for good, losing anything unsaved. Use only when the person asks to end \
+    the program, not to cancel a turn (interrupt_agent), wait, or hold on. Its terminal stays listed under \
+    list_agents all=true.",
       input_schema: input_schema::<AgentArgs>(),
       output_schema: None,
       read_only: false,
@@ -162,13 +165,13 @@ fn status_tools() -> Vec<ToolDef> {
     ToolDef {
       name: "check_agents",
       summary: Some("how the agents are doing and what each last said: the answer to \"check my agents\"."),
-      description: "How the agents are doing and what each last said: the tool for \"check my agents\", \"what is my \
-    last agent doing\", \"did it finish\", \"what did it say\", \"what did the one in project X do\", \"is anything \
-    working\". After a headline that counts agents by state, it lists the agents active in the last within_hours, \
-    and blocked and error agents of any age; by default only those that changed since the last check (scope). Each \
-    entry gives the project, the program and session title, the state of the agent's latest turn, and the end of \
-    its screen: what it last said, or for an agent still working what is on its screen now. Each entry ends with \
-    the agent's [handle …] for tool calls.",
+      description: "How the agents are doing and what each last said: the tool for \"check my agents\" or \"is \
+    anything working\". For \"my last agent\", \"did it finish\", or \"what did it say\", pass latest=true. For \
+    \"what did the one in project X do\", pass project X with scope \"all\". After a headline that counts agents by \
+    state, it lists the agents active in the last within_hours, and blocked and error agents of any age; by default \
+    only those that changed since the last check (scope). Each entry gives the project, the program and session \
+    title, the state of the agent's latest turn, and the end of its screen: what it last said, or for an agent \
+    still working what is on its screen now. Each entry ends with the agent's [handle …] for tool calls.",
       input_schema: input_schema::<CheckAgentsArgs>(),
       output_schema: None,
       read_only: false,

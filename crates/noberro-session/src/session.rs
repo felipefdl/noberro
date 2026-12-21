@@ -278,8 +278,8 @@ impl Session {
     self.request(Command::ResetContext).await;
   }
 
-  /// Applies changed settings: provider changes reopen the session, tool changes update its tools, audio changes
-  /// reopen audio; a healthy session is otherwise left alone.
+  /// Provider changes reopen the session and audio changes reopen audio. Tools update in place. If the tools
+  /// change the Live voice prompt, the connection also resumes with the new prompt at the next quiet pause.
   pub async fn reload(&self, config: Config) {
     self.request(Command::Reload(Box::new(config))).await;
   }

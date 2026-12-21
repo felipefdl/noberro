@@ -18,9 +18,11 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use self::sequencer::Sequencer;
 use super::responses::{self, HTTP, api_message, output_text as response_text};
 use super::{
-  CatalogError, ProviderEvent, ProviderTool, SampleText, SessionSetup, VoiceOption, VoiceProvider, WireClock,
+  CatalogError, ProviderEvent, ProviderTool, SampleText, SessionSetup, ToolUpdate, VoiceOption, VoiceProvider,
+  WireClock,
 };
 use crate::audio::{Pcm, SAMPLE_RATE};
+use crate::prompts::Offered;
 use crate::util::Task;
 
 /// The realtime WebSocket endpoint.
@@ -101,8 +103,8 @@ impl VoiceProvider for XaiProvider {
     self.send(Command::Acknowledge { call_id, output });
   }
 
-  fn update_tools(&self, tools: Vec<ProviderTool>) {
-    self.send(Command::UpdateTools(tools));
+  fn update_tools(&self, update: ToolUpdate) {
+    self.send(Command::UpdateTools(update));
   }
 
   fn disconnect(&self) {
@@ -123,7 +125,7 @@ enum Command {
   Instructions(String),
   FunctionOutput { call_id: String, output: String },
   Acknowledge { call_id: String, output: String },
-  UpdateTools(Vec<ProviderTool>),
+  UpdateTools(ToolUpdate),
   Disconnect,
   Close,
 }
@@ -237,10 +239,19 @@ impl Client {
         let out = self.sequencer.function_acknowledged(&call_id, &output);
         self.send_all(out);
       }
-      Command::UpdateTools(tools) => {
-        self.setup.tools = tools;
-        let tools = tools_payload(&self.setup.tools);
-        self.send_json(&json!({"type": "session.update", "session": {"tools": tools}}));
+      Command::UpdateTools(update) => {
+        if self.context.is_some() && !Offered::of(&update.tools).can_read_front() {
+          self.context = None;
+        }
+        self.setup.tools = update.tools;
+        self.setup.instructions = update.instructions;
+        if self.connection.is_some() {
+          let instructions = instructions(&self.setup, self.history.as_deref(), self.context.as_deref());
+          self.send_json(&json!({
+            "type": "session.update",
+            "session": {"instructions": instructions, "tools": tools_payload(&self.setup.tools)},
+          }));
+        }
       }
       Command::Disconnect => self.teardown(Some("disconnected".to_owned())),
       Command::Close => self.teardown(None),
@@ -1019,6 +1030,54 @@ mod tests {
     assert!(sent.starts_with("Be brief."), "{sent}");
     assert!(history < lines && lines < context, "{sent}");
     assert!(sent.ends_with("Another agent is in front."), "{sent}");
+  }
+
+  #[tokio::test]
+  async fn tool_updates_keep_history_but_drop_the_front_note_when_its_tools_go_away() {
+    let agents = ["check_agents", "show_agent", "read_agent"].map(|name| {
+      ProviderTool::Function(FunctionSpec {
+        name: name.to_owned(),
+        description: "Check.".to_owned(),
+        parameters: json!({"type": "object"}),
+      })
+    });
+    let mut client = Client::new(setup(agents.to_vec()));
+    client.command(Command::History("User: How is web?".to_owned()));
+    client.command(Command::Context("Use read_agent for web.".to_owned()));
+    let (out, mut wire) = mpsc::unbounded_channel();
+    let (events, _events) = mpsc::unbounded_channel();
+    client.connection = Some(Connection {
+      id: 1,
+      out,
+      events,
+      _socket: Task::spawn(std::future::pending()),
+    });
+    for (tools, prompt, keep_note) in [
+      (Vec::from(agents), "Watch is on.", true),
+      (vec![ProviderTool::WebSearch], "Search the web.", false),
+    ] {
+      client.command(Command::UpdateTools(ToolUpdate {
+        tools,
+        instructions: prompt.to_owned(),
+        voice_instructions: None,
+      }));
+      let frame = wire.try_recv().unwrap();
+      let update: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+      assert_eq!(update["type"], "session.update");
+      let session = &update["session"];
+      let sent = session["instructions"].as_str().unwrap();
+      assert!(sent.starts_with(prompt));
+      assert!(sent.contains("User: How is web?"));
+      assert_eq!(sent.contains("Use read_agent for web."), keep_note);
+      if keep_note {
+        assert_eq!(session["tools"][2]["name"], "read_agent");
+      } else {
+        assert_eq!(session["tools"][0]["type"], "web_search");
+      }
+      let resumed = session_payload(&client.setup, client.history.as_deref(), client.context.as_deref());
+      assert_eq!(resumed["instructions"], sent);
+      assert_eq!(resumed["tools"], session["tools"]);
+    }
   }
 
   #[test]

@@ -19,8 +19,8 @@
 //! ([`ProviderEvent::TurnDone`]) when the assistant's speech has stopped, the backend is idle, and a result the
 //! backend returned has been spoken.
 //!
-//! A connection is one Live session and cannot be reattached. Connecting again after a drop starts a new session
-//! seeded with the text history of the conversation (`session.input`).
+//! A connection is one Live session and cannot be reattached. Reconnecting after a drop or a change to the voice
+//! instructions starts a new session seeded with the text history of the conversation (`session.input`).
 
 mod sequencer;
 #[cfg(test)]
@@ -44,8 +44,8 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use self::sequencer::{RESPONSE_CREATE, Sequencer};
 use super::responses::{self, HTTP, api_message};
 use super::{
-  CatalogError, Delegation, ProviderEvent, ProviderTool, SampleText, SessionSetup, VoiceOption, VoiceProvider,
-  WireClock,
+  CatalogError, Delegation, ProviderEvent, ProviderTool, SampleText, SessionSetup, ToolUpdate, VoiceOption,
+  VoiceProvider, WireClock,
 };
 use crate::audio::{Pcm, SAMPLE_RATE};
 use crate::prompts::{self, shorten};
@@ -243,10 +243,10 @@ impl OpenAiProvider {
     Self::with_parts(setup, dial, Arc::new(|_, _, _| Box::pin(async { false })))
   }
 
-  fn with_parts(setup: SessionSetup, dial: Dial, judge: Judge) -> Result<Self, String> {
+  fn with_parts(mut setup: SessionSetup, dial: Dial, judge: Judge) -> Result<Self, String> {
     let delegation = setup
       .delegation
-      .clone()
+      .take()
       .ok_or("OpenAI voice needs a backend model: the setup has no delegation")?;
     let (commands, receiver) = mpsc::unbounded_channel();
     tokio::spawn(run(Client::new(setup, delegation, dial, judge), receiver));
@@ -296,8 +296,8 @@ impl VoiceProvider for OpenAiProvider {
     self.send(Command::Acknowledge { call_id, output });
   }
 
-  fn update_tools(&self, tools: Vec<ProviderTool>) {
-    self.send(Command::UpdateTools(tools));
+  fn update_tools(&self, update: ToolUpdate) {
+    self.send(Command::UpdateTools(update));
   }
 
   fn disconnect(&self) {
@@ -318,7 +318,7 @@ enum Command {
   Instructions(String),
   FunctionOutput { call_id: String, output: String },
   Acknowledge { call_id: String, output: String },
-  UpdateTools(Vec<ProviderTool>),
+  UpdateTools(ToolUpdate),
   Disconnect,
   Close,
 }
@@ -374,6 +374,8 @@ struct Connection {
   out: mpsc::UnboundedSender<Outgoing>,
   events: mpsc::UnboundedSender<ProviderEvent>,
   socket: tokio::task::JoinHandle<()>,
+  /// The backend needs the latest tools and instructions before queued work runs at `session.started`.
+  tools_changed_during_start: bool,
 }
 
 /// The timers of a connection, each replaced when armed again; a report from a replaced arming is ignored.
@@ -576,16 +578,19 @@ impl Client {
           self.maybe_turn_done();
         }
       }
-      Command::UpdateTools(tools) => {
-        self.setup.tools = tools;
+      Command::UpdateTools(update) => {
+        if !prompts::Offered::of(&update.tools).can_read_front() {
+          self.sequencer.discard_notes();
+        }
+        self.setup.tools = update.tools;
+        self.setup.instructions = update.instructions;
+        if let Some(voice) = update.voice_instructions {
+          self.delegation.voice_instructions = voice;
+        }
         if self.sequencer.is_ready() {
-          // The whole list replaces the old one, MCP credentials included: Live does not keep them across a
-          // replacement.
-          let tools = tools_payload(&self.setup.tools);
-          self.send_json(&json!({
-            "type": "session.update",
-            "session": {"delegation": {"type": "responses", "responses": {"tools": tools}}},
-          }));
+          self.send_tool_update();
+        } else if let Some(connection) = &mut self.connection {
+          connection.tools_changed_during_start = true;
         }
       }
       Command::Disconnect => self.teardown(Some("disconnected".to_owned())),
@@ -625,6 +630,7 @@ impl Client {
       out,
       events,
       socket,
+      tools_changed_during_start: false,
     });
   }
 
@@ -680,6 +686,23 @@ impl Client {
       self.clock.log("sent", value);
       let _ = connection.out.send(Outgoing::Event(value.to_string()));
     }
+  }
+
+  /// Replace the backend prompt and all tools, MCP credentials included. Live rejects the whole update with
+  /// `unknown_parameter` if it includes `session.instructions`, so the voice prompt waits for `session.start`.
+  fn send_tool_update(&self) {
+    self.send_json(&json!({
+      "type": "session.update",
+      "session": {
+        "delegation": {
+          "type": "responses",
+          "responses": {
+            "instructions": self.setup.instructions,
+            "tools": tools_payload(&self.setup.tools),
+          },
+        },
+      },
+    }));
   }
 
   /// Sends `events`; when there are none, says in the log what `what` waits behind.
@@ -817,6 +840,9 @@ impl Client {
     match kind {
       "session.started" => {
         if !self.sequencer.is_ready() {
+          if self.connection.as_ref().is_some_and(|c| c.tools_changed_during_start) {
+            self.send_tool_update();
+          }
           let out = self.sequencer.ready();
           self.emit(ProviderEvent::Ready);
           self.send_all(out);

@@ -23,7 +23,7 @@ use tokio::task::JoinSet;
 
 use self::clipboard::{Clipboard, ClipboardSource, SystemClipboard};
 use self::screen::ScreenSource;
-use crate::config::{Config, McpRoute, McpServerConfig};
+use crate::config::{Config, McpKind, McpRoute, McpServerConfig};
 use crate::provider::{FunctionSpec, ProviderFactory, ProviderTool};
 use crate::screen::{Capturer, SystemCapturer};
 use crate::secrets::{Secrets, keys};
@@ -331,12 +331,16 @@ pub fn hosted_tools(config: &Config, secrets: &dyn Secrets) -> Vec<ProviderTool>
   let settings = config.provider_settings();
   let mut tools: Vec<ProviderTool> = config
     .enabled_servers()
-    .filter(|server| server.route == McpRoute::Provider)
+    .filter(|server| server.route == McpRoute::Provider && server.kind == McpKind::Http)
     .filter_map(|server| {
-      let url = server.url.clone().filter(|url| !url.is_empty())?;
+      let url = server.url.as_deref()?.trim();
+      let parsed = reqwest::Url::parse(url).ok()?;
+      if !matches!(parsed.scheme(), "http" | "https") || server.label.trim().is_empty() {
+        return None;
+      }
       Some(ProviderTool::RemoteMcp {
         label: server.label.clone(),
-        url,
+        url: url.to_owned(),
         headers: header_values(server, secrets),
       })
     })
@@ -362,6 +366,13 @@ pub struct SourceStatus {
 struct Connected {
   source: Arc<dyn ToolSource>,
   listing: Option<Listing>,
+  watches: bool,
+}
+
+impl Connected {
+  fn has_tools(&self) -> bool {
+    self.listing.as_ref().is_some_and(|listing| !listing.tools.is_empty())
+  }
 }
 
 struct Route {
@@ -401,7 +412,17 @@ impl Registry {
   /// Makes `wanted` the sources, keeping already known ones with the same key (and their connections), closing
   /// those no longer wanted, and listing every source's tools again.
   pub async fn sync(&self, wanted: Vec<Arc<dyn ToolSource>>) -> Vec<SourceStatus> {
-    let (sources, removed) = {
+    let (listed, statuses) = self.listed(wanted).await;
+    for source in self.install(&listed) {
+      source.close().await;
+    }
+    statuses
+  }
+
+  /// Lists the next sources without changing any live routes. The actor installs only the latest completed
+  /// listing, together with the guidance and prompts built from it.
+  pub(crate) async fn listed(&self, wanted: Vec<Arc<dyn ToolSource>>) -> (Self, Vec<SourceStatus>) {
+    let sources = {
       let inner = self.lock();
       let sources: Vec<Arc<dyn ToolSource>> = wanted
         .into_iter()
@@ -413,35 +434,30 @@ impl Registry {
             .map_or(source, |known| known.source.clone())
         })
         .collect();
-      let removed: Vec<Arc<dyn ToolSource>> = inner
-        .sources
-        .iter()
-        .filter(|known| !sources.iter().any(|source| source.key() == known.source.key()))
-        .map(|known| known.source.clone())
-        .collect();
       drop(inner);
-      (sources, removed)
+      sources
     };
-    for source in removed {
-      source.close().await;
-    }
     let mut listings = JoinSet::new();
     for (index, source) in sources.iter().enumerate() {
       let source = source.clone();
-      listings.spawn(async move { (index, source.list().await) });
+      listings.spawn(async move {
+        let listing = source.list().await;
+        let watches = listing.is_ok() && source.watches();
+        (index, listing, watches)
+      });
     }
-    let mut results: Vec<Option<Result<Listing, String>>> = vec![None; sources.len()];
+    let mut results = vec![None; sources.len()];
     while let Some(joined) = listings.join_next().await {
-      if let Ok((index, result)) = joined
+      if let Ok((index, result, watches)) = joined
         && let Some(slot) = results.get_mut(index)
       {
-        *slot = Some(result);
+        *slot = Some((result, watches));
       }
     }
     let mut statuses = Vec::with_capacity(sources.len());
     let mut connected = Vec::with_capacity(sources.len());
     for (source, result) in sources.into_iter().zip(results) {
-      let result = result.unwrap_or_else(|| Err("listing its tools failed".to_owned()));
+      let (result, watches) = result.unwrap_or_else(|| (Err("listing its tools failed".to_owned()), false));
       statuses.push(SourceStatus {
         label: source.label().to_owned(),
         result: result.as_ref().map(|listing| listing.tools.len()).map_err(Clone::clone),
@@ -452,12 +468,47 @@ impl Registry {
       connected.push(Connected {
         source,
         listing: result.ok(),
+        watches,
       });
     }
+    let inner = Inner {
+      routes: routes(&connected),
+      sources: connected,
+    };
+    let listed = Self {
+      inner: Arc::new(Mutex::new(inner)),
+    };
+    (listed, statuses)
+  }
+
+  /// Moves the routes and sources out of `listed` and returns the connections to close.
+  pub(crate) fn install(&self, listed: &Self) -> Vec<Arc<dyn ToolSource>> {
+    let next = std::mem::take(&mut *listed.lock());
     let mut inner = self.lock();
-    inner.routes = routes(&connected);
-    inner.sources = connected;
-    statuses
+    let previous = std::mem::replace(&mut *inner, next);
+    let removed = previous
+      .sources
+      .into_iter()
+      .map(|known| known.source)
+      .filter(|source| !inner.sources.iter().any(|new| Arc::ptr_eq(&new.source, source)))
+      .collect();
+    drop(inner);
+    removed
+  }
+
+  pub(crate) fn offers(&self, name: &str) -> bool {
+    self.lock().routes.contains_key(name)
+  }
+
+  /// MCP services the model can call, in source order. A watch-only source has no public functions.
+  pub(crate) fn services(&self) -> Vec<String> {
+    self
+      .lock()
+      .sources
+      .iter()
+      .filter(|connected| connected.source.prefixed() && connected.has_tools())
+      .map(|connected| connected.source.label().to_owned())
+      .collect()
   }
 
   /// The functions to offer the model, by name.
@@ -477,7 +528,7 @@ impl Registry {
       .lock()
       .sources
       .iter()
-      .filter(|connected| connected.listing.is_some())
+      .filter(|connected| connected.has_tools())
       .map(|connected| {
         let text = connected
           .listing
@@ -561,7 +612,7 @@ impl Registry {
       .lock()
       .sources
       .iter()
-      .filter(|connected| connected.listing.is_some() && connected.source.watches())
+      .filter(|connected| connected.watches)
       .map(|connected| connected.source.clone())
       .collect()
   }
@@ -850,12 +901,15 @@ mod tests {
       .sync(vec![
         Fake::shared("agents", false, vec!["a"]),
         Fake::shared("home", true, vec!["b"]),
+        Fake::shared("empty", true, Vec::new()),
         broken,
       ])
       .await;
-    assert_eq!(statuses[2].result, Err("refused".to_owned()));
+    assert_eq!(statuses[3].result, Err("refused".to_owned()));
+    assert_eq!(registry.services(), ["home"]);
     assert_eq!(registry.names(), ["a", "home__b"]);
     let guidance = registry.guidance().await;
+    assert!(!guidance.contains("empty"));
     assert!(guidance.contains("## agents tools\nUse agents carefully."));
     assert!(guidance.contains("## home tools (names start with home__)\nUse home carefully."));
   }

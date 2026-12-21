@@ -1,8 +1,8 @@
 //! The provider seam: a realtime speech-to-speech conversation with a voice model, in provider-neutral terms.
 //!
 //! A [`ProviderFactory`] opens a [`VoiceProvider`] for one conversation. [`VoiceProvider::connect`] opens its
-//! connection and returns that connection's [`ProviderEvent`]s; calling it again after a drop resumes the same
-//! conversation. Everything the session sends is sequenced by the provider: it never splits a function call from its
+//! connection and returns that connection's [`ProviderEvent`]s; calling it again resumes the same conversation.
+//! Everything the session sends is sequenced by the provider: it never splits a function call from its
 //! output and holds items while the connection is down.
 
 pub mod openai;
@@ -91,6 +91,17 @@ pub enum ProviderTool {
   XSearch,
 }
 
+/// A replacement tool list and the prompts written for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolUpdate {
+  /// Every tool still on offer, including credentials for remote MCP servers.
+  pub tools: Vec<ProviderTool>,
+  /// The complete prompt for the model that does the work, as in [`SessionSetup::instructions`].
+  pub instructions: String,
+  /// The delegating voice model's prompt for the next connection, or `None` when it does the work itself.
+  pub voice_instructions: Option<String>,
+}
+
 /// What a conversation is set up with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSetup {
@@ -175,7 +186,7 @@ pub(crate) const CRASHED: &str = "the connection crashed";
 /// One conversation with a realtime voice model.
 pub trait VoiceProvider: Send + Sync {
   /// Opens the connection (closing any open one) and returns its events, which end with [`ProviderEvent::Closed`].
-  /// After a drop it resumes the same conversation.
+  /// Reconnecting resumes the same conversation.
   fn connect(&self) -> mpsc::UnboundedReceiver<ProviderEvent>;
   /// Microphone audio; dropped while the connection is not ready.
   fn send_audio(&self, pcm: Pcm);
@@ -194,8 +205,9 @@ pub trait VoiceProvider: Send + Sync {
   fn send_instructions(&self, text: String);
   /// The output of a function call.
   fn send_function_output(&self, call_id: String, output: String);
-  /// Replaces the tools.
-  fn update_tools(&self, tools: Vec<ProviderTool>);
+  /// Replaces the tools and matching work prompt on this connection and those that follow. A delegating voice
+  /// model gets its own updated prompt on the next [`VoiceProvider::connect`].
+  fn update_tools(&self, update: ToolUpdate);
   /// The output of a function call, without asking the model to answer it (the call ends the conversation).
   fn acknowledge_function(&self, call_id: String, output: String);
   /// Drops the connection as a network failure would; [`VoiceProvider::connect`] resumes.

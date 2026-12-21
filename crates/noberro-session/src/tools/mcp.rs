@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use http::{HeaderName, HeaderValue};
@@ -38,6 +39,8 @@ pub struct McpSource {
   headers: BTreeMap<String, String>,
   key: String,
   client: Mutex<Option<Arc<Client>>>,
+  /// Whether the connected server actually listed its configured watch tool.
+  watch_listed: AtomicBool,
 }
 
 impl McpSource {
@@ -52,6 +55,7 @@ impl McpSource {
       headers,
       key,
       client: Mutex::new(None),
+      watch_listed: AtomicBool::new(false),
     }
   }
 
@@ -124,6 +128,14 @@ impl McpSource {
       Ok(Err(error)) => return Err((Some(client), error.to_string())),
       Err(_) => return Err((Some(client), "listing tools timed out".to_owned())),
     };
+    self.watch_listed.store(
+      self
+        .config
+        .watch_tool
+        .as_deref()
+        .is_some_and(|watch| tools.iter().any(|tool| tool.name == watch)),
+      Ordering::Relaxed,
+    );
     let hidden = |name: &str| {
       self.config.disabled_tools.iter().any(|disabled| disabled == name)
         || self.config.watch_tool.as_deref() == Some(name)
@@ -277,7 +289,7 @@ impl ToolSource for McpSource {
   }
 
   fn watches(&self) -> bool {
-    self.config.watch_tool.is_some()
+    self.watch_listed.load(Ordering::Relaxed)
   }
 
   fn watch(&self, cursor: Option<String>, wait: Duration) -> BoxFuture<'_, Result<WatchReply, String>> {

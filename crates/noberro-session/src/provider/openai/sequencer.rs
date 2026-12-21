@@ -106,6 +106,11 @@ impl Sequencer {
     self.pump()
   }
 
+  /// The tools for the agent in front went away. Drop unsent notes, never a message awaiting an answer.
+  pub fn discard_notes(&mut self) {
+    self.queued.retain(|(_, _, answer)| *answer);
+  }
+
   pub fn function_called(&mut self, call_id: &str, name: &str) {
     self.pending_calls.insert(call_id.to_owned(), name.to_owned());
   }
