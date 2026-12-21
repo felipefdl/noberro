@@ -2,6 +2,17 @@
 
 What changed in each release of Noberro, newest first, written for the people who use it. Each release has a `## <version> - <YYYY-MM-DD>` heading, then one `- ` line for each change. A change may start with a short `**title.**` in bold; the rest is plain text. A release's section opens its notes on GitHub.
 
+## 0.4.0 - 2026-12-21
+
+- **Choose which tools each connector shares.** MCP servers are now **Settings > Connectors**. After you update, your existing servers share no tools until you select them: open each connector, click **Test connection**, and turn on the tools you need. A connector that uses **Voice provider** needs **All tools**. New and imported connectors start off.
+- **Take back a prompt by voice.** Tell Noberro you didn't mean what it just sent. A prompt still waiting in the agent's queue is removed. If the agent already started, Noberro stops it and sends the correction. It leaves the agent alone when you have unsent text in its input box.
+- **CarPlay controls work.** The call screen now has Mute and End buttons, and closing the screen ends the conversation. Before, a closed conversation kept running and **Talk** stopped responding.
+- **Drag the floating panel anywhere** by its top row. To minimize it to the orb, point at the top row and click the mark at its left edge. The orb now matches the panel's colors.
+- Summaries of omp, Claude Code, and Codex leave out the input box, suggestions, and footer on the agent's screen.
+- xAI voice and chat always use high reasoning.
+- OpenAI voice adds GPT-Live 1.2, more voices, and a speaking pace setting. GPT-Live 1.1 stays the default, and faster paces may have little effect. The reasoning switch shows the level it sends for the model you choose.
+- Finding a project by name only matches folders that are Git repositories.
+
 ## 0.3.0 - 2026-12-21
 
 - **Click the orb to start or end voice.** The orb stays in place. Click its microphone to mute or unmute, or right-click the orb for **Open Chat** and the other menu bar actions.
