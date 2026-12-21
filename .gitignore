@@ -3,3 +3,4 @@
 .DS_Store
 /site/.art/
 /site/dist/
+.omp/
