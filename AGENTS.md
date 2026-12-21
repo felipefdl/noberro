@@ -22,6 +22,7 @@ Dependencies point one way: `noberro-agents` and `noberro-audio` depend on no wo
 - Reach hc only through `noberro-agents`' `HcClient`, which spawns `hc connect` (line-delimited JSON-RPC 2.0). `hc schema` is the method and type reference.
 - Tools never expose hc's `machine.exec`, `file.*`, or `on` (other machines).
 - Tool names, argument shapes, and output formats change by clean cutover: rename or reshape in place and update the tests and the README tool table in the same change.
+- Text a model reads (a prompt, a tool description or argument doc, the `skill` guide, an instruction inside a tool result) states the same rules in several places for different readers. Read `docs/prompts.md` before changing any of it: it lists every place each rule is stated, and all of them are re-checked in the same change.
 - `docs/remote-protocol.md` is the contract between `noberro-remote` and the Apple apps. A change to it, the Rust side, and the Swift side land together.
 - Secrets reach no log, test output, or report: the MCP bearer token (nor a request path that contains it), provider API keys, a pairing token, an offer URI, a private key.
 - `just check` passes on macOS, Linux, and Windows for the whole workspace, `noberro-app` included (CI runs all three). Platform-only code sits behind `cfg` with a working path elsewhere; Unix file modes behind `cfg(unix)`.
