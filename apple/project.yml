@@ -129,6 +129,7 @@ targets:
       - path: Watch/App
       # The read-only transcript uses the same host updates and scrolling behavior on both devices.
       - path: App/Views/Talk/ChatTranscript.swift
+      - path: App/Model/AssistantReply.swift
       # The Computer entity and the start choice, shared with the iPhone app.
       - path: SharedIntents
       # The iPhone app's mark in the round watchOS form (Icon Composer, circles for watchOS).

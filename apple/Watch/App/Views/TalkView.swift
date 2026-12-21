@@ -237,12 +237,7 @@ private struct HistoryLink: View {
   var body: some View {
     NavigationLink(value: Route.history) {
       if !isDimmed, chat.isReady, let answer = chat.lines.last(where: { $0.role == .assistant && !$0.text.isEmpty }) {
-        Text(answer.text)
-          .font(.footnote)
-          .multilineTextAlignment(.center)
-          .lineLimit(2)
-          .privacySensitive()
-          .accessibilityLabel("Noberro: \(answer.text)")
+        AnswerPreview(source: answer.text)
       } else {
         Label("Conversation", systemImage: "text.bubble")
           .font(.footnote)
@@ -253,5 +248,19 @@ private struct HistoryLink: View {
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .accessibilityHint("Opens the conversation.")
     .accessibilityIdentifier("history")
+  }
+}
+
+private struct AnswerPreview: View {
+  let source: String
+
+  var body: some View {
+    let preview = AssistantReply(source).plainText
+    Text(preview)
+      .font(.footnote)
+      .multilineTextAlignment(.center)
+      .lineLimit(2)
+      .privacySensitive()
+      .accessibilityLabel("Noberro: \(preview)")
   }
 }

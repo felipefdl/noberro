@@ -81,24 +81,65 @@ private struct TranscriptRow: View {
 
   var body: some View {
     let isUser = line.role == .user
-    Text(line.text)
-      .font(.body)
-      .fixedSize(horizontal: false, vertical: true)
-      .accessibilityLabel(isUser ? Text("You: \(line.text)") : Text("Noberro: \(line.text)"))
-      .accessibilityAddTraits(line.isFinal ? [] : .updatesFrequently)
-      .accessibilityIdentifier(isUser ? "user-message" : "assistant-message")
-      #if os(iOS)
-        .textSelection(.enabled)
-        .lineSpacing(3)
-        .padding(.horizontal, isUser ? 16 : 4)
-        .padding(.vertical, isUser ? 11 : 0)
-        .background(Palette.ink.opacity(isUser ? 0.12 : 0), in: .rect(cornerRadius: 21))
-        .padding(.leading, isUser ? 40 : 0)
-      #else
-        .padding(.horizontal, isUser ? 9 : 4)
-        .padding(.vertical, isUser ? 6 : 0)
-        .background(Palette.color(.listening).opacity(isUser ? 0.18 : 0), in: .rect(cornerRadius: 14))
-      #endif
-      .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
+    VStack(alignment: .leading) {
+      if isUser {
+        Text(line.text)
+          .fixedSize(horizontal: false, vertical: true)
+          .accessibilityLabel("You: \(line.text)")
+          .accessibilityIdentifier("user-message")
+      } else {
+        AssistantMessage(source: line.text)
+      }
+    }
+    .font(.body)
+    .accessibilityAddTraits(line.isFinal ? [] : .updatesFrequently)
+    #if os(iOS)
+      .textSelection(.enabled)
+      .lineSpacing(3)
+      .padding(.horizontal, isUser ? 16 : 4)
+      .padding(.vertical, isUser ? 11 : 0)
+      .background(Palette.ink.opacity(isUser ? 0.12 : 0), in: .rect(cornerRadius: 21))
+      .padding(.leading, isUser ? 40 : 0)
+    #else
+      .padding(.horizontal, isUser ? 9 : 4)
+      .padding(.vertical, isUser ? 6 : 0)
+      .background(Palette.color(.listening).opacity(isUser ? 0.18 : 0), in: .rect(cornerRadius: 14))
+    #endif
+    .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
+  }
+}
+
+private struct AssistantMessage: View {
+  let source: String
+
+  var body: some View {
+    let reply = AssistantReply(source)
+    VStack(alignment: .leading, spacing: 6) {
+      ForEach(reply.blocks) { block in
+        let first = block.id == reply.blocks.first?.id
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+          if let marker = block.marker {
+            Text(marker)
+              .fixedSize()
+              .accessibilityHidden(true)
+          }
+          let text = Text(block.text)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityLabel(first ? Text("Noberro: \(block.plainText)") : Text(block.plainText))
+            .accessibilityIdentifier("assistant-message", isEnabled: first)
+          switch block.kind {
+          case .header(let level):
+            text.font(level == 1 ? .title3.bold() : .headline)
+              .accessibilityAddTraits(.isHeader)
+          case .codeBlock:
+            text.font(.callout.monospaced())
+          default:
+            text
+          }
+        }
+        .padding(.leading, CGFloat(min(block.depth, 2)) * 12)
+        .padding(.top, !first && block.marker == nil ? 6 : 0)
+      }
+    }
   }
 }
