@@ -2,6 +2,19 @@
 
 What changed in each release of Noberro, newest first, written for the people who use it. Each release has a `## <version> - <YYYY-MM-DD>` heading, then one `- ` line for each change. A change may start with a short `**title.**` in bold; the rest is plain text. A release's section opens its notes on GitHub.
 
+## 0.2.0 - 2026-12-20
+
+- **Update the Mac, iPhone, and Apple Watch apps together.** Older apps can't connect to the new version, even for voice.
+- **One conversation across devices.** Talk on your Mac, type a follow-up on your iPhone, and read the answer on your watch. Typed messages get silent replies and don't need microphone access. Ending a call keeps the conversation.
+- **Your Mac saves recent history.** The menu bar app saves the last 200 completed lines as plain text in `conversation.json` beside `config.toml`. Paired devices can read and reset this history. Choose **New conversation** to clear the history and context for everyone without stopping your agents.
+- **Chat opens below the floating panel.** Press `Ctrl+Alt+C` or click the chat bubble. Escape hides Chat without losing your draft. You can mute the microphone or end the call from the panel.
+- **Minimize to orb** in Chat's menu or the menu bar puts the conversation in a small circle you can drag anywhere. Captions appear while someone speaks and disappear after a pause. Click the orb to reopen Chat.
+- Mac Settings groups related controls together and gives the sidebar and rows more room.
+- **iPhone opens ready to talk.** Tap the microphone to start or **Chat** to type. Calls start on speaker. Lift the phone to your ear to switch to the earpiece, or choose an audio output during the call.
+- On Apple Watch, tap **Catch me up** for a spoken update or tap the latest reply to read the conversation. The volume control appears only when you change the volume.
+- Noberro can find a project by name in the folders you choose and start an agent there even when the project isn't open in Herdr.
+- The MCP server's `skill` tool explains how to use the agent tools. Noberro now tells the model only about tools it can use.
+
 ## 0.1.1 - 2026-12-20
 
 - Nothing changes in how Noberro works. This release confirms that a copy installed from 0.1.0 updates itself: it installs in the background, then the menu offers Restart to update.
