@@ -6,6 +6,8 @@ const DIST = new URL("./dist/", import.meta.url);
 test("links and assets resolve under the GitHub Pages project path", async () => {
   const ids = new Set();
   const urls = new Set();
+  const links = new Map();
+  let app = "";
   const html = await Bun.file(new URL("index.html", DIST)).text();
   new HTMLRewriter()
     .on("*", {
@@ -16,18 +18,36 @@ test("links and assets resolve under the GitHub Pages project path", async () =>
         const reference = element.getAttribute("src") ?? element.getAttribute("srcset") ?? element.getAttribute("href");
         if (reference) {
           const url = new URL(reference, PAGE);
+          if (element.tagName === "link") links.set(element.getAttribute("rel"), url.href);
           if (element.tagName !== "a" || url.origin === PAGE.origin) urls.add(url.href);
         }
       },
     })
-    .on('meta[property="og:image"]', {
+    .on('meta[property="og:url"], meta[property="og:image"]', {
       element(element) {
-        urls.add(new URL(element.getAttribute("content")).href);
+        const url = element.getAttribute("content");
+        links.set(element.getAttribute("property"), url);
+        urls.add(url);
+      },
+    })
+    .on('script[type="application/ld+json"]', {
+      text(chunk) {
+        app += chunk.text;
       },
     })
     .transform(html);
 
-  expect(urls).toContain(new URL("share.jpg", PAGE).href);
+  const canonical = links.get("canonical");
+  expect(canonical).toBe(PAGE.href);
+  expect(links.get("og:url")).toBe(canonical);
+  expect(links.get("describedby")).toBe(new URL("llms.txt", PAGE).href);
+  expect(links.get("sitemap")).toBe(new URL("sitemap.xml", PAGE).href);
+  const sitemap = Bun.XML.parse(await Bun.file(new URL("sitemap.xml", DIST)).text());
+  expect(sitemap.urlset.url.loc).toBe(canonical);
+  const software = JSON.parse(app);
+  expect(software.url).toBe(canonical);
+  expect(software.image).toBe(links.get("og:image"));
+  expect(software.image).toBe(new URL("share.jpg", PAGE).href);
   for (const href of urls) {
     const url = new URL(href);
     if (url.protocol === "data:") continue;

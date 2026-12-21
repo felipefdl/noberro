@@ -981,6 +981,9 @@ footer a:not(.brand) {
   }
 }
 @media (max-width: 24rem) {
+  footer nav {
+    gap: 0 0.55rem;
+  }
   .actions {
     gap: 0.4rem;
   }

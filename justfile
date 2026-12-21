@@ -115,7 +115,7 @@ _site-art:
 
 # Serve the site with Bun's HTML dev server.
 site: _site-art
-  cd site && bun ./index.html
+  cd site && bun ./dev.js
 
 # Bundle the site for GitHub Pages.
 [working-directory: 'site']
@@ -123,7 +123,7 @@ site-build: _site-art
   rm -rf dist
   # Keep the preloaded font out of the CSS bundle.
   bun build ./index.html --minify --public-path=./ --external=./dm-sans.woff2 --outdir=dist
-  cp dm-sans.woff2 share.jpg OFL.txt dist/
+  cp dm-sans.woff2 share.jpg OFL.txt llms.txt sitemap.xml dist/
 
 [working-directory: 'site']
 _site-lint:

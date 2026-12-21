@@ -4,14 +4,17 @@
     <meta charset="utf-8" />
     <meta name="color-scheme" content="light dark" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Noberro | Talk to your coding agents</title>
+    <title>Noberro | Voice and chat for coding agents on Mac</title>
     <meta
       name="description"
-      content="Direct your Herdr coding agents by voice or chat. Start tasks, catch blockers, and pick up the same conversation on Mac, iPhone, and Apple Watch."
+      content="Start Herdr coding agents, check progress, and answer questions by voice or chat from your Mac menu bar. Continue on iPhone or Apple Watch."
     />
+    <meta name="robots" content="max-image-preview:large" />
     <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f7f9f4" />
     <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#091b26" />
     <link rel="canonical" href="https://felipefdl.github.io/noberro/" />
+    <link rel="describedby" type="text/plain" href="./llms.txt" />
+    <link rel="sitemap" type="application/xml" href="./sitemap.xml" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Noberro" />
     <meta property="og:url" content="https://felipefdl.github.io/noberro/" />
@@ -21,6 +24,7 @@
       content="Find out who's blocked and send a decision without switching terminals. An open source voice and chat app for Herdr."
     />
     <meta property="og:image" content="https://felipefdl.github.io/noberro/share.jpg" />
+    <meta property="og:image:type" content="image/jpeg" />
     <meta
       property="og:image:alt"
       content="Noberro: Talk to your coding agents. A lookout above a forest of fir trees."
@@ -28,6 +32,23 @@
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
     <meta name="twitter:card" content="summary_large_image" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "Noberro",
+        "url": "https://felipefdl.github.io/noberro/",
+        "description": "A Mac menu bar app for starting and managing Herdr coding agents by voice or chat. Voice and chat use your own xAI or OpenAI API key.",
+        "image": "https://felipefdl.github.io/noberro/share.jpg",
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "macOS 13 or later",
+        "processorRequirements": "Apple silicon",
+        "downloadUrl": "https://github.com/felipefdl/noberro/releases/latest",
+        "license": "https://github.com/felipefdl/noberro/blob/main/LICENSE.md",
+        "sameAs": "https://github.com/felipefdl/noberro",
+        "offers": { "@type": "Offer", "price": 0, "priceCurrency": "USD" }
+      }
+    </script>
     <link rel="icon" href="../assets/icon.png" type="image/png" />
     <link rel="preload" href="./dm-sans.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="./style.css" />
@@ -292,7 +313,7 @@
       <section id="install" aria-labelledby="install-title">
         <div>
           <h2 id="install-title">Get Noberro</h2>
-          <p>Open source for Apple silicon Macs with macOS 13 or later.</p>
+          <p>Free and open source for Apple silicon Macs with macOS 13 or later.</p>
           <div class="command">
             <code id="command">brew install --cask felipefdl/tap/noberro</code>
             <button type="button" data-copy aria-label="Copy Homebrew command" hidden>
@@ -327,6 +348,7 @@
         ><svg aria-hidden="true"><use href="#wave-mark" /></svg>Noberro</a
       >
       <a href="https://github.com/felipefdl/noberro/blob/main/LICENSE.md">MIT license</a>
+      <a href="./llms.txt">llms.txt</a>
       <nav aria-label="More resources">
         <a href="https://github.com/felipefdl/noberro#mcp-server">MCP server</a>
         <a href="https://github.com/felipefdl/noberro/releases">Releases</a>
