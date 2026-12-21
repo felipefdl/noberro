@@ -30,19 +30,22 @@ struct CarPlayPlanTests {
   }
 
   @Test func `the voice states follow the session and the mute`() {
-    #expect(plan(.connecting).voice?.state == .connecting)
-    #expect(plan(.active(.connecting)).voice?.state == .connecting)
-    #expect(plan(.reconnecting).voice?.state == .connecting)
-    #expect(plan(.active(.listening)).voice?.state == .listening)
-    #expect(plan(.active(.listening), muted: true).voice?.state == .muted)
-    #expect(plan(.active(.thinking)).voice?.state == .thinking)
-    #expect(plan(.active(.speaking)).voice?.state == .speaking)
+    #expect(plan(.connecting).voice == .connecting)
+    #expect(plan(.active(.connecting)).voice == .connecting)
+    #expect(plan(.reconnecting).voice == .connecting)
+    #expect(plan(.active(.listening)).voice == .listening)
+    #expect(plan(.active(.thinking)).voice == .thinking)
+    #expect(plan(.active(.speaking)).voice == .speaking)
+    for phase: ConversationState in [.active(.listening), .active(.thinking), .active(.speaking)] {
+      #expect(plan(phase, muted: true).voice == .muted, "only the muted state offers Unmute")
+    }
     #expect(CarPlayVoiceState.allCases.count <= 5, "the template takes five states at most")
   }
 
   @Test func `the voice template offers mute or unmute, then end`() {
     #expect(plan(.active(.listening)).voice?.buttons == [.mute, .end])
     #expect(plan(.active(.speaking), muted: true).voice?.buttons == [.unmute, .end])
+    #expect(plan(.connecting).voice?.buttons == [.end])
     #expect(CarPlayPlan.Button.end.symbol == "phone.down.fill")
   }
 

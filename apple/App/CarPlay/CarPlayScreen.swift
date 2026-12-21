@@ -2,32 +2,51 @@ import AVFAudio
 import CarPlay
 import NoberroKit
 import SwiftUI
+import os
 
 /// Noberro in CarPlay: draws `CarPlayPlan` with a list to start a conversation and, while one is open, the voice
 /// control template over it.
-final class CarPlayScreen {
+final class CarPlayScreen: NSObject, CPInterfaceControllerDelegate {
   private let interface: CPInterfaceController
   private let model: AppModel
   private let list = CPListTemplate(title: "Noberro", sections: [])
+  /// The voice control template, from when it is presented until it is closed.
   private var voice: CPVoiceControlTemplate?
-  private var voiceStates: [CPVoiceControlState] = []
+  private var isVoiceOnScreen = false
+  /// The start that waits for the voice control template to be on screen.
+  private var starting: ConversationStart?
+  /// The person closed the template, and its conversation is still ending: it does not bring the template back.
+  private var isClosing = false
   private var following: Task<Void, Never>?
   private var drawn: CarPlayPlan?
+
+  private static let log = Logger(subsystem: "git.felipefdl.noberro", category: "carplay")
 
   init(interface: CPInterfaceController, model: AppModel) {
     self.interface = interface
     self.model = model
+    super.init()
   }
 
   func connect() {
+    interface.delegate = self
     interface.prefersDarkUserInterfaceStyle = true
     list.emptyViewTitleVariants = [CarPlayPlan.emptyTitle]
     list.emptyViewSubtitleVariants = [CarPlayPlan.emptySubtitle]
-    interface.setRootTemplate(list, animated: false, completion: nil)
+    interface.setRootTemplate(list, animated: false) { [weak self] isInstalled, error in
+      guard isInstalled else {
+        Self.log.error("installing the list failed: \(error?.localizedDescription ?? "no reason", privacy: .public)")
+        return
+      }
+      self?.follow()
+    }
+  }
+
+  private func follow() {
     if CarPlayPlan.startsOnConnect(
       state: model.conversation.state, isPaired: model.isPaired, microphone: Self.microphone)
     {
-      model.start(.talk)
+      start(.talk)
     }
     let model = model
     following = Task { [weak self] in
@@ -40,6 +59,7 @@ final class CarPlayScreen {
   func disconnect() {
     following?.cancel()
     following = nil
+    starting = nil
   }
 
   private static func plan(for model: AppModel) -> CarPlayPlan {
@@ -57,16 +77,19 @@ final class CarPlayScreen {
   }
 
   private func draw(_ plan: CarPlayPlan) {
-    defer { drawn = plan }
     if plan.items != drawn?.items || plan.computers != drawn?.computers {
       drawList(plan.items, computers: plan.computers)
     }
-    if let voice = plan.voice {
-      showVoice(voice)
-    } else if voice != nil {
-      self.voice = nil
-      voiceStates = []
-      interface.dismissTemplate(animated: true, completion: nil)
+    drawn = plan
+    guard let state = plan.voice else {
+      isClosing = false
+      if starting != nil { startWhenReady() } else if voice != nil { dismissVoice() }
+      return
+    }
+    guard !isClosing else { return }
+    let template = voice ?? presentVoice()
+    if template.activeStateIdentifier != state.rawValue {
+      template.activateVoiceControlState(withIdentifier: state.rawValue)
     }
   }
 
@@ -97,46 +120,85 @@ final class CarPlayScreen {
     list.updateSections(sections)
   }
 
+  /// Puts the voice control template up for a conversation, which starts once CarPlay shows it: recording is allowed
+  /// only with the template on screen.
   private func start(_ mode: ConversationStart) {
-    guard CarPlayPlan.canStart(isPaired: model.isPaired, microphone: Self.microphone) else { return }
-    model.start(mode)
+    guard voice == nil, CarPlayPlan.canStart(isPaired: model.isPaired, microphone: Self.microphone) else { return }
+    starting = mode
+    _ = presentVoice()
   }
 
-  private func showVoice(_ plan: CarPlayPlan.Voice) {
-    let template = voice ?? presentVoice()
-    if plan.buttons != drawn?.voice?.buttons {
-      let buttons = plan.buttons.prefix(CPVoiceControlState.maximumActionButtonCount).map(makeButton)
-      for state in voiceStates { state.actionButtons = buttons }
-    }
-    if template.activeStateIdentifier != plan.state.rawValue {
-      template.activateVoiceControlState(withIdentifier: plan.state.rawValue)
-    }
+  /// Starts the waiting conversation once the template is on screen and the one it closed before has ended.
+  private func startWhenReady() {
+    guard let mode = starting, isVoiceOnScreen, !isClosing else { return }
+    starting = nil
+    model.start(mode)
+    draw(Self.plan(for: model))
   }
 
   private func presentVoice() -> CPVoiceControlTemplate {
-    voiceStates = CarPlayVoiceState.allCases.map { state in
-      CPVoiceControlState(
+    let states = CarPlayVoiceState.allCases.map { state in
+      let made = CPVoiceControlState(
         identifier: state.rawValue, titleVariants: state.titleVariants, image: Self.image(state.frames), repeats: true)
+      made.actionButtons = state.buttons.map(makeButton)
+      return made
     }
-    let template = CPVoiceControlTemplate(voiceControlStates: voiceStates)
+    let template = CPVoiceControlTemplate(voiceControlStates: states)
     voice = template
-    interface.presentTemplate(template, animated: true, completion: nil)
+    interface.presentTemplate(template, animated: true) { [weak self] isPresented, error in
+      guard let self, voice === template else { return }
+      if isPresented {
+        isVoiceOnScreen = true
+        startWhenReady()
+      } else {
+        Self.log.error("presenting the voice failed: \(error?.localizedDescription ?? "no reason", privacy: .public)")
+        forgetVoice()
+      }
+    }
     return template
+  }
+
+  private func dismissVoice() {
+    forgetVoice()
+    interface.dismissTemplate(animated: true) { isDismissed, error in
+      guard !isDismissed else { return }
+      Self.log.error("dismissing the voice failed: \(error?.localizedDescription ?? "no reason", privacy: .public)")
+    }
+  }
+
+  private func forgetVoice() {
+    voice = nil
+    isVoiceOnScreen = false
+    starting = nil
+  }
+
+  /// CarPlay's own close button takes the template away without telling the app otherwise. The conversation ends with
+  /// it. Leaving for another CarPlay app also makes the template disappear, but keeps it presented.
+  func templateDidDisappear(_ template: CPTemplate, animated: Bool) {
+    guard template === voice, interface.presentedTemplate !== template else { return }
+    forgetVoice()
+    guard model.conversation.state.isLive else { return }
+    isClosing = true
+    model.end()
   }
 
   private func makeButton(_ button: CarPlayPlan.Button) -> CPButton {
     let configuration = UIImage.SymbolConfiguration(pointSize: 22, weight: .semibold)
     let image = UIImage(systemName: button.symbol, withConfiguration: configuration) ?? UIImage()
-    let made = CPButton(image: image) { [weak self] _ in
-      guard let self else { return }
-      switch button {
-      case .mute: model.setMuted(true)
-      case .unmute: model.setMuted(false)
-      case .end: model.end()
-      }
+    // CarPlay runs a voice control button's handler on its connection's queue, not on the main thread.
+    let made = CPButton(image: image) { @Sendable [weak self] _ in
+      Task { @MainActor [weak self] in self?.press(button) }
     }
     made.title = button.title
     return made
+  }
+
+  private func press(_ button: CarPlayPlan.Button) {
+    switch button {
+    case .mute: model.setMuted(true)
+    case .unmute: model.setMuted(false)
+    case .end: model.end()
+    }
   }
 
   /// The waveform mark, animated through `frames`. The template allows 150 by 150 points.

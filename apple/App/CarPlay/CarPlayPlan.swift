@@ -7,18 +7,13 @@ import NoberroKit
 /// conversation is open, which is also exactly while the audio session is active; it shows status, never what was
 /// said; nothing in it asks for the iPhone.
 struct CarPlayPlan: Equatable {
-  /// The voice control template while a conversation is open, or nil.
-  var voice: Voice?
+  /// The voice control template's state while a conversation is open, or nil.
+  var voice: CarPlayVoiceState?
   /// The list under it, to start a conversation. Empty when no computer is paired, which the list's empty view says.
   var items: [Item]
   /// With two or more computers, the list's second section: every computer, the selected one marked. Choosing one
   /// selects it for Talk and Catch me up. Empty with one computer or none.
   var computers: [Computer]
-
-  struct Voice: Equatable {
-    var state: CarPlayVoiceState
-    var buttons: [Button]
-  }
 
   enum Button: Equatable {
     case mute
@@ -76,9 +71,7 @@ struct CarPlayPlan: Equatable {
     state: ConversationState, isMuted: Bool, conversationComputer: PairedLink.ID?, computers list: ComputerList,
     microphone: Microphone
   ) {
-    voice =
-      state.isLive
-      ? Voice(state: CarPlayVoiceState(state, isMuted: isMuted), buttons: [isMuted ? .unmute : .mute, .end]) : nil
+    voice = state.isLive ? CarPlayVoiceState(state, isMuted: isMuted) : nil
     guard let selected = list.selected else {
       items = []
       computers = []
@@ -115,7 +108,8 @@ struct CarPlayPlan: Equatable {
   }
 }
 
-/// The voice control template's five states.
+/// The voice control template's five states. CarPlay reads a state's buttons once, before the template is on screen,
+/// so what the buttons offer follows from the state alone: muted is a state of its own, whatever the voice does.
 enum CarPlayVoiceState: String, CaseIterable {
   case connecting
   case listening
@@ -126,9 +120,17 @@ enum CarPlayVoiceState: String, CaseIterable {
   init(_ state: ConversationState, isMuted: Bool) {
     switch state {
     case .active(.listening): self = isMuted ? .muted : .listening
-    case .active(.thinking): self = .thinking
-    case .active(.speaking): self = .speaking
+    case .active(.thinking): self = isMuted ? .muted : .thinking
+    case .active(.speaking): self = isMuted ? .muted : .speaking
     default: self = .connecting
+    }
+  }
+
+  var buttons: [CarPlayPlan.Button] {
+    switch self {
+    case .connecting: [.end]
+    case .listening, .thinking, .speaking: [.mute, .end]
+    case .muted: [.unmute, .end]
     }
   }
 
