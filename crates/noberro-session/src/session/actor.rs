@@ -1158,12 +1158,16 @@ impl Actor {
   /// Everything the provider needs: the prompt with its extra sections, and the tools.
   fn setup(&self, prepared: Prepared) -> SessionSetup {
     let settings = self.config.provider_settings();
+    let tools = self.provider_tools(prepared.specs);
+    // A built-in prompt names only the tools in the list its model gets.
+    let offered = prompts::Offered::of(&tools);
+    let delegation = self.delegation(&settings, offered);
     // A voice model that delegates speaks by its own prompt: its backend gets the built-in prompt without the
-    // rules for speech. The person's own prompt goes to both.
-    let delegates = self.delegates();
-    let mut instructions = match self.config.instructions.as_deref().map(str::trim) {
-      None | Some("") if delegates => prompts::BACKEND_INSTRUCTIONS.to_owned(),
-      _ => self.config.instructions_or_default(),
+    // rules for speech. The person's own prompt goes to both, unchanged.
+    let mut instructions = match (self.config.own_instructions(), &delegation) {
+      (Some(own), _) => own.to_owned(),
+      (None, Some(_)) => prompts::backend_instructions(offered),
+      (None, None) => prompts::default_instructions(offered),
     };
     if !prepared.guidance.is_empty() {
       instructions.push_str("\n\n");
@@ -1175,21 +1179,15 @@ impl Actor {
     }
     if prepared.watchers {
       instructions.push_str("\n\n");
-      instructions.push_str(if self.watch {
-        prompts::AUTOMATIC_UPDATES
-      } else {
-        prompts::UPDATES_ON_REQUEST
-      });
+      instructions.push_str(&prompts::updates_section(self.watch, offered));
     }
     if let Some(language) = settings.language_hint.as_deref().filter(|hint| !hint.is_empty()) {
       // Without this a session that opens by speaking first (an announcement, a catch-up) starts in English.
       instructions.push_str("\n\n");
       instructions.push_str(&prompts::language_section(language));
     }
-    let tools = self.provider_tools(prepared.specs);
-    let delegation = self.delegation(&settings, &tools);
     if delegation.is_some() {
-      instructions = format!("{}\n\n{instructions}", prompts::BACKEND_CONTEXT);
+      instructions = format!("{}\n\n{instructions}", prompts::backend_context(offered));
     }
     SessionSetup {
       api_key: prepared.api_key,
@@ -1220,28 +1218,16 @@ impl Actor {
     format!("{base}\n\n{memory}")
   }
 
-  /// The backend model and the voice model's own prompt, for a provider whose voice model delegates its work.
-  fn delegation(&self, settings: &crate::config::ProviderSettings, tools: &[ProviderTool]) -> Option<Delegation> {
+  /// The backend model and the voice model's own prompt, for a provider whose voice model delegates its work;
+  /// `offered` is what the backend is offered.
+  fn delegation(&self, settings: &crate::config::ProviderSettings, offered: prompts::Offered) -> Option<Delegation> {
     let info = crate::provider::info(&self.config.provider)?;
     let default_model = info.backend_models.first()?;
-    let offers = |name: &str| {
-      tools
-        .iter()
-        .any(|tool| matches!(tool, ProviderTool::Function(spec) if spec.name == name))
-    };
     let services: Vec<String> = self
       .config
       .enabled_servers()
       .map(|server| server.label.clone())
       .collect();
-    let capabilities = prompts::VoiceCapabilities {
-      agents: offers("check_agents"),
-      screen: offers(crate::tools::screen::LOOK_AT_SCREEN),
-      clipboard: offers(crate::tools::clipboard::COPY_TO_CLIPBOARD),
-      web_search: tools.contains(&ProviderTool::WebSearch),
-      services: &services,
-      agents_act: offers("start_agent"),
-    };
     let backend_model = if settings.backend_model.trim().is_empty() {
       (*default_model).to_owned()
     } else {
@@ -1250,9 +1236,10 @@ impl Actor {
     Some(Delegation {
       backend_model,
       voice_instructions: prompts::voice_instructions(
-        capabilities,
+        offered,
+        &services,
         &self.language_rule(),
-        self.config.instructions.as_deref(),
+        self.config.own_instructions(),
       ),
     })
   }
@@ -1264,7 +1251,7 @@ impl Actor {
       description: prompts::END_CONVERSATION_DESCRIPTION.to_owned(),
       parameters: serde_json::json!({
         "type": "object",
-        "properties": {"reason": {"type": "string", "description": "A few words on why, such as \"the user said goodbye\"."}},
+        "properties": {"reason": {"type": "string", "description": "A few words on why, such as \"the person said goodbye\"."}},
       }),
     };
     let recent = FunctionSpec {
@@ -1407,7 +1394,7 @@ impl Actor {
     let old = std::mem::replace(&mut self.config, config);
     let provider_changed = old.provider != self.config.provider
       || old.provider_settings() != self.config.provider_settings()
-      || old.instructions_or_default() != self.config.instructions_or_default();
+      || old.own_instructions() != self.config.own_instructions();
     let tools_changed = old.agents != self.config.agents
       || old.mcp_servers != self.config.mcp_servers
       || tools_window(&old) != tools_window(&self.config);
@@ -3238,10 +3225,7 @@ fn changed_voice_settings(old: &Config, new: &Config) -> Vec<&'static str> {
     ("web search", before.web_search != after.web_search),
     ("x search", before.x_search != after.x_search),
     ("speed", before.speed != after.speed),
-    (
-      "instructions",
-      old.instructions_or_default() != new.instructions_or_default(),
-    ),
+    ("instructions", old.own_instructions() != new.own_instructions()),
   ]
   .into_iter()
   .filter_map(|(name, changed)| changed.then_some(name))

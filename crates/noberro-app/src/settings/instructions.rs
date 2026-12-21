@@ -10,7 +10,7 @@ use gpui_kit::{
 /// How long typing pauses before the prompt is saved.
 const SAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 use noberro_session::Config;
-use noberro_session::prompts::DEFAULT_INSTRUCTIONS;
+use noberro_session::prompts::{Offered, default_instructions};
 
 use super::SettingsView;
 use super::ui::{self, Tone};
@@ -58,12 +58,14 @@ pub fn subscribe(pane: &InstructionsPane, window: &Window, cx: &mut Context<Sett
   ]
 }
 
+/// The complete built-in prompt: every tool offered, whatever this configuration offers.
+fn built_in() -> String {
+  default_instructions(Offered::ALL)
+}
+
 /// The text the editor shows for `config`: the configured prompt, or the built-in one.
 fn shown(config: &Config) -> String {
-  config
-    .instructions
-    .clone()
-    .unwrap_or_else(|| DEFAULT_INSTRUCTIONS.to_owned())
+  config.instructions.clone().unwrap_or_else(built_in)
 }
 
 impl SettingsView {
@@ -71,7 +73,7 @@ impl SettingsView {
   pub(super) fn commit_instructions(&self, cx: &mut Context<Self>) {
     let text = self.instructions.text.read(cx).value().to_string();
     let trimmed = text.trim();
-    let instructions = (!trimmed.is_empty() && trimmed != DEFAULT_INSTRUCTIONS.trim()).then_some(text);
+    let instructions = (!trimmed.is_empty() && trimmed != built_in().trim()).then_some(text);
     if instructions != self.model.read(cx).config().instructions {
       self.model.update(cx, |model, cx| {
         model.edit(|config| config.instructions = instructions, cx);
@@ -83,7 +85,7 @@ impl SettingsView {
     self
       .instructions
       .text
-      .update(cx, |text, cx| text.set_value(DEFAULT_INSTRUCTIONS, window, cx));
+      .update(cx, |text, cx| text.set_value(built_in(), window, cx));
     self
       .model
       .update(cx, |model, cx| model.edit(|config| config.instructions = None, cx));

@@ -14,8 +14,8 @@ use std::time::Duration;
 use noberro_session::audio::{AudioDevice, AudioOpener, Levels, Pcm};
 use noberro_session::config::{Config, McpServerConfig};
 use noberro_session::prompts::{
-  AUTOMATIC_UPDATES, BACKEND_CONTEXT, BACKEND_INSTRUCTIONS, DEFAULT_INSTRUCTIONS, DEFERRED_OUTPUT, DIGEST_INSTRUCTIONS,
-  UPDATES_ON_REQUEST,
+  DEFERRED_OUTPUT, DIGEST_INSTRUCTIONS, Offered, backend_context, backend_instructions, default_instructions,
+  updates_section,
 };
 use noberro_session::provider::{
   ProviderEvent, ProviderFactory, ProviderTool, SessionSetup, TextProvider, VoiceProvider,
@@ -769,14 +769,18 @@ async fn a_session_opens_with_every_tool_and_the_prompt_sections() {
     ]
   );
   let prompt = &provider.setup.instructions;
-  assert!(prompt.starts_with(DEFAULT_INSTRUCTIONS));
+  let offered = Offered::of(&provider.setup.tools);
+  assert!(prompt.starts_with(&default_instructions(offered)));
   assert!(
     prompt.contains("## agents tools\nAgents are coding programs.\n\nProjects with agents now: web, api."),
     "the live context follows the source's guidance: {prompt}"
   );
   assert!(prompt.contains("## home tools (names start with home__)\nLights are in rooms."));
-  assert!(!prompt.contains(AUTOMATIC_UPDATES), "Watch is off");
-  assert!(prompt.contains(UPDATES_ON_REQUEST), "updates are always collected");
+  assert!(!prompt.contains(&updates_section(true, offered)), "Watch is off");
+  assert!(
+    prompt.contains(&updates_section(false, offered)),
+    "updates are always collected"
+  );
   assert_eq!(provider.setup.api_key, "test-key");
   assert_eq!(provider.setup.model, "grok-voice-latest");
   assert_eq!(provider.setup.voice, "eve");
@@ -824,9 +828,10 @@ async fn a_delegating_provider_gets_a_short_voice_prompt_and_its_backend_the_ses
     "tool guidance is the backend's: {voice}"
   );
   let backend = &setup.instructions;
-  assert!(backend.starts_with(BACKEND_CONTEXT));
+  let offered = Offered::of(&setup.tools);
+  assert!(backend.starts_with(&backend_context(offered)));
   assert!(
-    backend.contains(BACKEND_INSTRUCTIONS) && !backend.contains("# Speaking"),
+    backend.contains(&backend_instructions(offered)) && !backend.contains("# Speaking"),
     "how to speak is the voice model's"
   );
   assert!(backend.contains("## agents tools\nAgents are coding programs."));
@@ -1005,7 +1010,7 @@ async fn a_quick_tool_answers_its_call_and_a_slow_one_defers_then_follows_up() {
   let Some(Sent::FollowUp(text)) = provider.sent().last().cloned() else {
     panic!("the late result follows up: {:?}", provider.sent());
   };
-  assert!(text.starts_with("[Automatic message from the app, not spoken by the user] The list_agents tool"));
+  assert!(text.starts_with("[Automatic message from the app, not spoken by the person] The list_agents tool"));
   assert!(text.contains(r#"with arguments {"agent":"t7"}"#));
   assert!(text.contains(r#"It finished. {"agent":"t7"}"#));
 }
@@ -1517,7 +1522,12 @@ async fn updates_are_collected_without_a_session_and_the_catch_up_carries_them()
   );
   assert_eq!(h.session.phase(), Phase::Idle);
   let provider = h.talk().await;
-  assert!(provider.setup.instructions.contains(UPDATES_ON_REQUEST));
+  assert!(
+    provider
+      .setup
+      .instructions
+      .contains("# Updates\nThe app tells the person on its own")
+  );
   h.session.brief().await;
   let told = follow_ups(&provider);
   assert_eq!(told.len(), 1);
@@ -1893,6 +1903,212 @@ async fn the_voice_model_gets_no_blocking_waits() {
   h.session.shutdown().await;
 }
 
+/// A screen that is never captured: the screen tools are only listed.
+struct NoScreen;
+
+impl noberro_session::screen::Capturer for NoScreen {
+  fn capture(&self) -> Result<noberro_session::screen::Shot, noberro_session::screen::CaptureError> {
+    Err(noberro_session::screen::CaptureError::Failed(
+      "no capture in this test".to_owned(),
+    ))
+  }
+}
+
+/// A clipboard that is never written: the clipboard tool is only listed.
+struct NoClipboard;
+
+impl noberro_session::tools::clipboard::Clipboard for NoClipboard {
+  fn set_text(&self, _text: &str) -> Result<(), String> {
+    Ok(())
+  }
+}
+
+/// The sources the settings build, over `fake-hc` and with no real screen or clipboard. No setting turns the
+/// clipboard tool off, so `clipboard: false` leaves its source out.
+struct SettingsSources {
+  built: noberro_session::tools::DefaultSources,
+  clipboard: bool,
+}
+
+impl SourceFactory for SettingsSources {
+  fn build(&self, config: &Config, secrets: &dyn Secrets) -> Vec<Arc<dyn ToolSource>> {
+    let mut sources = self.built.build(config, secrets);
+    sources.retain(|source| self.clipboard || source.label() != "clipboard");
+    sources
+  }
+}
+
+/// What each case leaves out of a model's tools: the settings that do it, and the tools that go.
+struct OfferCase {
+  name: &'static str,
+  set: fn(&mut Config),
+  clipboard: bool,
+  gone: &'static [&'static str],
+}
+
+/// The agent tools here run over this stand-in for hc.
+const FAKE_HC: &str = env!("CARGO_BIN_EXE_fake-hc-for-session");
+
+fn offer_cases() -> [OfferCase; 5] {
+  [
+    OfferCase {
+      name: "everything on",
+      set: |_| {},
+      clipboard: true,
+      gone: &[],
+    },
+    OfferCase {
+      name: "read-only agent tools",
+      set: |config| config.agents.read_only = true,
+      clipboard: true,
+      gone: &["start_agent", "send_message", "interrupt_agent", "show_screen_to_agent"],
+    },
+    OfferCase {
+      name: "screen tools off",
+      set: |config| config.screen.enabled = false,
+      clipboard: true,
+      gone: &["look_at_screen", "show_screen_to_agent"],
+    },
+    OfferCase {
+      name: "no clipboard tool",
+      set: |_| {},
+      clipboard: false,
+      gone: &["copy_to_clipboard"],
+    },
+    OfferCase {
+      name: "no web search",
+      set: |config| {
+        let mut settings = config.provider_settings();
+        settings.web_search = false;
+        config.providers.insert(config.provider.clone(), settings);
+      },
+      clipboard: true,
+      gone: &["web_search"],
+    },
+  ]
+}
+
+/// A conversation with `provider_id` opened over the sources the settings of `case` build.
+async fn opened_for(provider_id: &str, case: &OfferCase) -> (Harness, Arc<FakeProvider>) {
+  let mut config = base_config();
+  provider_id.clone_into(&mut config.provider);
+  FAKE_HC.clone_into(&mut config.agents.hc);
+  (case.set)(&mut config);
+  let providers = Arc::new(FakeProviders::default());
+  let secrets: Arc<dyn Secrets> = Arc::new(MemorySecrets::with([
+    ("api-key/xai", "test-key"),
+    ("api-key/openai", "test-key"),
+  ]));
+  let sources = SettingsSources {
+    built: noberro_session::tools::DefaultSources::new(providers.clone())
+      .with_capturer(Arc::new(NoScreen), None)
+      .with_clipboard(Arc::new(NoClipboard)),
+    clipboard: case.clipboard,
+  };
+  let session = Session::builder(config, secrets)
+    .providers(providers.clone())
+    .sources(Arc::new(sources))
+    .spawn();
+  let mut h = Harness {
+    events: session.events(),
+    session,
+    providers,
+    updates: mpsc::unbounded_channel().0,
+  };
+  let provider = h.talk().await;
+  (h, provider)
+}
+
+/// Every tool some model can be offered, by name. `skill` is left out: it is also a plain word.
+fn known_tools() -> Vec<&'static str> {
+  noberro_agents::Agents::new(
+    noberro_agents::hc::HcClient::new(noberro_agents::hc::HcConfig::new(FAKE_HC)),
+    noberro_agents::Window::new("/nonexistent/herdr-app", None),
+    false,
+  )
+  .tool_defs()
+  .iter()
+  .map(|tool| tool.name)
+  .chain([
+    "show_agent",
+    "look_at_screen",
+    "show_screen_to_agent",
+    "copy_to_clipboard",
+  ])
+  .filter(|name| name.contains('_'))
+  .collect()
+}
+
+#[tokio::test]
+async fn a_prompt_names_only_the_tools_its_model_is_offered() {
+  let known = known_tools();
+  for provider_id in ["xai", "openai"] {
+    for case in &offer_cases() {
+      let (h, provider) = opened_for(provider_id, case).await;
+      let setup = &provider.setup;
+      let offered = tool_names(&setup.tools);
+      let has = |name: &str| offered.iter().any(|tool| tool == name);
+      let what = format!("{provider_id}, {}", case.name);
+      for gone in case.gone {
+        assert!(!has(gone), "{what}: {gone} is still offered: {offered:?}");
+      }
+      if case.gone.is_empty() {
+        for tool in [
+          "start_agent",
+          "interrupt_agent",
+          "show_screen_to_agent",
+          "copy_to_clipboard",
+          "web_search",
+        ] {
+          assert!(has(tool), "{what}: {tool} is not offered: {offered:?}");
+        }
+        assert!(
+          setup.instructions.contains("interrupt_agent") && setup.instructions.contains("copy_to_clipboard"),
+          "{what}: the complete prompt names its tools: {}",
+          setup.instructions
+        );
+      }
+      let voice = setup
+        .delegation
+        .as_ref()
+        .map(|delegation| &delegation.voice_instructions);
+      assert_eq!(voice.is_some(), provider_id == "openai", "{what}");
+      for (model, prompt) in [
+        ("the session model", Some(&setup.instructions)),
+        ("the voice model", voice),
+      ] {
+        let Some(prompt) = prompt else { continue };
+        for name in &known {
+          assert!(
+            !prompt.contains(name) || has(name),
+            "{what}: the prompt of {model} names {name}, which it is not offered: {prompt}"
+          );
+        }
+        let lower = prompt.to_lowercase();
+        assert!(
+          !(lower.contains("web search") || lower.contains("search the web")) || has("web_search"),
+          "{what}: the prompt of {model} names web search, which it is not offered: {prompt}"
+        );
+      }
+      if let Some(voice) = voice {
+        for (line, tool) in [
+          ("- Screen:", "look_at_screen"),
+          ("show it to a coding agent", "show_screen_to_agent"),
+          ("- Clipboard:", "copy_to_clipboard"),
+          ("start a new agent with a task", "start_agent"),
+        ] {
+          assert_eq!(
+            voice.contains(line),
+            has(tool),
+            "{what}: {line:?} in the voice prompt: {voice}"
+          );
+        }
+      }
+      h.session.shutdown().await;
+    }
+  }
+}
+
 /// Watch opened a session, announced, and the person answered it.
 async fn joined_announcement(h: &mut Harness) -> Arc<FakeProvider> {
   let provider = announce(h, "web: Ada finished.").await;
@@ -2017,7 +2233,7 @@ async fn watching_without_an_update_never_connects_or_opens_the_microphone() {
 async fn an_update_opens_a_session_that_announces_it_with_the_microphone_open_then_stays_open() {
   let (mut h, device, _mic) = watching_with_audio().await;
   let provider = announce(&mut h, "web: Ada finished the login fix.").await;
-  assert!(provider.setup.instructions.contains(AUTOMATIC_UPDATES));
+  assert!(provider.setup.instructions.contains("# Updates\nWatch is on:"));
   assert!(tool_names(&provider.setup.tools).contains(&"recent_updates".to_owned()));
   let told = follow_ups(&provider);
   assert_eq!(told.len(), 1);
@@ -2123,7 +2339,7 @@ async fn a_failed_announcement_keeps_watch_and_the_update() {
 async fn talk_and_brief_while_watching_return_to_watching() {
   let mut h = watching().await;
   let provider = h.talk().await;
-  assert!(provider.setup.instructions.contains(AUTOMATIC_UPDATES));
+  assert!(provider.setup.instructions.contains("# Updates\nWatch is on:"));
   h.session.stop().await;
   assert_eq!(h.session.phase(), Phase::Watching);
   h.session.brief().await;

@@ -215,7 +215,7 @@ impl ToolSource for ScreenSource {
           "screen_words": {
             "type": "string",
             "description": "The person's own words that name their screen, a window, or looking, quoted exactly. \
-              When they said no such words, do not call this tool: the request is about the agents."
+              When they said no such words, do not call this tool."
           },
           "question": {
             "type": "string",
@@ -232,8 +232,11 @@ impl ToolSource for ScreenSource {
         parameters: json!({
           "type": "object",
           "properties": {
-            "agent": {"type": "string", "description": "The agent, as for send_message: its project, name, or handle."},
-            "message": {"type": "string", "description": "The instruction for the agent; the picture's path is added."},
+            "agent": {
+              "type": "string",
+              "description": "The agent, as for send_message: its project, name, words of its session title, or handle."
+            },
+            "message": {"type": "string", "description": "The instruction for the agent."},
           },
           "required": ["agent", "message"],
         }),

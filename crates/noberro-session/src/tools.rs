@@ -186,7 +186,8 @@ pub trait ToolSource: Send + Sync {
     Box::pin(std::future::ready(None))
   }
 
-  /// Resolves `agent` (a project, name, task words, or handle, as the agent tools take them) to the agent it means.
+  /// Resolves `agent` (a project, name, words of its session title, or handle, as the agent tools take them) to the
+  /// agent it means.
   /// `None`: this source has no agents to resolve.
   fn resolve(&self, _agent: String) -> Option<BoxFuture<'_, Result<Mention, String>>> {
     None

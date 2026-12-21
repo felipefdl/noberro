@@ -92,8 +92,7 @@ impl ToolSource for ClipboardSource {
         "properties": {
           "text": {
             "type": "string",
-            "description": "The complete text to paste, written out in full exactly as it should appear, with its \
-              line breaks and formatting."
+            "description": "The complete text to paste."
           }
         },
         "required": ["text"],

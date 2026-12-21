@@ -93,7 +93,7 @@ pub struct Config {
   pub provider: String,
   /// The global hotkey that toggles a session, such as `Ctrl+Alt+Space`.
   pub hotkey: String,
-  /// The session prompt; absent means the built-in one ([`crate::prompts::DEFAULT_INSTRUCTIONS`]).
+  /// The session prompt; absent means the built-in one ([`crate::prompts::default_instructions`]).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub instructions: Option<String>,
   /// Per-provider voice settings, keyed by provider id. What a block leaves out takes that provider's defaults.
@@ -688,15 +688,13 @@ impl Config {
       .unwrap_or_else(|| ProviderSettings::default_for(&self.provider))
   }
 
-  /// The session prompt: the configured one, or the built-in one when absent or blank.
-  pub fn instructions_or_default(&self) -> String {
+  /// The person's own session prompt, trimmed; `None` when absent or blank, which means the built-in one.
+  pub fn own_instructions(&self) -> Option<&str> {
     self
       .instructions
       .as_deref()
       .map(str::trim)
       .filter(|text| !text.is_empty())
-      .unwrap_or(crate::prompts::DEFAULT_INSTRUCTIONS)
-      .to_owned()
   }
 
   /// The image model for screen captures: the configured one, else the provider's best, else none.
@@ -920,12 +918,14 @@ mod tests {
   }
 
   #[test]
-  fn blank_instructions_fall_back_to_the_built_in_prompt() {
-    let config = Config {
+  fn blank_instructions_mean_the_built_in_prompt() {
+    let mut config = Config {
       instructions: Some("  \n".to_owned()),
       ..Config::default()
     };
-    assert_eq!(config.instructions_or_default(), crate::prompts::DEFAULT_INSTRUCTIONS);
+    assert_eq!(config.own_instructions(), None);
+    config.instructions = Some(" Be brief.\n".to_owned());
+    assert_eq!(config.own_instructions(), Some("Be brief."));
   }
 
   #[test]

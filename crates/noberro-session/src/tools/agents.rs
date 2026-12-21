@@ -16,6 +16,9 @@ const WATCH_TOOL: &str = "watch_agents";
 /// The agent tool that blocks until an agent stops working; never offered to the voice model, which never waits:
 /// the session tells the person when an agent is ready.
 const WAIT_TOOL: &str = "wait_agent";
+/// The agent tool that returns [`Agents::instructions`] to a client that was never given them; never offered to the
+/// voice model, whose prompt already holds them.
+const SKILL_TOOL: &str = "skill";
 /// The argument that makes `send_message` block until the agent's turn ends; left out for the voice model.
 const WAIT_ARGUMENT: &str = "wait_seconds";
 /// Where `send_message`'s description starts on [`WAIT_ARGUMENT`], which runs to its end.
@@ -67,7 +70,9 @@ impl AgentsSource {
   /// [`SHOW_AGENT`]: the agent resolved as the agent tools do, shown in the Herdr window before it answers.
   async fn show_agent(&self, arguments: Value) -> CallResult {
     let Some(agent) = arguments.get("agent").and_then(Value::as_str) else {
-      return CallResult::error("show_agent needs `agent`: the agent's project, name, task words, or handle.");
+      return CallResult::error(
+        "show_agent needs `agent`: the agent's project, name, words of its session title, or handle.",
+      );
     };
     let Some(window) = &self.window else {
       return CallResult::error("The Herdr window is turned off in settings.");
@@ -111,7 +116,7 @@ an agent."
         "agent": {
           "type": "string",
           "description": "The agent: its project (enough when the project has one agent), its name, words of its \
-    task, or the handle a tool result gave it. A name as heard is matched to the closest one."
+    session title, or the handle a tool result gave it. A name as heard is matched to the closest one."
         }
       },
       "required": ["agent"],
@@ -154,7 +159,7 @@ impl ToolSource for AgentsSource {
       .agents
       .tool_defs()
       .into_iter()
-      .filter(|tool| tool.name != WATCH_TOOL && tool.name != WAIT_TOOL)
+      .filter(|tool| ![WATCH_TOOL, WAIT_TOOL, SKILL_TOOL].contains(&tool.name))
       .map(|tool| {
         let mut parameters = tool.input_schema;
         if let Some(properties) = parameters.get_mut("properties").and_then(Value::as_object_mut) {
@@ -187,7 +192,7 @@ impl ToolSource for AgentsSource {
         return self.show_agent(arguments).await;
       }
       if tool == WAIT_TOOL {
-        return CallResult::error("There is no such tool here: the app tells the user when an agent is ready.");
+        return CallResult::error("There is no such tool here: the app tells the person when an agent is ready.");
       }
       if let Some(arguments) = arguments.as_object_mut() {
         arguments.remove(WAIT_ARGUMENT);
