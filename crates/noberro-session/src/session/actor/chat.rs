@@ -190,20 +190,23 @@ impl Actor {
     }
   }
 
-  /// Without Watch an agent the conversation touched can still report back, but it cannot turn on audio.
+  /// Only Watch can turn on audio. Everything else reaches the shared transcript as a summary.
   pub(super) fn deliver_idle_updates(&mut self) {
     if !self.has_announced() || self.chat.is_some() || self.phase().is_active() {
       return;
     }
-    if self.watch {
+    if self.pending.iter().any(|held| held.watch) {
       self.start(Opener::Watch);
       return;
     }
     self.begin_record();
     for held in self.take_announced() {
-      let text = held.update.text;
+      let super::News::Ready(text) = held.news else {
+        continue;
+      };
       if let Some(log) = self.memory.log() {
-        log.app(&text);
+        log.app(&held.update.text);
+        log.assistant(&text);
       }
       self.line(Role::Assistant, text, true);
     }

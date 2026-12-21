@@ -3,10 +3,9 @@
 //!
 //! It moves microphone audio to the provider and assistant audio to the speakers, runs tool calls (answering the
 //! model with a placeholder after 6 s and following up with the late result), and reconnects with backoff. It always
-//! collects the updates of the tools that report them. An update about an agent the open conversation worked with is
-//! told at its next pause; with Watch on, every update is, and one that arrives with no conversation open opens one
-//! to announce it. The rest wait for the person to ask or for a catch-up. With `[audio] keep_ready` audio stays up
-//! between sessions.
+//! collects updates from connected tools. Decisions, blockers and results of requested work reach the shared
+//! conversation at a pause. Routine reports wait for a question or catch-up. Watch explicitly asks for all
+//! updates by voice, opening a connection if needed. With `[audio] keep_ready` audio stays up between sessions.
 
 mod actor;
 mod digests;
@@ -136,7 +135,7 @@ pub enum SessionEvent {
   },
   /// Audio levels, about 20 times a second while audio runs.
   Levels(Levels),
-  /// Something worth showing: a server that is unavailable, a reconnect, an update.
+  /// Something worth showing, such as an unavailable server or a reconnect.
   Notice(String),
   /// Watch turned on (`true`: the app may open a conversation on its own to announce any agent) or off, by
   /// [`Session::set_watch`]. Sent only when it changes.

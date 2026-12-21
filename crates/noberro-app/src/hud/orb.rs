@@ -1,6 +1,9 @@
-//! Parked chat. A press can either move the window or restore the panel, never both.
+//! Parked chat. A press can either move the window or toggle voice, never both.
 
 mod caption;
+mod motion;
+
+use std::time::Instant;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::GlobalState;
@@ -8,12 +11,13 @@ use gpui_kit::component::{Icon, box_shadow, h_flex};
 use gpui_kit::{
   ClickEvent, Context, Entity, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
   ParentElement as _, Pixels, Point, Render, Role, StatefulInteractiveElement as _, Styled as _, Subscription,
-  WeakEntity, Window, hsla, prelude::FluentBuilder as _, px,
+  WeakEntity, Window, div, hsla, prelude::FluentBuilder as _, px,
 };
 
 use self::caption::FloatingCaption;
-use super::{Hud, Palette, Voice, voice};
-use crate::chat::waveform;
+use self::motion::{Motion, SCALE};
+use super::{Palette, Voice, voice};
+use crate::app::AppModel;
 use crate::platform;
 use crate::state::AppState;
 
@@ -22,9 +26,10 @@ pub(super) const SIDE: f32 = 56.0;
 
 pub(super) struct Orb {
   state: Entity<AppState>,
-  hud: WeakEntity<Hud>,
+  model: WeakEntity<AppModel>,
   press: Option<Point<Pixels>>,
   accessibility: platform::Accessibility,
+  motion: Motion,
   caption: Option<FloatingCaption>,
   _observe: [Subscription; 2],
 }
@@ -32,7 +37,7 @@ pub(super) struct Orb {
 impl Orb {
   pub(super) fn new(
     state: Entity<AppState>,
-    hud: WeakEntity<Hud>,
+    model: WeakEntity<AppModel>,
     window: &mut Window,
     cx: &mut Context<Self>,
   ) -> Self {
@@ -48,9 +53,10 @@ impl Orb {
     });
     let mut orb = Self {
       state,
-      hud,
+      model,
       press: None,
       accessibility: platform::accessibility(),
+      motion: Motion::default(),
       caption: None,
       _observe: [observe, moved],
     };
@@ -68,6 +74,10 @@ impl Render for Orb {
       Voice::Assistant => state.output_level,
       _ => 0.0,
     };
+    let (heights, moving) = self.motion.step(level, Instant::now());
+    if moving {
+      window.request_animation_frame();
+    }
     let palette = Palette::new(window.appearance(), true);
     let surface = palette.surface.alpha(if self.accessibility.reduce_transparency {
       1.0
@@ -75,10 +85,16 @@ impl Render for Orb {
       0.90
     });
     let ink = palette.text.opacity(0.74);
+    // The mark stays centered: only the bar heights change with speech.
+    let wave = h_flex().gap(px(54.0 * SCALE)).children(
+      heights
+        .into_iter()
+        .map(|height| div().w(px(64.0 * SCALE)).h(px(height)).rounded_full().bg(ink)),
+    );
     let button = h_flex()
-      .id("restore-chat")
+      .id("orb-voice")
       .role(Role::Button)
-      .aria_label("Restore chat")
+      .aria_label(if state.phase.is_active() { "End voice" } else { "Talk" })
       .focusable()
       .tab_stop(true)
       .cursor_pointer()
@@ -97,27 +113,8 @@ impl Render for Orb {
       .bg(surface)
       .hover(move |style| style.bg(palette.surface).border_color(palette.dim.opacity(0.5)))
       .focus_visible(move |style| style.border_2().border_color(palette.text))
-      .child(waveform(level.mul_add(3.0, 19.0), ink))
-      .when(state.phase.is_active(), |button| {
-        let (icon, status) = if state.muted {
-          (IconName::MicOff, "Microphone muted")
-        } else {
-          (IconName::Mic, "Voice is active")
-        };
-        button.aria_description(status).child(
-          h_flex()
-            .absolute()
-            .right(px(-3.0))
-            .bottom(px(-3.0))
-            .size(px(18.0))
-            .justify_center()
-            .rounded_full()
-            .bg(palette.surface)
-            .border_1()
-            .border_color(palette.edge)
-            .child(Icon::new(icon).size(px(12.0)).text_color(palette.text)),
-        )
-      })
+      .child(wave)
+      .on_mouse_down(MouseButton::Right, cx.listener(Self::show_menu))
       .on_mouse_down(
         MouseButton::Left,
         cx.listener(|orb, event: &MouseDownEvent, _, cx| {
@@ -140,11 +137,65 @@ impl Render for Orb {
         if matches!(event, ClickEvent::Mouse(_)) && orb.press.take().is_none() {
           return;
         }
-        let hud = orb.hud.clone();
-        cx.defer(move |cx| {
-          let _ = hud.update(cx, Hud::restore);
-        });
+        if event.click_count() == 1 {
+          let _ = orb.model.update(cx, |model, cx| model.toggle(cx));
+        }
       }));
-    h_flex().size_full().justify_center().child(button)
+    // Siblings, not nested buttons: the mic must never drag the orb or toggle voice.
+    h_flex()
+      .size_full()
+      .justify_center()
+      .child(button)
+      .when(state.phase.is_active(), |orb| {
+        orb.child(Self::microphone(state.muted, &palette, cx))
+      })
+  }
+}
+
+impl Orb {
+  fn show_menu(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    self.press = None;
+    let _ = self.model.update(cx, |model, cx| model.show_orb_menu(window, cx));
+  }
+
+  fn microphone(muted: bool, palette: &Palette, cx: &Context<Self>) -> impl IntoElement {
+    let ink = palette.text;
+    let (icon, label) = if muted {
+      (IconName::MicOff, "Unmute microphone")
+    } else {
+      (IconName::Mic, "Mute microphone")
+    };
+    h_flex()
+      .id("orb-mute")
+      .absolute()
+      .right_0()
+      .bottom_0()
+      .size(px(24.0))
+      .justify_center()
+      .occlude()
+      .role(Role::Button)
+      .aria_label(label)
+      .aria_toggled(muted.into())
+      .focusable()
+      .tab_stop(true)
+      .cursor_pointer()
+      .rounded_full()
+      .focus_visible(move |style| style.border_2().border_color(ink))
+      .child(
+        h_flex()
+          .size(px(18.0))
+          .justify_center()
+          .rounded_full()
+          .bg(palette.surface)
+          .border_1()
+          .border_color(palette.edge)
+          .child(Icon::new(icon).size(px(12.0)).text_color(palette.text)),
+      )
+      .on_mouse_down(MouseButton::Right, cx.listener(Self::show_menu))
+      .on_click(cx.listener(|orb, event: &ClickEvent, _, cx| {
+        if event.click_count() == 1 && orb.state.read(cx).phase.is_active() {
+          let _ = orb.model.update(cx, AppModel::toggle_mute);
+        }
+      }))
   }
 }

@@ -11,12 +11,15 @@ use gpui_kit::component::input::{
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::message::{Message, MessageAlignment, MessageContent};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
+use gpui_kit::component::text::{MarkdownExtensions, TextView, TextViewStyle};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, FocusableExt as _, Rope, RopeExt as _, h_flex, v_flex};
+use gpui_kit::http_client::Url;
 use gpui_kit::{
-  Anchor, App, AppContext as _, Context, Div, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-  ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _,
-  Subscription, Task, Text, Window, div, linear_color_stop, linear_gradient, px, rgb,
+  Anchor, App, AppContext as _, Context, Div, Entity, FontWeight, Hsla, ImageCacheError, ImageSource,
+  InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+  StyleRefinement, Styled as _, Subscription, Task, Text, Window, div, linear_color_stop, linear_gradient, px, rems,
+  rgb,
 };
 use noberro_session::{CHAT_TEXT_BYTES, ChatState, Role, TranscriptLine};
 
@@ -91,7 +94,6 @@ pub struct ChatView {
   input: Entity<TextareaState>,
   state: ChatState,
   scroller: Entity<MessageScrollerState>,
-  voice_active: bool,
   tool: Option<String>,
   _updates: Task<()>,
   _subscriptions: Vec<Subscription>,
@@ -126,9 +128,7 @@ impl ChatView {
       cx.observe(&app_state, |view, state, cx| {
         // Ignore microphone levels and usage ticks, which belong only to the panel.
         let state = state.read(cx);
-        let voice_active = state.phase.is_active();
-        if view.voice_active != voice_active || view.tool != state.tool {
-          view.voice_active = voice_active;
+        if view.tool != state.tool {
           view.tool.clone_from(&state.tool);
           cx.notify();
         }
@@ -162,7 +162,6 @@ impl ChatView {
       input,
       state,
       scroller,
-      voice_active: app_state.read(cx).phase.is_active(),
       tool: app_state.read(cx).tool.clone(),
       _updates: cx.spawn(async move |this, cx| {
         while updates.changed().await.is_ok() {
@@ -268,30 +267,6 @@ impl ChatView {
     )
   }
 
-  fn voice_button(&self, cx: &Context<Self>) -> Button {
-    let label = if self.voice_active {
-      "Voice is active"
-    } else {
-      "Start voice"
-    };
-    Button::new("chat-voice")
-      .ghost()
-      .size_8()
-      .p_0()
-      .rounded(px(16.0))
-      .child(waveform(18.0, accent(cx)))
-      .disabled(self.voice_active)
-      .accessibility_label(label)
-      .tooltip(label)
-      .on_click(cx.listener(|view, _, _, cx| {
-        view.model.update(cx, |model, cx| {
-          if !model.state().read(cx).phase.is_active() {
-            model.toggle(cx);
-          }
-        });
-      }))
-  }
-
   fn composer(&self, cx: &Context<Self>) -> Div {
     let draft = self.draft.read(cx);
     let status = draft.status(&self.state, self.tool.as_deref());
@@ -336,9 +311,7 @@ impl ChatView {
           .addon(
             InputGroupAddon::new("send")
               .align(InputGroupAddonAlignment::InlineEnd)
-              .gap_1()
               .py_2()
-              .child(self.voice_button(cx))
               .child(send),
           ),
       )
@@ -401,11 +374,32 @@ pub fn waveform(height: f32, color: Hsla) -> Div {
   )
 }
 
+fn web_url(destination: &str) -> Option<String> {
+  let url = Url::parse(destination).ok()?;
+  (matches!(url.scheme(), "http" | "https") && url.username().is_empty() && url.password().is_none())
+    .then(|| url.into())
+}
+
+fn reply(line: &TranscriptLine) -> TextView {
+  let style = TextViewStyle::default()
+    .paragraph_gap(rems(0.5))
+    .heading_font_size(|level, _| match level {
+      1 => px(19.0),
+      2 => px(17.0),
+      _ => px(15.0),
+    });
+  TextView::markdown(("reply", line.id), line.text.clone())
+    .style(style)
+    .w_full()
+    .min_w_0()
+    // Replies are untrusted. Show image alt text without fetching or decoding the supplied source.
+    .markdown_extensions(MarkdownExtensions::default().raw_html(false))
+    .image_source(|_| ImageSource::Custom(Arc::new(|_, _| Some(Err(ImageCacheError::Asset("Images blocked".into()))))))
+    .link(|link, _| web_url(&link.url).map(|url| link.clone().url(url)))
+}
+
 fn message(line: &TranscriptLine, cx: &App) -> impl IntoElement {
-  let content = BubbleContent::new()
-    .text_size(px(15.0))
-    .line_height(px(22.0))
-    .child(Text::new("body".into(), line.text.clone().into()));
+  let content = BubbleContent::new().text_size(px(15.0)).line_height(px(22.0));
   let (name, side, bubble) = match line.role {
     Role::User => (
       "You",
@@ -416,13 +410,16 @@ fn message(line: &TranscriptLine, cx: &App) -> impl IntoElement {
           .rounded(px(18.0))
           .px(px(14.0))
           .py(px(9.0))
-          .bg(accent(cx).opacity(if cx.theme().is_dark() { 0.18 } else { 0.10 })),
+          .bg(accent(cx).opacity(if cx.theme().is_dark() { 0.18 } else { 0.10 }))
+          .child(Text::new("body".into(), line.text.clone().into())),
       ),
     ),
     Role::Assistant => (
       "Noberro",
       MessageAlignment::Start,
-      Bubble::new().with_variant(BubbleVariant::Ghost).content(content),
+      Bubble::new()
+        .with_variant(BubbleVariant::Ghost)
+        .content(content.child(reply(line))),
     ),
   };
   div()
@@ -439,6 +436,24 @@ fn message(line: &TranscriptLine, cx: &App) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn replies_only_open_web_links_without_credentials() {
+    assert_eq!(
+      web_url("HTTPS://EXAMPLE.COM/docs?q=chat#reply").as_deref(),
+      Some("https://example.com/docs?q=chat#reply")
+    );
+    for destination in [
+      "file:///tmp/project",
+      "javascript:alert(1)",
+      "data:text/html,test",
+      "studio://open",
+      "//example.com",
+      "https://example.com@studio.local",
+    ] {
+      assert!(web_url(destination).is_none());
+    }
+  }
 
   #[test]
   fn rejection_keeps_the_message_and_retry_clears_it_only_after_admission() {

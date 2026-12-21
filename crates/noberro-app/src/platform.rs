@@ -120,6 +120,37 @@ fn native_view(window: &Window) -> Option<&objc2_app_kit::NSView> {
   Some(unsafe { appkit.ns_view.cast::<objc2_app_kit::NSView>().as_ref() })
 }
 
+/// Native menu tracking runs a nested event loop. Release GPUI's window and model borrows first.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "muda takes the retained AppKit view as a raw pointer")]
+pub fn show_orb_menu(window: &Window, menu: tray_icon::menu::Menu, cx: &gpui_kit::App) {
+  use tray_icon::menu::ContextMenu as _;
+
+  let Some(view) = native_view(window).map(objc2::Message::retain) else {
+    return;
+  };
+  cx.spawn(async move |_| {
+    if view.window().is_some() {
+      // SAFETY: the retained view is still attached and this task runs on the main thread.
+      unsafe { menu.show_context_menu_for_nsview(std::ptr::from_ref(&*view).cast(), None) };
+    }
+  })
+  .detach();
+}
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code, reason = "muda takes the tray owner's native window handle")]
+pub fn show_orb_menu(icon: tray_icon::TrayIcon, menu: tray_icon::menu::Menu, cx: &gpui_kit::App) {
+  use tray_icon::menu::ContextMenu as _;
+
+  cx.spawn(async move |_| {
+    let hwnd = icon.window_handle().addr().cast_signed();
+    // SAFETY: the task owns a reference to the tray icon for the entire menu loop.
+    unsafe { menu.show_context_menu_for_hwnd(hwnd, None) };
+  })
+  .detach();
+}
+
 /// The orb and its detached caption draw their own edges, not a shadow around the window rectangle.
 #[cfg(target_os = "macos")]
 pub fn floating_overlay(window: &Window, interactive: bool) {

@@ -184,7 +184,10 @@ pub struct AppSettings {
   pub hud: bool,
   /// Global shortcut for the shared chat window. An empty string disables it.
   pub chat_hotkey: String,
-  /// A second global shortcut that asks for a spoken catch-up ([`crate::Session::brief`]); blank means none.
+  /// Global shortcut to switch between the orb and Chat. An empty string disables it.
+  #[serde(skip_serializing_if = "String::is_empty")]
+  pub orb_hotkey: String,
+  /// A global shortcut that asks for a spoken catch-up ([`crate::Session::brief`]); blank means none.
   #[serde(skip_serializing_if = "String::is_empty")]
   pub brief_hotkey: String,
   /// A global shortcut that turns Watch on and off ([`crate::Session::set_watch`]); blank means none.
@@ -204,6 +207,7 @@ impl Default for AppSettings {
     Self {
       hud: true,
       chat_hotkey: "Ctrl+Alt+C".to_owned(),
+      orb_hotkey: String::new(),
       brief_hotkey: String::new(),
       watch_hotkey: String::new(),
       debug_logs: false,
@@ -823,6 +827,7 @@ mod tests {
     assert_eq!(config.remote.bind.to_string(), "0.0.0.0:3440");
     assert_eq!(config.remote.hosts, Vec::<String>::new());
     assert!(config.app.hud);
+    assert_eq!(config.app.orb_hotkey, "");
     assert!(!config.app.debug_logs, "debug logs are off until asked for");
     assert!(!config.app.pause_media, "media is left alone until asked for");
   }
@@ -878,6 +883,7 @@ mod tests {
     config.audio.io.input_device = Some("mic-7".to_owned());
     config.app.hud = false;
     config.app.chat_hotkey.clear();
+    config.app.orb_hotkey = "Ctrl+Alt+O".to_owned();
     config.app.debug_logs = true;
     config.app.pause_media = true;
     config.agents.default_program = Some("codex --no-daemon".to_owned());

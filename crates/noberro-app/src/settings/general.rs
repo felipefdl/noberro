@@ -73,6 +73,7 @@ pub struct General {
   brief_recorder: FocusHandle,
   watch_recorder: FocusHandle,
   chat_recorder: FocusHandle,
+  orb_recorder: FocusHandle,
   /// While a recorder listens: which shortcut, and the modifiers held so far.
   recording: Option<(Shortcut, String)>,
   /// Why the last key pressed in the recorder was not taken.
@@ -111,6 +112,7 @@ impl General {
       brief_recorder: cx.focus_handle(),
       watch_recorder: cx.focus_handle(),
       chat_recorder: cx.focus_handle(),
+      orb_recorder: cx.focus_handle(),
       recording: None,
       refusal: None,
       login: LoginItem::Off,
@@ -125,12 +127,31 @@ impl General {
       login_task: None,
     }
   }
+
+  const fn recorder_focus(&self, which: Shortcut) -> &FocusHandle {
+    match which {
+      Shortcut::Talk => &self.recorder,
+      Shortcut::Brief => &self.brief_recorder,
+      Shortcut::Watch => &self.watch_recorder,
+      Shortcut::Chat => &self.chat_recorder,
+      Shortcut::Orb => &self.orb_recorder,
+    }
+  }
+
+  fn held_modifiers(&self, which: Shortcut) -> Option<&str> {
+    self
+      .recording
+      .as_ref()
+      .filter(|(listening, _)| *listening == which)
+      .map(|(_, held)| held.as_str())
+  }
 }
 
 /// Saves the key and the language when their field loses focus or Enter is pressed, and stops recording a shortcut
 /// when the recorder loses focus.
 pub fn subscribe(general: &General, window: &mut Window, cx: &mut Context<SettingsView>) -> Vec<Subscription> {
-  vec![
+  let mut subscriptions = Vec::with_capacity(2 + Shortcut::ALL.len());
+  subscriptions.extend([
     cx.subscribe_in(&general.key_input, window, |view, _, event: &InputEvent, _, cx| {
       if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
         view.commit_key(cx);
@@ -141,11 +162,15 @@ pub fn subscribe(general: &General, window: &mut Window, cx: &mut Context<Settin
         view.commit_language(cx);
       }
     }),
-    cx.on_blur(&general.recorder, window, |view, _, cx| view.stop_recording(cx)),
-    cx.on_blur(&general.brief_recorder, window, |view, _, cx| view.stop_recording(cx)),
-    cx.on_blur(&general.watch_recorder, window, |view, _, cx| view.stop_recording(cx)),
-    cx.on_blur(&general.chat_recorder, window, |view, _, cx| view.stop_recording(cx)),
-  ]
+  ]);
+  for which in Shortcut::ALL {
+    subscriptions.push(cx.on_blur(general.recorder_focus(which), window, move |view, _, cx| {
+      if view.general.held_modifiers(which).is_some() {
+        view.stop_recording(cx);
+      }
+    }));
+  }
+  subscriptions
 }
 
 impl SettingsView {
@@ -423,13 +448,7 @@ impl SettingsView {
   }
 
   fn start_recording(&mut self, which: Shortcut, window: &mut Window, cx: &mut Context<Self>) {
-    let focus = match which {
-      Shortcut::Talk => &self.general.recorder,
-      Shortcut::Brief => &self.general.brief_recorder,
-      Shortcut::Watch => &self.general.watch_recorder,
-      Shortcut::Chat => &self.general.chat_recorder,
-    };
-    window.focus(focus, cx);
+    window.focus(self.general.recorder_focus(which), cx);
     self.general.recording = Some((which, String::new()));
     self.general.refusal = None;
     self.model.update(cx, |model, cx| model.pause_hotkey(true, cx));
@@ -444,7 +463,7 @@ impl SettingsView {
   }
 
   fn record_key(&mut self, which: Shortcut, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-    if self.general.recording.as_ref().map(|(listening, _)| *listening) != Some(which) {
+    if self.general.held_modifiers(which).is_none() {
       if matches!(event.keystroke.key.as_str(), "space" | "enter") {
         self.start_recording(which, window, cx);
         cx.stop_propagation();
@@ -472,6 +491,7 @@ impl SettingsView {
           Shortcut::Brief => config.app.brief_hotkey = spec,
           Shortcut::Watch => config.app.watch_hotkey = spec,
           Shortcut::Chat => config.app.chat_hotkey = spec,
+          Shortcut::Orb => config.app.orb_hotkey = spec,
         },
         cx,
       );
@@ -749,18 +769,18 @@ impl SettingsView {
   }
 
   pub(super) fn shortcuts_page(&self, this: &WeakEntity<Self>, cx: &App) -> Vec<Div> {
-    let rows = |shortcuts: [Shortcut; 2]| {
-      shortcuts
-        .into_iter()
-        .map(|which| self.shortcut_row(which, this, cx))
-        .collect()
-    };
+    let row = |which| self.shortcut_row(which, this, cx);
     vec![
-      ui::group("Conversation", None, rows([Shortcut::Talk, Shortcut::Chat]), cx),
+      ui::group(
+        "Conversation",
+        None,
+        vec![row(Shortcut::Talk), row(Shortcut::Chat), row(Shortcut::Orb)],
+        cx,
+      ),
       ui::group(
         "Agent updates",
         Some("Shortcuts work in any app. Click a shortcut and press new keys. Esc cancels, Delete clears.".into()),
-        rows([Shortcut::Brief, Shortcut::Watch]),
+        vec![row(Shortcut::Brief), row(Shortcut::Watch)],
         cx,
       ),
     ]
@@ -768,61 +788,53 @@ impl SettingsView {
 
   fn shortcut_row(&self, which: Shortcut, this: &WeakEntity<Self>, cx: &App) -> AnyElement {
     let model = self.model.read(cx);
-    let (title, purpose, hotkey, focus) = match which {
+    let title = which.name();
+    let (purpose, hotkey, id) = match which {
       Shortcut::Talk => (
-        "Talk",
         "Start or stop voice without clearing chat.",
-        model.config().hotkey.clone(),
-        self.general.recorder.clone(),
+        &model.config().hotkey,
+        "shortcut-recorder",
       ),
       Shortcut::Brief => (
-        "Brief me",
         "Hear a summary without using the mic.",
-        model.config().app.brief_hotkey.clone(),
-        self.general.brief_recorder.clone(),
+        &model.config().app.brief_hotkey,
+        "brief-shortcut-recorder",
       ),
       Shortcut::Watch => (
-        "Tell me when an agent is ready",
         "Announce when agents finish or stall.",
-        model.config().app.watch_hotkey.clone(),
-        self.general.watch_recorder.clone(),
+        &model.config().app.watch_hotkey,
+        "watch-shortcut-recorder",
       ),
       Shortcut::Chat => (
-        "Chat",
         "Open Chat and focus the message field.",
-        model.config().app.chat_hotkey.clone(),
-        self.general.chat_recorder.clone(),
+        &model.config().app.chat_hotkey,
+        "chat-shortcut-recorder",
+      ),
+      Shortcut::Orb => (
+        "Switch between the orb and Chat.",
+        &model.config().app.orb_hotkey,
+        "orb-shortcut-recorder",
       ),
     };
     let error = model.hotkey_error(which).map(hotkey_problem);
-    let recording = self
-      .general
-      .recording
-      .as_ref()
-      .filter(|(listening, _)| *listening == which)
-      .map(|(_, held)| held.clone());
-    let (text, tone): (SharedString, Tone) = match (&recording, self.general.refusal, error) {
+    let recording = self.general.held_modifiers(which);
+    let (text, tone): (SharedString, Tone) = match (recording, self.general.refusal, error) {
       (Some(_), Some(reason), _) => (reason.into(), Tone::Bad),
       (Some(_), None, _) => ("Press the keys now.".into(), Tone::Muted),
       (None, _, Some(error)) => (error.into(), Tone::Bad),
       (None, _, None) => (purpose.into(), Tone::Muted),
     };
-    let shown: SharedString = match &recording {
-      Some(held) if held.is_empty() => "Press keys".into(),
-      Some(held) => held.clone().into(),
+    let shown: SharedString = match recording {
+      Some("") => "Press keys".into(),
+      Some(held) => held.to_owned().into(),
       None if hotkey.is_empty() => "Not set".into(),
       None => hotkey.clone().into(),
     };
     let listening = recording.is_some();
     let theme = cx.theme();
     let field = div()
-      .id(match which {
-        Shortcut::Talk => "shortcut-recorder",
-        Shortcut::Brief => "brief-shortcut-recorder",
-        Shortcut::Watch => "watch-shortcut-recorder",
-        Shortcut::Chat => "chat-shortcut-recorder",
-      })
-      .track_focus(&focus)
+      .id(id)
+      .track_focus(self.general.recorder_focus(which))
       .tab_index(0)
       .focus_visible(|style| style.border_color(theme.ring))
       .role(gpui_kit::Role::Button)

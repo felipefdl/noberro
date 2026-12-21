@@ -12,15 +12,15 @@
 Noberro lives in your Mac's menu bar. Ask it to check your coding agents, start one in a project, or pass along a decision. It works with the agents you run under [herdr-core](https://github.com/herdrdev/herdr-core). It knows which agent is in front and can look at your screen when you ask.
 
 - **Talk or type.** Speak and hear the answer, or type and get a silent reply. Both appear in chat. Ending voice leaves the conversation intact.
-- **Keeps track of the agents.** When an agent the conversation worked with finishes, gets blocked, or fails, Noberro tells you at the next pause.
+- **Keeps track of the agents.** Noberro tells you when an agent needs a decision, gets blocked, fails, or finishes work you requested. Routine turns stay out of chat. Ask for an update to get the details.
 - **Pick up on another device.** Talk on your Mac, follow up in writing on your iPhone, then continue by voice on Apple Watch or CarPlay.
 - **An MCP server too.** The `noberro` command serves the agent tools to any MCP client, so a chat app or another coding agent can start agents, send them tasks, wait for them, and read what they printed.
 
 ## Features
 
 - **Menu bar app.** Talk with `Ctrl+Alt+Space`. The floating panel has microphone and end-call buttons. The menu also offers Brief me, Watch, the provider, and Settings.
-- **Chat.** Press `Ctrl+Alt+C` or click the chat bubble to expand the conversation below the floating panel. Escape collapses Chat without losing your draft or ending voice.
-- **Mini mode.** Choose **Minimize to orb** from Chat’s **⋯** menu or right-click Noberro in the menu bar. Drag the orb anywhere. During voice, captions float below it and disappear after a pause. Click the orb to bring Chat back.
+- **Chat.** Press `Ctrl+Alt+C` or click the chat bubble to open Chat. Click **Talk** at the top to start voice. You can close Chat or press Escape to collapse it without losing your draft or ending voice.
+- **Mini mode.** Choose **Minimize to orb** from Chat's **⋯** menu or the menu bar. Drag the orb anywhere. Click it to start or end voice, or click the microphone to mute or unmute. Captions appear below the orb and disappear after a pause. Right-click the orb for **Open Chat** and the other menu bar actions. Set **Toggle orb** in **Settings → Shortcuts** to switch between Chat and the orb.
 - **Sees the screen.** On request, Noberro looks at the window in front (`look_at_screen`) or hands a screenshot to an agent (`show_screen_to_agent`).
 - **Starts and steers agents.** Starts a template or a command line in a tab of the [Herdr desktop app](https://github.com/herdrdev/herdr-app), types tasks into running agents, interrupts or stops them.
 - **Catch-ups.** Brief me speaks where your agents stand. With Watch on ("Tell me when an agent is ready" in the menu, or ask out loud), Noberro opens a conversation on its own to tell you about any agent.
@@ -173,6 +173,7 @@ hotkey = "Ctrl+Alt+Space"
 
 [app]
 chat_hotkey = "Ctrl+Alt+C"       # empty string disables the shortcut
+orb_hotkey = ""                  # optional, for example "Ctrl+Alt+O"
 
 [providers.xai]                  # each provider keeps its own block
 voice = "eve"

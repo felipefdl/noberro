@@ -29,14 +29,14 @@ use noberro_session::Phase;
 
 use self::wave::{Eased, Voice};
 use crate::app::AppModel;
-use crate::chat::{ChatView, Draft};
+use crate::chat::{ChatView, Draft, waveform};
 use crate::platform::{self, Accessibility, PanelShape};
 use crate::state::{AppState, Meter, phase_label};
 use crate::window::accent_for_dark;
 
 /// The panel's width, and the window's, which never changes.
 const WIDTH: f32 = 512.0;
-/// All header controls have the same diameter.
+/// Height of the header controls and diameter of the round buttons.
 const BUTTON_SIZE: f32 = 32.0;
 /// The panel's height with nothing to read: the voice row alone.
 const COMPACT: f32 = 58.0;
@@ -149,6 +149,10 @@ impl Hud {
     }
   }
 
+  pub const fn is_minimized(&self) -> bool {
+    self.minimized
+  }
+
   pub fn minimize(&mut self, draft: Entity<Draft>, cx: &mut Context<Self>) {
     if !self.minimized {
       self.chat = Some(draft);
@@ -161,9 +165,6 @@ impl Hud {
   }
 
   fn restore(&mut self, cx: &mut Context<Self>) {
-    if !self.minimized {
-      return;
-    }
     if let Some(handle) = self.window.take() {
       self.orb_position = handle
         .update(cx, |_, window, cx| {
@@ -238,10 +239,9 @@ impl Hud {
     };
     let state = self.state.clone();
     let model = self.model.clone();
-    let hud = cx.weak_entity();
     let opening = cx.open_window(options, move |window, cx| {
       let view: AnyView = if minimized {
-        cx.new(|cx| orb::Orb::new(state, hud, window, cx)).into()
+        cx.new(|cx| orb::Orb::new(state, model, window, cx)).into()
       } else {
         cx.new(|cx| HudView::new(state, model, chat_height, window, cx)).into()
       };
@@ -428,32 +428,49 @@ impl HudView {
 
   fn buttons(&self, state: &AppState, palette: &Palette, cx: &App) -> Div {
     let expanded = self.chat.is_some();
-    let model = self.model.clone();
-    let (icon, label) = if expanded {
-      (IconName::ChevronUp, "Collapse chat")
+    let active = state.phase.is_active();
+    let buttons = h_flex().flex_none().gap(px(8.0));
+    let buttons = if active {
+      self.voice_buttons(buttons, state.muted, palette, cx)
+    } else if expanded {
+      buttons.child(
+        panel_button("panel-talk", palette.speaking.opacity(0.12), palette.speaking, cx)
+          .px(px(14.0))
+          .child(waveform(18.0, palette.speaking))
+          .child(div().font_semibold().child("Talk"))
+          .accessibility_label("Talk")
+          .tooltip("Start voice")
+          .on_click(panel_action(self.model.clone(), |model, _| model.start_voice())),
+      )
     } else {
-      (IconName::MessageCircle, "Open chat")
+      buttons
     };
-    let buttons = h_flex().flex_none().gap(px(8.0)).child(
-      call_button("panel-chat", icon, palette.text.opacity(0.1), palette.text, cx)
+
+    let (icon, label) = match (expanded, active) {
+      (false, _) => (IconName::MessageCircle, "Open chat"),
+      (true, true) => (IconName::ChevronUp, "Collapse chat"),
+      (true, false) => (IconName::Close, "Close chat"),
+    };
+    buttons.child(
+      Button::new("panel-chat")
+        .icon(icon)
+        .ghost()
+        .size(px(BUTTON_SIZE))
+        .rounded(px(BUTTON_SIZE / 2.0))
+        .text_color(palette.text)
         .accessibility_label(label)
         .tooltip(label)
-        .on_click(move |_, _, cx| {
-          let _ = model.update(cx, |model, cx| {
-            if expanded {
-              model.collapse_chat(cx);
-            } else {
-              model.show_chat(cx);
-            }
-          });
-        }),
-    );
-    if !state.phase.is_active() {
-      return buttons;
-    }
-    let muted = state.muted;
-    let mute = self.model.clone();
-    let end = self.model.clone();
+        .on_click(panel_action(self.model.clone(), move |model, cx| {
+          if expanded {
+            model.collapse_chat(cx);
+          } else {
+            model.show_chat(cx);
+          }
+        })),
+    )
+  }
+
+  fn voice_buttons(&self, buttons: Div, muted: bool, palette: &Palette, cx: &App) -> Div {
     let (mic, fill, glyph) = if muted {
       (IconName::MicOff, palette.text, palette.surface.alpha(1.0))
     } else {
@@ -461,43 +478,48 @@ impl HudView {
     };
     buttons
       .child(
-        call_button("panel-mute", mic, fill, glyph, cx)
+        panel_button("panel-mute", fill, glyph, cx)
+          .icon(mic)
+          .w(px(BUTTON_SIZE))
           .accessibility_label(if muted { "Unmute microphone" } else { "Mute microphone" })
           .toggled(muted)
-          .on_click(move |_, _, cx| {
-            let _ = mute.update(cx, |model, cx| {
-              if model.state().read(cx).phase.is_active() {
-                model.toggle_mute(cx);
-              }
-            });
-          }),
+          .on_click(panel_action(self.model.clone(), |model, cx| {
+            if model.state().read(cx).phase.is_active() {
+              model.toggle_mute(cx);
+            }
+          })),
       )
       .child(
-        call_button(
-          "panel-end",
-          IconName::PhoneOff,
-          rgb(0x00dc_3438).into(),
-          rgb(0x00ff_ffff).into(),
-          cx,
-        )
-        .accessibility_label("End voice")
-        .on_click(move |_, _, cx| {
-          let _ = end.update(cx, |model, cx| model.end_voice(cx));
-        }),
+        panel_button("panel-end", rgb(0x00dc_3438).into(), rgb(0x00ff_ffff).into(), cx)
+          .icon(IconName::PhoneOff)
+          .w(px(BUTTON_SIZE))
+          .accessibility_label("End voice")
+          .on_click(panel_action(self.model.clone(), |model, cx| model.end_voice(cx))),
       )
   }
 }
 
-fn call_button(id: &'static str, icon: IconName, fill: Hsla, glyph: Hsla, cx: &App) -> Button {
+/// Talk and the call controls share space. A double-click must not also press the replacement button.
+fn panel_action(
+  model: WeakEntity<AppModel>,
+  action: impl Fn(&mut AppModel, &mut Context<AppModel>) + 'static,
+) -> impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) {
+  move |event, _, cx| {
+    if event.click_count() == 1 {
+      let _ = model.update(cx, &action);
+    }
+  }
+}
+
+fn panel_button(id: &'static str, fill: Hsla, glyph: Hsla, cx: &App) -> Button {
   let style = ButtonCustomVariant::new(cx)
     .foreground(glyph)
     .hover(fill.blend(glyph.opacity(0.1)))
     .active(fill.blend(glyph.opacity(0.2)));
   Button::new(id)
-    .icon(icon)
     .custom(style)
     .bg(fill)
-    .size(px(BUTTON_SIZE))
+    .h(px(BUTTON_SIZE))
     .rounded(px(BUTTON_SIZE / 2.0))
 }
 

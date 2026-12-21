@@ -2,6 +2,7 @@
 //! that report back with the generation they belong to, so late reports from an ended session are dropped.
 
 mod chat;
+mod updates;
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -31,6 +32,7 @@ use super::rest::{self, Feed};
 use super::speech::Speech;
 use super::usage::Meter;
 use chat::ChatTurn;
+use updates::{News, Report};
 
 /// How often an open conversation reports what it has taken ([`SessionEvent::Usage`]).
 const USAGE_EVERY: Duration = Duration::from_secs(1);
@@ -204,6 +206,7 @@ struct Prepared {
 struct Digested {
   token: u64,
   agent: Mention,
+  reviewed: bool,
   /// How long the summary took, once its turn came.
   ms: u128,
   result: Result<String, String>,
@@ -276,9 +279,9 @@ struct Held {
   /// The watcher that supplied it. A removed source's news cannot pass to a different set of tools.
   source: Arc<str>,
   update: Update,
-  /// Told without being asked (at the next pause of an open conversation, or a conversation opens for it): Watch
-  /// was on when it arrived, or the open conversation had touched its agent.
-  announce: bool,
+  /// Only an update that arrived with Watch on may open voice.
+  watch: bool,
+  news: News,
 }
 
 /// What resolving a call's `agent` argument came to, for the call it belongs to. `None`: not in time.
@@ -417,12 +420,10 @@ pub(super) struct Actor {
   tools: HashMap<String, ToolRun>,
   reconnect: Option<Reconnect>,
   watches: HashMap<Arc<str>, Watch>,
-  /// Updates held for the person, one per agent: those marked to announce are told without being asked, the rest
-  /// wait for `recent_updates` or a catch-up.
+  /// The latest report per agent, available on request even while its digest is being made.
   pending: Vec<Held>,
-  /// The addresses of the agents this conversation touched: a tool result was about them (an overview of several
-  /// excepted), or their update was told. Their updates are told at the next pause.
-  touched: Vec<String>,
+  /// Agents this conversation worked with and the outstanding request, if it sent one.
+  touched: HashMap<String, Option<String>>,
   /// Watch is on: every update is announced, and one arriving with no conversation open opens one. Never saved.
   watch: bool,
   /// Returns an error shown while watching to the watching phase.
@@ -503,7 +504,7 @@ impl Actor {
       reconnect: None,
       watches: HashMap::new(),
       pending: Vec::new(),
-      touched: Vec::new(),
+      touched: HashMap::new(),
       watch: false,
       error_hold: None,
       reopen: None,
@@ -1638,12 +1639,12 @@ impl Actor {
   }
 
   /// Takes note of the agents a tool result was about; an agent `show_agent` put in front is not peeked at.
-  fn note_about(&mut self, tool: &str, result: &CallResult) {
+  fn note_about(&mut self, run: &ToolRun, result: &CallResult) {
     if result.is_error {
       return;
     }
-    // A started agent takes the front of the window and its result does not name it: what is in front now is the
-    // model's own doing, not the person's.
+    let tool = run.name.as_str();
+    // A started agent takes the front of the window by the model's doing, not the person's.
     if tool == "start_agent" {
       self.check_front(true);
     }
@@ -1663,9 +1664,13 @@ impl Actor {
     if overview {
       self.turn_overview = true;
     }
+    let mut assignment = updates::assignment(run);
     for agent in result.about.clone() {
       if !overview {
-        self.touch(&agent.address);
+        let request = self.touched.entry(agent.address.clone()).or_default();
+        if assignment.is_some() {
+          *request = assignment.take();
+        }
       }
       self.mention(agent);
     }
@@ -2105,33 +2110,39 @@ impl Actor {
     }
   }
 
-  /// Watch announces by voice. With Watch off, agents this conversation touched can still report in chat
-  /// while audio is off. Other updates wait for a question or catch-up.
-  /// Turning Watch on later never announces what was held before.
+  /// Watch explicitly asks for every update. Otherwise the digest decides whether an agent this
+  /// conversation touched needs to interrupt. Unrelated reports wait for a question or catch-up.
   fn receive_updates(&mut self, source: &Arc<str>, updates: Vec<Update>) {
-    if self.registry.offers("check_agents") {
-      for agent in updates.iter().filter_map(|update| update.about.as_ref()) {
-        self.digests.seen(agent);
-        self.digest(agent.clone());
-      }
-    }
-    let mut announced = 0_usize;
+    let mut ready = false;
     for update in updates {
-      let announce = self.watch || touches(&self.touched, &update);
-      announced += usize::from(announce);
+      let mut news = News::OnRequest;
+      if let Some(agent) = &update.about {
+        self.digests.seen(agent);
+        let review = self.touched.contains_key(&agent.address);
+        if review || self.registry.offers("check_agents") {
+          let token = self.digest(agent.clone(), review.then_some(update.text.as_str()));
+          if review {
+            news = token.map_or_else(|| updates::fallback(agent), News::Reviewing);
+          }
+        }
+      }
+      ready |= self.watch || matches!(news, News::Ready(_));
       enqueue(
         &mut self.pending,
         Held {
           source: source.clone(),
           update,
-          announce,
+          watch: self.watch,
+          news,
         },
       );
     }
-    if announced == 0 {
-      tracing::info!(held = self.pending.len(), "held updates for when the person asks");
-      return;
+    if ready {
+      self.dispatch_updates();
     }
+  }
+
+  fn dispatch_updates(&mut self) {
     if self.provider.is_some() {
       self.schedule_updates();
     } else {
@@ -2142,28 +2153,22 @@ impl Actor {
 
   /// An update is held to be told without being asked.
   fn has_announced(&self) -> bool {
-    self.pending.iter().any(|held| held.announce)
+    self.pending.iter().any(Held::ready)
   }
 
   /// Takes the held updates marked to announce; the rest stay held. Their agents count as touched.
   fn take_announced(&mut self) -> Vec<Held> {
-    let (told, kept): (Vec<Held>, Vec<Held>) = std::mem::take(&mut self.pending)
-      .into_iter()
-      .partition(|held| held.announce);
+    let (told, kept): (Vec<Held>, Vec<Held>) = std::mem::take(&mut self.pending).into_iter().partition(Held::ready);
     self.pending = kept;
     for held in &told {
-      if let Some(address) = held.update.address() {
-        self.touch(address);
+      if let Some(agent) = &held.update.about {
+        let request = self.touched.entry(agent.address.clone()).or_default();
+        if held.watch && agent.state == "done" {
+          *request = None;
+        }
       }
     }
     told
-  }
-
-  /// Notes that this conversation touched the agent at `address`.
-  fn touch(&mut self, address: &str) {
-    if !self.touched.iter().any(|known| known == address) {
-      self.touched.push(address.to_owned());
-    }
   }
 
   /// Held updates wait for a pause: no speech from either side for [`UPDATE_PAUSE`].
@@ -2220,9 +2225,6 @@ impl Actor {
       }
     }
     self.send_follow_up(prompts::update_follow_up(&updates, &self.language_rule()));
-    for update in updates {
-      self.notice(update.text);
-    }
   }
 
   /// Every held update for the person, drained.
@@ -2316,15 +2318,22 @@ impl Actor {
       .collect();
     tracing::info!(count = idle.len(), "digesting the agents that exist");
     for agent in idle {
-      self.digest(agent);
+      self.digest(agent, None);
     }
   }
 
-  /// Makes the digest of `agent` in the background, in place of one still being made. Nothing waits for it.
-  fn digest(&mut self, agent: Mention) {
-    let Some(text) = self.text_model() else {
-      return;
-    };
+  /// Refreshes the digest and, when given a report, asks the same model whether to pass it on.
+  /// A newer digest for this agent cancels the previous one.
+  fn digest(&mut self, agent: Mention, report: Option<&str>) -> Option<u64> {
+    let text = self.text_model()?;
+    let review = report.map(|report| {
+      let request = self.touched.get(&agent.address).cloned().flatten();
+      (
+        report.to_owned(),
+        request,
+        self.config.provider_settings().language_hint,
+      )
+    });
     let token = self.digests.next_token();
     let permits = self.digests.permits();
     let registry = self.registry.clone();
@@ -2335,24 +2344,35 @@ impl Actor {
         return;
       };
       let started = std::time::Instant::now();
-      let result = match registry.digest_material(&agent.address).await {
-        Ok(Some(material)) => {
-          text
-            .complete(prompts::DIGEST_INSTRUCTIONS, &prompts::digest_input(&agent, &material))
-            .await
+      let material = registry.digest_material(&agent.address).await;
+      let reviewed = review.is_some();
+      let result = if let Some((report, request, language)) = review {
+        // A disappearing terminal need not cost us the watcher's original report.
+        let screen = material.ok().flatten().unwrap_or_default();
+        let input = prompts::update_input(&agent, &report, &screen, request.as_deref(), language.as_deref());
+        text.complete(prompts::UPDATE_INSTRUCTIONS, &input).await
+      } else {
+        match material {
+          Ok(Some(material)) => {
+            text
+              .complete(prompts::DIGEST_INSTRUCTIONS, &prompts::digest_input(&agent, &material))
+              .await
+          }
+          Ok(None) => Err("its screen is empty".to_owned()),
+          Err(error) => Err(error),
         }
-        Ok(None) => Err("its screen is empty".to_owned()),
-        Err(error) => Err(error),
       };
       let ms = started.elapsed().as_millis();
       let _ = internal.send(Internal::Digested(Digested {
         token,
         agent,
+        reviewed,
         ms,
         result,
       }));
     });
     self.digests.making(address, token, task);
+    Some(token)
   }
 
   fn digested(&mut self, done: Digested) {
@@ -2360,11 +2380,20 @@ impl Actor {
       token,
       agent,
       ms,
+      reviewed,
       result,
     } = done;
     if !self.digests.done(&agent.address, token) {
       return;
     }
+    let result = if reviewed {
+      let report =
+        result.and_then(|text| Report::parse(&text).ok_or_else(|| "invalid agent update summary".to_owned()));
+      self.reviewed(&agent, token, report.as_ref().ok());
+      report.map(|report| report.digest)
+    } else {
+      result
+    };
     match result {
       Ok(text) if !text.trim().is_empty() => {
         let label = agent.label.clone();
@@ -2409,9 +2438,8 @@ impl Actor {
     tracing::info!(on, "watch");
     self.emit(SessionEvent::Watch(on));
     if !on {
-      let touched = &self.touched;
-      for held in &mut self.pending {
-        held.announce &= touches(touched, &held.update);
+      for held in self.pending.iter_mut().chain(&mut self.turns.announcing) {
+        held.watch = false;
       }
     }
     if !self.phase().is_active() {
@@ -2449,16 +2477,14 @@ impl Actor {
       }
     }
     self.turn_overview = self.turn_about.len() > 1;
-    for update in &updates {
-      self.notice(update.text.clone());
-    }
     self.turns.announcing = sources
       .into_iter()
       .zip(updates)
       .map(|(source, update)| Held {
         source,
         update,
-        announce: true,
+        watch: true,
+        news: News::OnRequest,
       })
       .collect();
   }
@@ -2558,7 +2584,7 @@ impl Actor {
     let Some(run) = self.tools.remove(call_id) else {
       return;
     };
-    self.note_about(&run.name, result);
+    self.note_about(&run, result);
     if self.provider.is_none() {
       return;
     }
@@ -3047,9 +3073,6 @@ impl Actor {
       &self.language_rule(),
       self.turns.offered.check_agents,
     ));
-    for update in updates {
-      self.notice(update.text);
-    }
   }
 
   /// A response ended: an ending, or what the assistant says on its own, waits for its audio to play out once nothing
@@ -3156,9 +3179,6 @@ impl Actor {
         is_error: false,
       },
     });
-    for update in updates {
-      self.notice(update.text);
-    }
     self.send_output(call_id, output);
   }
 
@@ -3447,13 +3467,6 @@ fn enqueue(queue: &mut Vec<Held>, held: Held) {
     return;
   }
   queue.push(held);
-}
-
-/// `update` is about one of the `touched` agents.
-fn touches(touched: &[String], update: &Update) -> bool {
-  update
-    .address()
-    .is_some_and(|address| touched.iter().any(|known| known == address))
 }
 
 fn cap(text: String) -> String {

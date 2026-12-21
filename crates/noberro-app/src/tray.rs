@@ -3,12 +3,14 @@
 
 use std::collections::HashMap;
 
+use noberro_session::Config;
 use noberro_session::prompts::shorten;
 use noberro_session::provider::{self, PROVIDERS};
 use tray_icon::menu::accelerator::Accelerator;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
+use crate::hotkey::Shortcut;
 use crate::icons::{self, Glyph};
 use crate::platform;
 use crate::state::{AppState, phase_label, update_label};
@@ -30,6 +32,10 @@ const PROVIDER_PREFIX: &str = "provider:";
 pub enum MenuAction {
   /// Start or stop a session.
   Talk,
+  /// Start voice only if it is still idle when the orb menu closes.
+  StartVoice,
+  /// End voice only if it is still active when the orb menu closes.
+  EndVoice,
   /// Open Chat.
   Chat,
   /// Show Chat as a floating orb.
@@ -90,8 +96,10 @@ pub fn provider_entries(current: &str, keyed: &[&str]) -> Vec<ProviderEntry> {
     .collect()
 }
 
-const ITEMS: [(&str, MenuAction); 11] = [
+const ITEMS: [(&str, MenuAction); 13] = [
   ("talk", MenuAction::Talk),
+  ("start-voice", MenuAction::StartVoice),
+  ("end-voice", MenuAction::EndVoice),
   ("chat", MenuAction::Chat),
   ("chat-minimize", MenuAction::MinimizeChat),
   ("brief", MenuAction::Brief),
@@ -124,6 +132,10 @@ pub struct Tray {
   menu: Menu,
   talk: MenuItem,
   chat: MenuItem,
+  /// The two items the orb replaces. The native menu exposes no shortcut getter.
+  #[cfg(any(target_os = "macos", target_os = "windows"))]
+  orb_shortcuts: std::cell::Cell<(Option<Accelerator>, Option<Accelerator>)>,
+  minimize: MenuItem,
   brief: MenuItem,
   watch: CheckMenuItem,
   mute: CheckMenuItem,
@@ -219,6 +231,9 @@ impl Tray {
       menu,
       talk,
       chat,
+      #[cfg(any(target_os = "macos", target_os = "windows"))]
+      orb_shortcuts: std::cell::Cell::default(),
+      minimize,
       brief,
       watch,
       mute,
@@ -235,14 +250,65 @@ impl Tray {
     Ok(tray)
   }
 
+  /// Keeps the tray's native window alive while the orb menu is open.
+  #[cfg(target_os = "windows")]
+  pub fn icon(&self) -> TrayIcon {
+    self.icon.clone()
+  }
+
+  /// Builds the orb popup from the current tray menu without changing the tray itself.
+  #[cfg(any(target_os = "macos", target_os = "windows"))]
+  pub fn orb_menu(&self, active: bool) -> Result<Menu, tray_icon::menu::Error> {
+    use tray_icon::menu::MenuItemKind;
+
+    let (talk_key, chat_key) = self.orb_shortcuts.get();
+    // Voice can change while the menu is open. Keep the action the person saw, not a toggle.
+    let (action, label) = if active {
+      (MenuAction::EndVoice, "End voice")
+    } else {
+      (MenuAction::StartVoice, "Talk")
+    };
+    let voice = MenuItem::with_id(item_id(action), label, self.talk.is_enabled(), talk_key);
+    let chat = MenuItem::with_id(self.chat.id().clone(), "Open Chat", self.chat.is_enabled(), chat_key);
+    let menu = Menu::new();
+    for item in &self.menu.items() {
+      menu.append(match item {
+        MenuItemKind::MenuItem(i) if i.id() == self.minimize.id() => continue,
+        MenuItemKind::MenuItem(i) if i.id() == self.talk.id() => &voice,
+        MenuItemKind::MenuItem(i) if i.id() == self.chat.id() => &chat,
+        MenuItemKind::MenuItem(i) => i,
+        MenuItemKind::Submenu(i) => i,
+        MenuItemKind::Predefined(i) => i,
+        MenuItemKind::Check(i) => i,
+        MenuItemKind::Icon(i) => i,
+      })?;
+    }
+    Ok(menu)
+  }
+
   /// Shows the global shortcuts next to their menu items.
-  pub fn set_hotkeys(&self, talk: &str, brief: &str, watch: &str, chat: &str) {
-    let accelerator = |hotkey: &str| hotkey.trim().parse::<Accelerator>().ok();
+  pub fn set_hotkeys(&self, config: &Config, registered: impl Fn(Shortcut) -> bool) {
+    let accelerator = |which, hotkey: &str| {
+      registered(which)
+        .then(|| hotkey.trim().parse::<Accelerator>().ok())
+        .flatten()
+    };
+    let talk = accelerator(Shortcut::Talk, &config.hotkey);
+    let chat = accelerator(Shortcut::Chat, &config.app.chat_hotkey);
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    self.orb_shortcuts.set((talk, chat));
     let results = [
-      self.talk.set_accelerator(accelerator(talk)),
-      self.chat.set_accelerator(accelerator(chat)),
-      self.brief.set_accelerator(accelerator(brief)),
-      self.watch.set_accelerator(accelerator(watch)),
+      self.talk.set_accelerator(talk),
+      self.chat.set_accelerator(chat),
+      self
+        .minimize
+        .set_accelerator(accelerator(Shortcut::Orb, &config.app.orb_hotkey)),
+      self
+        .brief
+        .set_accelerator(accelerator(Shortcut::Brief, &config.app.brief_hotkey)),
+      self
+        .watch
+        .set_accelerator(accelerator(Shortcut::Watch, &config.app.watch_hotkey)),
     ];
     for error in results.into_iter().filter_map(Result::err) {
       tracing::debug!(%error, "the menu cannot show the shortcut");

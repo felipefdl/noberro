@@ -1,4 +1,4 @@
-//! The global shortcuts for voice, spoken catch-up, Watch, and Chat.
+//! The global shortcuts for voice, spoken catch-up, Watch, Chat, and the orb.
 
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -43,19 +43,22 @@ pub enum Shortcut {
   Watch,
   /// Opens Chat and focuses the message field.
   Chat,
+  /// Switches between the floating orb and Chat.
+  Orb,
 }
 
 impl Shortcut {
   /// Every shortcut, in registration order.
-  pub const ALL: [Self; 4] = [Self::Talk, Self::Brief, Self::Watch, Self::Chat];
+  pub const ALL: [Self; 5] = [Self::Talk, Self::Brief, Self::Watch, Self::Chat, Self::Orb];
 
-  /// The action's name as the menu shows it.
+  /// The action's name in Settings.
   pub const fn name(self) -> &'static str {
     match self {
       Self::Talk => "Talk",
       Self::Brief => "Brief me",
       Self::Watch => "Tell me when an agent is ready",
       Self::Chat => "Chat",
+      Self::Orb => "Toggle orb",
     }
   }
 }
@@ -67,6 +70,7 @@ pub struct Hotkeys {
   brief: Option<HotKey>,
   watch: Option<HotKey>,
   chat: Option<HotKey>,
+  orb: Option<HotKey>,
 }
 
 impl Hotkeys {
@@ -79,6 +83,7 @@ impl Hotkeys {
       brief: None,
       watch: None,
       chat: None,
+      orb: None,
     })
   }
 
@@ -114,6 +119,7 @@ impl Hotkeys {
       Shortcut::Brief => &mut self.brief,
       Shortcut::Watch => &mut self.watch,
       Shortcut::Chat => &mut self.chat,
+      Shortcut::Orb => &mut self.orb,
     }
   }
 
@@ -127,6 +133,7 @@ impl Hotkeys {
       (self.brief, Shortcut::Brief),
       (self.watch, Shortcut::Watch),
       (self.chat, Shortcut::Chat),
+      (self.orb, Shortcut::Orb),
     ]
     .into_iter()
     .find(|(hotkey, _)| hotkey.is_some_and(|hotkey| hotkey.id() == event.id()))

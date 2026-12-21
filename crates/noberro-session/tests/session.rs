@@ -182,7 +182,7 @@ fn tool_names(tools: &[ProviderTool]) -> Vec<String> {
     .collect()
 }
 
-/// What the fake text model answers a compaction with.
+/// What the fake text model answers a compaction or agent update with.
 #[derive(Debug, Clone)]
 enum TextMode {
   Answer(String),
@@ -190,11 +190,16 @@ enum TextMode {
   Fail,
 }
 
+fn update_answer(kind: &str, summary: &str) -> String {
+  json!({"digest": "Login work on web.", "kind": kind, "summary": summary}).to_string()
+}
+
 struct FakeText {
   mode: TextMode,
   inputs: Arc<Mutex<Vec<String>>>,
   digests: Arc<Mutex<Vec<String>>>,
   digest_answer: Option<String>,
+  update: TextMode,
 }
 
 impl TextProvider for FakeText {
@@ -209,8 +214,13 @@ impl TextProvider for FakeText {
       let answer = self.digest_answer.clone().unwrap_or_else(|| format!("Digest {count}."));
       return Box::pin(std::future::ready(Ok(answer)));
     }
-    self.inputs.lock().unwrap().push(input.to_owned());
-    let mode = self.mode.clone();
+    let mode = if instructions == noberro_session::prompts::UPDATE_INSTRUCTIONS {
+      self.digests.lock().unwrap().push(input.to_owned());
+      self.update.clone()
+    } else {
+      self.inputs.lock().unwrap().push(input.to_owned());
+      self.mode.clone()
+    };
     Box::pin(async move {
       match mode {
         TextMode::Answer(text) => Ok(text),
@@ -229,6 +239,7 @@ struct FakeProviders {
   opened: Mutex<Vec<Arc<FakeProvider>>>,
   chats: Mutex<Vec<Arc<FakeProvider>>>,
   text: Mutex<TextMode>,
+  update: Mutex<TextMode>,
   /// The input of every compaction asked for.
   compactions: Arc<Mutex<Vec<String>>>,
   /// The input of every digest asked for.
@@ -246,6 +257,7 @@ impl Default for FakeProviders {
       opened: Mutex::default(),
       chats: Mutex::default(),
       text: Mutex::new(TextMode::Answer("Last conversation: a talk.".to_owned())),
+      update: Mutex::new(TextMode::Answer(update_answer("routine", ""))),
       compactions: Arc::default(),
       digests: Arc::default(),
       digest_answer: Mutex::default(),
@@ -269,6 +281,10 @@ impl FakeProviders {
 
   fn answer_compactions(&self, mode: TextMode) {
     *self.text.lock().unwrap() = mode;
+  }
+
+  fn answer_updates(&self, mode: TextMode) {
+    *self.update.lock().unwrap() = mode;
   }
 
   fn compactions(&self) -> Vec<String> {
@@ -316,6 +332,7 @@ impl ProviderFactory for FakeProviders {
     }
     Some(Arc::new(FakeText {
       mode: self.text.lock().unwrap().clone(),
+      update: self.update.lock().unwrap().clone(),
       inputs: self.compactions.clone(),
       digests: self.digests.clone(),
       digest_answer: self.digest_answer.lock().unwrap().clone(),
@@ -479,14 +496,20 @@ fn session_of(update: &str) -> Option<(&str, &str, &str)> {
 /// agent of that project).
 fn agent_of(update: &str) -> Mention {
   let project = update.split(':').next().unwrap_or(update).trim();
-  match session_of(update) {
+  let mut agent = match session_of(update) {
     Some((_, title, _)) => Mention {
       address: format!("t-{project}-{title}"),
       title: title.to_owned(),
       ..mention(project)
     },
     None => mention(project),
+  };
+  if update.contains(" is blocked") {
+    "blocked".clone_into(&mut agent.state);
+  } else if update.contains(" stopped on an error") {
+    "error".clone_into(&mut agent.state);
   }
+  agent
 }
 
 /// An update of the fake agents source without its session: `web: Ada {Login fix} finished.` is plainly
@@ -1230,25 +1253,39 @@ async fn chat_never_interrupts_speech_and_a_reload_does_not_replay_the_request()
   assert_eq!(h.session.phase(), Phase::Listening);
 }
 
+const LOGIN_REPORT: &str =
+  "web: Ada finished its latest turn. Last said: \"Fixed login. 12 tests passed.\" [handle t-web]";
+const LOGIN_SUMMARY: &str = "web fixed login and all 12 tests passed.";
+
 #[tokio::test(start_paused = true)]
-async fn chat_tool_results_keep_their_agent_in_view_without_opening_audio() {
-  let h = with_send_message(base_config());
+async fn requested_work_gets_one_chat_summary_and_the_next_turn_keeps_the_details() {
+  let mut h = with_send_message(base_config());
   h.session.chat("Ask web to fix login.".to_owned()).await.unwrap();
   settle().await;
   let chat = h.providers.chat();
-  call(&chat, "s1", "send_message", &json!({"agent": "web", "about": ["web"]}));
-  tokio::time::sleep(Duration::from_secs(2)).await;
-  assert!(output(&chat, "s1").contains("Sent."));
-  h.updates.send(vec!["web: Ada finished.".to_owned()]).unwrap();
+  send_login_fix(&chat).await;
+  h.updates.send(vec![LOGIN_REPORT.to_owned()]).unwrap();
   settle().await;
   assistant_says(&chat, "Sent to web.");
   settle().await;
   let state = h.session.chat_state();
-  assert_eq!(state.borrow().lines.last().unwrap().text, "web: Ada finished.");
+  assert_eq!(state.borrow().lines.len(), 3);
+  assert_eq!(state.borrow().lines[1].text, "Sent to web.");
+  assert_eq!(state.borrow().lines[2].text, LOGIN_SUMMARY);
+  assert_no_notices(&mut h);
+  let input: Value = serde_json::from_str(&h.providers.digests()[0]).unwrap();
+  assert_eq!(input["report"], LOGIN_REPORT);
+  assert_eq!(input["terminal"], "Screen of t-web.");
+  assert_eq!(input["request"], "Fix the login.");
   assert!(h.providers.opened().is_empty());
   h.session.chat("Which project?".to_owned()).await.unwrap();
   settle().await;
-  assert!(h.providers.chat().setup.instructions.contains("web: Ada finished."));
+  let chat = h.providers.chat();
+  assert!(chat.setup.instructions.contains(LOGIN_REPORT));
+  assert!(chat.setup.instructions.contains(LOGIN_SUMMARY));
+  call(&chat, "recent", "recent_updates", &json!({}));
+  settle().await;
+  assert_eq!(output(&chat, "recent"), noberro_session::prompts::recent_updates(&[]));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1779,6 +1816,7 @@ async fn an_update_waits_for_the_assistant_to_finish_and_a_six_second_pause() {
   let told = follow_ups(&provider);
   assert_eq!(told.len(), 1);
   assert!(told[0].contains("- web: Ada finished."));
+  assert_no_notices(&mut h);
   assert!(done.elapsed() >= Duration::from_secs(6));
 }
 
@@ -1841,13 +1879,14 @@ async fn updates_are_collected_without_a_session_and_the_catch_up_carries_them()
     provider
       .setup
       .instructions
-      .contains("# Updates\nThe app tells the person on its own")
+      .contains(&updates_section(false, Offered::of(&provider.setup.tools)))
   );
   h.session.brief().await;
   let told = follow_ups(&provider);
   assert_eq!(told.len(), 1);
   assert!(told[0].starts_with(noberro_session::prompts::CATCH_UP));
   assert!(told[0].contains("- web: Ada finished."));
+  assert_no_notices(&mut h);
   // Told once: a brief later has nothing collected to repeat.
   h.session.brief().await;
   let again = follow_ups(&provider);
@@ -1877,6 +1916,7 @@ async fn updates_are_not_volunteered_in_session_and_recent_updates_hands_them_ov
       output: "- web: Ada finished.".to_owned()
     })
   );
+  assert_no_notices(&mut h);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1931,6 +1971,12 @@ async fn a_tool_result_about_an_agent_drops_its_held_update() {
 }
 
 // MARK: Watch
+
+fn assert_no_notices(h: &mut Harness) {
+  while let Ok(event) = h.events.try_recv() {
+    assert!(!matches!(event, SessionEvent::Notice(_)), "{event:?}");
+  }
+}
 
 /// Emits a function call from the model.
 fn call(provider: &FakeProvider, call_id: &str, name: &str, arguments: &Value) {
@@ -2008,9 +2054,9 @@ fn assistant_says(provider: &FakeProvider, words: &str) {
   provider.emit(ProviderEvent::TurnDone);
 }
 
-/// A session whose agent tools can send a message.
+/// A session whose agent tools can send a message and whose text model reports the requested fix.
 fn with_send_message(config: Config) -> Harness {
-  harness(Options {
+  let h = harness(Options {
     config,
     tools: vec![FakeTool {
       name: "send_message",
@@ -2018,12 +2064,13 @@ fn with_send_message(config: Config) -> Harness {
       output: "Sent.",
     }],
     ..Options::default()
-  })
+  });
+  h.providers
+    .answer_updates(TextMode::Answer(update_answer("completed", LOGIN_SUMMARY)));
+  h
 }
 
-/// The person asks for work on web and the assistant sends it: the conversation touched web.
-async fn send_to_web(provider: &FakeProvider) {
-  user_asks(provider, "Ask web to fix the login.");
+async fn send_login_fix(provider: &FakeProvider) {
   call(
     provider,
     "s1",
@@ -2031,6 +2078,13 @@ async fn send_to_web(provider: &FakeProvider) {
     &json!({"agent": "web", "text": "Fix the login.", "about": ["web"]}),
   );
   tokio::time::sleep(Duration::from_secs(2)).await;
+  assert!(output(provider, "s1").contains("Sent."));
+}
+
+/// The person asks for work on web and the assistant sends it: the conversation touched web.
+async fn send_to_web(provider: &FakeProvider) {
+  user_asks(provider, "Ask web to fix the login.");
+  send_login_fix(provider).await;
   assistant_says(provider, "Sent to web.");
   settle().await;
 }
@@ -2041,11 +2095,13 @@ async fn an_update_about_an_agent_the_conversation_sent_to_is_told_at_the_next_p
   settle().await;
   let provider = h.talk().await;
   send_to_web(&provider).await;
-  h.updates.send(vec!["web: Ada finished.".to_owned()]).unwrap();
+  h.updates.send(vec![LOGIN_REPORT.to_owned()]).unwrap();
   tokio::time::sleep(Duration::from_secs(10)).await;
   let told = follow_ups(&provider);
   assert_eq!(told.len(), 1, "{told:?}");
-  assert!(told[0].contains("- web: Ada finished."));
+  assert!(told[0].contains(LOGIN_REPORT));
+  assert_no_notices(&mut h);
+  assert_eq!(h.session.chat_state().borrow().lines.len(), 2, "voice will answer");
   assert!(h.session.phase().is_active());
   call(&provider, "r1", "recent_updates", &json!({}));
   settle().await;
@@ -2054,6 +2110,126 @@ async fn an_update_about_an_agent_the_conversation_sent_to_is_told_at_the_next_p
     noberro_session::prompts::recent_updates(&[]),
     "told once"
   );
+}
+
+#[tokio::test(start_paused = true)]
+async fn routine_turns_stay_quiet_in_voice_and_chat_but_are_available_on_request() {
+  let mut h = with_send_message(base_config());
+  let provider = h.talk().await;
+  send_to_web(&provider).await;
+  h.providers
+    .answer_updates(TextMode::Answer(update_answer("routine", "")));
+  let report = "web: Ada finished its latest turn. Last said: \"Reading the tests.\" [handle t-web]";
+  h.updates.send(vec![report.to_owned()]).unwrap();
+  tokio::time::sleep(Duration::from_secs(10)).await;
+  assert_eq!(follow_ups(&provider), Vec::<String>::new());
+  assert_eq!(h.session.chat_state().borrow().lines.len(), 2);
+  call(&provider, "recent", "recent_updates", &json!({}));
+  settle().await;
+  assert!(output(&provider, "recent").contains(report));
+  assert_no_notices(&mut h);
+}
+
+#[tokio::test(start_paused = true)]
+async fn checking_web_does_not_request_work_but_a_done_turn_can_still_need_a_decision() {
+  let mut h = harness(Options::default());
+  h.session.chat("How is web?".to_owned()).await.unwrap();
+  settle().await;
+  let chat = h.providers.chat();
+  call(&chat, "check", "check_agents", &json!({"about": ["web"]}));
+  tokio::time::sleep(Duration::from_secs(2)).await;
+  assistant_says(&chat, "Web is working.");
+  settle().await;
+  let state = h.session.chat_state();
+  for answer in [
+    update_answer("routine", ""),
+    update_answer("completed", LOGIN_SUMMARY),
+    update_answer("decision", LOGIN_REPORT),
+  ] {
+    h.providers.answer_updates(TextMode::Answer(answer));
+    h.updates.send(vec![LOGIN_REPORT.to_owned()]).unwrap();
+    settle().await;
+    assert_eq!(state.borrow().lines.len(), 2);
+  }
+  let decision = "web needs a choice: keep passwords or switch to passkeys?";
+  let answer = update_answer("decision", decision);
+  h.providers
+    .answer_updates(TextMode::Answer(format!("Here is the result:\n```json\n{answer}\n```")));
+  h.updates
+    .send(vec![
+      "web: Ada finished. Keep passwords or switch to passkeys?".to_owned(),
+    ])
+    .unwrap();
+  settle().await;
+  assert_eq!(state.borrow().lines.len(), 3);
+  assert_eq!(state.borrow().lines[2].text, decision);
+  assert_no_notices(&mut h);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_summary_holds_completions_and_reports_blockers_without_terminal_details() {
+  let mut h = with_send_message(base_config());
+  let provider = h.talk().await;
+  send_to_web(&provider).await;
+  h.session.stop().await;
+  h.providers.answer_updates(TextMode::Fail);
+  let state = h.session.chat_state();
+  h.updates.send(vec![LOGIN_REPORT.to_owned()]).unwrap();
+  settle().await;
+  assert_eq!(state.borrow().lines.len(), 2);
+  h.updates
+    .send(vec![
+      "web: Ada is blocked. Last said: \"checkout failed\" [handle t-web]".to_owned(),
+    ])
+    .unwrap();
+  settle().await;
+  h.providers.answer_updates(TextMode::Answer("not JSON".to_owned()));
+  h.updates
+    .send(vec![
+      "web: Ada stopped on an error. Last said: \"exit 1\" [handle t-web]".to_owned(),
+    ])
+    .unwrap();
+  settle().await;
+  assert_eq!(state.borrow().lines.len(), 4);
+  for line in &state.borrow().lines[2..] {
+    assert!(line.text.starts_with("web"), "{line:?}");
+    for raw in ["Ada", "Last said", "t-web", "checkout failed", "exit 1"] {
+      assert!(!line.text.contains(raw), "{line:?}");
+    }
+  }
+  assert_no_notices(&mut h);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_summary_cannot_repeat_an_update_already_read_or_revive_it_after_reset() {
+  for reset in [false, true] {
+    let mut h = with_send_message(base_config());
+    let provider = h.talk().await;
+    send_to_web(&provider).await;
+    h.providers.answer_updates(TextMode::Slow(
+      Duration::from_secs(10),
+      update_answer("completed", LOGIN_SUMMARY),
+    ));
+    h.updates.send(vec![LOGIN_REPORT.to_owned()]).unwrap();
+    settle().await;
+    let input: Value = serde_json::from_str(&h.providers.digests()[0]).unwrap();
+    assert_eq!(input["report"], LOGIN_REPORT);
+    if reset {
+      h.session.reset_context().await;
+    } else {
+      call(&provider, "read", "recent_updates", &json!({}));
+      settle().await;
+      assert!(output(&provider, "read").contains(LOGIN_REPORT));
+    }
+    tokio::time::sleep(Duration::from_secs(17)).await;
+    let current = h.providers.last();
+    assert_eq!(follow_ups(&current), Vec::<String>::new());
+    assert_eq!(h.session.chat_state().borrow().lines.len(), if reset { 0 } else { 2 });
+    call(&current, "again", "recent_updates", &json!({}));
+    settle().await;
+    assert_eq!(output(&current, "again"), noberro_session::prompts::recent_updates(&[]));
+    assert_no_notices(&mut h);
+  }
 }
 
 #[tokio::test(start_paused = true)]
@@ -2094,12 +2270,12 @@ async fn hanging_up_keeps_touched_agents_until_a_reset() {
   send_to_web(&provider).await;
   h.session.stop().await;
   assert_eq!(h.session.phase(), Phase::Idle);
-  h.updates.send(vec!["web: Ada finished.".to_owned()]).unwrap();
+  h.updates.send(vec![LOGIN_REPORT.to_owned()]).unwrap();
   tokio::time::sleep(Duration::from_secs(60)).await;
   assert_eq!(h.providers.opened().len(), 1, "nothing opens with Watch off");
   assert_eq!(h.session.phase(), Phase::Idle);
   let state = h.session.chat_state();
-  assert_eq!(state.borrow().lines.last().unwrap().text, "web: Ada finished.");
+  assert_eq!(state.borrow().lines.last().unwrap().text, LOGIN_SUMMARY);
   h.session.reset_context().await;
   h.updates.send(vec!["web: Ada is blocked.".to_owned()]).unwrap();
   settle().await;
@@ -2169,12 +2345,12 @@ async fn turn_off_watch_keeps_the_conversation_and_its_touched_agents() {
   assert!(h.session.phase().is_active(), "the conversation stays open");
   assert!(!provider.sent().contains(&Sent::Close));
   h.updates
-    .send(vec!["api: Ben is blocked.".to_owned(), "web: Ada finished.".to_owned()])
+    .send(vec!["api: Ben is blocked.".to_owned(), LOGIN_REPORT.to_owned()])
     .unwrap();
   tokio::time::sleep(Duration::from_secs(10)).await;
   let told = follow_ups(&provider);
   assert_eq!(told.len(), 1, "{told:?}");
-  assert!(told[0].contains("- web: Ada finished."));
+  assert!(told[0].contains(LOGIN_REPORT));
   assert!(!told[0].contains("Ben"), "{told:?}");
   call(&provider, "r1", "recent_updates", &json!({}));
   settle().await;
@@ -2638,13 +2814,13 @@ async fn a_live_voice_prompt_change_waits_for_the_tool_and_the_speaker_then_resu
   assert!(provider.sent().iter().any(|sent| {
     matches!(sent, Sent::History(text) if text.contains("User: How is web?\nAssistant: Web is working."))
   }));
-  h.updates.send(vec!["web: Ada finished.".to_owned()]).unwrap();
+  let report = "web: Ada finished. Should login support passkeys?";
+  let decision = "web needs a decision on passkey support.";
+  h.providers
+    .answer_updates(TextMode::Answer(update_answer("decision", decision)));
+  h.updates.send(vec![report.to_owned()]).unwrap();
   tokio::time::sleep(Duration::from_secs(8)).await;
-  assert!(
-    follow_ups(&provider)
-      .iter()
-      .any(|text| text.contains("web: Ada finished."))
-  );
+  assert!(follow_ups(&provider).iter().any(|text| text.contains(report)));
 }
 
 #[tokio::test(start_paused = true)]

@@ -58,6 +58,8 @@ pub struct AppModel {
   watch_hotkey_error: Option<HotkeyError>,
   /// Why the Chat shortcut is not active.
   chat_hotkey_error: Option<HotkeyError>,
+  /// Why the orb shortcut is not active.
+  orb_hotkey_error: Option<HotkeyError>,
   /// The shortcut is released while Settings records a new one.
   hotkey_paused: bool,
   /// The built-in providers with an API key, as last read; the tray marks the others as not set up.
@@ -103,6 +105,7 @@ impl AppModel {
       brief_hotkey_error: None,
       watch_hotkey_error: None,
       chat_hotkey_error: None,
+      orb_hotkey_error: None,
       hotkey_paused: false,
       keyed: Vec::new(),
       endpoint: None,
@@ -187,6 +190,7 @@ impl AppModel {
       Shortcut::Brief => self.brief_hotkey_error.as_ref(),
       Shortcut::Watch => self.watch_hotkey_error.as_ref(),
       Shortcut::Chat => self.chat_hotkey_error.as_ref(),
+      Shortcut::Orb => self.orb_hotkey_error.as_ref(),
     }
   }
 
@@ -237,6 +241,12 @@ impl AppModel {
       UiEvent::Tray(_) => {}
       UiEvent::Menu(event) => match Tray::action(event.id()) {
         Some(MenuAction::Talk) => self.toggle(cx),
+        Some(MenuAction::StartVoice) => {
+          if !self.state.read(cx).phase.is_active() {
+            self.start_voice();
+          }
+        }
+        Some(MenuAction::EndVoice) => self.end_voice(cx),
         Some(MenuAction::Chat) => self.show_chat(cx),
         Some(MenuAction::MinimizeChat) => self.minimize_chat(cx),
         Some(MenuAction::Brief) => self.brief(),
@@ -253,6 +263,13 @@ impl AppModel {
       UiEvent::Hotkey(event) => match self.hotkeys.as_ref().and_then(|hotkeys| hotkeys.pressed(event)) {
         Some(Shortcut::Talk) => self.toggle(cx),
         Some(Shortcut::Chat) => self.show_chat(cx),
+        Some(Shortcut::Orb) => {
+          if self.hud.read(cx).is_minimized() {
+            self.show_chat(cx);
+          } else {
+            self.minimize_chat(cx);
+          }
+        }
         Some(Shortcut::Brief) => self.brief(),
         Some(Shortcut::Watch) => self.toggle_watch(cx),
         None => {}
@@ -362,7 +379,12 @@ impl AppModel {
     cx.defer(move |cx| hud.update(cx, |hud, cx| hud.set_chat(None, cx)));
   }
 
-  /// Starts or stops voice, using the same panel and microphone controls from every window.
+  /// Chat or the orb is already visible. The session's phase events keep the panel up if Chat collapses.
+  pub fn start_voice(&self) {
+    self.controller.talk(&self.applied.provider);
+  }
+
+  /// The tray, orb and keyboard shortcut toggle voice in either direction.
   pub fn toggle(&self, cx: &mut Context<Self>) {
     // The panel follows the click itself, not the session's later phase events; Watch keeps it up either way.
     let state = self.state.read(cx);
@@ -373,6 +395,26 @@ impl AppModel {
         .update(cx, |hud, cx| hud.sync(watching || !active, Duration::ZERO, cx));
     }
     self.controller.toggle(&self.applied.provider);
+  }
+
+  pub fn show_orb_menu(&self, window: &gpui_kit::Window, cx: &mut Context<Self>) {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if let Some(tray) = &self.tray {
+      match tray.orb_menu(self.state.read(cx).phase.is_active()) {
+        Ok(menu) => {
+          #[cfg(target_os = "macos")]
+          platform::show_orb_menu(window, menu, cx);
+          #[cfg(target_os = "windows")]
+          platform::show_orb_menu(tray.icon(), menu, cx);
+          return;
+        }
+        Err(error) => tracing::warn!(%error, "could not build the orb menu"),
+      }
+    }
+    // Without a native menu, keep Chat and its controls reachable from the orb.
+    #[cfg(not(target_os = "macos"))]
+    let _ = window;
+    self.show_chat(cx);
   }
 
   fn toggle_watch(&self, cx: &Context<Self>) {
@@ -449,31 +491,21 @@ impl AppModel {
     let Some(hotkeys) = &mut self.hotkeys else {
       return;
     };
-    // The other shortcuts go first, so a talk shortcut moved onto one of their old combinations is free to register.
-    let _ = hotkeys.set(Shortcut::Brief, "");
-    let _ = hotkeys.set(Shortcut::Watch, "");
-    let _ = hotkeys.set(Shortcut::Chat, "");
+    // Release the previous bindings first so shortcuts can swap combinations.
+    for which in Shortcut::ALL {
+      let _ = hotkeys.set(which, "");
+    }
     self.hotkey_error = hotkeys.set(Shortcut::Talk, &self.applied.hotkey).err();
     self.brief_hotkey_error = hotkeys.set(Shortcut::Brief, &self.applied.app.brief_hotkey).err();
     self.watch_hotkey_error = hotkeys.set(Shortcut::Watch, &self.applied.app.watch_hotkey).err();
     self.chat_hotkey_error = hotkeys.set(Shortcut::Chat, &self.applied.app.chat_hotkey).err();
+    self.orb_hotkey_error = hotkeys.set(Shortcut::Orb, &self.applied.app.orb_hotkey).err();
     cx.notify();
-    if let Some(error) = self
-      .hotkey_error
-      .as_ref()
-      .or(self.brief_hotkey_error.as_ref())
-      .or(self.watch_hotkey_error.as_ref())
-      .or(self.chat_hotkey_error.as_ref())
-    {
+    if let Some(error) = Shortcut::ALL.into_iter().find_map(|which| self.hotkey_error(which)) {
       self.notice(error.to_string(), cx);
     }
     if let Some(tray) = &self.tray {
-      tray.set_hotkeys(
-        &self.applied.hotkey,
-        &self.applied.app.brief_hotkey,
-        &self.applied.app.watch_hotkey,
-        &self.applied.app.chat_hotkey,
-      );
+      tray.set_hotkeys(&self.applied, |which| self.hotkey_error(which).is_none());
     }
   }
 
@@ -527,6 +559,7 @@ impl AppModel {
       || old.app.brief_hotkey != self.applied.app.brief_hotkey
       || old.app.watch_hotkey != self.applied.app.watch_hotkey
       || old.app.chat_hotkey != self.applied.app.chat_hotkey
+      || old.app.orb_hotkey != self.applied.app.orb_hotkey
     {
       self.register_hotkey(cx);
     }

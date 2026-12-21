@@ -120,6 +120,22 @@ impl Controller {
     }
   }
 
+  /// Starts or joins voice without hanging up on a second click. Without an API key for `provider` it sends
+  /// [`UiEvent::NeedsKey`] instead.
+  pub fn talk(&self, provider: &str) {
+    let session = self.session.clone();
+    let secrets = self.secrets.clone();
+    let ui = self.ui.clone();
+    let key = keys::api_key(provider);
+    self.runtime.spawn(async move {
+      if has_key(secrets, key).await {
+        session.talk().await;
+      } else {
+        let _ = ui.send(UiEvent::NeedsKey);
+      }
+    });
+  }
+
   /// Starts a session when none is open and stops the open one. Without an API key for `provider` it sends
   /// [`UiEvent::NeedsKey`] instead of failing.
   pub fn toggle(&self, provider: &str) {
