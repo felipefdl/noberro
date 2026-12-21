@@ -1,4 +1,5 @@
-//! The Projects page: folders whose immediate subfolders are projects Noberro can find by name.
+//! The Projects page: Noberro searches these folders by project name. Only immediate subfolders with a `.git`
+//! file or directory qualify.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -114,7 +115,7 @@ impl SettingsView {
     let (status, tone) = self
       .projects
       .message
-      .unwrap_or(("Only direct subfolders count as projects.", Tone::Muted));
+      .unwrap_or(("For ~/Projects/billing, add ~/Projects.", Tone::Muted));
     let add = ui::button("add-project-folders", "Add folders...")
       .disabled(self.projects.picker.is_some())
       .on_click({
@@ -167,7 +168,12 @@ impl SettingsView {
     }
     vec![ui::group(
       "Search folders",
-      Some("Add each folder that contains projects. Removing a folder here leaves its files on disk.".into()),
+      Some(
+        "Say or type \"Start an agent in billing\" even if the project isn't open in Herdr. \
+         Noberro searches only direct subfolders with a .git file or folder. \
+         Removing a folder here doesn't delete files."
+          .into(),
+      ),
       rows,
       cx,
     )]

@@ -130,7 +130,7 @@ async fn changing_project_folders_redirects_new_starts_in_the_open_session() {
   for parent in ["studio", "personal"] {
     let root = window.dir.path().join(parent);
     let project = root.join("seabird");
-    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(project.join(".git")).unwrap();
     config.agents.project_folders = vec![root.display().to_string()];
     registry.sync(factory.build(&config, &secrets)).await;
     let result = registry.call("start_agent", request).await;

@@ -90,6 +90,13 @@ impl Rig {
     std::fs::canonicalize(self.path(relative)).unwrap()
   }
 
+  /// A project with a `.git` directory, by its real path.
+  fn repo(&self, relative: &str) -> PathBuf {
+    let folder = self.folder(relative);
+    std::fs::create_dir(folder.join(".git")).unwrap();
+    folder
+  }
+
   /// The one `do` call, which must be a `tab.new`: the space it went to.
   fn tab_space(&self) -> Value {
     let actions = self.window_actions();
@@ -337,6 +344,8 @@ async fn an_exact_unopened_project_beats_a_close_open_one_without_listing_folder
   let rig = Rig::new(&json!({}));
   let open = rig.folder("projects/billing");
   let project = rig.folder("projects/studio/biling");
+  let gitdir = rig.folder("main/.git/worktrees/biling");
+  std::fs::write(project.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
   rig.set_window(&json!({"open": true, "spaces": [space("s1", "billing", &open, &["t1"])]}));
   let agents = rig
     .agents_seeing(&[worker("t1", &open, &open, 1)])
@@ -359,13 +368,14 @@ async fn an_exact_unopened_project_beats_a_close_open_one_without_listing_folder
 #[tokio::test]
 async fn project_search_matches_misheard_names_but_skips_files_hidden_folders_and_grandchildren() {
   let rig = Rig::new(&json!({"open": true, "spaces": []}));
-  let root = rig.folder("studio");
-  let project = rig.folder("studio/billing");
-  rig.folder("studio/.secrets");
-  rig.folder("studio/billing/ledger");
+  let root = rig.repo("studio");
+  let project = rig.repo("studio/billing");
+  rig.repo("studio/.secrets");
+  rig.repo("studio/billing/ledger");
+  rig.folder("studio/notes");
   std::fs::write(root.join("manual"), "").unwrap();
   let agents = rig.agents(None).with_project_folders(vec![root.display().to_string()]);
-  for cwd in ["secrets", "ledger", "manual"] {
+  for cwd in ["notes", ".secrets", "ledger", "manual"] {
     let outcome = agents.call("start_agent", json!({"program": "omp", "cwd": cwd})).await;
     assert!(outcome.is_error, "{cwd}: {}", outcome.text);
   }
@@ -382,7 +392,7 @@ async fn project_search_matches_misheard_names_but_skips_files_hidden_folders_an
 async fn distinct_folders_with_one_name_require_a_path_even_when_one_is_open() {
   let rig = Rig::new(&json!({}));
   let api = rig.folder("projects/api");
-  let other = rig.folder("studio/api");
+  let other = rig.repo("studio/api");
   rig.set_window(&open_window(api.to_str().unwrap()));
   let agents = rig.agents_seeing(&[]).with_project_folders(vec![
     rig.folder("projects").display().to_string(),
@@ -406,7 +416,7 @@ async fn distinct_folders_with_one_name_require_a_path_even_when_one_is_open() {
 #[tokio::test]
 async fn aliases_of_the_same_project_in_a_space_terminal_and_search_folder_are_one_choice() {
   let rig = Rig::new(&json!({}));
-  let api = rig.folder("projects/api");
+  let api = rig.repo("projects/api");
   rig.set_window(&open_window(api.to_str().unwrap()));
   let alias = rig.path("projects/api/../api");
   let outcome = rig
@@ -421,6 +431,7 @@ async fn aliases_of_the_same_project_in_a_space_terminal_and_search_folder_are_o
 #[tokio::test]
 async fn a_missing_absolute_path_never_redirects_to_a_known_project_by_basename() {
   let rig = Rig::new(&open_window("/elsewhere"));
+  rig.repo("projects/api");
   let outcome = rig
     .agents_seeing(&[])
     .with_project_folders(vec![rig.path("projects").display().to_string()])

@@ -207,10 +207,10 @@ to start."
     "When the person asks for a new agent or session without naming a program, call start_agent without program \
 and never choose one yourself; a program the person names always goes in program. {default} Every agent start_agent \
 starts appears in the Herdr window, the person's window of agents. Pass the project name or path unchanged as cwd \
-(\"an agent for server3\": cwd server3). The project need not be open: start_agent also looks in the configured \
-project folders. Do not correct the name to match a running agent. Leave cwd out when the work belongs to no \
-project (\"search for flights\"); never infer a project from the window or the conversation. When start_agent \
-fails, tell the person why: its result says what happened."
+(\"an agent for server3\": cwd server3). The project need not be open: start_agent also looks for Git projects \
+directly inside the configured folders. Do not correct the name to match a running agent. Leave cwd out when the \
+work belongs to no project (\"search for flights\"); never infer a project from the window or the conversation. \
+When start_agent fails, tell the person why: its result says what happened."
   )
 }
 
@@ -235,8 +235,9 @@ pub struct StartAgentArgs {
   #[serde(default)]
   pub task: Option<String>,
   /// The project name or folder the person gave, unchanged, even if misheard or not open. Names match Herdr spaces,
-  /// terminal projects and direct subfolders of the configured project folders. A path must be absolute or start
-  /// with `~`. Never guess a project. Leave cwd out for work with no project to start in the temporary folder (`/tmp`).
+  /// terminal projects and direct subfolders of the configured folders that contain a `.git` file or directory.
+  /// A path must be absolute or start with `~`. Never guess a project. Leave cwd out for work with no project to
+  /// start in the temporary folder (`/tmp`).
   #[serde(default)]
   pub cwd: Option<String>,
   /// A name for its tab in the Herdr window. Default: the program's name.
@@ -302,7 +303,7 @@ pub struct Agents {
   templates: PathBuf,
   /// What `start_agent` runs when no program is named.
   default_program: Option<String>,
-  /// Folders whose immediate subfolders `start_agent` searches by project name.
+  /// Folders `start_agent` searches for Git projects one level down.
   project_folders: Arc<[String]>,
   /// Where commands are looked up for [`Agents::programs`]; `None` is this process's `PATH`.
   search_path: Option<Arc<OsStr>>,
@@ -715,7 +716,7 @@ impl Agents {
     self
   }
 
-  /// Search the immediate subfolders of `folders` when `start_agent` gets a project name rather than a path.
+  /// When `start_agent` gets a project name, search direct subfolders of `folders` with a `.git` file or directory.
   #[must_use]
   pub fn with_project_folders(mut self, folders: Vec<String>) -> Self {
     self.project_folders = folders.into();
@@ -1331,7 +1332,7 @@ fn capitalized(text: &str) -> String {
     .map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
 }
 
-/// Search only visible directories directly inside each configured folder. Keep the name of a symlink to a folder.
+/// Find visible Git projects directly inside each configured folder. Keep the name of a symlink to a project.
 fn project_children(roots: &[String]) -> Vec<String> {
   let mut children = Vec::new();
   for root in roots {
@@ -1347,10 +1348,13 @@ fn project_children(roots: &[String]) -> Vec<String> {
       if !(kind.is_dir() || kind.is_symlink()) || entry.file_name().as_encoded_bytes().starts_with(b".") {
         continue;
       }
-      let path = entry.path();
-      if (!kind.is_symlink() || path.is_dir())
-        && let Ok(folder) = path.into_os_string().into_string()
-      {
+      let mut path = entry.path();
+      path.push(".git");
+      if !path.metadata().is_ok_and(|git| git.is_dir() || git.is_file()) {
+        continue;
+      }
+      path.pop();
+      if let Ok(folder) = path.into_os_string().into_string() {
         children.push(folder);
       }
     }

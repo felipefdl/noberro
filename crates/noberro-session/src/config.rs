@@ -31,7 +31,7 @@
 //! enabled = true
 //! read_only = false
 //! # default_program = "claude" # what start_agent runs when the person names no program; absent: ask them
-//! # project_folders = ["~/Projects", "~/Projects/studio"] # look for projects one level inside each folder
+//! # project_folders = ["~/Projects", "~/Projects/studio"] # look for Git projects one level inside each folder
 //!
 //! [endpoint]
 //! enabled = false
@@ -451,7 +451,7 @@ pub struct AgentsSettings {
   /// command line. Absent: the model asks the person which program to start.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub default_program: Option<String>,
-  /// Folders whose immediate subfolders can be named as projects when starting an agent.
+  /// Search these folders for direct subfolders with a `.git` file or directory when starting an agent by name.
   #[serde(skip_serializing_if = "Vec::is_empty")]
   pub project_folders: Vec<String>,
 }
