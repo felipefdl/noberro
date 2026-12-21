@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Noberro | Talk to your coding agents</title>
+    <meta
+      name="description"
+      content="Direct your Herdr coding agents by voice or chat. Start tasks, catch blockers, and pick up the same conversation on Mac, iPhone, and Apple Watch."
+    />
+    <meta name="theme-color" content="#f7f9f4" />
+    <link rel="canonical" href="https://felipefdl.github.io/noberro/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Noberro" />
+    <meta property="og:url" content="https://felipefdl.github.io/noberro/" />
+    <meta property="og:title" content="Noberro | Talk to your coding agents" />
+    <meta
+      property="og:description"
+      content="Find out who's blocked and send a decision without switching terminals. An open source voice and chat app for Herdr."
+    />
+    <meta property="og:image" content="https://felipefdl.github.io/noberro/share.jpg" />
+    <meta
+      property="og:image:alt"
+      content="Noberro: Talk to your coding agents. A lookout above a forest of fir trees."
+    />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" href="../assets/icon.png" type="image/png" />
+    <link rel="preload" href="./dm-sans.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="./style.css" />
+    <script type="module" src="./main.ts"></script>
+  </head>
+  <body id="top">
+    <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <symbol id="wave-mark" viewBox="0 0 32 32">
+        <path
+          d="M3 12v8m6.5-12v16M16 4v24m6.5-20v16M29 12v8"
+          stroke="currentColor"
+          stroke-width="3.6"
+          stroke-linecap="round"
+        />
+      </symbol>
+      <symbol id="external" viewBox="0 0 16 16">
+        <path
+          d="M3 13 13 3M4 3h9v9"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.7"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        />
+      </symbol>
+      <symbol id="copy" viewBox="0 0 24 24">
+        <rect x="8" y="8" width="13" height="13" rx="3" />
+        <path d="M16 5V4.5A1.5 1.5 0 0 0 14.5 3H6a3 3 0 0 0-3 3v8.5A1.5 1.5 0 0 0 4.5 16H5" />
+      </symbol>
+    </svg>
+    <a class="skip" href="#main">Skip to content</a>
+    <div class="panorama">
+      <img class="forest" src="./forest.svg" alt="" fetchpriority="high" />
+      <header class="masthead wrap">
+        <a class="brand" href="#top" aria-label="Noberro home">
+          <span class="tile"
+            ><svg aria-hidden="true"><use href="#wave-mark" /></svg></span
+          >Noberro
+        </a>
+        <button
+          class="menu-toggle"
+          type="button"
+          aria-controls="navigation"
+          aria-label="Menu"
+          aria-expanded="false"
+          hidden
+        >
+          <svg class="line" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8h18M3 16h18" /></svg>
+        </button>
+        <nav id="navigation" aria-label="Main">
+          <a href="#features">Features</a>
+          <a href="#devices">Devices</a>
+          <a href="#install">Install</a>
+          <a href="https://github.com/felipefdl/noberro#readme"
+            >Docs <svg class="arrow" aria-hidden="true"><use href="#external" /></svg
+          ></a>
+        </nav>
+        <a class="github" href="https://github.com/felipefdl/noberro">
+          <svg width="20" height="20" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path
+              d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38l-.01-1.49c-2.23.48-2.7-1.08-2.7-1.08-.36-.93-.89-1.17-.89-1.17-.73-.5.06-.49.06-.49.8.06 1.22.83 1.22.83.72 1.22 1.87.87 2.32.66.07-.52.28-.87.51-1.07-1.78-.2-3.65-.89-3.65-3.95 0-.88.31-1.59.82-2.15-.08-.2-.35-1.02.08-2.12 0 0 .67-.22 2.2.82a7.63 7.63 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.43 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.74-3.65 3.94.29.25.54.74.54 1.49l-.01 2.33c0 .21.15.46.55.38A8 8 0 0 0 8 0Z"
+            />
+          </svg>
+          GitHub
+        </a>
+      </header>
+      <section class="intro" id="main" aria-labelledby="headline">
+        <h1 id="headline">Talk to your <span>coding agents.</span></h1>
+        <p class="summary">
+          Noberro lets you start tasks, check progress, and unblock your Herdr agents by voice or chat without switching
+          terminals.
+        </p>
+        <div class="actions">
+          <a class="action download" href="https://github.com/felipefdl/noberro/releases/latest">
+            <svg viewBox="0 0 24 24" width="21" height="21" fill="currentColor" aria-hidden="true">
+              <path
+                d="M17.1 1c.16 1.48-.49 2.91-1.31 3.9-.85 1-2.25 1.78-3.6 1.68-.19-1.41.51-2.86 1.3-3.78A5.65 5.65 0 0 1 17.1 1ZM21.25 17.24c-.4 1.13-1.02 2.22-1.8 3.38-1 1.44-2.03 2.83-3.63 2.86-1.56.03-2.06-.93-3.85-.93-1.8 0-2.36.91-3.83.96-1.54.07-2.74-1.57-3.72-2.99C2.41 17.61.87 12.3 2.95 8.68c1.04-1.79 2.88-2.93 4.89-2.97 1.5-.03 2.94 1.01 3.85 1.01.92 0 2.62-1.25 4.43-1.07.76.03 2.88.31 4.25 2.31-.11.07-2.54 1.48-2.51 4.46.03 3.55 3.4 4.81 3.39 4.82Z"
+              />
+            </svg>
+            Download for Mac
+          </a>
+          <button class="action brew" type="button" data-copy aria-label="Copy Homebrew command" hidden>
+            <svg class="line terminal" viewBox="0 0 24 24" aria-hidden="true"><path d="m4 5 7 7-7 7m9 0h7" /></svg>
+            Homebrew
+            <svg class="line copy" aria-hidden="true"><use href="#copy" /></svg>
+          </button>
+        </div>
+        <div class="demo" role="group" aria-label="Voice demo">
+          <audio src="./demo.mp3" preload="metadata" controls aria-label="Example conversation"></audio>
+          <div class="player" hidden>
+            <button id="play" type="button" aria-label="Play demo">
+              <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path
+                  class="triangle"
+                  d="M7 5.8c0-1.7 1.35-2.47 2.81-1.61l10 6.2a1.85 1.85 0 0 1 0 3.22l-10 6.2C8.35 20.67 7 19.9 7 18.2Z"
+                />
+                <path
+                  class="pause"
+                  d="M5 5a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1ZM14 5a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1Z"
+                />
+              </svg>
+              <span>Play demo</span>
+            </button>
+            <div class="track">
+              <input type="range" min="0" max="14" step="0.1" value="0" aria-label="Demo position" />
+            </div>
+            <span id="clock" aria-hidden="true">0:14</span>
+            <button id="mute" aria-label="Mute" type="button">
+              <svg class="line" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M3 9h4l5-4v14l-5-4H3Z" />
+                <path class="sound" d="M16 8a6 6 0 0 1 0 8M19 5a10 10 0 0 1 0 14" />
+                <path class="silent" d="m16 10 5 5m0-5-5 5" />
+              </svg>
+            </button>
+          </div>
+          <div class="transcript">
+            <div class="exchange">
+              <p class="question"><span class="sr">You: </span>Which agents need me?</p>
+              <p class="answer">
+                <svg aria-hidden="true"><use href="#wave-mark" /></svg
+                ><span
+                  ><span class="sr">Noberro: </span>Billing is waiting on a decision. Should it retry failed
+                  payments?</span
+                >
+              </p>
+            </div>
+            <div class="exchange">
+              <p class="question"><span class="sr">You: </span>Tell it to retry twice, then email the customer.</p>
+              <p class="answer">
+                <svg aria-hidden="true"><use href="#wave-mark" /></svg
+                ><span><span class="sr">Noberro: </span>Sent to the billing agent. It's updating the tests now.</span>
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+    <main class="wrap">
+      <section id="features" aria-label="Features">
+        <article>
+          <svg class="line" viewBox="0 0 32 32" aria-hidden="true">
+            <rect x="3" y="5" width="26" height="22" rx="5" />
+            <path d="m9 12 4 4-4 4m8 0h5" />
+          </svg>
+          <h2>Start work in Herdr</h2>
+          <p>
+            Name a project and describe the task. Noberro opens the agent in a Herdr tab where you can follow along.
+          </p>
+        </article>
+        <article>
+          <svg class="line" viewBox="0 0 32 32" aria-hidden="true">
+            <path
+              d="M5 5a12 12 0 0 0-3 8m25-8a12 12 0 0 1 3 8M8 14a8 8 0 0 1 16 0c0 5 3 6 3 8 0 1-1 1.5-2 1.5H7c-1 0-2-.5-2-1.5 0-2 3-3 3-8Zm5 13a3.4 3.4 0 0 0 6 0"
+            />
+          </svg>
+          <h2>Hear about blockers</h2>
+          <p>Turn on Watch to hear about blocked agents, failures, and finished work. Routine progress stays quiet.</p>
+        </article>
+        <article>
+          <svg class="line" viewBox="0 0 32 32" aria-hidden="true">
+            <path
+              d="M4 11V8a3 3 0 0 1 3-3h4m10 0h4a3 3 0 0 1 3 3v3m0 10v3a3 3 0 0 1-3 3h-4m-10 0H7a3 3 0 0 1-3-3v-3m6-10 12 5-5 2-2 5Z"
+            />
+          </svg>
+          <h2>Show what you see</h2>
+          <p>
+            Ask Noberro to look at the window in front or send it to an agent. Your screen stays private until you ask.
+          </p>
+        </article>
+      </section>
+      <section id="devices" aria-labelledby="device-title">
+        <div class="device-copy">
+          <h2 id="device-title">One conversation across devices.</h2>
+          <p>
+            Your Mac keeps the conversation. Paired devices connect directly over your local network or VPN, without a
+            Noberro account.
+          </p>
+          <fieldset>
+            <legend class="sr">Choose a device to see an example</legend>
+            <label><input type="radio" name="device" value="mac" checked />Mac</label>
+            <label><input type="radio" name="device" value="phone" />iPhone</label>
+            <label><input type="radio" name="device" value="watch" />Apple Watch</label>
+          </fieldset>
+          <div class="captions" aria-live="polite">
+            <p class="mac">
+              Press <kbd>Control</kbd> <kbd>Option</kbd> <kbd>Space</kbd> to talk. Ask the billing agent to fix a
+              failing test, then get back to your work.
+            </p>
+            <p class="phone">
+              Type a follow-up on your iPhone. Noberro answers in chat without turning on your microphone or playing
+              audio.
+            </p>
+            <p class="watch">
+              Tap the orb on your wrist and say, "Tell it to open a pull request." Noberro knows which agent you mean.
+            </p>
+          </div>
+          <a class="text-link" href="https://github.com/felipefdl/noberro#paired-devices"
+            >Device requirements and pairing <svg class="arrow" aria-hidden="true"><use href="#external" /></svg
+          ></a>
+        </div>
+        <div class="stage">
+          <img
+            loading="lazy"
+            class="mac"
+            src="./mac.svg"
+            width="520"
+            height="440"
+            alt="Noberro on Mac. You: Ask billing to fix the failing test. Noberro: I sent it to the billing agent."
+          />
+          <img
+            loading="lazy"
+            class="phone"
+            src="./phone.svg"
+            width="520"
+            height="440"
+            alt="Chat on iPhone. You: What did it find? Noberro: The test used the wrong currency. It's passing now."
+          />
+          <img
+            loading="lazy"
+            class="watch"
+            src="./watch.svg"
+            width="520"
+            height="440"
+            alt="Noberro listening on Apple Watch."
+          />
+        </div>
+      </section>
+      <section id="install" aria-labelledby="install-title">
+        <div>
+          <h2 id="install-title">Get Noberro</h2>
+          <p>Open source for Apple silicon Macs with macOS 13 or later.</p>
+          <div class="command">
+            <code id="command">brew install --cask felipefdl/tap/noberro</code>
+            <button type="button" data-copy aria-label="Copy Homebrew command" hidden>
+              <svg class="line copy" aria-hidden="true"><use href="#copy" /></svg>
+            </button>
+          </div>
+          <p>
+            Or download the signed disk image from
+            <a class="text-link" href="https://github.com/felipefdl/noberro/releases/latest"
+              >GitHub Releases <svg class="arrow" aria-hidden="true"><use href="#external" /></svg
+            ></a>
+          </p>
+        </div>
+        <ol>
+          <li>
+            Install <a href="https://github.com/herdrdev/herdr-core">herdr-core</a> to connect to your agents. To start
+            new ones, install the <a href="https://github.com/herdrdev/herdr-app">Herdr desktop app</a> too.
+          </li>
+          <li>
+            Open Noberro from your menu bar. In <strong>Settings &gt; Voice</strong>, add your xAI or OpenAI API key.
+            Your provider bills you for usage.
+          </li>
+          <li>
+            Press <strong>Control + Option + Space</strong> to talk, or <strong>Control + Option + C</strong> to chat.
+            Try asking, "Which agents need me?"
+          </li>
+        </ol>
+      </section>
+    </main>
+    <footer class="wrap">
+      <a class="brand" href="#top"
+        ><svg aria-hidden="true"><use href="#wave-mark" /></svg>Noberro</a
+      >
+      <a href="https://github.com/felipefdl/noberro/blob/main/LICENSE.md">MIT license</a>
+      <nav aria-label="More resources">
+        <a href="https://github.com/felipefdl/noberro#mcp-server">MCP server</a>
+        <a href="https://github.com/felipefdl/noberro/releases">Releases</a>
+        <a href="https://github.com/felipefdl/noberro">GitHub</a>
+        <a href="https://github.com/sponsors/felipefdl">Sponsor</a>
+      </nav>
+    </footer>
+    <div id="notice" role="status"></div>
+  </body>
+</html>

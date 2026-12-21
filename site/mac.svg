@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 440" font-family="-apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="17" fill="#182e27">
+  <title>A voice conversation on Mac</title>
+  <defs>
+    <linearGradient id="panel" x2=".3" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset="1" stop-color="#f5faf7"/>
+    </linearGradient>
+  </defs>
+  <rect x="49" y="73" width="422" height="294" rx="25" fill="url(#panel)" stroke="#143527" stroke-opacity=".2"/>
+  <g id="call">
+    <path d="M49 139h422" stroke="#dbe3df"/>
+    <path d="M72 105v3m6-9v15m6-21v27m6-22v17m6-11v5m6-8v11m6-15v19m6-16v13m6-9v5" stroke="#268661" stroke-width="3.7" stroke-linecap="round"/>
+    <text x="137" y="112" font-weight="550">Listening</text>
+    <text x="216" y="112" font-size="15" fill="#617269">0:12</text>
+    <circle cx="335" cy="106" r="19" fill="#eef2ef"/>
+    <circle cx="388" cy="106" r="19" fill="#f95449"/>
+    <g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+      <rect x="332" y="96" width="6" height="13" rx="3"/>
+      <path d="M328 105a7 7 0 0 0 14 0m-7 7v4"/>
+    </g>
+    <path fill="#fff" d="M377 107q11-10 22 0v3q0 2-2 1l-4-1q-1 0-1-4a12 12 0 0 0-8 0q0 4-1 4l-4 1q-2 1-2-1z"/>
+    <circle cx="430" cy="106" r="1.9"/><circle cx="437" cy="106" r="1.9"/><circle cx="444" cy="106" r="1.9"/>
+  </g>
+  <g id="transcript">
+    <rect x="169" y="164" width="278" height="44" rx="17" fill="#e4f1e9"/>
+    <text x="186" y="192">Ask billing to fix the failing test.</text>
+    <text x="74" y="253">I sent it to the billing agent.</text>
+  </g>
+  <g id="composer">
+    <rect x="68" y="297" width="384" height="51" rx="17" fill="#fff" stroke="#d7e3da"/>
+    <text x="85" y="329" fill="#708178">Message Noberro</text>
+    <circle cx="425" cy="322.5" r="16" fill="#cddad2"/>
+    <path d="M425 329v-13l-6 6m6-6 6 6" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

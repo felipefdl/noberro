@@ -109,6 +109,28 @@ release version:
 check: fmt-check lints-inherit deny audit machete clippy test
   @echo "quality gate passed"
 
+# Serve the site with Bun's HTML dev server.
+site:
+  cd site && bun ./index.html
+
+# Bundle the site for GitHub Pages.
+[working-directory: 'site']
+site-build:
+  rm -rf dist
+  # Keep the preloaded font out of the CSS bundle.
+  bun build ./index.html --minify --public-path=./ --external=./dm-sans.woff2 --outdir=dist
+  cp dm-sans.woff2 share.jpg OFL.txt dist/
+
+[working-directory: 'site']
+_site-lint:
+  bun fmt --check
+  bun check
+  bun lint --type-aware --max-warnings=0
+
+# Check the site and test the files that Pages will serve.
+site-check: _site-lint site-build
+  cd site && TZ=UTC bun test
+
 # Apple apps (macOS with Xcode only; not part of `check`). See apple/AGENTS.md.
 
 apple_sources := "apple/NoberroKit/Package.swift apple/NoberroKit/Sources apple/NoberroKit/Tests apple/App apple/AppTests apple/AppUITests apple/Activity apple/SharedIntents apple/Watch apple/LoopbackTests"

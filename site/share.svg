@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="1200" height="630" font-family="DM Sans, sans-serif" fill="#102c23" text-anchor="middle" font-weight="600">
+  <image href="forest.svg" width="1200" height="630" preserveAspectRatio="none"/>
+  <g transform="translate(475 51)">
+    <rect width="60" height="60" rx="15" fill="#217855"/>
+    <path d="M13 25v10m8-15v20m9-26v32m9-26v20m8-15v10" fill="none" stroke="#fff" stroke-linecap="round" stroke-width="5"/>
+    <text x="164" y="45" font-size="46" letter-spacing="-2">Noberro</text>
+  </g>
+  <text x="600" y="196" font-size="83" letter-spacing="-4.4">Talk to your coding agents.</text>
+</svg>
