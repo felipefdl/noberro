@@ -599,10 +599,15 @@ impl SettingsView {
     )];
     models.extend(backend_row(model, info, &settings, cx));
     let models_title = settings.reasoning.map_or("Models", |reasoning| {
+      let levels = if provider::openai::backend_effort(false, &settings.backend_model) == "none" {
+        "On: high. Off: none."
+      } else {
+        "On: high. Off: low."
+      };
       models.push(ui::row(
-        "Think before answering",
-        Some(ui::help("Give the model more time to reason.", cx)),
-        ui::switch("reasoning", "Think before answering", reasoning, true, {
+        "Backend reasoning effort",
+        Some(ui::status(levels, Tone::Muted, cx)),
+        ui::switch("reasoning", "High backend reasoning effort", reasoning, true, {
           let model = model.clone();
           move |on, cx| edit_provider(&model, cx, |settings| settings.reasoning = Some(on))
         }),

@@ -204,7 +204,7 @@ headers = ["Authorization"]      # values live in the keychain
 
 - **Providers.** A switch from the menu or Settings is saved as `provider` and applies to the next conversation; the command has no switch, so set `provider` in the file. Settings plays a sample of each voice.
 - **Speaking speed.** Set the pace in Settings > Voice or on a paired device. xAI applies the multiplier directly. GPT-Live treats it as a request. It can slow down, but settings above 1x may make little difference. Changes take effect at the next quiet moment.
-- **Reasoning.** xAI always uses high reasoning effort for voice and chat. For OpenAI, turn on **Think before answering** in Settings > Voice to give the backend more time to reason.
+- **Reasoning.** xAI always uses high reasoning effort for voice and chat. For OpenAI, **Backend reasoning effort** in Settings > Voice affects both voice and chat. On selects high effort. Off (the default) selects low or none, depending on the backend model.
 - **Projects.** In Settings > Projects, add the folders that contain your projects. For example, add `~/Projects/studio` to say "Start an agent in billing" for `~/Projects/studio/billing`, even if it's not open in Herdr. Noberro checks only the subfolders directly inside each folder you add. If two projects match, it asks which one you mean. Removing a folder from the list leaves its files alone.
 - **Logs.** The menu bar app writes one log per launch to `~/Library/Logs/noberro/` and keeps them 90 days. **Debug logs** in Settings (`[app] debug_logs`) records each conversation in detail. Audio, API keys, the MCP token, and MCP headers never go to a log.
 

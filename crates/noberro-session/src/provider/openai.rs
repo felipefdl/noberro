@@ -108,9 +108,8 @@ const RESULT_WAIT: Duration = Duration::from_secs(4);
 /// others start at `low`.
 const EFFORT_NONE_MODELS: [&str; 2] = ["gpt-6.1-terra", "gpt-6-luna"];
 
-/// The backend's reasoning effort: the lowest `model` supports when the person does not ask it to think before
-/// answering, since every second of it is silence in a spoken conversation; `high` when they do.
-pub(super) fn backend_effort(reasoning: bool, model: &str) -> &'static str {
+/// Reasoning effort for voice delegation and typed chat. Off uses the lowest effort the backend supports.
+pub fn backend_effort(reasoning: bool, model: &str) -> &'static str {
   if reasoning {
     "high"
   } else if EFFORT_NONE_MODELS.iter().any(|family| model.starts_with(family)) {
