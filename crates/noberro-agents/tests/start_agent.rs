@@ -333,6 +333,104 @@ async fn a_project_name_that_matches_nothing_asks_which_folder_and_starts_nothin
 }
 
 #[tokio::test]
+async fn an_exact_unopened_project_beats_a_close_open_one_without_listing_folders_in_the_prompt() {
+  let rig = Rig::new(&json!({}));
+  let open = rig.folder("projects/billing");
+  let project = rig.folder("projects/studio/biling");
+  rig.set_window(&json!({"open": true, "spaces": [space("s1", "billing", &open, &["t1"])]}));
+  let agents = rig
+    .agents_seeing(&[worker("t1", &open, &open, 1)])
+    .with_project_folders(vec![
+      rig.path("missing").display().to_string(),
+      rig.folder("projects").display().to_string(),
+      rig.folder("projects/studio").display().to_string(),
+    ]);
+  let known = agents.known_names(std::future::ready(None)).await.unwrap();
+  assert!(known.contains("billing") && !known.contains("biling"), "{known}");
+  let outcome = agents
+    .call("start_agent", json!({"program": "omp", "cwd": "biling"}))
+    .await;
+  assert!(!outcome.is_error, "{}", outcome.text);
+  let (command, args) = &rig.window_actions()[0];
+  assert_eq!(command, "space.new");
+  assert_eq!(args["folder"], json!(project));
+}
+
+#[tokio::test]
+async fn project_search_matches_misheard_names_but_skips_files_hidden_folders_and_grandchildren() {
+  let rig = Rig::new(&json!({"open": true, "spaces": []}));
+  let root = rig.folder("studio");
+  let project = rig.folder("studio/billing");
+  rig.folder("studio/.secrets");
+  rig.folder("studio/billing/ledger");
+  std::fs::write(root.join("manual"), "").unwrap();
+  let agents = rig.agents(None).with_project_folders(vec![root.display().to_string()]);
+  for cwd in ["secrets", "ledger", "manual"] {
+    let outcome = agents.call("start_agent", json!({"program": "omp", "cwd": cwd})).await;
+    assert!(outcome.is_error, "{cwd}: {}", outcome.text);
+  }
+  assert_eq!(rig.window_actions(), Vec::<(String, Value)>::new());
+  let outcome = agents
+    .call("start_agent", json!({"program": "omp", "cwd": "biling"}))
+    .await;
+  assert!(!outcome.is_error, "{}", outcome.text);
+  assert!(outcome.text.contains("Matched the project billing"), "{}", outcome.text);
+  assert_eq!(rig.window_actions()[0].1["folder"], json!(project));
+}
+
+#[tokio::test]
+async fn distinct_folders_with_one_name_require_a_path_even_when_one_is_open() {
+  let rig = Rig::new(&json!({}));
+  let api = rig.folder("projects/api");
+  let other = rig.folder("studio/api");
+  rig.set_window(&open_window(api.to_str().unwrap()));
+  let agents = rig.agents_seeing(&[]).with_project_folders(vec![
+    rig.folder("projects").display().to_string(),
+    rig.folder("studio").display().to_string(),
+  ]);
+  let outcome = agents
+    .call("start_agent", json!({"program": "omp", "cwd": "api"}))
+    .await;
+  assert!(outcome.is_error, "{}", outcome.text);
+  for folder in [&api, &other] {
+    assert!(outcome.text.contains(folder.to_str().unwrap()), "{}", outcome.text);
+  }
+  assert_eq!(rig.window_actions(), Vec::<(String, Value)>::new());
+  let outcome = agents
+    .call("start_agent", json!({"program": "omp", "cwd": other}))
+    .await;
+  assert!(!outcome.is_error, "{}", outcome.text);
+  assert_eq!(rig.window_actions()[0].1["folder"], json!(other));
+}
+
+#[tokio::test]
+async fn aliases_of_the_same_project_in_a_space_terminal_and_search_folder_are_one_choice() {
+  let rig = Rig::new(&json!({}));
+  let api = rig.folder("projects/api");
+  rig.set_window(&open_window(api.to_str().unwrap()));
+  let alias = rig.path("projects/api/../api");
+  let outcome = rig
+    .agents_seeing(&[worker("t1", &api, &alias, 1)])
+    .with_project_folders(vec![rig.path("projects").display().to_string()])
+    .call("start_agent", json!({"program": "omp", "cwd": "api"}))
+    .await;
+  assert!(!outcome.is_error, "{}", outcome.text);
+  assert_eq!(rig.tab_space(), "s1");
+}
+
+#[tokio::test]
+async fn a_missing_absolute_path_never_redirects_to_a_known_project_by_basename() {
+  let rig = Rig::new(&open_window("/elsewhere"));
+  let outcome = rig
+    .agents_seeing(&[])
+    .with_project_folders(vec![rig.path("projects").display().to_string()])
+    .call("start_agent", json!({"program": "omp", "cwd": rig.path("missing/api")}))
+    .await;
+  assert!(outcome.is_error, "{}", outcome.text);
+  assert_eq!(rig.window_calls(), Vec::<Value>::new());
+}
+
+#[tokio::test]
 async fn a_closed_window_is_opened_first() {
   let rig = Rig::new(&json!({"open": false}));
   let outcome = rig.agents(None).call("start_agent", json!({"program": "omp"})).await;
@@ -553,6 +651,37 @@ fn worker(address: &str, cwd: &Path, works_in: &Path, active_ms: u64) -> Value {
   json!({"address": address, "argv": ["/bin/zsh", "-l"], "cwd": cwd, "state": "live", "created_ms": 1,
     "status": {"app": "omp", "state": "idle"}, "status_ms": active_ms,
     "foreground": {"name": "omp", "cwd": works_in, "argv": ["omp"]}})
+}
+
+/// The worker's `where` label names its space, not a second project at its foreground folder.
+async fn start_in_studio(rig: &Rig, works_in: &Path) {
+  let studio = rig.folder("projects/studio");
+  rig.set_window(&json!({"open": true, "spaces": [space("s1", "studio", &studio, &["t5"])]}));
+  let mut review = worker("t5", &studio, works_in, 3_000);
+  review["labels"] = json!({"where": "studio / review"});
+  let outcome = rig
+    .agents_seeing(&[review])
+    .call("start_agent", json!({"program": "omp", "cwd": "studio"}))
+    .await;
+  assert!(!outcome.is_error, "{}", outcome.text);
+  assert_eq!(rig.tab_space(), "s1");
+  assert_eq!(rig.window_actions()[0].1["folder"], json!(studio));
+}
+
+#[tokio::test]
+async fn a_space_name_starts_in_its_folder_when_its_worker_is_in_a_subfolder() {
+  let rig = Rig::new(&json!({}));
+  rig.folder("projects/studio/.git");
+  start_in_studio(&rig, &rig.folder("projects/studio/crates/core")).await;
+}
+
+#[tokio::test]
+async fn a_space_name_starts_in_its_folder_when_its_worker_is_in_a_linked_worktree() {
+  let rig = Rig::new(&json!({}));
+  let gitdir = rig.folder("projects/studio/.git/worktrees/feature");
+  let worktree = rig.folder("projects/studio-feature");
+  std::fs::write(worktree.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+  start_in_studio(&rig, &worktree).await;
 }
 
 #[tokio::test]

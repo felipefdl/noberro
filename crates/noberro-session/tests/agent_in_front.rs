@@ -39,6 +39,7 @@ case "$1" in
   do)
     echo "$2 $3" >> "$D/calls"
     if [ "$(cat "$D/refuse" 2>/dev/null)" = "$2" ]; then echo '{ "error": "no such terminal" }'; exit 1; fi
+    if [ "$2" = "space.new" ]; then echo '{"terminal":"t3"}'; exit 0; fi
     echo '{}' ;;
   *) exit 64 ;;
 esac
@@ -67,6 +68,14 @@ esac
     }
   }
 
+  fn config(&self) -> Config {
+    let mut config = Config::default();
+    FAKE.clone_into(&mut config.agents.hc);
+    config.screen.enabled = false;
+    config.herdr_app = self.settings();
+    config
+  }
+
   fn close(&self) {
     std::fs::write(self.dir.path().join("closed"), "").unwrap();
   }
@@ -86,10 +95,7 @@ esac
 
 /// The default sources over `window`, synced.
 async fn registry(window: &FakeWindow) -> Registry {
-  let mut config = Config::default();
-  FAKE.clone_into(&mut config.agents.hc);
-  config.screen.enabled = false;
-  config.herdr_app = window.settings();
+  let config = window.config();
   let secrets = MemorySecrets::with([("api-key/xai", "k")]);
   let sources = DefaultSources::new(Arc::new(BuiltinProviders)).build(&config, &secrets);
   let registry = Registry::new();
@@ -111,6 +117,35 @@ async fn show(window: &FakeWindow, agent: &str) -> (String, bool) {
   let result = registry.call("show_agent", &format!(r#"{{"agent":"{agent}"}}"#)).await;
   registry.close_all().await;
   (result.text, result.is_error)
+}
+
+#[tokio::test]
+async fn changing_project_folders_redirects_new_starts_in_the_open_session() {
+  let window = FakeWindow::new("t1");
+  let registry = Registry::new();
+  let mut config = window.config();
+  let factory = DefaultSources::new(Arc::new(BuiltinProviders));
+  let secrets = MemorySecrets::with([("api-key/xai", "k")]);
+  let request = r#"{"program":"cat","cwd":"seabird"}"#;
+  for parent in ["studio", "personal"] {
+    let root = window.dir.path().join(parent);
+    let project = root.join("seabird");
+    std::fs::create_dir_all(&project).unwrap();
+    config.agents.project_folders = vec![root.display().to_string()];
+    registry.sync(factory.build(&config, &secrets)).await;
+    let result = registry.call("start_agent", request).await;
+    assert!(!result.is_error, "{}", result.text);
+    let calls = window.calls();
+    let args = calls.last().unwrap().strip_prefix("space.new ").unwrap();
+    let args: serde_json::Value = serde_json::from_str(args).unwrap();
+    assert_eq!(args["folder"], project.to_str().unwrap());
+  }
+  config.agents.project_folders.clear();
+  registry.sync(factory.build(&config, &secrets)).await;
+  let result = registry.call("start_agent", request).await;
+  registry.close_all().await;
+  assert!(result.is_error, "{}", result.text);
+  assert_eq!(window.calls().len(), 2);
 }
 
 #[tokio::test]

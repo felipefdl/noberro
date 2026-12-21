@@ -6,8 +6,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Args;
-use noberro_agents::Agents;
-use noberro_agents::hc::{HcClient, HcConfig};
 use noberro_mcp_server::token::TokenFile;
 use noberro_mcp_server::{McpServer, server};
 use noberro_remote::AudioSwitch;
@@ -334,9 +332,7 @@ pub async fn talk(key: &KeyArgs) -> io::Result<()> {
 async fn serve_endpoint(config: &Config) -> io::Result<()> {
   let token = TokenFile::default_location()?;
   token.load_or_create()?;
-  let hc = HcClient::new(HcConfig::new(config.agents.hc.clone()));
-  let agents = Agents::new(hc, config.herdr_app.window(), config.agents.read_only)
-    .with_default_program(config.agents.default_program());
+  let agents = config.agents.tools(config.herdr_app.window());
   let router = server::router(McpServer::new(agents), token);
   let listener = tokio::net::TcpListener::bind(config.endpoint.bind).await?;
   tracing::info!("MCP endpoint at http://{}/mcp", listener.local_addr()?);

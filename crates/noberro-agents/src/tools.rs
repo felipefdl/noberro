@@ -8,6 +8,7 @@ mod watch;
 pub use checks::{CheckAgentsArgs, IgnoreAgentsArgs, Scope, UnignoreAgentsArgs, Until};
 pub use watch::{WatchAgentsArgs, WatchResult};
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -205,10 +206,11 @@ to start."
   format!(
     "When the person asks for a new agent or session without naming a program, call start_agent without program \
 and never choose one yourself; a program the person names always goes in program. {default} Every agent start_agent \
-starts appears in the Herdr window, the person's window of agents. Pass the project the person named as cwd (\"an \
-agent for server3\": cwd server3) and leave cwd out when the work belongs to no project (\"search for flights\"); \
-never take a project from what the window or the conversation happens to show when the person did not name it. When \
-start_agent fails, tell the person why: its result says what happened."
+starts appears in the Herdr window, the person's window of agents. Pass the project name or path unchanged as cwd \
+(\"an agent for server3\": cwd server3). The project need not be open: start_agent also looks in the configured \
+project folders. Do not correct the name to match a running agent. Leave cwd out when the work belongs to no \
+project (\"search for flights\"); never infer a project from the window or the conversation. When start_agent \
+fails, tell the person why: its result says what happened."
   )
 }
 
@@ -232,10 +234,9 @@ pub struct StartAgentArgs {
   /// instructions.
   #[serde(default)]
   pub task: Option<String>,
-  /// The project the person named for this work: its name, which may be misspelled or misheard (a space in the Herdr
-  /// window or a project agents work in), or a folder, absolute or starting with `~`. The agent starts there. Leave
-  /// it out when the work belongs to no project: the agent starts in the temporary folder (`/tmp`). Never fill it
-  /// with a project the person did not name.
+  /// The project name or folder the person gave, unchanged, even if misheard or not open. Names match Herdr spaces,
+  /// terminal projects and direct subfolders of the configured project folders. A path must be absolute or start
+  /// with `~`. Never guess a project. Leave cwd out for work with no project to start in the temporary folder (`/tmp`).
   #[serde(default)]
   pub cwd: Option<String>,
   /// A name for its tab in the Herdr window. Default: the program's name.
@@ -301,6 +302,8 @@ pub struct Agents {
   templates: PathBuf,
   /// What `start_agent` runs when no program is named.
   default_program: Option<String>,
+  /// Folders whose immediate subfolders `start_agent` searches by project name.
+  project_folders: Arc<[String]>,
   /// Where commands are looked up for [`Agents::programs`]; `None` is this process's `PATH`.
   search_path: Option<Arc<OsStr>>,
   /// Set by `with_memory`, else the default location on first use.
@@ -470,6 +473,7 @@ impl Agents {
         .join("herdr-core")
         .join("templates"),
       default_program: None,
+      project_folders: Arc::default(),
       search_path: None,
       memory: Arc::new(OnceLock::new()),
       memory_lock: Arc::new(Mutex::new(())),
@@ -664,11 +668,14 @@ impl Agents {
       }
     }
     let mut text = format!(
-      "Projects with agents now, most recently active first: {}. These are the only projects that exist: a project \
-       or agent name the person gives is one of these, possibly misspelled or misheard. Use the one clearly nearest \
-       to it; when you must ask, name only the two or three nearest, never the whole list.",
+      "Projects with agents now, most recently active first: {}. For an existing agent, use the name clearly nearest \
+       to the one the person gives, which may be misspelled or misheard. When you must ask, name only the two or \
+       three nearest, never the whole list.",
       projects.join(", ")
     );
+    if !self.read_only {
+      text.push_str(" For a new agent, pass the project name unchanged as cwd even if it is not on this list.");
+    }
     if !named.is_empty() {
       let _ = write!(text, " Agents with names of their own: {}.", named.join(", "));
     }
@@ -705,6 +712,13 @@ impl Agents {
     self.default_program = program
       .map(|program| program.trim().to_owned())
       .filter(|program| !program.is_empty());
+    self
+  }
+
+  /// Search the immediate subfolders of `folders` when `start_agent` gets a project name rather than a path.
+  #[must_use]
+  pub fn with_project_folders(mut self, folders: Vec<String>) -> Self {
+    self.project_folders = folders.into();
     self
   }
 
@@ -1054,47 +1068,34 @@ impl Agents {
     }
   }
 
-  /// The folder `cwd` names: an existing folder (absolute, or starting with `~`), else the folder of a project matched
-  /// as heard: a space open in the Herdr window, by its name or its folder's, or a folder one of `terminals` works in,
-  /// by its project or the folder's name. A name that matches none is an error that asks which folder: never a guess.
+  /// A path must exist as given. Only a project name can match another spelling or folder.
   async fn folder(&self, cwd: &str, terminals: &[Terminal]) -> Result<(String, Option<String>), String> {
-    let path = expand_home(cwd);
-    if Path::new(&path).is_absolute() && Path::new(&path).is_dir() {
-      return Ok((path, None));
-    }
-    let mut projects: Vec<(String, String)> = self.window.space_folders(PROJECT_LOOKUP).await;
-    for terminal in terminals.iter().filter(|terminal| !terminal.address.contains('/')) {
-      projects.push((overview::project_of(terminal), work_folder(terminal).to_owned()));
-    }
-    let by_folder: Vec<(String, String)> = projects
-      .iter()
-      .map(|(_, folder)| (base_name(folder).to_owned(), folder.clone()))
-      .collect();
-    projects.extend(by_folder);
-    projects.retain(|(name, folder)| !name.is_empty() && !folder.is_empty());
-    projects.sort_unstable();
-    projects.dedup();
-    let mut known: Vec<&str> = projects.iter().map(|(name, _)| name.as_str()).collect();
-    known.dedup();
-    match names::best(base_name(cwd), &known) {
-      NameMatch::Same(name) | NameMatch::Close(name) => {
-        let folder = projects
-          .iter()
-          .find(|(project, _)| project == name)
-          .map_or_else(|| path.clone(), |(_, folder)| folder.clone());
-        let note = (name != cwd).then(|| format!("Matched the project {name} ({folder}) for \"{cwd}\"."));
-        Ok((folder, note))
+    if cwd == "~" || cwd.contains(['/', '\\']) {
+      let path = expand_home(cwd);
+      if Path::new(&path).is_absolute() && tokio::fs::metadata(&path).await.is_ok_and(|entry| entry.is_dir()) {
+        return Ok((path, None));
       }
-      NameMatch::Several(candidates) => Err(format!(
-        "\"{cwd}\" could be the folder of {}. Ask the person which one they mean.",
-        candidates.join(" or ")
-      )),
-      NameMatch::Nothing => Err(format!(
-        "No project or folder named \"{cwd}\" is known: no space in the Herdr window and no agent works in one by \
-         that name. The agent was not started. Ask the person which folder to start it in (an absolute path or one \
-         starting with ~), or leave cwd out for work that belongs to no project."
-      )),
+      return Err(format!(
+        "The agent was not started: \"{cwd}\" is not an existing absolute folder path. Ask the person which folder \
+         to use (an absolute path or one starting with ~)."
+      ));
     }
+    let mut projects = self.window.space_folders(PROJECT_LOOKUP).await;
+    let space_count = projects.len();
+    for terminal in terminals.iter().filter(|terminal| !terminal.address.contains('/')) {
+      let mut name = overview::project_of(terminal);
+      // The `where` label names the space, not every subfolder or worktree its terminals visit.
+      // The working folder still participates under its own basename.
+      if projects.iter().take(space_count).any(|(space, _)| *space == name) {
+        name.clear();
+      }
+      projects.push((name, work_folder(terminal).to_owned()));
+    }
+    let roots = Arc::clone(&self.project_folders);
+    let cwd = cwd.to_owned();
+    tokio::task::spawn_blocking(move || match_project(&cwd, &projects, &roots))
+      .await
+      .map_err(|error| format!("The agent was not started: project lookup failed ({error})."))?
   }
 }
 
@@ -1328,6 +1329,80 @@ fn capitalized(text: &str) -> String {
   chars
     .next()
     .map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+}
+
+/// Search only visible directories directly inside each configured folder. Keep the name of a symlink to a folder.
+fn project_children(roots: &[String]) -> Vec<String> {
+  let mut children = Vec::new();
+  for root in roots {
+    let root = expand_home(root);
+    if !Path::new(&root).is_absolute() {
+      continue;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+      continue;
+    };
+    for entry in entries.flatten() {
+      let Ok(kind) = entry.file_type() else { continue };
+      if !(kind.is_dir() || kind.is_symlink()) || entry.file_name().as_encoded_bytes().starts_with(b".") {
+        continue;
+      }
+      let path = entry.path();
+      if (!kind.is_symlink() || path.is_dir())
+        && let Ok(folder) = path.into_os_string().into_string()
+      {
+        children.push(folder);
+      }
+    }
+  }
+  children
+}
+
+/// Rank all names together so a fuzzy match in the window cannot hide an exact match on disk. Only resolve
+/// aliases among the winning folders: several names can refer to one folder, and one name to several folders.
+fn match_project(cwd: &str, open: &[(String, String)], roots: &[String]) -> Result<(String, Option<String>), String> {
+  let children = project_children(roots);
+  let mut projects: Vec<_> = open
+    .iter()
+    .filter(|(_, folder)| !folder.is_empty())
+    .flat_map(|(name, folder)| [(name.as_str(), folder.as_str()), (base_name(folder), folder.as_str())])
+    .filter(|(name, _)| !name.is_empty())
+    .chain(children.iter().map(|folder| (base_name(folder), folder.as_str())))
+    .collect();
+  let known: Vec<_> = projects.iter().map(|&(name, _)| name).collect();
+  match names::best(cwd, &known) {
+    NameMatch::Same(name) | NameMatch::Close(name) => projects.retain(|&(project, _)| project == name),
+    NameMatch::Several(names) => projects.retain(|(project, _)| names.contains(project)),
+    NameMatch::Nothing => {
+      return Err(format!(
+        "No project or folder named \"{cwd}\" is known. The agent was not started. Ask the person which folder to \
+         start it in (an absolute path or one starting with ~)."
+      ));
+    }
+  }
+  projects.sort_unstable();
+  projects.dedup();
+  if projects.len() > 1 {
+    let mut seen = HashSet::new();
+    projects.retain(|&(_, folder)| {
+      let real = std::fs::canonicalize(folder).unwrap_or_else(|_| PathBuf::from(folder));
+      seen.insert(real)
+    });
+  }
+  if let &[(name, folder)] = projects.as_slice() {
+    let note = (name != cwd).then(|| format!("Matched the project {name} ({folder}) for \"{cwd}\"."));
+    return Ok((folder.to_owned(), note));
+  }
+  let choices = projects
+    .iter()
+    .take(MAX_CANDIDATES)
+    .map(|(name, folder)| format!("{name} ({folder})"))
+    .collect::<Vec<_>>()
+    .join(" or ");
+  Err(format!(
+    "\"{cwd}\" could mean {choices}. The agent was not started. Ask the person which folder they mean, then pass \
+     its path as cwd."
+  ))
 }
 
 /// The last part of a folder path.

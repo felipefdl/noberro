@@ -3,7 +3,6 @@
 use std::time::Duration;
 
 use noberro_agents::Agents;
-use noberro_agents::hc::{HcClient, HcConfig};
 use serde_json::Value;
 
 use super::{CallResult, Listing, Mention, SourceTool, ToolSource, WatchReply};
@@ -45,25 +44,12 @@ impl AgentsSource {
     }
   }
 
-  /// The tools as `settings` ask (the hc executable, read-only, and the default program), starting agents in the
-  /// Herdr window of `herdr_app` always; with that window enabled, also [`SHOW_AGENT`], and the agent in front in the
-  /// session context.
+  /// Agents always start in the Herdr window. Enabling window integration also adds [`SHOW_AGENT`] and the
+  /// agent in front to the session context.
   pub fn from_settings(settings: &AgentsSettings, herdr_app: &HerdrAppSettings) -> Self {
-    let default_program = settings.default_program();
-    let mut key = format!(
-      "agents:hc={}:read_only={}:default_program={default_program:?}:herdr_app={}:home={:?}",
-      settings.hc, settings.read_only, herdr_app.program, herdr_app.home
-    );
-    let agents = Agents::new(
-      HcClient::new(HcConfig::new(settings.hc.clone())),
-      herdr_app.window(),
-      settings.read_only,
-    )
-    .with_default_program(default_program);
+    let key = format!("agents:{settings:?}:window={herdr_app:?}");
+    let agents = settings.tools(herdr_app.window());
     let window = herdr_app.enabled.then(|| herdr_app.clone());
-    if window.is_some() {
-      key.push_str(":window=on");
-    }
     Self { agents, key, window }
   }
 

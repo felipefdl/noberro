@@ -714,7 +714,6 @@ async fn the_known_names_list_projects_with_agents_most_recent_first_and_never_s
     known.starts_with("Projects with agents now, most recently active first: working, lakeside, idleproj,"),
     "{known}"
   );
-  assert!(known.contains("These are the only projects that exist"), "{known}");
   assert!(
     !known.contains("t4") && !known.contains(" x,"),
     "the plain shell in /home/x is no project: {known}"

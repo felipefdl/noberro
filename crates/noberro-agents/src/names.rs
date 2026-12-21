@@ -65,13 +65,8 @@ pub fn ranked<'a>(heard: &str, names: &[&'a str]) -> Vec<&'a str> {
 }
 
 fn distinct<'a>(names: &[&'a str]) -> Vec<&'a str> {
-  let mut distinct: Vec<&'a str> = Vec::with_capacity(names.len());
-  for name in names {
-    if !distinct.contains(name) {
-      distinct.push(name);
-    }
-  }
-  distinct
+  let mut seen = std::collections::HashSet::with_capacity(names.len());
+  names.iter().copied().filter(|name| seen.insert(*name)).collect()
 }
 
 /// Every name with its score against the normalized `key`, best first (ties keep the given order).

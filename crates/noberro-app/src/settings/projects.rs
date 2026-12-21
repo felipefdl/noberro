@@ -1,0 +1,192 @@
+//! The Projects page: folders whose immediate subfolders are projects Noberro can find by name.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Disableable as _, h_flex};
+use gpui_kit::{
+  App, Context, Div, InteractiveElement as _, IntoElement as _, ParentElement as _, PathPromptOptions, SharedString,
+  StatefulInteractiveElement as _, Styled as _, Task, WeakEntity, div,
+};
+
+use super::SettingsView;
+use super::ui::{self, Tone};
+
+pub(super) struct ProjectsPane {
+  home: Option<PathBuf>,
+  picker: Option<Task<()>>,
+  message: Option<(&'static str, Tone)>,
+}
+
+impl ProjectsPane {
+  pub(super) const fn new(home: Option<PathBuf>) -> Self {
+    Self {
+      home,
+      picker: None,
+      message: None,
+    }
+  }
+
+  /// Compare paths under home by their suffix, whether written as `~/...` or picked as an absolute path.
+  fn key<'a>(&self, path: &'a Path) -> &'a Path {
+    let Some(home) = &self.home else {
+      return path;
+    };
+    path
+      .strip_prefix(home)
+      .or_else(|_| path.strip_prefix("~"))
+      .unwrap_or(path)
+  }
+
+  fn additions(&self, folders: &[String], picked: &[PathBuf]) -> Result<Vec<String>, &'static str> {
+    let mut seen: HashSet<_> = folders.iter().map(|folder| self.key(Path::new(folder))).collect();
+    picked
+      .iter()
+      .filter(|path| seen.insert(self.key(path)))
+      .map(|path| {
+        path
+          .to_str()
+          .map(str::to_owned)
+          .ok_or("Choose folders with UTF-8 paths.")
+      })
+      .collect()
+  }
+}
+
+impl SettingsView {
+  fn choose_project_folders(&mut self, cx: &mut Context<Self>) {
+    if self.projects.picker.is_some() {
+      return;
+    }
+    let selection = cx.prompt_for_paths(PathPromptOptions {
+      files: false,
+      directories: true,
+      multiple: true,
+      prompt: Some("Add".into()),
+    });
+    self.projects.message = None;
+    self.projects.picker = Some(cx.spawn(async move |this, cx| {
+      let result = selection.await;
+      let _ = this.update(cx, |view, cx| {
+        view.projects.picker = None;
+        match result {
+          Ok(Ok(Some(paths))) => view.add_project_folders(&paths, cx),
+          Ok(Ok(None)) => {}
+          Ok(Err(_)) | Err(_) => {
+            view.projects.message = Some(("Could not open the folder picker. Try again.", Tone::Bad));
+          }
+        }
+        cx.notify();
+      });
+    }));
+    cx.notify();
+  }
+
+  fn add_project_folders(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+    let folders = &self.model.read(cx).config().agents.project_folders;
+    match self.projects.additions(folders, paths) {
+      Err(error) => self.projects.message = Some((error, Tone::Bad)),
+      Ok(added) if added.is_empty() => self.projects.message = Some(("Already in the list.", Tone::Muted)),
+      Ok(added) => self.model.update(cx, |model, cx| {
+        model.edit(|config| config.agents.project_folders.extend(added), cx);
+      }),
+    }
+  }
+
+  fn remove_project_folder(&mut self, folder: &str, cx: &mut Context<Self>) {
+    self.projects.message = None;
+    let key = self.projects.key(Path::new(folder));
+    self.model.update(cx, |model, cx| {
+      model.edit(
+        |config| {
+          config
+            .agents
+            .project_folders
+            .retain(|known| self.projects.key(Path::new(known)) != key);
+        },
+        cx,
+      );
+    });
+  }
+
+  pub(super) fn projects_page(&self, this: &WeakEntity<Self>, cx: &App) -> Vec<Div> {
+    let (status, tone) = self
+      .projects
+      .message
+      .unwrap_or(("Noberro checks only immediate subfolders.", Tone::Muted));
+    let add = ui::button("add-project-folders", "Add folders...")
+      .disabled(self.projects.picker.is_some())
+      .on_click({
+        let this = this.clone();
+        move |_, _, cx| {
+          let _ = this.update(cx, Self::choose_project_folders);
+        }
+      });
+    let mut rows = vec![ui::row(
+      "Start an agent by project name",
+      Some(ui::status(status, tone, cx)),
+      add,
+    )];
+    let mut seen = HashSet::new();
+    for folder in &self.model.read(cx).config().agents.project_folders {
+      if !seen.insert(self.projects.key(Path::new(folder))) {
+        continue;
+      }
+      let path = SharedString::from(folder.clone());
+      let tooltip = path.clone();
+      let this = this.clone();
+      rows.push(
+        h_flex()
+          .id(path.clone())
+          .w_full()
+          .py_3()
+          .gap_4()
+          .items_center()
+          .child(
+            div()
+              .id("path")
+              .flex_1()
+              .min_w_0()
+              .text_sm()
+              .overflow_hidden()
+              .whitespace_nowrap()
+              .text_ellipsis_middle()
+              .child(path.clone())
+              .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx)),
+          )
+          .child(
+            ui::button("remove-project-folder", "Remove")
+              .accessibility_label(format!("Remove {path} from search folders"))
+              .on_click(move |_, _, cx| {
+                let _ = this.update(cx, |view, cx| view.remove_project_folder(&path, cx));
+              }),
+          )
+          .into_any_element(),
+      );
+    }
+    vec![ui::group(
+      "Search folders",
+      Some("If you keep projects in both ~/Projects and ~/Projects/studio, add both folders.".into()),
+      rows,
+      cx,
+    )]
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn picking_a_listed_folder_and_its_subfolder_adds_only_the_subfolder_once() {
+    let home = PathBuf::from("/home/jordan");
+    let projects = home.join("Projects");
+    let studio = projects.join("studio");
+    let pane = ProjectsPane::new(Some(home));
+    assert_eq!(
+      pane.additions(&["~/Projects/".to_owned()], &[projects, studio.clone(), studio.clone()]),
+      Ok(vec![studio.display().to_string()])
+    );
+  }
+}

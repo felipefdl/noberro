@@ -8,6 +8,7 @@ mod devices;
 mod general;
 mod instructions;
 mod mcp;
+mod projects;
 mod shortcut;
 pub mod ui;
 
@@ -40,6 +41,7 @@ enum Section {
   Audio,
   Shortcuts,
   Agents,
+  Projects,
   Servers,
   Instructions,
   Clients,
@@ -48,11 +50,12 @@ enum Section {
 }
 
 impl Section {
-  const ALL: [Self; 9] = [
+  const ALL: [Self; 10] = [
     Self::Voice,
     Self::Audio,
     Self::Shortcuts,
     Self::Agents,
+    Self::Projects,
     Self::Servers,
     Self::Instructions,
     Self::Clients,
@@ -66,6 +69,7 @@ impl Section {
       Self::Audio => "Audio",
       Self::Shortcuts => "Shortcuts",
       Self::Agents => "Agents",
+      Self::Projects => "Projects",
       Self::Servers => "MCP servers",
       Self::Instructions => "Instructions",
       Self::Clients => "Other clients",
@@ -81,6 +85,7 @@ impl Section {
       Self::Audio => IconName::Mic,
       Self::Shortcuts => IconName::SquareTerminal,
       Self::Agents => IconName::Bot,
+      Self::Projects => IconName::FolderSearch,
       Self::Servers => IconName::Network,
       Self::Instructions => IconName::FileText,
       Self::Clients => IconName::Globe,
@@ -175,6 +180,7 @@ pub struct SettingsView {
   general: general::General,
   audio: audio::AudioPane,
   agents: agents::AgentsPane,
+  projects: projects::ProjectsPane,
   mcp: mcp::McpPane,
   instructions: instructions::InstructionsPane,
   devices: devices::DevicesPane,
@@ -209,6 +215,7 @@ impl SettingsView {
       general,
       audio: audio::AudioPane::new(cx),
       agents,
+      projects: projects::ProjectsPane::new(dirs::home_dir()),
       mcp: mcp::McpPane::default(),
       instructions,
       devices,
@@ -330,6 +337,7 @@ impl Render for SettingsView {
       Section::Audio => self.audio_page(&this, cx),
       Section::Shortcuts => self.shortcuts_page(&this, cx),
       Section::Agents => self.agents_page(&this, cx),
+      Section::Projects => self.projects_page(&this, cx),
       Section::Servers => self.mcp_page(&this, cx),
       Section::Instructions => self.instructions_page(&this, cx),
       Section::Clients => self.clients_page(&this, cx),

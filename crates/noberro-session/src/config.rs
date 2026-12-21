@@ -31,6 +31,7 @@
 //! enabled = true
 //! read_only = false
 //! # default_program = "claude" # what start_agent runs when the person names no program; absent: ask them
+//! # project_folders = ["~/Projects", "~/Projects/studio"] # look for projects one level inside each folder
 //!
 //! [endpoint]
 //! enabled = false
@@ -53,6 +54,7 @@ use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use noberro_agents::hc::{HcClient, HcConfig};
 use serde::{Deserialize, Serialize};
 
 use crate::audio::AudioConfig;
@@ -441,9 +443,20 @@ pub struct AgentsSettings {
   /// command line. Absent: the model asks the person which program to start.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub default_program: Option<String>,
+  /// Folders whose immediate subfolders can be named as projects when starting an agent.
+  #[serde(skip_serializing_if = "Vec::is_empty")]
+  pub project_folders: Vec<String>,
 }
 
 impl AgentsSettings {
+  /// The same agent tools for the voice session and its optional MCP endpoint.
+  pub fn tools(&self, window: noberro_agents::Window) -> noberro_agents::Agents {
+    let hc = HcClient::new(HcConfig::new(self.hc.clone()));
+    noberro_agents::Agents::new(hc, window, self.read_only)
+      .with_default_program(self.default_program())
+      .with_project_folders(self.project_folders.clone())
+  }
+
   /// The default program, trimmed; none when absent or blank.
   pub fn default_program(&self) -> Option<String> {
     self
@@ -462,6 +475,7 @@ impl Default for AgentsSettings {
       read_only: false,
       hc: "hc".to_owned(),
       default_program: None,
+      project_folders: Vec::new(),
     }
   }
 }
@@ -863,6 +877,7 @@ mod tests {
     config.app.debug_logs = true;
     config.app.pause_media = true;
     config.agents.default_program = Some("codex --no-daemon".to_owned());
+    config.agents.project_folders = vec!["~/Projects".to_owned(), "~/Projects/studio".to_owned()];
     config.mcp_servers.push(McpServerConfig {
       label: "files".to_owned(),
       kind: McpKind::Stdio,

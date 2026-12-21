@@ -124,7 +124,7 @@ Work is asynchronous: start or send, then wait or read later. Agents started thr
 | `read_agent` | The last lines of an agent's screen and history: 40 by default, up to 200. | yes |
 | `list_agents` | Live terminals, including shells: project, name, status (`working`, `blocked`, `done`, `idle`, `error`, `none`, `finished`), program, folder, session title, and a handle. `all` adds the ones that exited. | yes |
 | `list_templates` | hc templates: ready-made agent roles by name and description. | yes |
-| `start_agent` | Starts a template or a command line in a tab of the Herdr window, with an optional first task, project (`cwd`), and tab name. | |
+| `start_agent` | Starts a template or command line in a Herdr tab, with an optional first task, project name or folder (`cwd`), and tab name. | |
 | `send_message` | Types a message into an agent, and with `wait_seconds` (up to 50) waits for the turn to end. `agent` takes a project, a name, words of the session title, or a handle. | |
 | `wait_agent` | Waits up to 50 seconds for an agent to stop working and says whether it did. | |
 | `interrupt_agent` | Presses the stop key to try to cancel the current turn and reports what happened. The program may exit, keep working, or give no indication either way. | |
@@ -171,6 +171,9 @@ start_tone = "blip"              # off, blip, pip, rise, step, double, climb, li
 [screen]
 enabled = true                   # look_at_screen and show_screen_to_agent
 
+[agents]
+project_folders = ["~/Projects", "~/Projects/studio"]
+
 [endpoint]
 enabled = false                  # the MCP server, from the menu bar app
 bind = "127.0.0.1:3040"
@@ -187,6 +190,7 @@ headers = ["Authorization"]      # values live in the keychain
 ```
 
 - **Providers.** A switch from the menu or Settings is saved as `provider` and applies to the next conversation; the command has no switch, so set `provider` in the file. Settings plays a sample of each voice.
+- **Projects.** In Settings > Projects, add the folders that contain your projects. For example, add `~/Projects/studio` to say "Start an agent in billing" for `~/Projects/studio/billing`, even if it's not open in Herdr. Noberro checks only the subfolders directly inside each folder you add. If two projects match, it asks which one you mean. Removing a folder from the list leaves its files alone.
 - **Logs.** The menu bar app writes one log per launch to `~/Library/Logs/noberro/` and keeps them 90 days. **Debug logs** in Settings (`[app] debug_logs`) records each conversation in detail. Audio, API keys, the MCP token, and MCP headers never go to a log.
 
 ## Security

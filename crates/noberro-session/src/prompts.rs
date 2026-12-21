@@ -98,8 +98,8 @@ fn section(title: &str, bullets: &[String]) -> Option<String> {
 const SESSION_TITLE: &str = "- An agent's session title is the name it gave its session from its first request: it \
 is never what the agent did, is doing, or finished. What an agent did last is in what it last said.";
 
-const NO_MATCH: &str = "- When a name matches nothing, the tool lists the projects that exist: use the only plausible \
-one, else ask the person which one, naming two or three. Never search other terminals for it.";
+const NO_MATCH: &str = "- When no agent matches, the tool lists projects with agents: use the only plausible one, \
+else ask the person which one, naming two or three. Never search other terminals for it.";
 
 const NOT_FOUND: &str = "Never say that something was not found until all your lookups are done.";
 
@@ -172,9 +172,9 @@ pub fn default_instructions(offered: Offered) -> String {
         "- When it is unclear what a request is about, it is about the person's coding agents: answer it with the \
          agent tools.",
         SESSION_TITLE,
-        "- Names you hear may be misrecognized by speech recognition. The projects that exist are listed under the \
-         agent tools: map what you heard to one of them, and when one is clearly the nearest in sound or spelling, \
-         use it without asking. Pass the name to the tools, which match it and say which one they used.",
+        "- Names you hear may be misrecognized by speech recognition. For an existing agent, use the projects listed \
+         under the agent tools. When one is clearly the nearest in sound or spelling, use it without asking. Pass \
+         the name to the tools, which match it and say which one they used.",
         NO_MATCH,
         "- When the person rejects your answer or repeats a name, pass that name once, exactly as you heard it, to \
          the tool: it resolves the name or lists the nearest projects. Never try other spellings. When it lists \
@@ -1072,9 +1072,9 @@ pub fn backend_instructions(offered: Offered) -> String {
     tools.extend(
       [
         SESSION_TITLE,
-        "- Names in the transcripts may be misrecognized by speech recognition. The projects that exist are listed \
-         under the agent tools: map what was heard to one of them, and when one is clearly the nearest in sound or \
-         spelling, use it without asking. Pass the name to the tools, which match it and say which one they used.",
+        "- Names in the transcripts may be misrecognized by speech recognition. For an existing agent, use the \
+         projects listed under the agent tools. When one is clearly the nearest in sound or spelling, use it without \
+         asking. Pass the name to the tools, which match it and say which one they used.",
         NO_MATCH,
         "- When the person rejects your answer or repeats a name, pass that name once, exactly as heard, to the \
          tool: it resolves the name or lists the nearest projects. Never try other spellings. When it lists them, \

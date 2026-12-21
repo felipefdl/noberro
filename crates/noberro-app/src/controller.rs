@@ -5,8 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use global_hotkey::GlobalHotKeyEvent;
-use noberro_agents::hc::{HcClient, HcConfig};
-use noberro_agents::{Agents, Window};
+use noberro_agents::Window;
 use noberro_mcp_server::token::TokenFile;
 use noberro_mcp_server::{McpServer, server};
 use noberro_remote::{
@@ -426,17 +425,7 @@ impl SpeedSetting for DeviceSpeed {
 async fn serve(endpoint: &EndpointSettings, agents: &AgentsSettings, window: Window) -> std::io::Result<()> {
   let token = TokenFile::default_location()?;
   token.load_or_create()?;
-  let router = server::router(
-    McpServer::new(
-      Agents::new(
-        HcClient::new(HcConfig::new(agents.hc.clone())),
-        window,
-        agents.read_only,
-      )
-      .with_default_program(agents.default_program()),
-    ),
-    token,
-  );
+  let router = server::router(McpServer::new(agents.tools(window)), token);
   let listener = tokio::net::TcpListener::bind(endpoint.bind).await?;
   tracing::info!("MCP endpoint at http://{}/mcp", listener.local_addr()?);
   server::serve_http(listener, router).await
