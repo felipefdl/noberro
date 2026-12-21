@@ -902,6 +902,7 @@ async fn a_session_opens_with_every_tool_and_the_prompt_sections() {
   assert_eq!(provider.setup.api_key, "test-key");
   assert_eq!(provider.setup.model, "grok-voice-latest");
   assert_eq!(provider.setup.voice, "eve");
+  assert!(provider.setup.reasoning);
   assert_eq!(
     provider.setup.delegation, None,
     "the xAI voice model does the work itself"
@@ -921,6 +922,7 @@ async fn a_delegating_provider_gets_a_short_voice_prompt_and_its_backend_the_ses
   let provider = h.providers.last();
   let setup = &provider.setup;
   assert_eq!(setup.model, "gpt-live-1.1");
+  assert!(!setup.reasoning, "extra reasoning is optional on OpenAI");
   assert_eq!(
     tool_names(&setup.tools),
     [
@@ -4136,27 +4138,32 @@ async fn with_the_herdr_window_off_typed_text_goes_at_once_without_a_note() {
 
 #[tokio::test(start_paused = true)]
 async fn the_speaking_speed_opens_with_the_session_and_a_change_waits_for_a_quiet_moment() {
-  let mut config = base_config();
-  config.providers.get_mut("xai").unwrap().speed = noberro_session::config::Speed::new(1.5);
-  let mut h = harness(Options {
-    config: config.clone(),
-    ..Options::default()
-  });
-  let provider = h.talk().await;
-  assert_eq!(provider.setup.speed.value(), 1.5);
-  provider.emit(ProviderEvent::AssistantDelta("Three agents finished".to_owned()));
-  settle().await;
-  config.providers.get_mut("xai").unwrap().speed = noberro_session::config::Speed::new(0.75);
-  h.session.reload(config).await;
-  tokio::time::sleep(Duration::from_secs(20)).await;
-  assert_eq!(h.providers.opened().len(), 1, "never mid-answer");
-  provider.emit(ProviderEvent::TurnDone);
-  h.until(Duration::from_secs(10), |event| {
-    *event == SessionEvent::Phase(Phase::Connecting)
-  })
-  .await;
-  h.phase(Phase::Listening).await;
-  assert_eq!(h.providers.last().setup.speed.value(), 0.75);
+  for id in ["xai", "openai"] {
+    let mut config = base_config();
+    id.clone_into(&mut config.provider);
+    let mut settings = noberro_session::config::ProviderSettings::default_for(id);
+    settings.speed = noberro_session::config::Speed::new(1.5);
+    config.providers.insert(id.to_owned(), settings);
+    let mut h = harness(Options {
+      config: config.clone(),
+      ..Options::default()
+    });
+    let provider = h.talk().await;
+    assert_eq!(provider.setup.speed.value(), 1.5);
+    provider.emit(ProviderEvent::AssistantDelta("Three agents finished".to_owned()));
+    settle().await;
+    config.providers.get_mut(id).unwrap().speed = noberro_session::config::Speed::new(0.75);
+    h.session.reload(config).await;
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(h.providers.opened().len(), 1, "never mid-answer");
+    provider.emit(ProviderEvent::TurnDone);
+    h.until(Duration::from_secs(10), |event| {
+      *event == SessionEvent::Phase(Phase::Connecting)
+    })
+    .await;
+    h.phase(Phase::Listening).await;
+    assert_eq!(h.providers.last().setup.speed.value(), 0.75);
+  }
 }
 
 // MARK: Digests

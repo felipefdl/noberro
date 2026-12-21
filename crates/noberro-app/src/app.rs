@@ -673,8 +673,11 @@ mod tests {
     let mut config = Config::default();
     let mut xai = ProviderSettings::default_for("xai");
     xai.voice = "rex".to_owned();
+    xai.speed = Speed::new(0.75);
     let mut openai = ProviderSettings::default_for("openai");
     openai.language_hint = Some("pt-BR".to_owned());
+    openai.speed = Speed::new(1.25);
+    openai.reasoning = Some(true);
     config.providers.insert("xai".to_owned(), xai.clone());
     config.providers.insert("openai".to_owned(), openai.clone());
     config.save_to(&path).unwrap();

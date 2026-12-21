@@ -1201,7 +1201,7 @@ impl Actor {
       voice: settings.voice,
       instructions: update.instructions,
       language_hint: settings.language_hint.filter(|hint| !hint.is_empty()),
-      reasoning: settings.reasoning,
+      reasoning: settings.reasoning.unwrap_or(true),
       tools: update.tools,
       speed: settings.speed,
       delegation,

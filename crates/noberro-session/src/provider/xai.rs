@@ -35,8 +35,10 @@ pub const VOICE_MODELS: &[&str] = &["grok-voice-latest", "grok-voice-3.0"];
 pub const VISION_MODEL: &str = "grok-4.7";
 /// How long a vision request may take.
 const VISION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-/// The text model for background work (compacting the conversation memory), at low reasoning.
+/// The text model for chat and background work (compacting the conversation memory).
 pub const TEXT_MODEL: &str = "grok-4.5";
+/// Reasoning for spoken and typed replies. Background work uses the lowest supported effort.
+pub(super) const REPLY_EFFORT: &str = "high";
 /// How long a background text request may take.
 const TEXT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 /// Most output tokens of a background text request, reasoning included.
@@ -557,7 +559,7 @@ fn session_payload(setup: &SessionSetup, history: Option<&str>, context: Option<
   json!({
     "voice": setup.voice,
     "instructions": instructions(setup, history, context),
-    "reasoning": {"effort": if setup.reasoning { "high" } else { "none" }},
+    "reasoning": {"effort": REPLY_EFFORT},
     "turn_detection": {"type": "server_vad"},
     "resumption": {"enabled": true},
     "audio": {
@@ -802,7 +804,7 @@ fn text_request(model: &str, instructions: &str, input: &str) -> Value {
 }
 
 /// The lowest reasoning effort `model` accepts, or `None` when it takes no effort setting.
-pub(super) fn reasoning_effort(model: &str) -> Option<&'static str> {
+fn reasoning_effort(model: &str) -> Option<&'static str> {
   if model.contains("non-reasoning") || model.contains("multi-agent") {
     return None;
   }
@@ -988,13 +990,22 @@ mod tests {
   }
 
   #[test]
+  fn spoken_replies_always_use_high_reasoning() {
+    let mut setup = setup(Vec::new());
+    for reasoning in [false, true] {
+      setup.reasoning = reasoning;
+      let payload = session_payload(&setup, None, None);
+      assert_eq!(payload["reasoning"]["effort"], "high");
+    }
+  }
+
+  #[test]
   fn the_session_payload_asks_for_binary_pcm_resumption_and_server_vad() {
     let payload = session_payload(&setup(vec![ProviderTool::WebSearch]), None, None);
     assert_eq!(payload["audio"]["input"]["transport"], "binary");
     assert_eq!(payload["audio"]["output"]["format"]["rate"], 24_000);
     assert_eq!(payload["audio"]["input"]["transcription"]["language_hint"], "pt-BR");
     assert_eq!(payload["resumption"]["enabled"], true);
-    assert_eq!(payload["reasoning"]["effort"], "none");
     assert_eq!(payload["turn_detection"]["type"], "server_vad");
     assert_eq!(payload["tools"][0]["type"], "web_search");
     assert_eq!(payload["tools"][0]["enable_image_understanding"], true);

@@ -80,6 +80,15 @@ mod tests {
     );
 
     "openai".clone_into(&mut config.provider);
+    assert_eq!(
+      SpeedState::of(&config),
+      SpeedState {
+        speed: Speed::new(0.75),
+        adjustable: true
+      }
+    );
+
+    "unknown".clone_into(&mut config.provider);
     assert!(!SpeedState::of(&config).adjustable);
   }
 }

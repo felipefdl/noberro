@@ -540,6 +540,7 @@ impl SettingsView {
     let config = self.model.read(cx).config();
     let info = provider::info(&config.provider);
     let settings = config.provider_settings();
+    let openai = config.provider == "openai";
     let model = &self.model;
     let provider_name = info.map_or("the provider", |info| info.name);
     let providers = PROVIDERS
@@ -574,7 +575,8 @@ impl SettingsView {
     let language = &self.general.language_input;
     let mut speech = vec![self.voice_row(this, &settings.voice, cx)];
     if info.is_some_and(|info| info.speed) {
-      speech.push(speed_row(model, settings.speed));
+      let pace = if openai { "GPT-Live may not speed up." } else { "" };
+      speech.push(speed_row(model, settings.speed, ui::status(pace, Tone::Muted, cx)));
     }
     speech.extend([
       ui::row(
@@ -596,18 +598,21 @@ impl SettingsView {
       }),
     )];
     models.extend(backend_row(model, info, &settings, cx));
-    models.push(ui::row(
-      "Think before answering",
-      Some(ui::help("Give the model more time to reason.", cx)),
-      ui::switch("reasoning", "Think before answering", settings.reasoning, true, {
-        let model = model.clone();
-        move |on, cx| edit_provider(&model, cx, |settings| settings.reasoning = on)
-      }),
-    ));
+    let models_title = settings.reasoning.map_or("Models", |reasoning| {
+      models.push(ui::row(
+        "Think before answering",
+        Some(ui::help("Give the model more time to reason.", cx)),
+        ui::switch("reasoning", "Think before answering", reasoning, true, {
+          let model = model.clone();
+          move |on, cx| edit_provider(&model, cx, |settings| settings.reasoning = Some(on))
+        }),
+      ));
+      "Models and reasoning"
+    });
     let mut groups = vec![
       connection,
       ui::group("Speech", None, speech, cx),
-      ui::group("Models and reasoning", None, models, cx),
+      ui::group(models_title, None, models, cx),
     ];
     groups.extend(search_group(model, info, &settings, cx));
     groups
@@ -1032,7 +1037,7 @@ fn search_group(
 }
 
 /// The speaking speed menu: the presets, and a speed set in the config file that is not one of them.
-fn speed_row(model: &Entity<AppModel>, current: Speed) -> AnyElement {
+fn speed_row(model: &Entity<AppModel>, current: Speed, detail: Div) -> AnyElement {
   let mut options: Vec<(SharedString, SharedString)> = Speed::PRESETS
     .iter()
     .map(|speed| (speed.hundredths().to_string().into(), speed.label().into()))
@@ -1042,7 +1047,7 @@ fn speed_row(model: &Entity<AppModel>, current: Speed) -> AnyElement {
   }
   ui::row(
     "Speaking speed",
-    None,
+    Some(detail),
     ui::menu(
       "voice-speed",
       "Speaking speed",
@@ -1190,9 +1195,9 @@ mod tests {
     let mut config = Config::default();
     config.providers.clear();
     "openai".clone_into(&mut config.provider);
-    provider_block(&mut config).reasoning = true;
+    provider_block(&mut config).reasoning = Some(true);
     let mut expected = ProviderSettings::default_for("openai");
-    expected.reasoning = true;
+    expected.reasoning = Some(true);
     assert_eq!(config.providers.get("openai"), Some(&expected));
     assert!(!config.providers.contains_key("xai"));
   }

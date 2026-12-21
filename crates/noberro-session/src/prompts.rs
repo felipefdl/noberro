@@ -3,6 +3,7 @@
 
 use std::fmt::Write as _;
 
+use crate::config::Speed;
 use crate::provider::ProviderTool;
 use crate::tools::agents::SHOW_AGENT;
 use crate::tools::clipboard::COPY_TO_CLIPBOARD;
@@ -1048,6 +1049,34 @@ pub fn voice_instructions(offered: Offered, services: &[String], language: &str,
     prompt.push_str(custom);
   }
   prompt
+}
+
+/// GPT-Live takes a speaking pace as a direction, not a playback rate. Keep the original prompt at normal speed.
+/// <https://developers.openai.com/api/docs/guides/live-prompting#pace>
+pub(crate) fn paced_voice_instructions(prompt: &str, speed: Speed) -> String {
+  if speed.is_normal() {
+    return prompt.to_owned();
+  }
+  let percent = speed.hundredths().abs_diff(Speed::NORMAL.hundredths());
+  let (direction, delivery) = if speed < Speed::NORMAL {
+    (
+      "slower",
+      "Speak slowly and deliberately, as if someone is writing down each word by hand. Stretch each vowel and \
+       leave room between phrases. Keep this unhurried rhythm through the last word.",
+    )
+  } else if speed == Speed::MAX {
+    (
+      "faster",
+      "Speak at your fastest clear, fluent pace, like a radio announcer finishing a bulletin before the break. \
+       Link words rapidly with minimal pauses and sustain that speed to the last word.",
+    )
+  } else {
+    (
+      "faster",
+      "Speak briskly and fluently. Connect words smoothly and keep pauses brief, pronouncing every word clearly.",
+    )
+  };
+  format!("Speaking pace: {delivery} Aim for {percent}% {direction} than usual.\n\n{prompt}")
 }
 
 const VOICE_CONVERSATION: &str = "# Voice conversation

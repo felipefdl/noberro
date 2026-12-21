@@ -56,7 +56,7 @@ pub const ENDPOINT: &str = "wss://api.openai.com/v1/live/sessions";
 /// The REST API base.
 pub const API_BASE: &str = "https://api.openai.com/v1";
 /// The Live voice models, the default first.
-pub const VOICE_MODELS: &[&str] = &["gpt-live-1.1"];
+pub const VOICE_MODELS: &[&str] = &["gpt-live-1.1", "gpt-live-1.2"];
 /// The Responses models delegated work runs on: the most capable first, then the faster ones.
 pub const BACKEND_MODELS: &[&str] = &["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"];
 /// The voice a session uses when none is named.
@@ -180,14 +180,17 @@ const HISTORY_MESSAGES: usize = 127;
 const HISTORY_BYTES: usize = 16_000;
 
 /// The built-in Live voices: API name, name, presentation, language, regional influence. The API has no call that
-/// lists them: this is the table of the "Managing GPT-Live sessions" guide, after the default voice.
+/// lists them: see <https://developers.openai.com/api/docs/guides/live-conversations#voice-options>.
 const VOICES: &[(&str, &str, &str, &str, &str)] = &[
   (DEFAULT_VOICE, "Marin", "", "", ""),
+  ("yomna", "Yomna", "Feminine", "Arabic", "Egyptian"),
+  ("nader", "Nader", "Masculine", "Arabic", "Egyptian"),
   ("pearl", "Pearl", "Feminine", "English", "Australian"),
   ("quartz", "Quartz", "Feminine", "English", "Australian"),
   ("ripple", "Ripple", "Masculine", "English", "Australian"),
   ("halo", "Halo", "Feminine", "English", "British"),
   ("vesper", "Vesper", "Masculine", "English", "British"),
+  ("aabha", "Aabha", "Feminine", "English", "Indian"),
   ("willow", "Willow", "Feminine", "English", "Irish"),
   ("stone", "Stone", "Masculine", "English", "Irish"),
   ("gleam", "Gleam", "Feminine", "English", "North American"),
@@ -202,6 +205,8 @@ const VOICES: &[(&str, &str, &str, &str, &str)] = &[
   ("hornero", "Hornero", "Masculine", "Spanish", "Argentine"),
   ("luciernaga", "Luciérnaga", "Feminine", "Spanish", "Mexican"),
   ("destello", "Destello", "Masculine", "Spanish", "Mexican"),
+  ("senda", "Senda", "Feminine", "Spanish", "Spain"),
+  ("lino", "Lino", "Masculine", "Spanish", "Spain"),
   ("nuri", "Nuri", "Feminine", "German", ""),
   ("juni", "Juni", "Feminine", "German", ""),
   ("flitz", "Flitz", "Masculine", "German", ""),
@@ -211,6 +216,11 @@ const VOICES: &[(&str, &str, &str, &str, &str)] = &[
   ("harema", "Harema", "Feminine", "Japanese", ""),
   ("shida", "Shida", "Masculine", "Japanese", ""),
   ("noeul", "Noeul", "Feminine", "Korean", ""),
+  ("sandeul", "Sandeul", "Masculine", "Korean", ""),
+  ("bailin", "Bailin", "Feminine", "Mandarin Chinese", ""),
+  ("tanyang", "Tanyang", "Masculine", "Mandarin Chinese", ""),
+  ("yaz", "Yaz", "Feminine", "Turkish", ""),
+  ("orkun", "Orkun", "Masculine", "Turkish", ""),
 ];
 
 type WsSink = Pin<Box<dyn Sink<Message, Error = WsError> + Send>>;
@@ -1286,8 +1296,8 @@ fn pcm_from_bytes(bytes: &[u8]) -> Pcm {
 }
 
 /// The `session` of `session.start`. The Live model gets its own short prompt and the voice; the backend gets the
-/// session prompt, the tools, and the reasoning effort. `history` seeds a resumed conversation. The API has no
-/// setting for the transcription language or the speaking speed, so neither is sent.
+/// session prompt, the tools, and the reasoning effort. `history` seeds a resumed conversation. Apply the pace to
+/// the latest voice prompt here so it survives tool changes and reconnects without accumulating instructions.
 fn session_payload(setup: &SessionSetup, delegation: &Delegation, history: &VecDeque<(Speaker, String)>) -> Value {
   let mut output = Map::new();
   if !setup.voice.is_empty() {
@@ -1295,7 +1305,6 @@ fn session_payload(setup: &SessionSetup, delegation: &Delegation, history: &VecD
   }
   let mut session = json!({
     "model": setup.model,
-    "instructions": delegation.voice_instructions,
     "audio": {
       "format": {"type": "audio/pcm", "rate": SAMPLE_RATE},
       "output": output,
@@ -1312,9 +1321,13 @@ fn session_payload(setup: &SessionSetup, delegation: &Delegation, history: &VecD
       },
     },
   });
-  let input = history_input(history);
-  if let (false, Some(fields)) = (input.is_empty(), session.as_object_mut()) {
-    fields.insert("input".to_owned(), Value::Array(input));
+  if let Some(fields) = session.as_object_mut() {
+    let instructions = prompts::paced_voice_instructions(&delegation.voice_instructions, setup.speed);
+    fields.insert("instructions".to_owned(), Value::String(instructions));
+    let input = history_input(history);
+    if !input.is_empty() {
+      fields.insert("input".to_owned(), Value::Array(input));
+    }
   }
   session
 }
@@ -1843,10 +1856,9 @@ mod tests {
 
   #[test]
   fn the_session_splits_the_prompts_and_sends_only_settings_the_api_has() {
-    let session = payload(
-      &setup(vec![ProviderTool::WebSearch, ProviderTool::XSearch]),
-      &VecDeque::new(),
-    );
+    let mut normal = setup(vec![ProviderTool::WebSearch, ProviderTool::XSearch]);
+    normal.speed = Speed::NORMAL;
+    let session = payload(&normal, &VecDeque::new());
     assert_eq!(session["model"], "gpt-live-1.1");
     assert_eq!(session["instructions"], "Voice prompt.");
     assert_eq!(
@@ -1865,10 +1877,7 @@ mod tests {
     );
     assert!(session.get("input").is_none(), "a new conversation has no history");
     let text = session.to_string();
-    assert!(
-      !text.contains("speed") && !text.contains("pt-BR"),
-      "Live has no speed or language setting: {text}"
-    );
+    assert!(!text.contains("pt-BR"), "Live has no transcription language setting");
     let careful = payload(
       &SessionSetup {
         reasoning: true,

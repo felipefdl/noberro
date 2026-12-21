@@ -178,10 +178,14 @@ struct Request<'a> {
   store: bool,
   include: [&'static str; 1],
   max_output_tokens: u32,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  reasoning: Option<Value>,
+  reasoning: Reasoning,
   tools: &'a [Value],
   input: &'a [Value],
+}
+
+#[derive(Serialize)]
+struct Reasoning {
+  effort: &'static str,
 }
 
 impl Client {
@@ -206,12 +210,9 @@ impl Client {
           .map(|d| d.backend_model.as_str())
           .filter(|model| !model.is_empty())
           .unwrap_or(openai::TEXT_MODEL);
-        (model, Some(openai::backend_effort(self.setup.reasoning, model)))
+        (model, openai::backend_effort(self.setup.reasoning, model))
       }
-      Api::Xai => {
-        let effort = xai::reasoning_effort(xai::TEXT_MODEL).map(|low| if self.setup.reasoning { "high" } else { low });
-        (xai::TEXT_MODEL, effort)
-      }
+      Api::Xai => (xai::TEXT_MODEL, xai::REPLY_EFFORT),
     };
     let combined;
     let instructions = if self.history.is_none() && self.context.is_none() {
@@ -226,7 +227,7 @@ impl Client {
       store: false,
       include: ["reasoning.encrypted_content"],
       max_output_tokens: 8_192,
-      reasoning: effort.map(|effort| json!({"effort": effort})),
+      reasoning: Reasoning { effort },
       tools: &self.tools,
       input,
     })

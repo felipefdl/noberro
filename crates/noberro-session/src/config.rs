@@ -227,8 +227,9 @@ pub struct ProviderSettings {
   /// A BCP-47 language code that biases transcription; absent means automatic.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub language_hint: Option<String>,
-  /// Let the model reason before it answers (slower, more careful).
-  pub reasoning: bool,
+  /// Whether to give the model extra time to reason. Absent when the provider always reasons.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub reasoning: Option<bool>,
   /// Offer the provider's own web search (with image understanding where the provider has it). On by default.
   pub web_search: bool,
   /// Offer the provider's own X search (with image understanding where the provider has it). On by default.
@@ -321,7 +322,7 @@ impl ProviderSettings {
         model: "grok-voice-latest".to_owned(),
         voice: "eve".to_owned(),
         language_hint: None,
-        reasoning: false,
+        reasoning: None,
         web_search: true,
         x_search: true,
         speed: Speed::NORMAL,
@@ -331,7 +332,7 @@ impl ProviderSettings {
         model: first(crate::provider::openai::VOICE_MODELS),
         voice: crate::provider::openai::DEFAULT_VOICE.to_owned(),
         language_hint: None,
-        reasoning: false,
+        reasoning: Some(false),
         web_search: true,
         x_search: false,
         speed: Speed::NORMAL,
@@ -341,7 +342,7 @@ impl ProviderSettings {
         model: String::new(),
         voice: String::new(),
         language_hint: None,
-        reasoning: false,
+        reasoning: None,
         web_search: false,
         x_search: false,
         speed: Speed::NORMAL,
@@ -380,7 +381,7 @@ fn providers_from_file<'de, D: serde::Deserializer<'de>>(
           model: block.model.unwrap_or(defaults.model),
           voice: block.voice.unwrap_or(defaults.voice),
           language_hint: block.language_hint.or(defaults.language_hint),
-          reasoning: block.reasoning.unwrap_or(defaults.reasoning),
+          reasoning: defaults.reasoning.map(|default| block.reasoning.unwrap_or(default)),
           web_search: block.web_search.unwrap_or(defaults.web_search),
           x_search: block.x_search.unwrap_or(defaults.x_search),
           speed: block.speed.unwrap_or(defaults.speed),
@@ -777,8 +778,10 @@ mod tests {
       provider = "openai"
       [providers.xai]
       voice = "ara"
+      reasoning = false
       [providers.openai]
       voice = "halo"
+      reasoning = true
     "#;
     let config = Config::parse(text).unwrap();
     let openai = config.provider_settings();
@@ -786,11 +789,17 @@ mod tests {
     assert_eq!(openai.model, "gpt-live-1.1");
     assert_eq!(openai.backend_model, "gpt-6.3-astra");
     assert!(openai.web_search && !openai.x_search, "OpenAI has no X search");
+    assert_eq!(openai.reasoning, Some(true));
     let xai = &config.providers["xai"];
     assert_eq!((xai.voice.as_str(), xai.model.as_str()), ("ara", "grok-voice-latest"));
     assert_eq!(xai.backend_model, "");
+    assert_eq!(xai.reasoning, None, "a saved off switch cannot disable xAI reasoning");
 
     let saved = toml::to_string_pretty(&config).unwrap();
+    assert!(
+      !saved.contains("reasoning = false"),
+      "the xAI switch is not written back"
+    );
     assert!(
       !saved.contains("backend_model = \"\""),
       "an empty backend model is left out: {saved}"

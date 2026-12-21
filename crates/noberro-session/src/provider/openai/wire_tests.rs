@@ -13,6 +13,7 @@ use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 
 use super::tests::setup;
 use super::*;
+use crate::config::Speed;
 use crate::provider::FunctionSpec;
 
 type Events = mpsc::UnboundedReceiver<ProviderEvent>;
@@ -260,7 +261,8 @@ async fn the_session_starts_with_a_bearer_key_and_audio_flows_both_ways_once_it_
   assert_eq!(start["type"], "session.start");
   let session = &start["session"];
   assert_eq!(session["model"], "gpt-live-1.1");
-  assert_eq!(session["instructions"], "Voice prompt.");
+  let voice = session["instructions"].as_str().unwrap();
+  assert!(voice.contains("50% faster") && voice.ends_with("\n\nVoice prompt."));
   assert_eq!(session["audio"]["format"], json!({"type": "audio/pcm", "rate": 24_000}));
   assert_eq!(session["audio"]["output"]["voice"], "marin");
   assert_eq!(session["delegation"]["type"], "responses");
@@ -284,6 +286,57 @@ async fn the_session_starts_with_a_bearer_key_and_audio_flows_both_ways_once_it_
     json!({"type": "session.input_audio.append", "audio": "AQD//w=="}),
     "audio from before the session was ready is dropped, not queued"
   );
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_live_voice_prompt_gets_the_requested_pace() {
+  let prompt = prompts::voice_instructions(
+    prompts::Offered::default(),
+    &[],
+    "Speak English.",
+    Some("Call me Jordan."),
+  );
+  for (speed, direction) in [
+    (1.0, None),
+    (0.75, Some("25% slower")),
+    (1.25, Some("25% faster")),
+    (1.5, Some("50% faster")),
+  ] {
+    let (dial, mut servers) = dialer();
+    let mut setup = setup(Vec::new());
+    "gpt-live-1.2".clone_into(&mut setup.model);
+    setup.speed = Speed::new(speed);
+    setup
+      .delegation
+      .as_mut()
+      .unwrap()
+      .voice_instructions
+      .clone_from(&prompt);
+    let provider = OpenAiProvider::with_dial(setup, dial).unwrap();
+    let _events = provider.connect();
+    let mut server = servers.accept().await;
+    let start = server.next().await;
+    assert_eq!(start["type"], "session.start");
+    let session = &start["session"];
+    assert_eq!(session["model"], "gpt-live-1.2");
+    let voice = session["instructions"].as_str().unwrap();
+    match direction {
+      Some(direction) => {
+        let prefix = voice
+          .strip_suffix(&prompt)
+          .and_then(|before| before.strip_suffix("\n\n"))
+          .expect("pace precedes the full prompt, including the person's own instructions");
+        assert!(prefix.contains(direction));
+      }
+      None => assert_eq!(voice, prompt),
+    }
+    assert_eq!(session["delegation"]["responses"]["instructions"], "Backend prompt.");
+    assert!(session["delegation"]["responses"].get("speed").is_none());
+    assert!(session["audio"].get("speed").is_none());
+    assert_eq!(session["audio"]["output"], json!({"voice": "marin"}));
+    assert!(session.get("speed").is_none());
+    assert!(session.get("speech_eagerness").is_none());
+  }
 }
 
 #[tokio::test(start_paused = true)]
@@ -669,7 +722,13 @@ async fn typed_text_goes_to_the_backend_as_typed_and_the_voice_is_told() {
 
 #[tokio::test(start_paused = true)]
 async fn tools_and_backend_instructions_change_live_and_the_new_voice_prompt_takes_effect_on_reconnect() {
-  let (provider, _events, mut server, mut servers, _) = started(vec![function("check_agents")]).await;
+  let (provider, _events, mut server, mut servers, first) = started(vec![function("check_agents")]).await;
+  let pace = first["session"]["instructions"]
+    .as_str()
+    .unwrap()
+    .strip_suffix("Voice prompt.")
+    .unwrap();
+  assert!(pace.contains("50% faster"));
   let remote = ProviderTool::RemoteMcp {
     label: "docs".to_owned(),
     url: "https://docs.example.com/mcp".to_owned(),
@@ -691,7 +750,7 @@ async fn tools_and_backend_instructions_change_live_and_the_new_voice_prompt_tak
   let mut new_server = servers.accept().await;
   let start = new_server.next().await;
   assert_eq!(start["type"], "session.start");
-  assert_eq!(start["session"]["instructions"], "Delegate reads.");
+  assert_eq!(start["session"]["instructions"], format!("{pace}Delegate reads."));
   for session in [&update["session"], &start["session"]] {
     assert_eq!(session["delegation"]["type"], "responses");
     let backend = &session["delegation"]["responses"];

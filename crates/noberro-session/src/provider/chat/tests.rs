@@ -61,8 +61,8 @@ fn message(text: &str) -> Value {
 
 #[tokio::test]
 async fn chat_uses_the_text_model_and_offered_tools_without_voice_or_storage() {
-  for api in [Api::Xai, Api::OpenAi] {
-    let (chat, mut requests) = fake(api, setup());
+  for (api, reasoning) in [(Api::Xai, false), (Api::Xai, true), (Api::OpenAi, true)] {
+    let (chat, mut requests) = fake(api, SessionSetup { reasoning, ..setup() });
     let mut events = chat.connect();
     assert_eq!(events.recv().await, Some(ProviderEvent::Ready));
     chat.send_text("What's left?".to_owned());

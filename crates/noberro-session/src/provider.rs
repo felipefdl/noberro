@@ -116,7 +116,7 @@ pub struct SessionSetup {
   pub instructions: String,
   /// A BCP-47 language code that biases transcription.
   pub language_hint: Option<String>,
-  /// Let the model reason before answering.
+  /// Let the model reason before answering. xAI always uses high effort.
   pub reasoning: bool,
   /// The tools.
   pub tools: Vec<ProviderTool>,
@@ -348,7 +348,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
     voice_models: openai::VOICE_MODELS,
     web_search: true,
     x_search: false,
-    speed: false,
+    speed: true,
     vision_model: openai::VISION_MODEL,
     text_model: openai::TEXT_MODEL,
     backend_models: openai::BACKEND_MODELS,
