@@ -1,9 +1,14 @@
 //! Tool output: short plain text sized for a model, voice models included.
 
+mod composer;
+
 use std::fmt::Write as _;
 use std::path::Path;
 
+use crate::harness::Harness;
 use crate::hc::{TemplateInfo, Terminal};
+
+pub(crate) use composer::composer_start;
 
 /// Most characters any tool returns.
 pub const MAX_CHARS: usize = 8_000;
@@ -211,56 +216,20 @@ pub struct Tail {
 /// What a screen read says when the agent's input box was left out.
 pub const INPUT_BOX_NOTE: &str = "[The agent's input box is left out.]";
 
-/// Non-blank rows from the bottom that an agent's input box may take.
-const INPUT_BOX_ROWS: usize = 8;
-
-/// The line where an agent's input box starts in `lines`, if the screen ends with one.
-///
-/// Coding agents draw their input box (composer) at the bottom, and may fill it with a suggested next message that a
-/// screen read cannot tell from typed text. It is the box whose top row starts (after indentation) with `╭` or `┌`,
-/// within the last [`INPUT_BOX_ROWS`] non-blank rows, when every non-blank row from it to the last one starts with a
-/// box-drawing character. The nearest such top row to the bottom is taken, so a tool-call box right above stays. A box
-/// with nothing above it is the program's whole screen, not an input box. Only for terminals that report agent
-/// status: a shell's output is never an input box.
-fn input_box_top(lines: &[&str]) -> Option<usize> {
-  let mut rows = 0;
-  for (at, line) in lines.iter().enumerate().rev() {
-    let row = line.trim_start();
-    if row.is_empty() {
-      continue;
-    }
-    if rows == INPUT_BOX_ROWS || !row.starts_with(is_decoration) {
-      return None;
-    }
-    rows += 1;
-    if row.starts_with(['╭', '┌']) {
-      let content_above = lines.iter().take(at).any(|line| !line.trim().is_empty());
-      return content_above.then_some(at);
-    }
-  }
-  None
-}
-
-/// The lines of `screen`, without the input box at the bottom when `agent` (the terminal reports agent status) and
-/// the screen ends with one; true when it was left out.
-fn without_input_box(screen: &str, agent: bool) -> (Vec<&str>, bool) {
-  let mut lines: Vec<&str> = screen.lines().collect();
-  match input_box_top(&lines).filter(|_| agent) {
-    Some(top) => {
-      lines.truncate(top);
-      (lines, true)
-    }
-    None => (lines, false),
-  }
+/// Unknown, blocked and finished terminals get only generic screen cleanup.
+fn without_input_box(screen: &str, harness: Option<Harness>) -> (&str, bool) {
+  harness
+    .and_then(|app| composer_start(screen, app))
+    .and_then(|start| screen.get(..start))
+    .map_or((screen, false), |body| (body, true))
 }
 
 /// The last `lines` lines of the cleaned screen, dedented and cut to `max_chars` from the end.
 ///
-/// With `agent` (the terminal reports agent status), its input box at the bottom is left out first.
-pub fn screen_tail(text: &str, agent: bool, lines: usize, max_chars: usize) -> Tail {
-  let (kept, input_box) = without_input_box(text, agent);
-  let kept = kept.join("\n");
-  let cleaned = clean_screen(&kept);
+/// Leave out a recognized input box and its footer before counting lines.
+pub fn screen_tail(text: &str, harness: Option<Harness>, lines: usize, max_chars: usize) -> Tail {
+  let (kept, input_box) = without_input_box(text, harness);
+  let cleaned = clean_screen(kept);
   let mut tail = cleaned.get(cleaned.len().saturating_sub(lines)..).unwrap_or_default();
   while let Some((first, rest)) = tail.split_first()
     && first.is_empty()
@@ -281,24 +250,18 @@ pub fn screen_tail(text: &str, agent: bool, lines: usize, max_chars: usize) -> T
   Tail { text, cut, input_box }
 }
 
-/// Private-use characters: icon glyphs that status bars draw and nobody can read aloud.
-const fn is_icon(c: char) -> bool {
-  matches!(c, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{10FFFF}')
-}
-
 /// The end of what an agent last wrote, on one line of at most `max_chars`, from its visible screen.
 ///
-/// With `agent` (the terminal reports agent status), the input box at the bottom is left out; lines with icon glyphs
-/// (status bars) are left out too, then the rest is cleaned and joined.
-pub fn last_said(screen: &str, agent: bool, max_chars: usize) -> String {
-  let (lines, _) = without_input_box(screen, agent);
-  let body: Vec<&str> = lines.into_iter().filter(|line| !line.chars().any(is_icon)).collect();
-  let joined = clean_screen(&body.join("\n"))
-    .iter()
-    .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-    .filter(|line| !line.is_empty())
-    .collect::<Vec<_>>()
-    .join(" ");
+/// Omit the same input area as [`screen_tail`]. An icon alone never identifies a status bar.
+pub fn last_said(screen: &str, harness: Option<Harness>, max_chars: usize) -> String {
+  let (body, _) = without_input_box(screen, harness);
+  let mut joined = String::new();
+  for word in body.lines().map(clean_line).flat_map(str::split_whitespace) {
+    if !joined.is_empty() {
+      joined.push(' ');
+    }
+    joined.push_str(word);
+  }
   let count = joined.chars().count();
   if count <= max_chars {
     return joined;
@@ -392,6 +355,8 @@ mod tests {
       name: Some("review".into()),
       argv: vec!["/usr/local/bin/claude".into(), "--model".into(), "x".into()],
       cwd: "/repo".into(),
+      cols: 80,
+      rows: 24,
       state: "live".into(),
       status: Some(StatusReport {
         state: "working".into(),
@@ -516,23 +481,23 @@ mod tests {
   fn screen_tail_drops_trailing_blanks_and_keeps_the_last_lines() {
     let screen = "one\ntwo  \nthree\n\n   \n\n";
     assert_eq!(
-      screen_tail(screen, true, 2, MAX_CHARS),
+      screen_tail(screen, None, 2, MAX_CHARS),
       Tail {
         text: "two\nthree".to_owned(),
         cut: false,
         input_box: false
       }
     );
-    assert_eq!(screen_tail(screen, true, 40, MAX_CHARS).text, "one\ntwo\nthree");
-    assert_eq!(screen_tail("\n\n", true, 40, MAX_CHARS).text, "");
+    assert_eq!(screen_tail(screen, None, 40, MAX_CHARS).text, "one\ntwo\nthree");
+    assert_eq!(screen_tail("\n\n", None, 40, MAX_CHARS).text, "");
   }
 
   #[test]
   fn screen_tail_cuts_to_the_character_cap_at_a_line_start() {
     let screen = format!("{}\nend line", "é".repeat(20));
-    let tail = screen_tail(&screen, true, 40, 12);
+    let tail = screen_tail(&screen, None, 40, 12);
     assert_eq!((tail.text.as_str(), tail.cut), ("end line", true));
-    let tail = screen_tail(&"ü".repeat(30), true, 40, 10);
+    let tail = screen_tail(&"ü".repeat(30), None, 40, 10);
     assert!(tail.cut);
     assert_eq!(tail.text, "ü".repeat(10));
   }
@@ -571,25 +536,28 @@ mod tests {
       ]
     );
     assert_eq!(
-      screen_tail(&screen, true, 5, MAX_CHARS).text,
+      screen_tail(&screen, None, 5, MAX_CHARS).text,
       "   Output: [2, 3, 5, 7]\n\n     def primes():\n\n> _"
     );
     assert_eq!(
-      screen_tail(&screen, true, 3, MAX_CHARS).text,
+      screen_tail(&screen, None, 3, MAX_CHARS).text,
       "     def primes():\n\n> _"
     );
-    assert_eq!(screen_tail(&screen, true, 2, MAX_CHARS).text, "> _");
+    assert_eq!(screen_tail(&screen, None, 2, MAX_CHARS).text, "> _");
   }
 
   #[test]
   fn last_said_skips_the_input_box_and_status_bars_and_keeps_the_end() {
     let screen = "│ Fixed the parser.            │\n│ All 40 tests pass.           │\n\
                   12:00  \u{f017} 1.0s  \u{f115} main\n╭── model ───╮\n╰─ next task the person is typing\n\n";
-    assert_eq!(last_said(screen, true, 350), "Fixed the parser. All 40 tests pass.");
-    assert_eq!(last_said(screen, true, 20), "...All 40 tests pass.");
+    assert_eq!(
+      last_said(screen, Some(Harness::Omp), 350),
+      "Fixed the parser. All 40 tests pass."
+    );
+    assert_eq!(last_said(screen, Some(Harness::Omp), 20), "...All 40 tests pass.");
     let framed = "╭── opencode ──╮\n│ Done. │\n╰──────────────╯";
     assert_eq!(
-      last_said(framed, true, 350),
+      last_said(framed, Some(Harness::Omp), 350),
       "opencode Done.",
       "a box that fills the screen keeps its text"
     );
@@ -608,7 +576,7 @@ mod tests {
   #[test]
   fn an_idle_agents_suggested_message_is_left_out_of_its_screen() {
     let screen = captured("omp_idle_suggestion");
-    let tail = screen_tail(screen, true, 40, MAX_CHARS);
+    let tail = screen_tail(screen, Some(Harness::Omp), 40, MAX_CHARS);
     assert!(tail.input_box && !tail.cut);
     assert!(!tail.text.contains("fix the slow save path"), "{}", tail.text);
     assert!(
@@ -616,15 +584,15 @@ mod tests {
       "the status row goes with it: {}",
       tail.text
     );
-    assert!(tail.text.contains("that blocks on the main thread."), "{}", tail.text);
-    let said = last_said(screen, true, 350);
+    assert!(tail.text.ends_with("that blocks on the main thread."), "{}", tail.text);
+    let said = last_said(screen, Some(Harness::Omp), 350);
     assert!(said.ends_with("that blocks on the main thread."), "{said}");
     assert!(!said.contains("fix the slow save path"), "{said}");
   }
 
   #[test]
   fn a_tool_call_box_above_the_input_box_stays() {
-    let tail = screen_tail(captured("omp_working_tool_box"), true, 40, MAX_CHARS);
+    let tail = screen_tail(captured("omp_working_tool_box"), Some(Harness::Omp), 40, MAX_CHARS);
     assert!(tail.input_box);
     assert!(
       tail.text.contains("Reading the palette module") && tail.text.contains("Waiting for both slices"),
@@ -637,23 +605,161 @@ mod tests {
   #[test]
   fn a_box_that_is_not_an_input_box_stays() {
     let table = captured("shell_box_table");
-    let tail = screen_tail(table, false, 40, MAX_CHARS);
+    let tail = screen_tail(table, None, 40, MAX_CHARS);
     assert!(!tail.input_box);
     assert!(
       tail.text.contains("name  │ count") && tail.text.ends_with("alpha │  3\n beta  │  5"),
       "{}",
       tail.text
     );
-    assert!(last_said(table, false, 350).ends_with("alpha │ 3 beta │ 5"));
+    assert!(last_said(table, None, 350).ends_with("alpha │ 3 beta │ 5"));
 
     let middle = captured("omp_box_mid_output");
-    let tail = screen_tail(middle, true, 40, MAX_CHARS);
+    let tail = screen_tail(middle, Some(Harness::Omp), 40, MAX_CHARS);
     assert!(!tail.input_box);
     assert!(
       tail.text.contains("Finishing push and launch") && tail.text.ends_with("since the deploy."),
       "{}",
       tail.text
     );
+  }
+
+  #[test]
+  fn only_the_matching_harness_omits_the_draft_and_footer() {
+    for (screen, app, answer, draft) in [
+      (
+        include_str!("../tests/fixtures/screens/claude_idle_suggestion.txt"),
+        Harness::Claude,
+        "● The migration completed. No rows were lost.",
+        "run the import again",
+      ),
+      (
+        include_str!("../tests/fixtures/screens/codex_draft.txt"),
+        Harness::Codex,
+        "• Saved the résumé in the exports folder.",
+        "email a copy",
+      ),
+      (
+        captured("omp_idle_suggestion"),
+        Harness::Omp,
+        "that blocks on the main thread.",
+        "fix the slow save path",
+      ),
+    ] {
+      let tail = screen_tail(screen, Some(app), 1, MAX_CHARS);
+      assert!(tail.input_box && !tail.cut);
+      assert_eq!(tail.text, answer);
+      assert!(last_said(screen, Some(app), MAX_CHARS).ends_with(answer));
+      for other in [None, Some(Harness::Omp), Some(Harness::Claude), Some(Harness::Codex)] {
+        if other != Some(app) {
+          let tail = screen_tail(screen, other, 40, MAX_CHARS);
+          assert!(!tail.input_box && tail.text.contains(draft), "{other:?}: {tail:?}");
+          assert!(last_said(screen, other, MAX_CHARS).contains(draft));
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn plain_font_omp_keeps_the_answer_as_the_suggestion_appears_or_is_accepted() {
+    for draft in ["", " Fix the export", " Fix the export and test it"] {
+      let screen = format!(
+        "Saved the report.\n \u{23f1} 2.8s · 4K tok · $0.01 this turn\n ※ recap: Waiting for the next request.\n\n π > Model > studio > $0.01 ▶───2%────┃────200K─\n╰─{draft}\n"
+      );
+      assert_eq!(last_said(&screen, Some(Harness::Omp), 200), "Saved the report.");
+    }
+  }
+
+  #[test]
+  fn omp_completions_below_a_slash_draft_are_not_the_answer() {
+    let answer = "Thinking set to high.";
+    let header = " π > Model > studio ▶───2%────┃────200K─";
+    for draft in ["/mod", "/model"] {
+      for selected in [0, 4, 9] {
+        let mut screen = format!("{answer}\n{header}\n╰─ {draft}");
+        for i in 0..10 {
+          let marker = if i == selected { "❯ " } else { "  " };
+          screen.push('\n');
+          screen.push_str(marker);
+          screen.push_str("✦ Model   200K │");
+        }
+        let tail = screen_tail(&screen, Some(Harness::Omp), 4, MAX_CHARS);
+        assert!(tail.input_box);
+        assert_eq!(tail.text, answer);
+      }
+    }
+    let wrapped = format!(
+      "{answer}\n{header}\n╰─ {}\n   more text",
+      "x".repeat(header.chars().count() - 3)
+    );
+    assert_eq!(last_said(&wrapped, Some(Harness::Omp), 200), answer);
+    for extra in ["   Indented output", "More output", "❯ 1. Approve\n  2. Cancel"] {
+      let screen = format!("{answer}\n{header}\n╰─ short\n{extra}");
+      assert_eq!(composer_start(&screen, Harness::Omp), None, "{screen}");
+    }
+  }
+
+  #[test]
+  fn omp_word_wrap_uses_display_cells_and_checks_every_continuation() {
+    let header = " π > Model > studio ▶───2%────┃────200K─";
+    // Both phrases occupy 19 cells. The next word fits only without its leading space.
+    let padding = "x".repeat(header.chars().count() - 3 - 19 - "again".len());
+    let answer = "Report saved.";
+    for phrase in ["compare the results", "compare 界界界界 on"] {
+      let screen = format!("{answer}\n{header}\n╰─ {padding}{phrase}\n   again please");
+      let tail = screen_tail(&screen, Some(Harness::Omp), 3, MAX_CHARS);
+      assert!(tail.input_box, "{screen}");
+      assert_eq!(tail.text, answer);
+      assert_eq!(last_said(&screen, Some(Harness::Omp), 200), answer);
+      let extra = format!("{screen}\n   A separate result.");
+      assert_eq!(composer_start(&extra, Harness::Omp), None);
+    }
+  }
+
+  #[test]
+  fn the_first_omitted_byte_includes_indentation_but_not_the_previous_newline() {
+    let body = "Résultat: 7 fichiers.\r\n\r\n";
+    let screen = format!("{body}  › Write tests\r\n\r\n  ? for shortcuts       78% context left\r\n   \r\n");
+    assert_eq!(composer_start(&screen, Harness::Codex), Some(body.len()));
+    assert_eq!(last_said(&screen, Some(Harness::Codex), 350), body.trim());
+  }
+
+  #[test]
+  fn a_permission_prompt_keeps_the_question_and_every_option() {
+    let screen = include_str!("../tests/fixtures/screens/claude_blocked.txt");
+    for harness in [None, Some(Harness::Claude)] {
+      let tail = screen_tail(screen, harness, 40, MAX_CHARS);
+      let said = last_said(screen, harness, MAX_CHARS);
+      assert!(!tail.input_box);
+      for option in [
+        "Do you want to proceed?",
+        "❯ 1. Yes",
+        "2. Yes, and don't ask again",
+        "3. No",
+      ] {
+        assert!(tail.text.contains(option) && said.contains(option), "{option}");
+      }
+    }
+  }
+
+  #[test]
+  fn lookalikes_and_icon_rows_are_output_not_chrome() {
+    for (screen, app) in [
+      (captured("shell_box_table"), Harness::Omp),
+      ("Answer:\n╭── Summary ──╮\n│ 3 passed   │\n╰────────────╯", Harness::Omp),
+      ("Answer:\n──────\n❯ a quotation\n──────\nMore output", Harness::Claude),
+      ("Answer:\n› a quotation\nMore output\n  ? for shortcuts", Harness::Codex),
+      ("Answer:\n› a quotation", Harness::Codex),
+      ("› a whole screen\n  92% context left", Harness::Codex),
+      ("Answer:\n› a quotation\nWe have 25% context left", Harness::Codex),
+    ] {
+      assert_eq!(composer_start(screen, app), None, "{screen}");
+    }
+    let output = "Build report\n\u{f017} The request timed out after 42s.";
+    for app in [None, Some(Harness::Omp), Some(Harness::Claude), Some(Harness::Codex)] {
+      assert_eq!(screen_tail(output, app, 2, MAX_CHARS).text, output);
+      assert_eq!(last_said(output, app, MAX_CHARS), output.replace('\n', " "));
+    }
   }
 
   #[test]

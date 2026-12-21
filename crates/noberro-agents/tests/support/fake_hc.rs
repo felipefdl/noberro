@@ -51,6 +51,7 @@ fn main() -> io::Result<()> {
     .cloned();
   let stdin = io::stdin();
   let mut stdout = io::stdout().lock();
+  let mut keys_sent = 0;
   for line in stdin.lock().lines() {
     let request: Value = serde_json::from_str(&line?).unwrap_or(Value::Null);
     let id = request.get("id").cloned().unwrap_or(Value::Null);
@@ -79,8 +80,21 @@ fn main() -> io::Result<()> {
       .and_then(|path| std::fs::read(path).ok())
       .and_then(|bytes| serde_json::from_slice(&bytes).ok());
     let answered = match &scenario {
+      Some(scenario) if method == "terminal.interrupt" && scenario.get("interrupt").is_some() => {
+        Ok(json!({"key": "esc", "outcome": scenario.get("interrupt")}))
+      }
+      Some(scenario) if method == "terminal.wait" && scenario.get("wait").is_some() => {
+        Ok(scenario.get("wait").cloned().unwrap_or_default())
+      }
+      Some(scenario) if method == "terminal.keys" && scenario.get("keys_error").is_some() => {
+        Err((-32000, "unavailable", "could not press keys".to_owned()))
+      }
+      Some(_) if method == "terminal.keys" => {
+        keys_sent += 1;
+        answer(method, &params)
+      }
       Some(scenario) if matches!(method, "terminal.list" | "terminal.get" | "terminal.read") => {
-        scenario_answer(scenario, method, &params)
+        scenario_answer(scenario, method, &params, keys_sent)
       }
       _ => answer(method, &params),
     };
@@ -99,8 +113,10 @@ fn main() -> io::Result<()> {
 /// `--scenario <file>`: terminals, screens, and machines from a JSON file read for every request, so a test can
 /// change them between calls. With `"lean": true`, `terminal.list` leaves out what a lean core leaves out (labels,
 /// title, `status_ms`, turn) and gives status as a bare word; `terminal.get` always has everything. A terminal listed
-/// in `"unreadable"` answers `terminal.read` with an error.
-fn scenario_answer(scenario: &Value, method: &str, params: &Value) -> Answer {
+/// in `"unreadable"` answers `terminal.read` with an error. `"interrupt"` sets the outcome of `terminal.interrupt`.
+/// `"wait"` supplies the `terminal.wait` result. `"keys_error"` makes `terminal.keys` fail.
+/// `"screens_after_keys"` lists replacement screen maps, one for each successful `terminal.keys` call.
+fn scenario_answer(scenario: &Value, method: &str, params: &Value, keys_sent: usize) -> Answer {
   let terminals = scenario
     .get("terminals")
     .and_then(Value::as_array)
@@ -126,7 +142,9 @@ fn scenario_answer(scenario: &Value, method: &str, params: &Value) -> Answer {
         return Err((-32000, "unavailable", format!("cannot read \"{wanted}\"")));
       }
       let text = scenario
-        .get("screens")
+        .get("screens_after_keys")
+        .and_then(|screens| screens.get(keys_sent.checked_sub(1)?))
+        .or_else(|| scenario.get("screens"))
         .and_then(|screens| screens.get(wanted))
         .cloned()
         .unwrap_or_else(|| json!(""));
@@ -188,6 +206,7 @@ fn answer(method: &str, params: &Value) -> Answer {
       )
     }
     "terminal.interrupt" => Ok(json!({"key": "esc", "outcome": "stopped"})),
+    "terminal.keys" => Ok(json!({"turn": 1})),
     "terminal.put" => {
       let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
       let data = params.get("data").and_then(Value::as_str).unwrap_or_default();

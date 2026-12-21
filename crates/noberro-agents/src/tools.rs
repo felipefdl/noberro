@@ -3,9 +3,11 @@
 mod catalog;
 mod checks;
 mod digests;
+mod queue;
 mod watch;
 
 pub use checks::{CheckAgentsArgs, IgnoreAgentsArgs, Scope, UnignoreAgentsArgs, Until};
+pub use digests::DigestScreen;
 pub use watch::{WatchAgentsArgs, WatchResult};
 
 use std::collections::HashSet;
@@ -23,7 +25,8 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
-use crate::hc::{HcClient, HcError, Terminal, WaitResult};
+use crate::harness::{StopMethod, stop_method};
+use crate::hc::{HcClient, HcError, InterruptResult, Terminal, WaitResult};
 use crate::memory::MemoryFile;
 use crate::names::{self, NameMatch};
 use crate::overview;
@@ -151,20 +154,27 @@ did, from what it last said, in this order: blocked, failed, finished, still wor
 agent did instead of repeating its screen. Then stop and wait for the person.";
 
 const HAND_OVER: &str = "### Hand over work\n\
-Work is asynchronous: start_agent and send_message hand over a task and return quickly, and the agent works on its \
-own. Tell the person that the task was handed over, naming the agent that got it by its project, so they notice at \
-once when it went to the wrong one. Write what you send to an agent (a start_agent task, a send_message text) in \
-the language of that agent's own conversation, and in English when the agent is new or its language is unknown, \
+Work is asynchronous: start_agent, send_message and correct_message return quickly. The agent works on its own. \
+Tell the person that the task was handed over, naming the agent that got it by its project, so they notice at \
+once when it went to the wrong one. Write what you send in the language of that agent's own conversation, \
+and in English when the agent is new or its language is unknown, \
 whatever language the person uses with you. Translate what they want unless they ask for their exact wording. \
 Keep names, paths, code, and commands (including their arguments) exactly as given.";
 
 const FOLLOW_UP: &str = "### Follow up and stop\n\
-Check on an agent you handed work to only when the person asks you to wait for it or asks for its answer, or when \
-you need the answer to carry on; read_agent shows what it printed. Interrupt or stop an agent only when the person \
-asks to stop or cancel its work, never for \"wait\" or \"hold on\". To cancel the current turn, interrupt_agent \
-presses the stop key. Report only what the result confirms: the turn may stop, the program may exit or keep \
-working, or the outcome may be unknown. Use stop_agent only when asked to end the program for good: anything \
-unsaved is lost.";
+When the person corrects or takes back a sent prompt (\"no, I meant ...\"), use correct_message on the original \
+recipient, even if focus moved. Something added to a prompt that stays valid (\"also\", \"and make it ...\") is \
+not a correction, even right after one: use send_message, which stops nothing. Ask if the recipient is unclear. \
+Pass the complete new request in text or leave text out for no replacement. If the prompt was not the last \
+message sent to that agent, pass earlier=true and include everything that still applies from later messages \
+in text. Wrong agent? Leave text out there, then use send_message for the right \
+agent. Report only what the result confirms. A correction never undoes changes. Only if the person asks to undo \
+finished work, make that a new request with send_message. Never guess rewind commands.\n\n\
+Check on work only when asked or when you need the answer to carry on. Use interrupt_agent or stop_agent only \
+when the person asks to stop or cancel work, never for \"wait\" or \"hold on\". To cancel the current turn, \
+interrupt_agent presses the stop key. Report only what the result confirms: the turn may stop, the program may \
+exit or keep working, or the outcome may be unknown. Use stop_agent only when asked to end the program for good: \
+anything unsaved is lost.";
 
 const NAMING: &str = "### Name an agent\n\
 Wherever a tool asks for `agent`, pass the project (enough when it has one agent), the agent's name, words of its \
@@ -184,7 +194,10 @@ const NO_DEFAULT_PROGRAM: &str = "No program was named and no default program is
 to start (a template from list_templates or a command such as claude or codex), then call start_agent again with \
 program.";
 
-/// `send_message`'s answer when the text reports on the person instead of speaking as them.
+const CORRECTION_PREFIX: &str =
+  "Correction: disregard my previous message and anything you started for it. Do this instead: ";
+
+/// Refuse a message or correction that reports on the person instead of speaking as them.
 const NOT_SENT_REPORT: &str = "Not sent: this reads as a report about the person (\"The user wants…\"). Write it in \
 their own voice, as they would type it themselves (\"I want…\", or the request itself), and send it again.";
 
@@ -204,7 +217,7 @@ to start."
     |program| format!("Without program, start_agent starts the default program, {program}."),
   );
   format!(
-    "When the person asks for a new agent or session without naming a program, call start_agent without program \
+    "When the person asks for a new agent or separate session without naming a program, call start_agent without program \
 and never choose one yourself; a program the person names always goes in program. {default} Every agent start_agent \
 starts appears in the Herdr window, the person's window of agents. Pass the project name or path unchanged as cwd \
 (\"an agent for server3\": cwd server3). The project need not be open: start_agent also looks for Git projects \
@@ -259,6 +272,22 @@ pub struct SendMessageArgs {
   pub wait_seconds: Option<u32>,
 }
 
+/// `correct_message` arguments.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CorrectMessageArgs {
+  /// The original recipient: its project (enough when the project has one agent), its name, words of its session
+  /// title, or the handle a tool result gave it. A misspelled or misheard name is matched to the closest one.
+  pub agent: String,
+  /// The complete new request. Leave this out when the person only takes the prompt back or meant it for
+  /// another agent. Then use `send_message` for the intended agent, if any.
+  #[serde(default)]
+  pub text: Option<String>,
+  /// Leave this out for the last message sent to this agent. Set earlier=true for an older prompt. This takes
+  /// back later messages too, so include everything that still applies from them in the complete new request in `text`.
+  #[serde(default)]
+  pub earlier: bool,
+}
+
 /// `read_agent` arguments.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ReadAgentArgs {
@@ -310,6 +339,8 @@ pub struct Agents {
   /// Set by `with_memory`, else the default location on first use.
   memory: Arc<OnceLock<MemoryFile>>,
   memory_lock: Arc<Mutex<()>>,
+  footers: Arc<digests::Footers>,
+  prompts: Arc<queue::Prompts>,
 }
 
 /// A tool as clients see it: what it is called, what it does, what it takes, and how it behaves.
@@ -335,7 +366,7 @@ pub struct ToolDef {
   pub destructive: bool,
   /// Calling it again with the same arguments changes nothing more.
   pub idempotent: bool,
-  /// It hands work to programs that may do anything (`start_agent`, `send_message`).
+  /// It hands work to programs that may do anything (`start_agent`, `send_message`, `correct_message`).
   pub open_world: bool,
 }
 
@@ -478,6 +509,8 @@ impl Agents {
       search_path: None,
       memory: Arc::new(OnceLock::new()),
       memory_lock: Arc::new(Mutex::new(())),
+      footers: Arc::default(),
+      prompts: Arc::default(),
     }
   }
 
@@ -582,6 +615,7 @@ impl Agents {
       "list_templates" => none(self.list_templates().await?),
       "start_agent" => self.start_agent(parse(arguments)?).await?,
       "send_message" => self.send_message(parse(arguments)?).await?,
+      "correct_message" => self.correct_message(parse(arguments)?).await?,
       "read_agent" => self.read_agent(parse(arguments)?).await?,
       "wait_agent" => self.wait_agent(parse(arguments)?).await?,
       "interrupt_agent" => self.interrupt_agent(parse(arguments)?).await?,
@@ -624,7 +658,7 @@ impl Agents {
     } else {
       format!("{message} File: {} ({note})", put.path)
     };
-    match self.send_to(&target, &text, None).await {
+    match self.send_to(&target, text, None).await {
       Ok(text) => ToolOutcome {
         about: vec![target.mention.clone()],
         ..ToolOutcome::text(target.noted(text))
@@ -686,7 +720,7 @@ impl Agents {
         .find(|agent| agent.address == address)
         .map(|agent| (agent, screen))
     }) {
-      let said = screen.map(|screen| shape::last_said(&screen, agent.status.is_some(), overview::LAST_SAID_CHARS));
+      let said = screen.map(|screen| self.footers.view(agent, &screen).last_said(overview::LAST_SAID_CHARS));
       text.push_str("\n\n");
       text.push_str(&in_front_paragraph(&Mention::of(agent), said.as_deref()));
     }
@@ -887,15 +921,104 @@ impl Agents {
       return Err(NOT_SENT_REPORT.to_owned());
     }
     let target = self.target(&args.agent).await?;
-    let text = self.send_to(&target, &args.text, args.wait_seconds).await?;
+    let text = self.send_to(&target, args.text, args.wait_seconds).await?;
     Ok(target.about(text))
   }
 
-  async fn send_to(&self, target: &Target, text: &str, wait_seconds: Option<u32>) -> ToolResult {
+  async fn correct_message(&self, args: CorrectMessageArgs) -> AboutResult {
+    let replacement = args.text.filter(|text| !text.trim().is_empty());
+    if replacement.as_deref().is_some_and(voice::reports_on_person) {
+      return Err(NOT_SENT_REPORT.to_owned());
+    }
+    let target = self.target(&args.agent).await?;
+    let address = target.address.as_str();
+    let who = target.label.as_str();
+    let terminal = self.hc.get(address).await.map_err(|error| failed(&error))?;
+    if !reports_status(&terminal) {
+      return Err(target.noted(format!(
+        "No key pressed or correction sent: {who} does not report agent status."
+      )));
+    }
+    let mut removed = String::new();
+    let turn = match shape::status_word(&terminal) {
+      "working" => {
+        let not_sent = if replacement.is_some() {
+          "The correction was not sent."
+        } else {
+          "Nothing was sent."
+        };
+        let queued = self
+          .remove_queued(&terminal, who, not_sent)
+          .await
+          .map_err(|error| target.noted(error))?;
+        if let Some(prompt) = &queued {
+          let suffix = if prompt.chars().nth(60).is_some() { "..." } else { "" };
+          removed = format!("Removed from the queue: \"{prompt:.60}{suffix}\"\n");
+        }
+        if queued.is_some() && !args.earlier {
+          let Some(text) = replacement else {
+            let result = format!("{removed}Nothing was sent. The running work in {who} was not interrupted.");
+            return Ok(target.about(result));
+          };
+          self
+            .send_prompt(address, terminal.created_ms, text, None)
+            .await
+            .map_err(|error| {
+              target.noted(format!(
+                "{removed}The correction was not sent to {who}. {}",
+                failed(&error)
+              ))
+            })?;
+          let result = format!(
+            "{removed}Sent the corrected prompt to {who}. \
+             It waits behind the work in progress. The running work was not interrupted."
+          );
+          return Ok(target.about(result));
+        }
+        let interrupted = self
+          .stop_turn(&terminal, stop_method(&terminal))
+          .await
+          .map_err(|error| target.noted(format!("{removed}{error} {not_sent}")))?;
+        if interrupted.outcome != "stopped" {
+          return Err(target.noted(format!(
+            "{removed}Pressed {} in {who}: {}. {not_sent}",
+            interrupted.key,
+            interrupted.outcome.replace('_', " ")
+          )));
+        }
+        "Stopped the running turn"
+      }
+      "idle" | "done" => "The earlier turn had already finished",
+      "blocked" => {
+        return Err(target.noted(format!(
+          "Correction not sent: {who} is waiting on a question or permission prompt. The person must answer first."
+        )));
+      }
+      state => return Err(target.noted(format!("Correction not sent: {who} reports status {state}."))),
+    };
+    let Some(text) = replacement else {
+      let result = format!("{removed}{turn} in {who}. Nothing was sent. Nothing the agent already changed was undone.");
+      return Ok(target.about(result));
+    };
+    let marked = format!("{CORRECTION_PREFIX}{text}");
+    if let Err(error) = self.send_prompt(address, terminal.created_ms, marked, None).await {
+      return Err(target.noted(format!(
+        "{removed}{turn}. The correction was not sent to {who}. {}",
+        failed(&error)
+      )));
+    }
+    let text = format!("{removed}{turn}. Sent the correction to {who}. Nothing the agent already changed was undone.");
+    Ok(target.about(text))
+  }
+
+  async fn send_to(&self, target: &Target, text: String, wait_seconds: Option<u32>) -> ToolResult {
     let agent = target.address.as_str();
     let who = target.label.as_str();
     let Some(wait) = wait_seconds.map(|seconds| seconds_capped(seconds, MAX_WAIT_SECONDS)) else {
-      self.hc.send(agent, text, None).await.map_err(|error| failed(&error))?;
+      self
+        .send_prompt(agent, target.created_ms, text, None)
+        .await
+        .map_err(|error| failed(&error))?;
       return Ok(format!(
         "Sent to {who}. It works on it now; check on it later only when the person asks, or when you need its answer \
          to carry on."
@@ -905,29 +1028,27 @@ impl Agents {
     let terminal = self.hc.get(agent).await.map_err(|error| failed(&error))?;
     if reports_status(&terminal) {
       let sent = self
-        .hc
-        .send(agent, text, Some(wait))
+        .send_prompt(agent, terminal.created_ms, text, Some(wait))
         .await
         .map_err(|error| failed(&error))?;
       let summary = sent.wait.map_or_else(
         || format!("{} took the message.", capitalized(who)),
         |waited| wait_summary(who, &waited, wait),
       );
-      return Ok(
-        self
-          .with_tail(agent, terminal.status.is_some(), format!("Sent. {summary}"))
-          .await,
-      );
+      return Ok(self.with_tail(agent, format!("Sent. {summary}")).await);
     }
     let before = self.visible_screen(agent).await.map_err(|error| failed(&error))?;
-    self.hc.send(agent, text, None).await.map_err(|error| failed(&error))?;
+    self
+      .send_prompt(agent, terminal.created_ms, text, None)
+      .await
+      .map_err(|error| failed(&error))?;
     let remaining = wait.saturating_sub(started_at.elapsed());
     let settled = self
       .settle(agent, remaining, Some(before))
       .await
       .map_err(|error| failed(&error))?;
     let summary = self.quiet_summary(who, &settled, remaining, true);
-    Ok(self.with_tail(agent, false, format!("Sent. {summary}")).await)
+    Ok(self.with_tail(agent, format!("Sent. {summary}")).await)
   }
 
   async fn read_agent(&self, args: ReadAgentArgs) -> AboutResult {
@@ -939,7 +1060,9 @@ impl Agents {
       .read(&target.address, raw)
       .await
       .map_err(|error| failed(&error))?;
-    let tail = shape::screen_tail(&screen.text, target.agent, usize_from(lines), MAX_CHARS - 200);
+    let tail = self
+      .read_tail(&target.address, &screen, usize_from(lines), MAX_CHARS - 200)
+      .await;
     let mut text = target
       .note
       .as_ref()
@@ -983,16 +1106,59 @@ impl Agents {
       .await
       .map_err(|error| failed(&error))?;
     let summary = self.quiet_summary(who, &settled, timeout, false);
-    Ok(self.with_tail(agent, false, summary).await)
+    Ok(self.with_tail(agent, summary).await)
+  }
+
+  async fn stop_turn(&self, terminal: &Terminal, method: StopMethod) -> Result<InterruptResult, String> {
+    let address = &terminal.address;
+    if method == StopMethod::CtrlC && shape::status_word(terminal) == "working" {
+      // Ctrl+C with no turn running, or a second one, can exit Grok: press it once, only while it works.
+      self
+        .hc
+        .keys(address, &["ctrl+c"])
+        .await
+        .map_err(|error| failed(&error))?;
+      let waited = self.hc.wait(address, Duration::from_secs(5)).await.map_err(|error| {
+        format!(
+          "Pressed ctrl+c in {address}, but could not confirm the outcome: {}",
+          failed(&error)
+        )
+      })?;
+      let outcome = match (waited.reason.as_str(), waited.status.as_deref()) {
+        ("exit", _) => "exited",
+        ("status", Some(state)) if waited.ended && state != "working" => "stopped",
+        _ => "still_working",
+      };
+      return Ok(InterruptResult {
+        key: "ctrl+c".to_owned(),
+        outcome: outcome.to_owned(),
+      });
+    }
+
+    let interrupted = self.hc.interrupt(address).await.map_err(|error| failed(&error))?;
+    if method == StopMethod::InterruptAndClear && interrupted.outcome == "stopped" {
+      // Claude Code can put the interrupted prompt back where the next message would append to it.
+      self.hc.keys(address, &["ctrl+c"]).await.map_err(|error| {
+        format!(
+          "Stopped the running turn in {address}, but could not clear the prompt: {}",
+          failed(&error)
+        )
+      })?;
+    }
+    Ok(interrupted)
   }
 
   async fn interrupt_agent(&self, args: AgentArgs) -> AboutResult {
     let target = self.target(&args.agent).await?;
+    let terminal = self.hc.get(&target.address).await.map_err(|error| failed(&error))?;
+    let mut method = stop_method(&terminal);
+    if method == StopMethod::InterruptAndClear && !self.claude_input_empty(&terminal.address).await {
+      method = StopMethod::Interrupt;
+    }
     let interrupted = self
-      .hc
-      .interrupt(&target.address)
+      .stop_turn(&terminal, method)
       .await
-      .map_err(|error| failed(&error))?;
+      .map_err(|error| target.noted(error))?;
     let text = format!(
       "Pressed {} in {}: {}.",
       interrupted.key,
@@ -1168,16 +1334,26 @@ impl Agents {
     )
   }
 
-  /// `summary` followed by the end of the agent's cleaned screen, or a note when it cannot be read. With
-  /// `reports_status` (the terminal reports agent status), its input box is left out and a note says so.
-  async fn with_tail(&self, agent: &str, reports_status: bool, summary: String) -> String {
+  /// A history read or wait can outlast the program that started it. Never filter on a stale launch name.
+  async fn read_tail(&self, agent: &str, screen: &crate::hc::ReadResult, lines: usize, chars: usize) -> shape::Tail {
+    if screen.why.as_deref() != Some("blocked")
+      && let Ok(terminal) = self.hc.get(agent).await
+    {
+      return self.footers.view(&terminal, &screen.text).tail(lines, chars);
+    }
+    self.footers.forget(agent, "blocked or no current status");
+    shape::screen_tail(&screen.text, None, lines, chars)
+  }
+
+  /// `summary` followed by the end of the agent's cleaned screen, or a note when it cannot be read.
+  async fn with_tail(&self, agent: &str, summary: String) -> String {
     let raw = u32::try_from(LINES_AFTER_SEND)
       .unwrap_or(u32::MAX)
       .saturating_mul(RAW_LINES_PER_LINE);
     match self.hc.read(agent, raw).await {
       Ok(screen) => {
         let budget = MAX_CHARS.saturating_sub(summary.len() + 30);
-        let tail = shape::screen_tail(&screen.text, reports_status, LINES_AFTER_SEND, budget);
+        let tail = self.read_tail(agent, &screen, LINES_AFTER_SEND, budget).await;
         let note = if tail.input_box {
           format!("\n{}", shape::INPUT_BOX_NOTE)
         } else {
@@ -1250,8 +1426,7 @@ fn first_message(instructions: &str, task: Option<&str>) -> Option<String> {
 /// An agent a tool call names, found by [`Agents::target`].
 struct Target {
   address: String,
-  /// It reports agent status: its input box is left out of screen reads.
-  agent: bool,
+  created_ms: u64,
   /// The agent in words for the result: its program, project, and session title.
   label: String,
   /// Which name was used when the one given was only close.
@@ -1265,7 +1440,7 @@ impl Target {
     let mention = Mention::of(terminal);
     Self {
       address: terminal.address.clone(),
-      agent: terminal.status.is_some(),
+      created_ms: terminal.created_ms,
       label: mention.label.clone(),
       note,
       mention,

@@ -14,8 +14,8 @@ use std::time::Duration;
 use noberro_session::audio::{AudioDevice, AudioOpener, Levels, Pcm};
 use noberro_session::config::{Config, McpRoute, McpServerConfig};
 use noberro_session::prompts::{
-  DEFERRED_OUTPUT, DIGEST_INSTRUCTIONS, Offered, backend_context, backend_instructions, default_instructions,
-  updates_section,
+  CALIBRATION_INSTRUCTIONS, DEFERRED_OUTPUT, DIGEST_INSTRUCTIONS, Offered, backend_context, backend_instructions,
+  default_instructions, updates_section,
 };
 use noberro_session::provider::{
   ProviderEvent, ProviderFactory, ProviderTool, SessionSetup, TextProvider, ToolUpdate, VoiceProvider,
@@ -199,6 +199,8 @@ struct FakeText {
   inputs: Arc<Mutex<Vec<String>>>,
   digests: Arc<Mutex<Vec<String>>>,
   digest_answer: Option<String>,
+  calibration: TextMode,
+  calibrations: Arc<Mutex<Vec<String>>>,
   update: TextMode,
 }
 
@@ -217,6 +219,9 @@ impl TextProvider for FakeText {
     let mode = if instructions == noberro_session::prompts::UPDATE_INSTRUCTIONS {
       self.digests.lock().unwrap().push(input.to_owned());
       self.update.clone()
+    } else if instructions == CALIBRATION_INSTRUCTIONS {
+      self.calibrations.lock().unwrap().push(input.to_owned());
+      self.calibration.clone()
     } else {
       self.inputs.lock().unwrap().push(input.to_owned());
       self.mode.clone()
@@ -238,6 +243,7 @@ struct FakeProviders {
   mode: Arc<AtomicU8>,
   opened: Mutex<Vec<Arc<FakeProvider>>>,
   chats: Mutex<Vec<Arc<FakeProvider>>>,
+  chat_opened: tokio::sync::Notify,
   text: Mutex<TextMode>,
   update: Mutex<TextMode>,
   /// The input of every compaction asked for.
@@ -246,6 +252,8 @@ struct FakeProviders {
   digests: Arc<Mutex<Vec<String>>>,
   /// What every digest answers, instead of "Digest <n>.".
   digest_answer: Mutex<Option<String>>,
+  calibration: TextMode,
+  calibrations: Arc<Mutex<Vec<String>>>,
   /// There is no text model.
   no_text: AtomicBool,
 }
@@ -256,11 +264,14 @@ impl Default for FakeProviders {
       mode: Arc::default(),
       opened: Mutex::default(),
       chats: Mutex::default(),
+      chat_opened: tokio::sync::Notify::new(),
       text: Mutex::new(TextMode::Answer("Last conversation: a talk.".to_owned())),
       update: Mutex::new(TextMode::Answer(update_answer("routine", ""))),
       compactions: Arc::default(),
       digests: Arc::default(),
       digest_answer: Mutex::default(),
+      calibration: TextMode::Fail,
+      calibrations: Arc::default(),
       no_text: AtomicBool::new(false),
     }
   }
@@ -321,6 +332,7 @@ impl ProviderFactory for FakeProviders {
   fn open_chat(&self, provider: &str, setup: SessionSetup) -> Result<Arc<dyn VoiceProvider>, String> {
     let fake = self.make_provider(provider, setup);
     self.chats.lock().unwrap().push(fake.clone());
+    self.chat_opened.notify_one();
     Ok(fake)
   }
 
@@ -336,6 +348,8 @@ impl ProviderFactory for FakeProviders {
       inputs: self.compactions.clone(),
       digests: self.digests.clone(),
       digest_answer: self.digest_answer.lock().unwrap().clone(),
+      calibration: self.calibration.clone(),
+      calibrations: self.calibrations.clone(),
     }))
   }
 }
@@ -458,8 +472,12 @@ impl ToolSource for FakeSource {
   }
 
   /// An agent's screen is one line naming it.
-  fn digest_material(&self, address: String) -> Option<BoxFuture<'_, Result<Option<String>, String>>> {
-    (self.key == "agents").then(|| -> BoxFuture<'_, Result<Option<String>, String>> {
+  fn digest_material<'a>(
+    &'a self,
+    address: &'a str,
+    _text: &'a dyn TextProvider,
+  ) -> Option<BoxFuture<'a, Result<Option<String>, String>>> {
+    (self.key == "agents").then(|| -> BoxFuture<'a, Result<Option<String>, String>> {
       Box::pin(std::future::ready(Ok(Some(format!("Screen of {address}.")))))
     })
   }
@@ -2445,6 +2463,7 @@ fn offer_cases() -> [OfferCase; 6] {
       gone: &[
         "start_agent",
         "send_message",
+        "correct_message",
         "interrupt_agent",
         "stop_agent",
         "show_screen_to_agent",
@@ -2460,6 +2479,7 @@ fn offer_cases() -> [OfferCase; 6] {
         "list_agents",
         "start_agent",
         "send_message",
+        "correct_message",
         "show_screen_to_agent",
         "turn_on_watch",
         "turn_off_watch",
@@ -2591,6 +2611,10 @@ fn assert_model_tools(known: &[&str], tools: &[ProviderTool], instructions: &str
     for (line, tool) in [
       ("- Coding agents:", "check_agents"),
       ("send a message to an agent", "send_message"),
+      (
+        "take back or replace a prompt already sent to an agent",
+        "correct_message",
+      ),
       ("interrupt or stop an agent", "interrupt_agent"),
       ("show an agent in the Herdr window", "show_agent"),
       ("- Screen:", "look_at_screen"),
@@ -2638,6 +2662,7 @@ async fn a_prompt_names_only_the_tools_its_model_is_offered() {
         for tool in [
           "check_agents",
           "send_message",
+          "correct_message",
           "turn_on_watch",
           "turn_off_watch",
           "recent_updates",
@@ -2695,6 +2720,7 @@ async fn read_only_changes_the_tools_and_both_prompts_in_the_open_conversation()
       for name in [
         "start_agent",
         "send_message",
+        "correct_message",
         "interrupt_agent",
         "stop_agent",
         "show_screen_to_agent",
@@ -2708,10 +2734,125 @@ async fn read_only_changes_the_tools_and_both_prompts_in_the_open_conversation()
       assert!(update.instructions.contains("## agents tools"));
       assert_eq!(update.instructions.contains("read-only"), read_only);
       assert_eq!(update.instructions.contains("send_message"), !read_only);
+      assert_eq!(update.instructions.contains("correct_message"), !read_only);
       let context = h.session.context().await;
       assert_eq!(context.contains("send_message"), !read_only, "{context}");
+      assert_eq!(context.contains("correct_message"), !read_only, "{context}");
     }
     assert_eq!(h.providers.opened().len(), 1);
+    h.session.shutdown().await;
+  }
+}
+
+#[tokio::test]
+async fn ambiguous_footers_are_calibrated_once_even_when_the_answer_is_unusable() {
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join("scenario.json");
+  let tail = "Saved the report.\n❯ Write a message\nmode: standard · 34% context";
+  let scenario = json!({
+    "terminals": [{
+      "address": "t1", "state": "live", "argv": ["omp"], "cwd": "/work", "created_ms": 1000,
+      "cols": 100, "rows": 30, "status": {"app": "omp", "state": "done"}
+    }],
+    "screens": {"t1": tail}
+  });
+  std::fs::write(&path, scenario.to_string()).unwrap();
+  for (calibration, expected) in [
+    (TextMode::Answer("2".to_owned()), "Saved the report."),
+    (TextMode::Answer("null".to_owned()), tail),
+    (TextMode::Answer("2\n/new".to_owned()), tail),
+    (TextMode::Answer("99".to_owned()), tail),
+    (TextMode::Fail, tail),
+  ] {
+    let providers = FakeProviders {
+      calibration,
+      ..FakeProviders::default()
+    };
+    let text = providers.text("xai", "test-key".to_owned()).unwrap();
+    let mut config = noberro_agents::hc::HcConfig::new(FAKE_HC);
+    config.args = vec!["connect".into(), "--scenario".into(), path.clone().into()];
+    let agents = noberro_agents::Agents::new(
+      noberro_agents::hc::HcClient::new(config),
+      noberro_agents::Window::new("/nonexistent/herdr-app", None),
+      false,
+    );
+    let registry = noberro_session::tools::Registry::new();
+    registry
+      .sync(vec![Arc::new(noberro_session::tools::agents::AgentsSource::new(
+        agents,
+      ))])
+      .await;
+    for _ in 0..2 {
+      let material = registry.digest_material("t1", text.as_ref()).await.unwrap();
+      assert_eq!(material.as_deref(), Some(expected));
+    }
+    assert_eq!(*providers.calibrations.lock().unwrap(), [tail]);
+    registry.close_all().await;
+  }
+}
+
+#[tokio::test]
+async fn chat_offers_agent_interruption_only_with_write_access() {
+  for read_only in [false, true] {
+    let mut config = settings_config("openai");
+    config.agents.read_only = read_only;
+    let h = settings_harness(config, true);
+    h.session.chat("Interrupt the agent.".to_owned()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), h.providers.chat_opened.notified())
+      .await
+      .expect("the chat opened");
+    let chat = h.providers.chat();
+    let names = tool_names(&chat.setup.tools);
+    assert_eq!(names.iter().any(|name| name == "interrupt_agent"), !read_only);
+    assert_eq!(names.iter().any(|name| name == "correct_message"), !read_only);
+    assert_only_offered(&chat.setup.instructions, &known_tools(), &names, "chat");
+    h.session.shutdown().await;
+  }
+}
+
+#[tokio::test]
+async fn a_correction_stops_a_pending_agent_interruption() {
+  let mut h = settings_harness(settings_config("openai"), true);
+  let provider = h.talk().await;
+  provider.emit(ProviderEvent::Working(true));
+  provider.emit(ProviderEvent::UserTranscript("No, let it finish.".to_owned()));
+  call(&provider, "interrupt", "interrupt_agent", &json!({"agent": "t1"}));
+  h.until(
+    Duration::from_secs(5),
+    |event| matches!(event, SessionEvent::Tool { state: ToolState::Finished { id, .. }, .. } if id == "interrupt"),
+  )
+  .await;
+  let declined = output(&provider, "interrupt");
+  assert!(
+    declined.starts_with("Not run") && declined.contains("let it finish"),
+    "{declined}"
+  );
+  h.session.shutdown().await;
+}
+
+#[tokio::test]
+async fn checking_a_sent_prompt_does_not_authorize_a_pending_replacement() {
+  for tool in ["send_message", "correct_message"] {
+    let mut h = settings_harness(settings_config("openai"), true);
+    let provider = h.talk().await;
+    provider.emit(ProviderEvent::Working(true));
+    provider.emit(ProviderEvent::UserTranscript("No, that wasn't it.".to_owned()));
+    for (id, name, args) in [
+      ("inspect", "read_agent", json!({"agent":"t1"})),
+      ("stale", tool, json!({"agent":"t1","text":"Apply it."})),
+    ] {
+      call(&provider, id, name, &args);
+      h.until(Duration::from_secs(5), |event| {
+      matches!(event, SessionEvent::Tool { state: ToolState::Finished { id: finished, .. }, .. } if finished == id)
+    }).await;
+    }
+    let inspection = output(&provider, "inspect");
+    assert!(inspection.contains("screen of t1"), "{inspection}");
+    let declined = output(&provider, "stale");
+    assert!(
+      declined.starts_with("Not run") && declined.contains("No, that wasn't it."),
+      "{declined}"
+    );
     h.session.shutdown().await;
   }
 }
@@ -4038,6 +4179,43 @@ mod herdr_window {
 
   fn ran(output: &str) -> bool {
     output.starts_with("Sent.") || output.starts_with("Its screen.")
+  }
+
+  #[tokio::test]
+  async fn a_correction_during_agent_lookup_prevents_the_original_send() {
+    let window = FakeWindow::new();
+    let (mut h, provider) = api_put_in_front(&window).await;
+    provider.emit(ProviderEvent::UserSpeechStopped);
+    provider.emit(ProviderEvent::UserTranscript("Tell api to apply it.".to_owned()));
+    provider.emit(ProviderEvent::Working(true));
+    // Queue both events before yielding: the correction reaches the actor before the lookup task runs.
+    super::call(
+      &provider,
+      "old",
+      "send_message",
+      &json!({"agent":"api","text":"Apply it."}),
+    );
+    provider.emit(ProviderEvent::UserTranscript("No, just review it.".to_owned()));
+    h.until(
+      Duration::from_secs(5),
+      |event| matches!(event, SessionEvent::Tool { state: ToolState::Finished { id, .. }, .. } if id == "old"),
+    )
+    .await;
+    let result = output(&provider, "old");
+    assert!(
+      result.starts_with("Not run") && result.contains("just review it"),
+      "{result}"
+    );
+    let revised = call_as(
+      &mut h,
+      &provider,
+      "new",
+      "send_message",
+      json!({"agent":"api","text":"Review it."}),
+    )
+    .await;
+    assert!(ran(&revised) && revised.contains("Review it."), "{revised}");
+    h.session.shutdown().await;
   }
 
   #[tokio::test]

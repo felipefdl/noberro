@@ -243,6 +243,7 @@ async fn initialize_list_and_call_work_without_a_session() {
     names.iter().copied().collect::<std::collections::BTreeSet<_>>(),
     [
       "check_agents",
+      "correct_message",
       "ignore_agents",
       "interrupt_agent",
       "list_agents",
@@ -270,6 +271,11 @@ async fn initialize_list_and_call_work_without_a_session() {
   assert_eq!(
     tool("send_message")["inputSchema"]["required"],
     json!(["agent", "text"])
+  );
+  assert_eq!(tool("correct_message")["inputSchema"]["required"], json!(["agent"]));
+  assert_eq!(
+    tool("correct_message")["inputSchema"]["properties"]["earlier"]["type"],
+    "boolean"
   );
 
   let guide = skill_guide(&server, tools).await;

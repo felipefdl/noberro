@@ -193,7 +193,12 @@ impl Agents {
 
   /// The sentences for the agents at `addresses`, with a gist of each one's visible screen: in full, and plain.
   async fn updates(&self, snapshot: &Snapshot, addresses: &[String]) -> (Vec<String>, Vec<String>) {
-    let mut gists = last_words(&self.hc, addresses.to_vec(), GIST_CHARS).await;
+    let moved = snapshot
+      .agents
+      .iter()
+      .filter(|agent| addresses.contains(&agent.address))
+      .collect();
+    let mut gists = last_words(self, moved, GIST_CHARS).await;
     snapshot
       .agents
       .iter()

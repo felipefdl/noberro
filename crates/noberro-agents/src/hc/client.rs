@@ -14,8 +14,9 @@ use tokio::time::Instant;
 use super::conn::{Conn, Response};
 use super::error::HcError;
 use super::types::{
-  InterruptResult, ListParams, Listing, NoParams, PutParams, PutResult, ReadParams, ReadResult, SendParams, SendResult,
-  ServerStatus, TemplateInfo, TemplatesResult, Terminal, TerminalParams, WaitParams, WaitResult,
+  InterruptResult, KeysParams, KeysResult, ListParams, Listing, NoParams, PutParams, PutResult, ReadParams, ReadResult,
+  SendParams, SendResult, ServerStatus, TemplateInfo, TemplatesResult, Terminal, TerminalParams, WaitParams,
+  WaitResult,
 };
 
 /// Answer time for calls that do not wait on a program.
@@ -167,6 +168,14 @@ impl HcClient {
       timeout: timeout.as_secs_f64(),
     };
     self.call("terminal.wait", &params, timeout + WAIT_SLACK).await
+  }
+
+  /// Presses named keys in the program's current keyboard mode.
+  pub async fn keys(&self, terminal: &str, keys: &[&str]) -> Result<(), HcError> {
+    let _: KeysResult = self
+      .call("terminal.keys", &KeysParams { terminal, keys }, QUICK)
+      .await?;
+    Ok(())
   }
 
   /// Presses the stop key and reports what followed.

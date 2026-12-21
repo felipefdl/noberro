@@ -1,0 +1,6 @@
+● The migration completed. No rows were lost.
+
+────────────────────────────────────────────────────────────
+❯ Try "run the import again"
+────────────────────────────────────────────────────────────
+  ? for shortcuts

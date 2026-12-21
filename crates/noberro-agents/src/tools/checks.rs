@@ -164,17 +164,7 @@ impl Agents {
       .map(|(agent, _, mark)| entry_for(agent, mark, &snapshot.helpers, now))
       .collect();
     overview::arrange(&mut entries, if explicit { usize::MAX } else { overview::FULL_ENTRIES });
-    let (full, short): (Vec<&Entry>, Vec<&Entry>) =
-      entries.iter().partition(|entry| entry.full && stopped(&entry.state));
-    let addresses = |entries: Vec<&Entry>| entries.into_iter().map(|entry| entry.address.clone()).collect();
-    let (mut said, outcomes) = tokio::join!(
-      last_words(&self.hc, addresses(full), LAST_SAID_CHARS),
-      last_words(&self.hc, addresses(short), OUTCOME_CHARS),
-    );
-    said.extend(outcomes);
-    for entry in &mut entries {
-      entry.last_said = said.remove(&entry.address);
-    }
+    self.fill_last_words(&mut entries, &shown).await;
     let heading = match (entries.is_empty(), project) {
       (true, Some(project)) if explicit => format!("No agent in a project matching \"{project}\"."),
       (true, _) if changed_only && !footer.unchanged.is_empty() => "No agent has changed since the last check.".into(),
@@ -198,6 +188,26 @@ impl Agents {
       tracing::warn!(file = %self.memory().path().display(), %error, "cannot save what check_agents reported");
     }
     Ok((prefixed(matched, text), about))
+  }
+
+  async fn fill_last_words(&self, entries: &mut [Entry], shown: &[(Terminal, String, Mark)]) {
+    let full_addresses: HashSet<&str> = entries
+      .iter()
+      .filter(|entry| entry.full && stopped(&entry.state))
+      .map(|entry| entry.address.as_str())
+      .collect();
+    let (full, short) = shown
+      .iter()
+      .map(|(agent, ..)| agent)
+      .partition(|agent| full_addresses.contains(agent.address.as_str()));
+    let (mut said, outcomes) = tokio::join!(
+      last_words(self, full, LAST_SAID_CHARS),
+      last_words(self, short, OUTCOME_CHARS),
+    );
+    said.extend(outcomes);
+    for entry in entries {
+      entry.last_said = said.remove(&entry.address);
+    }
   }
 
   pub(super) async fn ignore_agents(&self, args: IgnoreAgentsArgs) -> ToolResult {
@@ -339,7 +349,7 @@ impl Agents {
       return ("No agents are running.".to_owned(), Vec::new());
     };
     let mut entry = entry_for(&agent, &mark, helpers, now);
-    let mut said = last_words(&self.hc, vec![entry.address.clone()], LATEST_SAID_CHARS).await;
+    let mut said = last_words(self, vec![&agent], LATEST_SAID_CHARS).await;
     entry.last_said = said.remove(&entry.address);
     let text = format!(
       "The most recently active agent:\n{}\n{} {}",
@@ -381,9 +391,11 @@ impl Agents {
       .filter(|machine| machine.state != "connected")
       .map(|machine| machine.name)
       .collect();
+    let agents = enrich(&self.hc, agents).await;
+    self.footers.retain(&agents);
     Ok(Snapshot {
       core,
-      agents: enrich(&self.hc, agents).await,
+      agents,
       helpers,
       plain,
       live_keys,
@@ -420,26 +432,27 @@ async fn enrich(hc: &HcClient, agents: Vec<Terminal>) -> Vec<Terminal> {
 }
 
 /// The end of what each agent last said, from its visible screen only (reading history scrolls a full-screen
-/// program in the person's window), all at once and each bounded. `addresses` are agents: terminals that report agent
-/// status, so their input box is left out.
-pub(super) async fn last_words(hc: &HcClient, addresses: Vec<String>, max_chars: usize) -> HashMap<String, String> {
+/// program in the person's window), all at once and each bounded. Use the status from this snapshot.
+pub(super) async fn last_words(
+  agents: &Agents,
+  terminals: Vec<&Terminal>,
+  max_chars: usize,
+) -> HashMap<String, String> {
   let mut tasks = JoinSet::new();
-  for address in addresses {
-    let hc = hc.clone();
+  for (index, terminal) in terminals.iter().enumerate() {
+    let address = terminal.address.clone();
+    let hc = agents.hc.clone();
     tasks.spawn(async move {
       let screen = tokio::time::timeout(FETCH_BOUND, hc.read(&address, 0)).await;
-      (
-        address,
-        screen
-          .ok()
-          .and_then(Result::ok)
-          .map(|screen| shape::last_said(&screen.text, true, max_chars)),
-      )
+      (index, address, screen.ok().and_then(Result::ok))
     });
   }
   let mut said = HashMap::new();
   while let Some(joined) = tasks.join_next().await {
-    if let Ok((address, Some(text))) = joined {
+    if let Ok((index, address, Some(screen))) = joined
+      && let Some(terminal) = terminals.get(index)
+    {
+      let text = agents.footers.view(terminal, &screen.text).last_said(max_chars);
       said.insert(address, text);
     }
   }

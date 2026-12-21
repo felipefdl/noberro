@@ -407,6 +407,8 @@ mod tests {
   fn terminal(address: &str) -> Terminal {
     Terminal {
       address: address.into(),
+      cols: 80,
+      rows: 24,
       name: None,
       argv: vec![],
       cwd: "/home/x/Projects/working".into(),

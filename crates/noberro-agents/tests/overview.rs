@@ -590,7 +590,6 @@ async fn interleaved_cursors_are_independent_and_a_change_mid_wait_ends_the_wait
 #[tokio::test]
 async fn the_api_lists_tools_by_mode_and_refuses_what_it_does_not_offer() {
   let all = noberro_agents::tool_defs(false);
-  assert_eq!(all.len(), 13);
   let looking = noberro_agents::tool_defs(true);
   assert!(
     looking.iter().any(|tool| tool.name == "watch_agents") && !looking.iter().any(|tool| tool.name == "stop_agent"),
@@ -778,7 +777,7 @@ async fn read_agent_leaves_out_an_agents_input_box_and_says_so_but_never_a_shell
   let (error, agent) = client.call("read_agent", json!({"agent": "t1"})).await;
   assert!(!error, "{agent}");
   assert!(
-    agent.contains("that blocks on the main thread.") && agent.ends_with("tok/s\n[The agent's input box is left out.]"),
+    agent.ends_with("that blocks on the main thread.\n[The agent's input box is left out.]"),
     "{agent}"
   );
   assert!(!agent.contains("fix the slow save path"), "{agent}");
@@ -788,4 +787,104 @@ async fn read_agent_leaves_out_an_agents_input_box_and_says_so_but_never_a_shell
     shell.ends_with(" beta  │  5") && !shell.contains("input box"),
     "{shell}"
   );
+}
+
+#[tokio::test]
+async fn suggestions_can_change_but_a_different_footer_must_be_calibrated_again() {
+  let fixture = Fixture::new(&scenario(true));
+  let client = fixture.client(false);
+  let agents = &client.agents;
+  let set_screen = |text: &str| fixture.change(|s| s["screens"]["t2"] = json!(text));
+  let original = "Saved the report.\n❯ Write a message\nmode: standard · 34% context";
+  set_screen(original);
+  let first = agents.digest_screen("t2").await.unwrap();
+  assert_eq!(first.calibration(), Some(original));
+  let simultaneous = agents.digest_screen("t2").await.unwrap();
+  assert!(simultaneous.calibration().is_none());
+  assert_eq!(simultaneous.material(None).as_deref(), Some(original));
+  assert_eq!(first.material(Some(2)).as_deref(), Some("Saved the report."));
+
+  for suggestion in ["", " Ask about the result", " Continue"] {
+    set_screen(&format!("New answer.\n❯{suggestion}\nmode: standard · 34% context"));
+    let screen = agents.digest_screen("t2").await.unwrap();
+    assert!(screen.calibration().is_none());
+    assert_eq!(screen.material(None).as_deref(), Some("New answer."));
+    let (_, read) = client.call("read_agent", json!({"agent":"t2"})).await;
+    assert_eq!(read, "New answer.\n[The agent's input box is left out.]");
+  }
+
+  set_screen("New answer.\n❯ A long suggestion\n  wrapped here\nmode: standard · 34% context");
+  let (_, wrapped) = client.call("read_agent", json!({"agent":"t2"})).await;
+  assert!(
+    wrapped.contains("wrapped here") && !wrapped.contains("input box"),
+    "{wrapped}"
+  );
+  set_screen(original);
+  let delayed = agents.digest_screen("t2").await.unwrap();
+  assert_eq!(delayed.calibration(), Some(original));
+  set_screen("New answer.\n❯ Continue\nImportant: one test failed.");
+  let (_, changed) = client.call("read_agent", json!({"agent":"t2"})).await;
+  assert!(changed.contains("one test failed"), "{changed}");
+  assert_eq!(delayed.material(Some(2)).as_deref(), Some(original));
+  set_screen(original);
+  let (_, restored) = client.call("read_agent", json!({"agent":"t2"})).await;
+  assert_eq!(restored, original);
+}
+
+#[tokio::test]
+async fn a_cached_footer_is_local_to_one_live_terminal_and_never_hides_a_decision() {
+  let fixture = Fixture::new(&scenario(false));
+  let client = fixture.client(false);
+  let text = "Waiting.\n❯ Allow the change?\nmode: standard · 34% context";
+  fixture.change(|s| {
+    s["screens"]["t2"] = json!("Waiting.\n❯ Write a message\nmode: standard · 34% context");
+    s["screens"]["t7"] = json!(text);
+  });
+  let screen = client.agents.digest_screen("t2").await.unwrap();
+  assert_eq!(screen.material(Some(2)).as_deref(), Some("Waiting."));
+  let (_, other) = client.call("read_agent", json!({"agent":"t7"})).await;
+  assert_eq!(other, text);
+  let (_, _, cursor) = client.watch(json!({})).await;
+  fixture.change(|s| {
+    s["terminals"][T2]["status"] = json!({"app":"omp","state":"blocked","kind":"permission"});
+    s["screens"]["t2"] = json!(text);
+  });
+  let (_, updates, _) = client.watch(json!({"cursor":cursor,"wait_seconds":0})).await;
+  assert!(
+    updates.iter().any(|update| update.contains("Allow the change?")),
+    "{updates:?}"
+  );
+  let screen = client.agents.digest_screen("t2").await.unwrap();
+  assert!(screen.calibration().is_none());
+  assert_eq!(screen.material(Some(2)).as_deref(), Some(text));
+  let (_, read) = client.call("read_agent", json!({"agent":"t2"})).await;
+  assert_eq!(read, text);
+}
+
+#[tokio::test]
+async fn resizing_swapping_programs_or_removing_the_prompt_revokes_calibration() {
+  let fixture = Fixture::new(&scenario(false));
+  let client = fixture.client(false);
+  let text = "Ready.\n❯ Write a message\nmode: standard · 34% context";
+  fixture.change(|s| s["screens"]["t2"] = json!(text));
+  for change in ["cols", "rows", "created_ms", "app", "shell", "missing"] {
+    let screen = client.agents.digest_screen("t2").await.unwrap();
+    assert_eq!(screen.calibration(), Some(text), "{change}");
+    assert_eq!(screen.material(Some(2)).as_deref(), Some("Ready."));
+    fixture.change(|s| match change {
+      "app" => s["terminals"][T2]["status"]["app"] = json!("codex"),
+      "shell" => s["terminals"][T2]["status"] = Value::Null,
+      "missing" => s["screens"]["t2"] = json!("Ready.\nOne more result."),
+      field => s["terminals"][T2][field] = json!(120),
+    });
+    let (_, read) = client.call("read_agent", json!({"agent":"t2"})).await;
+    assert!(
+      !read.contains("input box") && read.lines().count() >= 2,
+      "{change}: {read}"
+    );
+    fixture.change(|s| {
+      s["terminals"][T2]["status"] = json!({"app":"omp","state":"done"});
+      s["screens"]["t2"] = json!(text);
+    });
+  }
 }

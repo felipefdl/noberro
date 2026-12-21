@@ -125,6 +125,10 @@ The menu bar app serves the same endpoint while **Share my agent tools** is on i
 
 Work is asynchronous: start or send, then wait or read later. Agents started through Noberro live in the Herdr window and keep running after Noberro exits.
 
+Noberro recognizes omp, Claude Code, and Codex from the program reporting status in each terminal. It leaves recognized input boxes and suggestions out of agent output, but keeps permission prompts and questions when the agent is blocked. If a layout is unfamiliar, the session's text model can check the bottom of the visible screen during a background summary. Standalone MCP uses only built-in recognition.
+
+If you correct a prompt you already sent, Noberro sends the replacement to the original agent, even if you switched windows. If the agent is still working, Noberro presses its stop key and sends the correction only if the turn stops. If the agent is waiting for an answer or permission, answer it first. A correction does not rewind the conversation or undo changes.
+
 | Tool | What it does | `--read-only` |
 | --- | --- | --- |
 | `skill` | The guide to the tools below: what each one is for and how to work with agents through them. The server's instructions and the tool's own description tell a model to call it before any other tool. | yes |
@@ -134,6 +138,7 @@ Work is asynchronous: start or send, then wait or read later. Agents started thr
 | `list_templates` | hc templates: ready-made agent roles by name and description. | yes |
 | `start_agent` | Starts a template or command line in a Herdr tab, with an optional first task, project name or folder (`cwd`), and tab name. | |
 | `send_message` | Types a message into an agent, and with `wait_seconds` (up to 50) waits for the turn to end. `agent` takes a project, a name, words of the session title, or a handle. | |
+| `correct_message` | Takes back a sent prompt. Pass the complete new request in `text` or omit it for no replacement. Wrong agent? Omit `text` there, then use `send_message` for the right agent. If the prompt was not the last message sent to that agent, pass `earlier=true` and include everything that still applies from later messages in `text`. This removes the last message if queued, then stops the running turn. Otherwise, removing the last message from the queue leaves the running turn alone. With no queue, either mode stops a running turn. Refuses if it cannot identify the queued message. Never undoes changes. Only if the person asks to undo finished work, make that a new request with `send_message`. | |
 | `wait_agent` | Waits up to 50 seconds for an agent to stop working and says whether it did. | |
 | `interrupt_agent` | Presses the stop key to try to cancel the current turn and reports what happened. The program may exit, keep working, or give no indication either way. | |
 | `stop_agent` | Ends the agent's program. | |

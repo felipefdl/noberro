@@ -1,0 +1,10 @@
+› After that, say QUEUED-KIWI.
+
+• Counting passage words (1m 19s • esc to interrupt)
+  └ Tip: Use /export to save your conversation as Markdown.
+
+
+› Ask Codex to do anything
+
+  GPT-6.3-Astra xhigh · /tmp/Studio · Write canal history essay
+  ← for agents · ? for shortcuts                                                                                                                                              ⚠ 2 warnings · f2 to view

@@ -852,29 +852,35 @@ impl Actor {
     }
   }
 
+  /// A spoken correction can arrive before a call or while we resolve its recipient. Keep reads
+  /// available to check a delivery, but send the new words back before letting a stale write through.
+  fn declined_after_correction(&mut self, call_id: &str, name: &str) -> bool {
+    let Some(words) = self.work.words.take_if(|_| self.registry.changes(name)) else {
+      return false;
+    };
+    tracing::info!(%name, "function call not run: the user spoke again before it was made");
+    let output = prompts::unconfirmed_call(&words);
+    self.emit(SessionEvent::Tool {
+      name: name.to_owned(),
+      state: ToolState::Finished {
+        id: call_id.to_owned(),
+        output: output.clone(),
+        is_error: false,
+      },
+    });
+    self.send_output(call_id.to_owned(), output);
+    true
+  }
+
   /// The backend, or the model itself, calls a function.
   fn function_call(&mut self, call_id: String, name: String, arguments: String) {
     self.close_open_line();
     tracing::info!(%name, arguments = prompts::compact_arguments(&arguments).as_deref().unwrap_or(""), "function call");
     tracing::debug!(%name, %call_id, %arguments, "function call in full");
-    if self.registry.changes(&name)
-      && let Some(words) = self.work.words.take()
-    {
-      // The user spoke after asking for this and before the backend got to it: the call may belong to a
-      // request they replaced. The API cannot cancel backend work, so the call is declined once, truthfully,
-      // with their words, and the backend decides again.
-      tracing::info!(%name, "function call not run: the user spoke again before it was made");
-      let output = prompts::unconfirmed_call(&words);
-      self.emit(SessionEvent::Tool {
-        name,
-        state: ToolState::Finished {
-          id: call_id.clone(),
-          output: output.clone(),
-          is_error: false,
-        },
-      });
-      self.send_output(call_id, output);
-    } else if name == prompts::END_CONVERSATION && self.chat.is_some() {
+    if self.declined_after_correction(&call_id, &name) {
+      return;
+    }
+    if name == prompts::END_CONVERSATION && self.chat.is_some() {
       self.send_output(call_id, format!("Error: unknown tool {name}."));
     } else if name == prompts::END_CONVERSATION {
       self.end_conversation(call_id, &arguments);
@@ -892,7 +898,8 @@ impl Actor {
       self.watch_tool(call_id, &arguments, true);
     } else if name == prompts::TURN_OFF_WATCH {
       self.watch_tool(call_id, &arguments, false);
-    } else if self.turns.front_moved.is_some() {
+    } else if self.turns.front_moved.is_some() && name != "correct_message" {
+      // A correction follows the prompt it replaces to its recipient, whichever agent is in front now.
       self.check_call_target(call_id, name, arguments);
     } else {
       self.run_function(call_id, name, arguments);
@@ -956,6 +963,9 @@ impl Actor {
     let Some(run) = self.tools.remove(&call_id) else {
       return;
     };
+    if self.declined_after_correction(&call_id, &run.name) {
+      return;
+    }
     let other = match (result, &self.turns.front_moved) {
       (Some(Ok(agent)), Some(front)) if agent.address != front.address => agent,
       _ => {
@@ -2344,7 +2354,7 @@ impl Actor {
         return;
       };
       let started = std::time::Instant::now();
-      let material = registry.digest_material(&agent.address).await;
+      let material = registry.digest_material(&agent.address, text.as_ref()).await;
       let reviewed = review.is_some();
       let result = if let Some((report, request, language)) = review {
         // A disappearing terminal need not cost us the watcher's original report.

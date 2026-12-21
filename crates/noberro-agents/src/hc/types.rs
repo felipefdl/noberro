@@ -11,6 +11,16 @@ pub(super) struct TerminalParams<'a> {
 }
 
 #[derive(Serialize)]
+pub(super) struct KeysParams<'a> {
+  pub terminal: &'a str,
+  pub keys: &'a [&'a str],
+}
+
+/// A key press is acknowledged before its effect on the turn is known.
+#[derive(Deserialize)]
+pub(super) struct KeysResult {}
+
+#[derive(Serialize)]
 pub(super) struct ListParams {
   pub all: bool,
 }
@@ -71,6 +81,12 @@ pub struct Terminal {
   pub cwd: String,
   /// `live` or `finished`.
   pub state: String,
+  /// Screen width in columns, or zero when the terminal listing omitted it.
+  #[serde(default)]
+  pub cols: u16,
+  /// Screen height in rows, or zero when the terminal listing omitted it.
+  #[serde(default)]
+  pub rows: u16,
   /// The status its program last reported; absent for programs that report none.
   #[serde(default)]
   pub status: Option<StatusReport>,
