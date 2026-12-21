@@ -62,7 +62,7 @@ impl ServerHandler for McpServer {
   fn get_info(&self) -> ServerConfig {
     ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
       .with_server_info(Implementation::new(IMPLEMENTATION_NAME, env!("CARGO_PKG_VERSION")))
-      .with_instructions(self.agents.instructions())
+      .with_instructions(self.agents.intro())
   }
 
   fn list_tools(

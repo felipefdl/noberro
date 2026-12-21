@@ -145,7 +145,7 @@ pub fn agent_list(terminals: &[Terminal], now_ms: u64) -> String {
 /// The templates, one per line.
 pub fn template_list(templates: &[TemplateInfo]) -> String {
   if templates.is_empty() {
-    return "No templates. Start an agent with a command line instead, such as `claude`.".to_owned();
+    return "No templates.".to_owned();
   }
   let lines: Vec<String> = templates
     .iter()

@@ -169,7 +169,8 @@ async fn the_default_check_lists_recent_agents_by_what_needs_the_person_and_coun
   let (error, first) = client.call("check_agents", json!({})).await;
   assert!(!error, "{first}");
   assert!(
-    first.starts_with("5 agents changed since the last check: 1 needs you, 2 finished, 1 still working, 1 idle.\n"),
+    first
+      .starts_with("5 agents changed since the last check: 1 needs the person, 2 finished, 1 still working, 1 idle.\n"),
     "{first}"
   );
   let order: Vec<usize> = ["t3", "t2", "homeserver/t10", "t1", "t7"]
@@ -182,8 +183,8 @@ async fn the_default_check_lists_recent_agents_by_what_needs_the_person_and_coun
   );
   assert!(
     first.contains(
-      "- project working: the omp agent of the session titled \"Task of t3\" is blocked and needs you (3 days). Last \
-       said: \"Allow writing"
+      "- project working: the omp agent of the session titled \"Task of t3\" is blocked and needs the person (3 \
+       days). Last said: \"Allow writing"
     ),
     "{first}"
   );
@@ -219,7 +220,7 @@ async fn the_default_check_lists_recent_agents_by_what_needs_the_person_and_coun
     "{second}"
   );
   assert!(
-    second.contains("5 unchanged since the last check: 1 needs you, 2 finished, 1 still working, 1 idle."),
+    second.contains("5 unchanged since the last check: 1 needs the person, 2 finished, 1 still working, 1 idle."),
     "{second}"
   );
 
@@ -461,6 +462,7 @@ async fn read_only_offers_the_overview_tools() {
       "list_agents",
       "list_templates",
       "read_agent",
+      "skill",
       "unignore_agents",
       "watch_agents"
     ]
@@ -588,7 +590,7 @@ async fn interleaved_cursors_are_independent_and_a_change_mid_wait_ends_the_wait
 #[tokio::test]
 async fn the_api_lists_tools_by_mode_and_refuses_what_it_does_not_offer() {
   let all = noberro_agents::tool_defs(false);
-  assert_eq!(all.len(), 12);
+  assert_eq!(all.len(), 13);
   let looking = noberro_agents::tool_defs(true);
   assert!(
     looking.iter().any(|tool| tool.name == "watch_agents") && !looking.iter().any(|tool| tool.name == "stop_agent"),
@@ -601,6 +603,12 @@ async fn the_api_lists_tools_by_mode_and_refuses_what_it_does_not_offer() {
   let fixture = Fixture::new(&scenario(false));
   let client = fixture.client(true);
   assert!(client.agents.instructions().contains("read-only"));
+  let (error, guide) = client.call("skill", json!({})).await;
+  assert!(
+    !error && guide.contains("- check_agents: ") && guide.contains("read-only") && !guide.contains("- stop_agent: "),
+    "{guide}"
+  );
+  assert!(!guide.contains("- skill"), "the guide does not list itself: {guide}");
   let (error, text) = client.call("stop_agent", json!({"agent": "t1"})).await;
   assert!(error && text == "There is no tool named stop_agent.", "{text}");
   let (error, text) = client.call("no_such_tool", json!({})).await;
@@ -654,7 +662,7 @@ async fn misheard_projects_resolve_and_unknown_ones_list_the_projects_that_exist
     "{far}"
   );
   assert!(
-    far.contains("working") && far.contains("lakeside") && far.contains("ask the user"),
+    far.contains("working") && far.contains("lakeside") && far.contains("ask the person"),
     "{far}"
   );
   assert!(!far.contains("[handle"), "candidates are names, not handles: {far}");
@@ -704,7 +712,7 @@ async fn the_known_names_add_the_agent_in_front_in_the_herdr_window() {
   assert!(
     paragraph.contains("what this agent is doing (from what it last said, never from its session title)")
       && paragraph.contains("read_agent")
-      && paragraph.contains("Never say its handle."),
+      && paragraph.contains("Its handle is for tool calls only."),
     "{paragraph}"
   );
   assert!(!paragraph.contains("task"), "the title is never the task: {paragraph}");

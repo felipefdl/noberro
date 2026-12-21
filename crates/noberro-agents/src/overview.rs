@@ -1,5 +1,5 @@
-//! `check_agents` output, worded for a model that speaks it: a headline of counts, then each agent with its project,
-//! its session title, its state, and what it last said, ordered by what needs the person.
+//! `check_agents` output, worded for any model: a headline of counts, then each agent with its project, its session
+//! title, its state, and what it last said, ordered by what needs the person.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -60,8 +60,8 @@ pub struct Footer {
 }
 
 /// What every output with handles says about them.
-pub const HANDLE_NOTE: &str = "A [handle …] is for tool calls only: never say it; name an agent by its project, and \
-by its session title only when the project has several agents.";
+pub const HANDLE_NOTE: &str = "A [handle …] is for tool calls only: to the person, name an agent by its project, by \
+its session title only when the project has several agents, and by its program when two are alike.";
 
 /// What every output with session titles says about them.
 pub const TITLE_NOTE: &str = "A session title only names the session, from its first request: it is not what the agent \
@@ -205,7 +205,7 @@ pub fn arrange(entries: &mut [Entry], full_top: usize) {
 
 fn state_phrase(state: &str, since: &str) -> String {
   match state {
-    "blocked" => format!("is blocked and needs you ({since})"),
+    "blocked" => format!("is blocked and needs the person ({since})"),
     "error" => format!("failed: its latest turn stopped on an error {since} ago"),
     "done" => format!("finished its latest turn {since} ago"),
     "working" => format!("is still working ({since} so far)"),
@@ -265,11 +265,11 @@ pub fn entry_line(entry: &Entry) -> String {
   line
 }
 
-/// A state as the headline counts it: "needs you", "failed", "finished", "still working", "idle".
+/// A state as the headline counts it: "needs the person", "failed", "finished", "still working", "idle".
 fn state_count(state: &str, count: usize) -> String {
   match state {
-    "blocked" if count == 1 => "1 needs you".to_owned(),
-    "blocked" => format!("{count} need you"),
+    "blocked" if count == 1 => "1 needs the person".to_owned(),
+    "blocked" => format!("{count} need the person"),
     "error" => format!("{count} failed"),
     "done" => format!("{count} finished"),
     "working" => format!("{count} still working"),
@@ -286,7 +286,7 @@ pub fn counted(count: usize, word: &str) -> String {
   }
 }
 
-/// Counts by state in report order: "1 needs you, 8 finished, 2 idle".
+/// Counts by state in report order: "1 needs the person, 8 finished, 2 idle".
 fn by_state<'a>(states: impl Iterator<Item = (&'a str, usize)>) -> String {
   let mut states: Vec<(&str, usize)> = states.collect();
   states.sort_by_key(|(state, _)| (rank(state), *state));
@@ -576,13 +576,14 @@ mod tests {
     );
     assert_eq!(
       text,
-      "2 agents active in the last 12 hours: 1 needs you, 1 finished.\n\
-       - project lakeside: an omp agent with no session title is blocked and needs you (2 min). [handle t3]\n\
+      "2 agents active in the last 12 hours: 1 needs the person, 1 finished.\n\
+       - project lakeside: an omp agent with no session title is blocked and needs the person (2 min). [handle t3]\n\
        - project working: an omp agent with no session title finished its latest turn 3 hours ago. [handle t1]\n\
        For more of what the agents in one project did, call check_agents with project and scope \"all\".\n\
-       A [handle …] is for tool calls only: never say it; name an agent by its project, and by its session title \
-       only when the project has several agents. A session title only names the session, from its first request: it \
-       is not what the agent did, is doing, or finished. What an agent did last is in what it last said.\n\n\
+       A [handle …] is for tool calls only: to the person, name an agent by its project, by its session title only \
+       when the project has several agents, and by its program when two are alike. A session title only names the \
+       session, from its first request: it is not what the agent did, is doing, or finished. What an agent did last \
+       is in what it last said.\n\n\
        14 older agents, last active more than 12 hours ago, not listed.\n\
        3 unchanged since the last check: 2 finished, 1 still working.\n\
        3 ignored.\n\

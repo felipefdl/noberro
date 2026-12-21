@@ -12,7 +12,9 @@ The herdr-core agent tools with no transport. `Agents` (`src/tools.rs`) is the w
 ## Conventions
 
 - `HcClient` keeps one request in flight per child, because hc answers a connection's requests in order and a slow `terminal.wait` would hold up everything queued behind it. Concurrent calls take another child.
-- A tool is a catalog entry in `tools/catalog.rs` plus an arm in `Agents::dispatch`; its arguments are a `Deserialize + JsonSchema` struct beside its handler (`tools.rs` or `tools/`).
+- A tool is a catalog entry in `tools/catalog.rs` plus an arm in `Agents::dispatch`; its arguments are a `Deserialize + JsonSchema` struct beside its handler (`tools.rs` or `tools/`). Its `summary` is its line in what `skill` answers; `None` keeps it out of that list, as for `skill` itself.
+- `skill` answers `Agents::instructions` under a list of the tools, for a model whose client never showed it instructions. `Agents::intro` only sends the model to `skill`.
+- Every text here that a model reads assumes no kind of client: the model may speak or type. See `docs/prompts.md` before changing a description, an argument doc, the guide, or a sentence in a tool result.
 - `send_message`'s description keeps its `wait_seconds` sentence last, starting ` With wait_seconds`: the voice session cuts the description there (`WAIT_SENTENCE` in `crates/noberro-session/src/tools/agents.rs`), and no test catches a reworded one.
 - An hc failure is a `ToolOutcome` with `is_error` and the `HcError` Display text, never a JSON-RPC or MCP error.
 - Waits are capped at `MAX_WAIT_SECONDS` (50 s) per call.

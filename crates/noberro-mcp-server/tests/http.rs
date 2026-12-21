@@ -217,6 +217,7 @@ async fn initialize_list_and_call_work_without_a_session() {
       "list_templates",
       "read_agent",
       "send_message",
+      "skill",
       "start_agent",
       "stop_agent",
       "unignore_agents",
@@ -314,6 +315,7 @@ async fn read_only_offers_only_the_list_and_read_tools() {
       "list_agents",
       "list_templates",
       "read_agent",
+      "skill",
       "unignore_agents",
       "watch_agents"
     ]

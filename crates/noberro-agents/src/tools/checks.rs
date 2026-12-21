@@ -24,7 +24,7 @@ pub enum Scope {
   /// Only agents that changed since the last check, which then count as seen.
   #[default]
   New,
-  /// Every agent, without changing what counts as seen.
+  /// Every agent in the hours window, without changing what counts as seen.
   All,
 }
 
@@ -42,15 +42,14 @@ pub enum Until {
 /// `check_agents` arguments.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct CheckAgentsArgs {
-  /// `new` (default): only agents that changed since the last check. `all`: every agent in the window.
+  /// `new` when left out.
   #[serde(default)]
   pub scope: Scope,
   /// Only projects whose name contains this text (case does not matter). With scope `all`, the hours window does
   /// not apply and every agent gets a full entry.
   #[serde(default)]
   pub project: Option<String>,
-  /// List agents active in the last this many hours: default 12, at most 720. Blocked and error agents are listed
-  /// whatever their age.
+  /// List agents active in the last this many hours: default 12.
   #[serde(default)]
   #[schemars(range(min = 0.1, max = 720.0))]
   pub within_hours: Option<f64>,
@@ -62,9 +61,10 @@ pub struct CheckAgentsArgs {
 /// `ignore_agents` arguments.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct IgnoreAgentsArgs {
-  /// Agent handles, names, or project names (every agent in that project), matched as heard.
+  /// Agent handles, names, or project names (every agent in that project); a misspelled or misheard name is matched
+  /// to the closest one.
   pub agents: Vec<String>,
-  /// `it_changes` (default): until the agent's turn or state changes. `forever`: until `unignore_agents`.
+  /// `it_changes` when left out.
   #[serde(default)]
   pub until: Until,
 }
@@ -72,7 +72,7 @@ pub struct IgnoreAgentsArgs {
 /// `unignore_agents` arguments.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct UnignoreAgentsArgs {
-  /// Agent handles, names, or project names, matched as heard.
+  /// Agent handles, names, or project names; a misspelled or misheard name is matched to the closest one.
   pub agents: Vec<String>,
 }
 
@@ -515,7 +515,7 @@ fn project_filter(agents: &[Terminal], project: Option<&str>) -> Result<(Option<
       Some(format!("Matched the project \"{name}\" for \"{project}\".")),
     )),
     NameMatch::Several(candidates) => Err(format!(
-      "No project is called \"{project}\"; it could be {}. Ask the user which one they mean.",
+      "No project is called \"{project}\"; it could be {}. Ask the person which one they mean.",
       candidates.join(" or ")
     )),
     NameMatch::Nothing => Err(super::unknown_name(project, &known)),

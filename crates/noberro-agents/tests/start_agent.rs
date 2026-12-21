@@ -175,8 +175,8 @@ async fn a_folder_an_open_space_has_gets_a_named_focused_tab_there() {
   assert_eq!(
     outcome.text,
     "Started codex in /work, in the api space of the Herdr window. [handle t9] The task went to it as its first \
-     message. The window shows it now and the agent works on its own: say that it started. Check on it only when \
-     the person asks to wait for it or to hear what it says."
+     message. The window shows it now and the agent works on its own: tell the person that it started. Check on it \
+     only when they ask to wait for it or to hear its answer, or when you need its answer to carry on."
   );
   let about: Vec<&str> = outcome.about.iter().map(|agent| agent.address.as_str()).collect();
   assert_eq!(about, ["t9"], "the result is about the agent it started");

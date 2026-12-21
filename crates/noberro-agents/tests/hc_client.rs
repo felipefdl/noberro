@@ -87,7 +87,7 @@ async fn hc_errors_keep_their_kind_and_read_plainly() {
   assert_eq!(missing.kind(), Some("not_found"));
   assert_eq!(
     missing.to_string(),
-    "no terminal \"missing\": list the agents to see their addresses"
+    "no terminal \"missing\": list the agents to see their handles"
   );
   assert_eq!(
     client.send("blocked", "x", None).await.unwrap_err().kind(),

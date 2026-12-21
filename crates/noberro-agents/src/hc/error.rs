@@ -63,14 +63,9 @@ fn whole_seconds(duration: Duration) -> u64 {
 /// herdr-core's message, with what it means for an agent when the kind alone does not say.
 fn describe(kind: &str, message: &str) -> String {
   let advice = match kind {
-    "not_found" => "list the agents to see their addresses",
+    "not_found" | "machine_unknown" => "list the agents to see their handles",
     "blocked" => "it is waiting for a person to answer a prompt or a question; read its screen",
     "finished" => "it has already exited",
-    "name_taken" => "a live agent already has that name; pick another",
-    "status_mismatch" => "its status changed before the text was typed",
-    "spawn_failed" => "check the program and the working folder",
-    "invalid_template" => "the template file cannot be used",
-    "machine_unknown" => "only this machine is available",
     "unavailable" => "herdr-core cannot reach it right now",
     _ => return message.to_owned(),
   };
@@ -92,7 +87,7 @@ mod tests {
   fn known_kinds_add_advice_and_unknown_kinds_keep_the_message() {
     assert_eq!(
       hc("not_found", "no terminal \"x\"").to_string(),
-      "no terminal \"x\": list the agents to see their addresses"
+      "no terminal \"x\": list the agents to see their handles"
     );
     assert!(
       hc("blocked", "t7 is blocked")

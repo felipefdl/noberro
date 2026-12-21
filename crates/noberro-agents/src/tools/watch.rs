@@ -1,5 +1,5 @@
-//! `watch_agents`: a long poll for clients that wait in the background and speak up when an agent finishes or needs
-//! the person.
+//! `watch_agents`: a long poll for clients that wait in the background and tell the person when an agent finishes or
+//! needs them.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -28,19 +28,19 @@ pub struct WatchAgentsArgs {
   /// The cursor from the previous call; leave it out on the first call.
   #[serde(default)]
   pub cursor: Option<String>,
-  /// Hold the request up to this many seconds while nothing qualifies: default 25, at most 50.
+  /// Hold the request up to this many seconds while there is no update: default 25, at most 50.
   #[serde(default)]
   #[schemars(range(min = 0, max = 50))]
   pub wait_seconds: Option<u32>,
 }
 
-/// What a watch returned: the cursor to pass next time, and one spoken-ready sentence per agent that finished,
-/// became blocked, or hit an error since the previous cursor.
+/// What a watch returned.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct WatchResult {
   /// Pass this to the next call.
   pub cursor: String,
-  /// One sentence per agent that finished, became blocked, or hit an error, ready to be spoken.
+  /// One sentence per agent that finished, became blocked, or hit an error since the previous cursor, to pass on to
+  /// the person.
   pub updates: Vec<String>,
   /// The agents of `updates`, in the same order.
   #[serde(skip)]
@@ -116,8 +116,8 @@ fn moved_agents(snapshot: &Snapshot, cursor: &Cursor, memory: &Memory) -> Vec<St
 /// or plainly (`None`).
 type Who<'a> = Option<(&'a str, &'a str)>;
 
-/// One spoken-ready sentence about an agent: project, `who` it is, what happened to its latest turn, its gist (the
-/// news), and its handle. The title only names the session.
+/// One sentence about an agent, to pass on to the person: project, `who` it is, what happened to its latest turn, its
+/// gist (the news), and its handle. The title only names the session.
 fn sentence(project: &str, who: Who<'_>, state: &str, gist: Option<&str>, address: &str) -> String {
   let who = match who {
     None => "the agent".to_owned(),
