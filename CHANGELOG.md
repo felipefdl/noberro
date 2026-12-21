@@ -2,6 +2,15 @@
 
 What changed in each release of Noberro, newest first, written for the people who use it. Each release has a `## <version> - <YYYY-MM-DD>` heading, then one `- ` line for each change. A change may start with a short `**title.**` in bold; the rest is plain text. A release's section opens its notes on GitHub.
 
+## 0.3.0 - 2026-12-21
+
+- **Click the orb to start or end voice.** The orb stays in place. Click its microphone to mute or unmute, or right-click the orb for **Open Chat** and the other menu bar actions.
+- Set **Toggle orb** in **Settings > Shortcuts** to switch between Chat and the orb without losing your draft. The shortcut is off by default.
+- The orb's waveform moves more smoothly as you speak and settles when you pause.
+- **Talk** at the top of Chat on Mac starts voice. Ending voice leaves Chat open. A double-click no longer starts and immediately ends a call.
+- Chat on Mac, iPhone, and Apple Watch shows formatting such as bold text and inline code in Noberro's replies.
+- **Fewer agent updates in Chat.** Noberro summarizes decisions, blockers, failures, and work you asked an agent to finish. Routine progress stays out of Chat. Ask for an update to get the details.
+
 ## 0.2.0 - 2026-12-20
 
 - **Update the Mac, iPhone, and Apple Watch apps together.** Older apps can't connect to the new version, even for voice.
