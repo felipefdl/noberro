@@ -1,11 +1,12 @@
-//! The floating panel: while a session is open it sits under the menu bar, top center, on a blurred, rounded
-//! surface. The voice is the hero: one row of bars that blooms from the middle while the person talks, flows while
-//! the assistant speaks, sweeps while it thinks, and breathes while it connects. Beside it, the phase, and under the
-//! phase what the conversation has taken: time connected, cost, context. Under the voice, live captions: the
-//! person's last line small and dim, the assistant's words as they are heard, the newest ones strongest. It is
-//! compact until there is something to read and grows smoothly when there is. While Watch is on and no session
-//! is open it shrinks to a small pill. Chat opens below the same header, replacing the captions. Its lifetime
-//! is independent of voice: neither collapsing the panel nor ending voice ends the conversation.
+//! The floating panel: while a session is open it sits under the menu bar, top center, or where the person last
+//! dragged it by its top row, on a blurred, rounded surface. The voice is the hero: one row of bars that blooms from
+//! the middle while the person talks, flows while the assistant speaks, sweeps while it thinks, and breathes while it
+//! connects. Beside it, the phase, and under the phase what the conversation has taken: time connected, cost,
+//! context. Under the voice, live captions: the person's last line small and dim, the assistant's words as they are
+//! heard, the newest ones strongest. It is compact until there is something to read and grows smoothly when there is.
+//! While Watch is on and no session is open it shrinks to a small pill. Chat opens below the same header, replacing
+//! the captions. Its lifetime is independent of voice: neither collapsing the panel nor ending voice ends the
+//! conversation.
 
 mod orb;
 mod wave;
@@ -14,16 +15,17 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::Root;
+use gpui_kit::base::{GlobalState, Root};
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{StyledExt as _, box_shadow, h_flex, v_flex};
+use gpui_kit::component::{Icon, StyledExt as _, box_shadow, h_flex, v_flex};
 use gpui_kit::{
   AnyView, App, AppContext as _, Bounds, Context, DisplayId, Div, Entity, FontFeatures, HighlightStyle, Hsla,
-  InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render, Styled as _, StyledText,
-  Subscription, Task, WeakEntity, Window, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowHandle,
-  WindowKind, WindowOptions, div, hsla, point, prelude::FluentBuilder as _, px, rgb, rgba, size, transparent_white,
+  InteractiveElement as _, IntoElement, MouseButton, MouseMoveEvent, ParentElement as _, Pixels, Point, Render,
+  Styled as _, StyledText, Subscription, Task, WeakEntity, Window, WindowAppearance, WindowBackgroundAppearance,
+  WindowBounds, WindowHandle, WindowKind, WindowOptions, div, hsla, point, prelude::FluentBuilder as _, px, rgb, rgba,
+  size, transparent_white,
 };
 use noberro_session::Phase;
 
@@ -83,6 +85,13 @@ const CONTEXT_SLOT: f32 = 64.0;
 const CONTEXT_SLOT_UNLIMITED: f32 = 36.0;
 /// How strong the cost stays while the connection rests and nothing is billed.
 const RESTING: f32 = 0.5;
+/// Left margin of the top row. The minimize mark sits in it, so showing the mark moves nothing.
+const ROW_MARGIN: f32 = 18.0;
+/// Hover group of the top row.
+const TOP_ROW: &str = "panel-top-row";
+
+/// Where a window was left: its display, and its top left there.
+type Place = (DisplayId, Point<Pixels>);
 
 /// Shows and hides the panel window.
 pub struct Hud {
@@ -91,7 +100,9 @@ pub struct Hud {
   window: Option<WindowHandle<Root>>,
   chat: Option<Entity<Draft>>,
   minimized: bool,
-  orb_position: Option<(DisplayId, Point<Pixels>)>,
+  orb_place: Option<Place>,
+  /// Set once the panel has been dragged; until then it opens top center.
+  panel_place: Option<Place>,
   opening: Option<Task<()>>,
   closing: Option<Task<()>>,
   wanted: bool,
@@ -105,7 +116,8 @@ impl Hud {
       model,
       chat: None,
       minimized: false,
-      orb_position: None,
+      orb_place: None,
+      panel_place: None,
       window: None,
       opening: None,
       closing: None,
@@ -165,16 +177,7 @@ impl Hud {
   }
 
   fn restore(&mut self, cx: &mut Context<Self>) {
-    if let Some(handle) = self.window.take() {
-      self.orb_position = handle
-        .update(cx, |_, window, cx| {
-          let position = window.display(cx).map(|display| (display.id(), window.bounds().origin));
-          window.remove_window();
-          position
-        })
-        .ok()
-        .flatten();
-    }
+    self.close(cx);
     self.minimized = false;
     if self.opening.is_none() {
       self.open(cx);
@@ -201,7 +204,7 @@ impl Hud {
 
   fn open(&mut self, cx: &mut Context<Self>) {
     let minimized = self.minimized;
-    let saved = self.orb_position.filter(|_| minimized);
+    let saved = if minimized { self.orb_place } else { self.panel_place };
     let display = saved
       .and_then(|(id, _)| cx.find_display(id))
       .or_else(|| cx.primary_display());
@@ -211,14 +214,12 @@ impl Hud {
     };
     let area = display.visible_bounds();
     let chat_height = (f32::from(area.size.height) - TOP_GAP - SHADOW_ROOM).clamp(EXPANDED, CHAT_HEIGHT);
+    let last = saved.filter(|(id, _)| *id == display.id());
+    let origin = last.map(|(_, origin)| origin);
     let bounds = if minimized {
-      let last = saved.filter(|(id, _)| *id == display.id()).map(|(_, origin)| origin);
-      orb_bounds(area, last)
+      orb_bounds(area, origin)
     } else {
-      let height = if self.chat.is_some() { chat_height } else { EXPANDED };
-      let panel = window_size(height);
-      let origin = point(area.center().x - panel.width / 2.0, area.origin.y + px(TOP_GAP));
-      Bounds::new(origin, panel)
+      panel_bounds(area, origin, if self.chat.is_some() { chat_height } else { EXPANDED })
     };
     let options = WindowOptions {
       window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -227,7 +228,8 @@ impl Hud {
       focus: false,
       show: true,
       kind: WindowKind::PopUp,
-      is_movable: minimized,
+      // The panel moves itself by its top row. AppKit would otherwise drag it by a hidden title bar, buttons included.
+      app_owns_titlebar_drag: !minimized,
       is_resizable: false,
       is_minimizable: false,
       window_background: if minimized || platform::accessibility().reduce_transparency {
@@ -243,7 +245,8 @@ impl Hud {
       let view: AnyView = if minimized {
         cx.new(|cx| orb::Orb::new(state, model, window, cx)).into()
       } else {
-        cx.new(|cx| HudView::new(state, model, chat_height, window, cx)).into()
+        cx.new(|cx| HudView::new(state, model, chat_height, last, window, cx))
+          .into()
       };
       cx.new(|cx| Root::new(view, window, cx).bg(transparent_white()))
     });
@@ -252,13 +255,14 @@ impl Hud {
       let _ = this.update(cx, |hud, cx| {
         hud.opening = None;
         match window {
+          // The menu or a shortcut can change the requested surface while a window opens.
+          Ok(window) if minimized != hud.minimized => {
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+            hud.open(cx);
+          }
           Ok(window) => {
             hud.window = Some(window);
-            // The menu or a shortcut can change the requested surface while a window opens.
-            if minimized != hud.minimized {
-              hud.close(cx);
-              hud.open(cx);
-            } else if !minimized && hud.chat.is_some() {
+            if !minimized && hud.chat.is_some() {
               hud.update_chat(cx);
             } else if hud.chat.is_none() && !hud.wanted && hud.closing.is_none() {
               hud.close(cx);
@@ -278,12 +282,48 @@ impl Hud {
     }));
   }
 
+  /// Closes the window and remembers where it was, for the next one of its kind.
   fn close(&mut self, cx: &mut App) {
     self.closing = None;
-    if let Some(window) = self.window.take() {
-      let _ = window.update(cx, |_, window, _| window.remove_window());
-    }
+    let Some(handle) = self.window.take() else { return };
+    let place = handle
+      .update(cx, |root, window, cx| {
+        let place = match root.view().clone().downcast::<HudView>() {
+          Ok(panel) => panel.update(cx, |panel, cx| panel.settle(window, cx)),
+          Err(_) => place(window, cx),
+        };
+        window.remove_window();
+        place
+      })
+      .ok()
+      .flatten();
+    let last = if self.minimized {
+      &mut self.orb_place
+    } else {
+      &mut self.panel_place
+    };
+    *last = place.or(*last);
   }
+}
+
+fn place(window: &Window, cx: &App) -> Option<Place> {
+  window.display(cx).map(|display| (display.id(), window.bounds().origin))
+}
+
+/// Top center until the panel is dragged, then where it was left, moved only as far as it takes to show all of a
+/// panel `height` tall. The top row wins on a display too small for that, since it is what the panel is dragged by.
+fn panel_bounds(area: Bounds<Pixels>, last: Option<Point<Pixels>>, height: f32) -> Bounds<Pixels> {
+  let panel = window_size(height);
+  let origin = last.map_or_else(
+    || point(area.center().x - panel.width / 2.0, area.origin.y + px(TOP_GAP)),
+    |last| {
+      let room = px(SHADOW_ROOM);
+      let low = point(area.left() - room, area.top());
+      let high = point(area.right() + room - panel.width, area.bottom() - px(height));
+      last.min(&high).max(&low)
+    },
+  );
+  Bounds::new(origin, panel)
 }
 
 /// Remember a drag for the next minimize, but keep the orb reachable after a display resize.
@@ -303,6 +343,10 @@ pub struct HudView {
   chat: Option<Entity<ChatView>>,
   chat_height: f32,
   tall_window: bool,
+  /// Where the person dragged the panel. Chat can push the window up from there to fit; closing Chat brings it back.
+  place: Option<Place>,
+  /// Where the panel was when its top row was pressed, until the drag that may follow is read.
+  dragged: Option<Place>,
   access: Accessibility,
   input: Eased,
   output: Eased,
@@ -321,6 +365,7 @@ impl HudView {
     state: Entity<AppState>,
     model: WeakEntity<AppModel>,
     chat_height: f32,
+    place: Option<Place>,
     window: &Window,
     cx: &mut Context<Self>,
   ) -> Self {
@@ -334,6 +379,8 @@ impl HudView {
       chat: None,
       chat_height,
       tall_window: window.viewport_size().height > px(EXPANDED + SHADOW_ROOM),
+      place,
+      dragged: None,
       access: platform::accessibility(),
       input: Eased::default(),
       output: Eased::default(),
@@ -352,6 +399,7 @@ impl HudView {
       if !self.tall_window {
         self.tall_window = true;
         window.resize(window_size(self.chat_height));
+        self.fit(window, cx);
       }
       window.activate_window();
       if let Some(chat) = &self.chat {
@@ -364,6 +412,48 @@ impl HudView {
       window.blur(cx);
     }
     cx.notify();
+  }
+
+  /// Where the person left the panel, read from the window after a drag. A press that moved nothing is not a drag.
+  fn settle(&mut self, window: &Window, cx: &App) -> Option<Place> {
+    if let Some(start) = self.dragged.take() {
+      self.place = place(window, cx).filter(|end| *end != start).or(self.place);
+    }
+    self.place
+  }
+
+  /// Moves a dragged panel so all of it shows at the window's current height, as near as possible to its place.
+  fn fit(&mut self, window: &Window, cx: &App) {
+    let height = if self.tall_window { self.chat_height } else { EXPANDED };
+    if let Some((id, origin)) = self.settle(window, cx)
+      && let Some(display) = window.display(cx)
+      && display.id() == id
+    {
+      let fitted = panel_bounds(display.visible_bounds(), Some(origin), height).origin;
+      platform::move_panel(window, fitted - window.bounds().origin, cx);
+    }
+  }
+
+  /// Makes `row` move the window. A press on one of its buttons stays a click.
+  fn draggable(row: Div, cx: &Context<Self>) -> Div {
+    row
+      .on_mouse_down(
+        MouseButton::Left,
+        cx.listener(|panel, _, window, cx| {
+          GlobalState::suppress_text_selection(cx);
+          if !window.default_prevented() {
+            panel.settle(window, cx);
+            panel.dragged = place(window, cx);
+            window.start_window_move();
+          }
+        }),
+      )
+      .on_mouse_move(cx.listener(|panel, event: &MouseMoveEvent, window, cx| {
+        // The native move loop may consume the release, so the next free move is what ends a drag.
+        if event.pressed_button.is_none() && panel.dragged.is_some() {
+          panel.fit(window, cx);
+        }
+      }))
   }
 
   /// Eases the levels and the size toward the state over the time since the last frame; reports whether another
@@ -468,6 +558,30 @@ impl HudView {
           }
         })),
     )
+  }
+
+  /// A small mark at the left edge of the top row, there only while the pointer is on the row. The keyboard skips
+  /// it, since focus would land on something unseen: Chat's menu and the Toggle orb shortcut do the same.
+  fn minimize_button(&self, palette: &Palette) -> Div {
+    h_flex()
+      .absolute()
+      .left_0()
+      .top_0()
+      .h_full()
+      .opacity(0.0)
+      .group_hover(TOP_ROW, |mark| mark.opacity(1.0))
+      .child(
+        Button::new("panel-minimize")
+          .text()
+          .child(Icon::new(IconName::Minimize2).size(px(10.0)))
+          .w(px(ROW_MARGIN))
+          .h(px(BUTTON_SIZE))
+          .text_color(palette.dim)
+          .tab_stop(false)
+          .accessibility_label("Minimize to orb")
+          .tooltip("Minimize to orb")
+          .on_click(panel_action(self.model.clone(), |model, cx| model.minimize_chat(cx))),
+      )
   }
 
   fn voice_buttons(&self, buttons: Div, muted: bool, palette: &Palette, cx: &App) -> Div {
@@ -643,6 +757,7 @@ impl Render for HudView {
     if self.tall_window && !expanded && shape.height <= EXPANDED {
       self.tall_window = false;
       window.resize(window_size(EXPANDED));
+      self.fit(window, cx);
     }
     let geometry = (shape, window.viewport_size().height);
     if self.shaped != Some(geometry) {
@@ -650,34 +765,33 @@ impl Render for HudView {
       platform::shape_panel(window, shape);
     }
     let palette = Palette::new(window.appearance(), self.access.reduce_transparency);
+    // Without Chat only the top row takes the mouse: clicks on the captions reach the app underneath.
     #[cfg(target_os = "macos")]
-    let bounds = Bounds::new(point(px(shape.x), px(shape.y)), size(px(shape.width), px(shape.height)));
+    self.controls.set_bounds(Bounds::new(
+      point(px(shape.x), px(shape.y)),
+      size(
+        px(shape.width),
+        px(if expanded {
+          shape.height
+        } else {
+          shape.height.min(COMPACT)
+        }),
+      ),
+    ));
     let panel = surface(shape, &palette);
     let pill = !expanded && (state.phase == Phase::Watching || (!state.phase.is_active() && state.watching()));
-    #[cfg(target_os = "macos")]
-    if expanded {
-      self.controls.set_bounds(Some(bounds));
-    } else if pill {
-      self.controls.set_bounds(None);
-    }
     let content = if pill {
-      watching_pill(&palette)
+      Self::draggable(watching_pill(&palette), cx)
     } else {
       let t = self.started.elapsed().as_secs_f32();
       let level = self.level(voice);
       let buttons = self.buttons(state, &palette, cx);
-      #[cfg(target_os = "macos")]
-      let buttons = buttons.when(!expanded, |buttons| {
-        let controls = self.controls.clone();
-        buttons.on_children_prepainted(move |buttons, _, _| {
-          let area = buttons.into_iter().reduce(|left, right| left.union(&right));
-          controls.set_bounds(area.map(|area| area.intersect(&bounds)));
-        })
-      });
-      let header = h_flex()
+      let header = Self::draggable(h_flex(), cx)
+        .relative()
+        .group(TOP_ROW)
         .h(px(COMPACT - 2.0))
         .flex_none()
-        .pl(px(18.0))
+        .pl(px(ROW_MARGIN))
         .pr(px(12.0))
         .gap(px(16.0))
         .child(if expanded && !state.phase.is_active() {
@@ -689,7 +803,8 @@ impl Render for HudView {
         } else {
           voice_row(state, voice, level, t, still, &palette)
         })
-        .child(buttons);
+        .child(buttons)
+        .child(self.minimize_button(&palette));
       let body = v_flex().w_full().child(header);
       if let Some(chat) = &self.chat {
         body.child(
@@ -731,15 +846,20 @@ fn voice(state: &AppState) -> Voice {
   }
 }
 
-/// The top row: the bars on the left, and on the right the running tool as a chip, or the phase in a word.
-fn voice_row(state: &AppState, voice: Voice, level: f32, t: f32, still: bool, palette: &Palette) -> Div {
-  let color = match (&state.phase, voice) {
+/// The color of the bars, in the panel and in the orb.
+const fn voice_color(state: &AppState, voice: Voice, palette: &Palette) -> Hsla {
+  match (&state.phase, voice) {
     (Phase::Error(_), _) => palette.error,
     (_, Voice::Assistant) => palette.speaking,
     (_, Voice::Thinking) => palette.thinking,
     (_, Voice::Person) => palette.text,
     _ => palette.dim,
-  };
+  }
+}
+
+/// The top row: the bars on the left, and on the right the running tool as a chip, or the phase in a word.
+fn voice_row(state: &AppState, voice: Voice, level: f32, t: f32, still: bool, palette: &Palette) -> Div {
+  let color = voice_color(state, voice, palette);
   let bars = wave::bars(voice, level, t, still);
   let row = h_flex()
     .flex_none()
@@ -801,7 +921,7 @@ fn meter_line(meter: Option<Meter>, palette: &Palette) -> Div {
         .gap(px(5.0))
         .child(meter.connected)
         .when(meter.paused, |time| {
-          time.text_color(paused).child(pause_mark(palette.dim))
+          time.text_color(paused).child(pause_mark(7.0, palette.dim))
         }),
     )
     .when_some(meter.cost, |line, cost| {
@@ -916,8 +1036,48 @@ fn watching_pill(palette: &Palette) -> Div {
     )
 }
 
-/// The pause mark: two small upright bars, drawn so no font has to carry the glyph.
-fn pause_mark(color: Hsla) -> Div {
-  let bar = || div().w(px(2.0)).h(px(7.0)).rounded(px(1.0)).bg(color);
-  h_flex().flex_none().gap(px(2.0)).child(bar()).child(bar())
+/// The pause mark, `height` tall: two upright bars, drawn so no font has to carry the glyph.
+fn pause_mark(height: f32, color: Hsla) -> Div {
+  let width = height * 2.0 / 7.0;
+  let bar = || div().w(px(width)).h(px(height)).rounded(px(width / 2.0)).bg(color);
+  h_flex().flex_none().gap(px(width)).child(bar()).child(bar())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// A display whose menu bar takes the top 30 points.
+  fn area(width: f32, height: f32) -> Bounds<Pixels> {
+    Bounds::new(point(px(0.0), px(30.0)), size(px(width), px(height)))
+  }
+
+  #[test]
+  fn a_panel_never_dragged_hangs_top_center() {
+    let bounds = panel_bounds(area(1440.0, 870.0), None, EXPANDED);
+    assert_eq!(bounds.center().x, px(720.0));
+    assert_eq!(bounds.top(), px(30.0 + TOP_GAP));
+  }
+
+  #[test]
+  fn chat_moves_a_low_panel_up_only_as_far_as_it_needs() {
+    let low = point(px(200.0), px(700.0));
+    assert_eq!(panel_bounds(area(1440.0, 870.0), Some(low), EXPANDED).origin, low);
+    let chat = panel_bounds(area(1440.0, 870.0), Some(low), CHAT_HEIGHT);
+    assert_eq!(chat.origin, point(low.x, px(900.0 - CHAT_HEIGHT)));
+  }
+
+  #[test]
+  fn a_panel_dragged_past_the_sides_comes_back_whole() {
+    let left = panel_bounds(area(1440.0, 870.0), Some(point(px(-400.0), px(100.0))), EXPANDED);
+    assert_eq!(left.left() + px(SHADOW_ROOM), px(0.0));
+    let right = panel_bounds(area(1440.0, 870.0), Some(point(px(1300.0), px(100.0))), EXPANDED);
+    assert_eq!(right.right() - px(SHADOW_ROOM), px(1440.0));
+  }
+
+  #[test]
+  fn the_top_row_stays_reachable_on_a_display_shorter_than_the_panel() {
+    let bounds = panel_bounds(area(1440.0, 400.0), Some(point(px(200.0), px(300.0))), CHAT_HEIGHT);
+    assert_eq!(bounds.top(), px(30.0));
+  }
 }

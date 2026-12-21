@@ -16,7 +16,7 @@ use gpui_kit::{
 
 use self::caption::FloatingCaption;
 use self::motion::{Motion, SCALE};
-use super::{Palette, Voice, voice};
+use super::{Palette, Voice, pause_mark, voice, voice_color};
 use crate::app::AppModel;
 use crate::platform;
 use crate::state::AppState;
@@ -68,7 +68,8 @@ impl Orb {
 impl Render for Orb {
   fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
     let state = self.state.read(cx);
-    let level = match voice(state) {
+    let voice = voice(state);
+    let level = match voice {
       _ if self.accessibility.reduce_motion => 0.0,
       Voice::Person => state.input_level,
       Voice::Assistant => state.output_level,
@@ -84,13 +85,18 @@ impl Render for Orb {
     } else {
       0.90
     });
-    let ink = palette.text.opacity(0.74);
-    // The mark stays centered: only the bar heights change with speech.
-    let wave = h_flex().gap(px(54.0 * SCALE)).children(
-      heights
-        .into_iter()
-        .map(|height| div().w(px(64.0 * SCALE)).h(px(height)).rounded_full().bg(ink)),
-    );
+    let ink = voice_color(state, voice, &palette);
+    // The mark stays centered: only the bar heights change with speech, and a resting connection swaps it for a
+    // pause mark.
+    let mark = if state.resting() {
+      pause_mark(14.0, palette.dim)
+    } else {
+      h_flex().gap(px(54.0 * SCALE)).children(
+        heights
+          .into_iter()
+          .map(|height| div().w(px(64.0 * SCALE)).h(px(height)).rounded_full().bg(ink)),
+      )
+    };
     let button = h_flex()
       .id("orb-voice")
       .role(Role::Button)
@@ -113,7 +119,7 @@ impl Render for Orb {
       .bg(surface)
       .hover(move |style| style.bg(palette.surface).border_color(palette.dim.opacity(0.5)))
       .focus_visible(move |style| style.border_2().border_color(palette.text))
-      .child(wave)
+      .child(mark)
       .on_mouse_down(MouseButton::Right, cx.listener(Self::show_menu))
       .on_mouse_down(
         MouseButton::Left,

@@ -331,6 +331,11 @@ impl AppState {
     Caption { text, faded }
   }
 
+  /// Whether the connection rests: nothing is billed until the person speaks.
+  pub fn resting(&self) -> bool {
+    self.usage.is_some_and(|usage| usage.resting)
+  }
+
   /// The numbers of the open conversation, formatted; none outside one or before its first report.
   pub fn meter(&self) -> Option<Meter> {
     let usage = self.usage?;

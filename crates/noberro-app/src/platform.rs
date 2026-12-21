@@ -8,8 +8,8 @@ use gpui_kit::Window;
 #[cfg(target_os = "macos")]
 pub use panel::PanelControls;
 
-/// Keep the compact panel click-through except for its controls. When Chat expands, accept input over
-/// the whole conversation, but never over the invisible space reserved for the shadow.
+/// Keep the compact panel click-through except for its top row, which holds its controls and drags it. When Chat
+/// expands, accept input over the whole conversation, but never over the invisible space reserved for the shadow.
 #[cfg(target_os = "macos")]
 mod panel {
   use std::cell::Cell;
@@ -69,9 +69,9 @@ mod panel {
       })))
     }
 
-    pub fn set_bounds(&self, bounds: Option<Bounds<Pixels>>) {
+    pub fn set_bounds(&self, bounds: Bounds<Pixels>) {
       if let Some(panel) = &self.0
-        && panel.bounds.replace(bounds) != bounds
+        && panel.bounds.replace(Some(bounds)) != Some(bounds)
       {
         panel.update();
       }
@@ -177,9 +177,30 @@ pub fn move_caption(orb: &Window, caption: &Window, offset: gpui_kit::Point<gpui
   }
 }
 
+/// Move the panel's top left by `offset` from where it is now, down and to the right. `AppKit` reports the move to
+/// GPUI at once, so it waits until GPUI's window and model borrows are released. The target is fixed now: of two
+/// moves waiting together, the later one wins.
+#[cfg(target_os = "macos")]
+pub fn move_panel(window: &Window, offset: gpui_kit::Point<gpui_kit::Pixels>, cx: &gpui_kit::App) {
+  use objc2_foundation::NSPoint;
+
+  let Some(native) = native_view(window).and_then(objc2_app_kit::NSView::window) else {
+    return;
+  };
+  let frame = native.frame();
+  let target = NSPoint::new(
+    frame.origin.x + f64::from(offset.x),
+    frame.origin.y + frame.size.height - f64::from(offset.y),
+  );
+  cx.spawn(async move |_| native.setFrameTopLeftPoint(target)).detach();
+}
+
 // Elsewhere the popup uses GPUI's initial window bounds and default hit testing.
 #[cfg(not(target_os = "macos"))]
 pub const fn floating_overlay(_window: &Window, _interactive: bool) {}
+
+#[cfg(not(target_os = "macos"))]
+pub const fn move_panel(_window: &Window, _offset: gpui_kit::Point<gpui_kit::Pixels>, _cx: &gpui_kit::App) {}
 
 #[cfg(not(target_os = "macos"))]
 pub const fn move_caption(_orb: &Window, _caption: &Window, _offset: gpui_kit::Point<gpui_kit::Pixels>) {}
