@@ -55,7 +55,10 @@ struct MessageTests {
     func object(_ message: DeviceMessage) throws -> NSDictionary {
       try #require(try JSONSerialization.jsonObject(with: message.payload) as? NSDictionary)
     }
-    #expect(try object(.hello(.brief)) == ["type": "hello", "protocol": 2, "start": "brief"])
+    #expect(try object(.hello(.brief)) == ["type": "hello", "protocol": 3, "start": "brief"])
+    #expect(try object(.hello(.chat)) == ["type": "hello", "protocol": 3, "start": "chat"])
+    #expect(try object(.text("Check my agents")) == ["type": "text", "text": "Check my agents"])
+    #expect(try object(.reset) == ["type": "reset"])
     #expect(try object(.mute(true)) == ["type": "mute", "muted": true])
     #expect(try object(.played(123_456)) == ["type": "played", "position": 123_456])
     #expect(try object(.end) == ["type": "end"])
@@ -71,7 +74,14 @@ struct MessageTests {
 
   @Test func `decodes every computer message`() {
     #expect(
-      Self.decode(#"{"type":"ready","protocol":2,"server":"Studio"}"#) == .ready(protocolVersion: 2, server: "Studio"))
+      Self.decode(#"{"type":"ready","protocol":3,"server":"Studio"}"#) == .ready(protocolVersion: 3, server: "Studio"))
+    #expect(Self.decode(#"{"type":"clear"}"#) == .clear)
+    #expect(Self.decode(#"{"type":"chat_state","busy":true}"#) == .chatState(busy: true, error: nil))
+    #expect(
+      Self.decode(#"{"type":"chat_state","busy":false,"error":"No provider"}"#)
+        == .chatState(busy: false, error: "No provider"))
+    #expect(Self.decode(#"{"type":"accepted"}"#) == .accepted)
+    #expect(Self.decode(#"{"type":"rejected","message":"Busy"}"#) == .rejected("Busy"))
     #expect(Self.decode(#"{"type":"phase","phase":"thinking"}"#) == .phase(.thinking))
     #expect(Self.decode(#"{"type":"muted","muted":false}"#) == .muted(false))
     #expect(Self.decode(#"{"type":"flush"}"#) == .flush)
@@ -92,6 +102,8 @@ struct MessageTests {
   @Test func `unknown types and shapes are skipped`() {
     #expect(Self.decode(#"{"type":"weather"}"#) == .unknown)
     #expect(Self.decode(#"{"type":"phase","phase":"dreaming"}"#) == .unknown)
+    #expect(Self.decode(#"{"type":"chat_state"}"#) == .unknown)
+    #expect(Self.decode(#"{"type":"rejected"}"#) == .unknown)
     #expect(Self.decode("not json") == .unknown)
   }
 

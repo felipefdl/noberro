@@ -205,7 +205,7 @@ impl Talk {
   }
 
   pub fn hello(&self, start: &str) {
-    self.send(&json!({ "type": "hello", "protocol": 2, "start": start }));
+    self.send(&json!({ "type": "hello", "protocol": noberro_remote::PROTOCOL, "start": start }));
   }
 
   /// `samples` of microphone audio, in 20 ms frames.

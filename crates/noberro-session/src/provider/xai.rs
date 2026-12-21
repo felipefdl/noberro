@@ -524,7 +524,7 @@ fn encode(text: &str) -> String {
 }
 
 /// The system prompt, then the conversation so far (on a later connection), then the app's latest context.
-fn instructions(setup: &SessionSetup, history: Option<&str>, context: Option<&str>) -> String {
+pub(super) fn instructions(setup: &SessionSetup, history: Option<&str>, context: Option<&str>) -> String {
   let mut text = setup.instructions.clone();
   if let Some(history) = history {
     let _ = write!(
@@ -568,7 +568,7 @@ fn session_payload(setup: &SessionSetup, history: Option<&str>, context: Option<
   })
 }
 
-fn tools_payload(tools: &[ProviderTool]) -> Vec<Value> {
+pub(super) fn tools_payload(tools: &[ProviderTool]) -> Vec<Value> {
   tools.iter().map(tool_payload).collect()
 }
 
@@ -802,7 +802,7 @@ fn text_request(model: &str, instructions: &str, input: &str) -> Value {
 }
 
 /// The lowest reasoning effort `model` accepts, or `None` when it takes no effort setting.
-fn reasoning_effort(model: &str) -> Option<&'static str> {
+pub(super) fn reasoning_effort(model: &str) -> Option<&'static str> {
   if model.contains("non-reasoning") || model.contains("multi-agent") {
     return None;
   }

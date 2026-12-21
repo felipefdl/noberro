@@ -253,7 +253,7 @@ impl RemoteState {
     }
   }
 
-  fn message(&self, message: &ServerMessage) {
+  fn message(&self, message: &ServerMessage<'_>) {
     if let Some(link) = &self.link {
       let _ = link.out().send(frame::message(message));
     }

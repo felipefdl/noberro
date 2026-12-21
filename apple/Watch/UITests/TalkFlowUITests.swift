@@ -76,6 +76,13 @@ final class TalkFlowUITests: XCTestCase {
     XCTAssertTrue(seen.contains("Speaking"), "phases seen: \(seen)")
     app.buttons["end"].tap()
     XCTAssertTrue(talk.waitForExistence(timeout: 10))
+    // Reading the answer after ending voice uses only the watch's history connection.
+    let history = app.buttons["history"].firstMatch
+    XCTAssertTrue(history.waitForExistence(timeout: 10))
+    XCTAssertTrue(waitForLabel(of: history, toStartWith: "Noberro: Two agents are working.", timeout: 10))
+    history.tap()
+    XCTAssertTrue(app.staticTexts["assistant-message"].firstMatch.waitForExistence(timeout: 10))
+    XCTAssertFalse(app.buttons["end"].exists)
 
     // The always-on look while listening: dimmed, with the volume control hidden.
     app.terminate()

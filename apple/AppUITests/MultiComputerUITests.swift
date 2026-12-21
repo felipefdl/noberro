@@ -35,8 +35,13 @@ final class MultiComputerUITests: XCTestCase {
     // One computer.
     open(studio)
     wait(for: header, label: "Talking with Studio", timeout: 20)
+    app.buttons["open-chat"].tap()
+    let message = app.textFields["message"]
+    XCTAssertTrue(message.waitForExistence(timeout: 5))
     let oneComputer = header.frame
     snap("multi-1-one-computer")
+    message.tap()
+    message.typeText("Check billing")
 
     // Pair another from the switcher.
     header.tap()
@@ -49,7 +54,10 @@ final class MultiComputerUITests: XCTestCase {
     snap("multi-3-pair-another")
     open(office)
     wait(for: header, label: "Talking with Office", timeout: 20)
+    app.buttons["open-chat"].tap()
+    XCTAssertTrue(message.waitForExistence(timeout: 5))
     assertSamePlace(header.frame, oneComputer, "the header stays put with two computers")
+    XCTAssertNotEqual(message.value as? String, "Check billing", "Office has a different draft")
     snap("multi-4-office-selected")
 
     // Each computer has its own shortcut.
@@ -65,7 +73,9 @@ final class MultiComputerUITests: XCTestCase {
     snap("multi-6-switcher-two")
     studioChoice.tap()
     wait(for: header, label: "Talking with Studio", timeout: 5)
+    XCTAssertTrue(message.exists, "switching computers keeps Chat open")
     snap("multi-7-studio-selected")
+    XCTAssertEqual(message.value as? String, "Check billing", "switching back restored the Studio draft")
 
     // Talk with Studio.
     app.buttons["talk"].tap()
@@ -86,7 +96,8 @@ final class MultiComputerUITests: XCTestCase {
     } else {
       app.buttons["end"].tap()
     }
-    poll(phase, label: "Tap to talk", timeout: 20)
+    XCTAssertTrue(app.buttons["catch-up"].waitForExistence(timeout: 20))
+    XCTAssertTrue(app.buttons["talk"].isEnabled)
     XCTAssertTrue(header.isEnabled)
     snap("multi-9-ended")
 
@@ -94,6 +105,7 @@ final class MultiComputerUITests: XCTestCase {
     app.terminate()
     app.launch()
     wait(for: header, label: "Talking with Studio", timeout: 10)
+    XCTAssertTrue(app.buttons["open-chat"].exists, "a relaunch starts in Voice")
     snap("multi-10-relaunched")
 
     // Unpairing Studio leaves Office.
@@ -108,6 +120,7 @@ final class MultiComputerUITests: XCTestCase {
     app.buttons["Pair another computer"].tap()
     app.buttons["back"].tap()
     wait(for: header, label: "Talking with Office", timeout: 5)
+    XCTAssertTrue(app.buttons["open-chat"].exists, "returning from pairing starts in Voice")
 
     unpairEverything()
     XCTAssertTrue(app.staticTexts["Pair with your computer"].waitForExistence(timeout: 10))
@@ -173,13 +186,14 @@ final class MultiComputerUITests: XCTestCase {
 
   /// Opens a link as the system does, confirming SpringBoard's "Open in Noberro?" when it asks.
   private func open(_ link: URL) {
-    app.open(link)
+    // XCUIApplication.open relaunches the app, discarding the first computer's in-memory draft.
+    XCUIDevice.shared.system.open(link)
     let confirm = springboard.buttons["Open"]
     if confirm.waitForExistence(timeout: 3) { confirm.tap() }
   }
 
   private func allowMicrophoneIfAsked() {
-    let allow = springboard.alerts.buttons["Allow"]
+    let allow = springboard.alerts.buttons["Allow"].firstMatch
     if allow.waitForExistence(timeout: 2) { allow.tap() }
   }
 
@@ -193,6 +207,7 @@ final class MultiComputerUITests: XCTestCase {
   private func poll(
     _ element: XCUIElement, label: String, timeout: TimeInterval, file: StaticString = #filePath, line: UInt = #line
   ) {
+    XCTAssertTrue(element.waitForExistence(timeout: timeout), file: file, line: line)
     let deadline = Date.now.addingTimeInterval(timeout)
     while element.label != label, Date.now < deadline {}
     XCTAssertEqual(element.label, label, file: file, line: line)

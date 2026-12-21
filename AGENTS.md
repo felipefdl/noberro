@@ -1,6 +1,6 @@
 # Noberro
 
-A voice coworker for people who run coding agents under herdr-core (`hc`): it talks with the person like a colleague looking at the same screen and keeps track of their agents without being asked. A conversation, whoever opened it, ends only when the person ends it. The same tools are served to other agent harnesses over MCP. Pre-1.0.
+Noberro coordinates coding agents under herdr-core (`hc`) by voice and chat. The computer owns one conversation across devices. Ending voice leaves the shared transcript, context, and agent monitoring intact. Only an explicit reset starts over. The same tools are served to other agent harnesses over MCP. Pre-1.0.
 
 Product intent: [`VISION.md`](VISION.md). Read it before changing product behavior; keep confirmed product decisions there and detailed specs separate.
 
@@ -8,7 +8,7 @@ Product intent: [`VISION.md`](VISION.md). Read it before changing product behavi
 
 - `crates/noberro-agents`: the agent tools with no transport: the `hc connect` client, the tool catalog and `Agents` API, output shaping, and the one wrapper of the Herdr app's `herdr-app` command. See `crates/noberro-agents/AGENTS.md` before adding or changing a tool, an hc call, or a start in the window.
 - `crates/noberro-audio`: echo-cancelled microphone capture and playback at 24 kHz mono, and the `probe` measurements. See `crates/noberro-audio/AGENTS.md` before touching the capture chain, device callbacks, or a default.
-- `crates/noberro-session`: the voice session: the `Session` actor, the voice providers, tool sources, prompts, config, and secrets. See `crates/noberro-session/AGENTS.md` before changing conversation behavior, a provider, a prompt, or session tests.
+- `crates/noberro-session`: the `Session` actor, shared conversation history, voice and chat providers, tool sources, prompts, config, and secrets. See `crates/noberro-session/AGENTS.md` before changing conversation behavior, a provider, a prompt, or session tests.
 - `crates/noberro-mcp-server`: `Agents` over MCP (Streamable HTTP behind a bearer token, or stdio) and harness setup. See `crates/noberro-mcp-server/AGENTS.md`.
 - `crates/noberro-remote`: paired devices: the private CA, pairing, and the TLS HTTP/2 listener the Apple apps talk to. See `crates/noberro-remote/AGENTS.md` before changing pairing, the listener, a wire message, or the wire audio.
 - `crates/noberro-cli`: the `noberro` binary. See `crates/noberro-cli/AGENTS.md`.

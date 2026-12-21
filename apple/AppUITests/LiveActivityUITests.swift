@@ -39,7 +39,7 @@ final class LiveActivityUITests: XCTestCase {
     XCTAssertTrue(end.waitForNonExistence(timeout: 5), "End removes the activity")
     XCTAssertFalse(mute.exists)
     app.activate()
-    poll(phase, label: "Tap to talk", timeout: 10)
+    assertReadyToTalk()
   }
 
   func testEndWhileStillListeningRemovesTheActivity() throws {
@@ -57,7 +57,7 @@ final class LiveActivityUITests: XCTestCase {
     openNotificationCenter()
     XCTAssertFalse(end.waitForExistence(timeout: 2), "no activity is left on the Lock Screen")
     app.activate()
-    poll(phase, label: "Tap to talk", timeout: 10)
+    assertReadyToTalk()
   }
 
   func testMuteOnTheActivityTogglesAndShowsIt() throws {
@@ -99,7 +99,7 @@ final class LiveActivityUITests: XCTestCase {
     app.buttons["mute"].tap()
     poll(phase, label: "Listening", timeout: 5)
     app.buttons["end"].tap()
-    poll(phase, label: "Tap to talk", timeout: 10)
+    assertReadyToTalk()
   }
 
   func testEndOnAnOrphanRemovesIt() throws {
@@ -174,6 +174,11 @@ final class LiveActivityUITests: XCTestCase {
     poll(phase, label: "Listening", timeout: 30)
   }
 
+  private func assertReadyToTalk(file: StaticString = #filePath, line: UInt = #line) {
+    XCTAssertTrue(app.buttons["catch-up"].waitForExistence(timeout: 10), file: file, line: line)
+    XCTAssertTrue(app.buttons["talk"].isEnabled, file: file, line: line)
+  }
+
   /// A control of the activity by its accessibility label, whatever element type the system gives it.
   private func control(_ label: String) -> XCUIElement {
     springboard.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label)).firstMatch
@@ -209,7 +214,7 @@ final class LiveActivityUITests: XCTestCase {
   }
 
   private func allowMicrophoneIfAsked() {
-    let allow = springboard.alerts.buttons["Allow"]
+    let allow = springboard.alerts.buttons["Allow"].firstMatch
     if allow.waitForExistence(timeout: 2) { allow.tap() }
   }
 
@@ -223,6 +228,7 @@ final class LiveActivityUITests: XCTestCase {
   private func poll(
     _ element: XCUIElement, label: String, timeout: TimeInterval, file: StaticString = #filePath, line: UInt = #line
   ) {
+    XCTAssertTrue(element.waitForExistence(timeout: timeout), file: file, line: line)
     let deadline = Date.now.addingTimeInterval(timeout)
     while element.label != label, Date.now < deadline {}
     XCTAssertEqual(element.label, label, file: file, line: line)

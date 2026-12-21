@@ -1,10 +1,10 @@
 //! The Instructions page: the session prompt, the built-in one until it is edited, with Reset to default.
 
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _};
+use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::{
-  App, AppContext as _, Context, Div, Entity, Focusable as _, IntoElement as _, ParentElement as _, Styled as _,
-  Subscription, Task, WeakEntity, Window, div, px,
+  App, AppContext as _, Context, Div, Entity, Focusable as _, ParentElement as _, Styled as _, Subscription, Task,
+  WeakEntity, Window, relative,
 };
 
 /// How long typing pauses before the prompt is saved.
@@ -13,7 +13,7 @@ use noberro_session::Config;
 use noberro_session::prompts::{Offered, default_instructions};
 
 use super::SettingsView;
-use super::ui::{self, Tone};
+use super::ui;
 
 /// The page's own state.
 pub struct InstructionsPane {
@@ -108,29 +108,37 @@ impl SettingsView {
       .on_click(move |_, window, cx| {
         let _ = this.update(cx, |view, cx| view.reset_instructions(window, cx));
       });
-    let status = if custom {
-      "Your own instructions. Saved as you type."
-    } else {
-      "The built-in instructions. Edit them to make them yours."
-    };
-    vec![ui::group(
-      "What the assistant is told",
-      Some("Markdown: a # line starts a topic, a - line is a rule. Takes effect in the next conversation.".into()),
-      vec![ui::block(
-        "Instructions",
-        Some(ui::status(status, Tone::Muted, cx)),
-        Some(reset.into_any_element()),
-        div()
-          .pb_1()
+    let heading = if custom { "Custom prompt" } else { "Built-in prompt" };
+    let toolbar = h_flex()
+      .items_center()
+      .gap_3()
+      .child(
+        v_flex()
+          .flex_1()
+          .min_w_0()
+          .gap_1()
           .text_sm()
-          .font_family(cx.theme().mono_font_family.clone())
-          .child(
+          .child(heading)
+          .child(ui::help(
+            "Edits save automatically and apply to the next conversation.",
+            cx,
+          )),
+      )
+      .child(reset);
+    vec![
+      v_flex()
+        .flex_1()
+        .min_h_0()
+        .gap_3()
+        .child(toolbar)
+        .child(
+          v_flex().flex_1().min_h_0().child(
             Editor::new(&self.instructions.text)
               .aria_label("Instructions")
-              .h(px(440.0)),
+              .h(relative(1.0)),
           ),
-      )],
-      cx,
-    )]
+        )
+        .child(ui::help("Use Markdown: # for a topic and - for a rule.", cx)),
+    ]
   }
 }

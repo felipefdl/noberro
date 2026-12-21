@@ -13,28 +13,30 @@ mod shortcut;
 pub mod ui;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Icon, Theme, h_flex, v_flex};
+use gpui_kit::component::sidebar::{Sidebar, SidebarGroup, SidebarMenu, SidebarMenuItem};
+use gpui_kit::component::{ActiveTheme as _, Icon, TitleBar, h_flex, v_flex};
 use gpui_kit::{
-  AnyWindowHandle, App, AppContext as _, Bounds, Context, Div, Entity, FontWeight, Global, InteractiveElement as _,
-  IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-  TitlebarOptions, WeakEntity, Window, WindowBounds, WindowKind, WindowOptions, div, prelude::FluentBuilder as _, px,
-  size,
+  App, Context, Div, Entity, FontWeight, IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window, px,
 };
 
 use crate::app::AppModel;
 
 pub use general::provider_block;
 
+const TITLE: &str = "Noberro Settings";
 /// The window's size when it opens, and the smallest it gets.
-const WIDTH: f32 = 860.0;
-const HEIGHT: f32 = 640.0;
-const MIN_WIDTH: f32 = 760.0;
-const MIN_HEIGHT: f32 = 480.0;
+const WIDTH: f32 = 1000.0;
+const HEIGHT: f32 = 740.0;
+const MIN_WIDTH: f32 = 820.0;
+const MIN_HEIGHT: f32 = 580.0;
 /// The width of the sections sidebar.
-const SECTIONS_WIDTH: f32 = 200.0;
+const SECTIONS_WIDTH: f32 = 212.0;
+/// Keep labels and controls close enough to scan, even in a maximized window.
+const PAGE_WIDTH: f32 = 820.0;
 
-/// A page of the window, in sidebar order: what a person sets up, first to last.
+/// A page of the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Section {
   Voice,
@@ -50,17 +52,10 @@ enum Section {
 }
 
 impl Section {
-  const ALL: [Self; 10] = [
-    Self::Voice,
-    Self::Audio,
-    Self::Shortcuts,
-    Self::Agents,
-    Self::Projects,
-    Self::Servers,
-    Self::Instructions,
-    Self::Clients,
-    Self::Devices,
-    Self::App,
+  const GROUPS: &[(&str, &[Self])] = &[
+    ("General", &[Self::Voice, Self::Audio, Self::Shortcuts, Self::App]),
+    ("Workspace", &[Self::Agents, Self::Projects, Self::Instructions]),
+    ("Connections", &[Self::Devices, Self::Servers, Self::Clients]),
   ];
 
   const fn title(self) -> &'static str {
@@ -85,7 +80,7 @@ impl Section {
       Self::Audio => IconName::Mic,
       Self::Shortcuts => IconName::SquareTerminal,
       Self::Agents => IconName::Bot,
-      Self::Projects => IconName::FolderSearch,
+      Self::Projects => IconName::FolderOpen,
       Self::Servers => IconName::Network,
       Self::Instructions => IconName::FileText,
       Self::Clients => IconName::Globe,
@@ -106,71 +101,16 @@ pub enum Focus {
   Voice,
 }
 
-/// The open Settings window, if any.
-#[derive(Default)]
-struct OpenWindow {
-  window: Option<(AnyWindowHandle, WeakEntity<SettingsView>)>,
-  opening: bool,
-}
-
-impl Global for OpenWindow {}
-
 /// Opens the Settings window, or brings the open one forward, and the app with it.
 pub fn open(model: Entity<AppModel>, focus: Focus, cx: &mut App) {
-  cx.activate(true);
-  // Deferred: the caller may be updating the model, which the window reads as it builds.
-  cx.defer(move |cx| {
-    let open = cx.default_global::<OpenWindow>();
-    if open.opening {
-      return;
-    }
-    if let Some((handle, view)) = open.window.clone() {
-      let shown = handle.update(cx, |_, window, cx| {
-        window.activate_window();
-        if let Some(view) = view.upgrade() {
-          view.update(cx, |view, cx| view.focus(focus, window, cx));
-        }
-      });
-      if shown.is_ok() {
-        return;
-      }
-    }
-    cx.default_global::<OpenWindow>().opening = true;
-    let options = WindowOptions {
-      window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-        None,
-        size(px(WIDTH), px(HEIGHT)),
-        cx,
-      ))),
-      titlebar: Some(TitlebarOptions {
-        title: Some("Noberro Settings".into()),
-        ..TitlebarOptions::default()
-      }),
-      focus: true,
-      show: true,
-      kind: WindowKind::Normal,
-      is_resizable: true,
-      is_minimizable: true,
-      window_min_size: Some(size(px(MIN_WIDTH), px(MIN_HEIGHT))),
-      app_id: Some("git.felipefdl.noberro".to_owned()),
-      ..WindowOptions::default()
-    };
-    let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-      cx.new(|cx| SettingsView::new(model, focus, window, cx))
-    });
-    cx.spawn(async move |cx| {
-      let opened = opening.await;
-      cx.update(|cx| {
-        let open = cx.default_global::<OpenWindow>();
-        open.opening = false;
-        match opened {
-          Ok((handle, view)) => open.window = Some((handle, view.downgrade())),
-          Err(error) => tracing::warn!(%error, "could not open the settings window"),
-        }
-      });
-    })
-    .detach();
-  });
+  crate::window::open(
+    TITLE,
+    (WIDTH, HEIGHT),
+    (MIN_WIDTH, MIN_HEIGHT),
+    cx,
+    move |window, cx| SettingsView::new(model, focus, window, cx),
+    move |view, window, cx| view.focus(focus, window, cx),
+  );
 }
 
 /// The window's content.
@@ -194,8 +134,7 @@ impl SettingsView {
     let agents = agents::AgentsPane::new(&config, window, cx);
     let instructions = instructions::InstructionsPane::new(&config, window, cx);
     let devices = devices::DevicesPane::new(window, cx);
-    // The kit starts in light mode: follow the system, now and when it changes.
-    Theme::sync_system_appearance(Some(window), cx);
+    crate::window::sync_appearance(window, cx);
     let app_state = model.read(cx).state().clone();
     let mut subscriptions = vec![
       cx.observe_in(&model, window, |view, _, window, cx| view.model_changed(window, cx)),
@@ -203,7 +142,7 @@ impl SettingsView {
         view.sync_audio(cx);
         view.sync_sample(cx);
       }),
-      cx.observe_window_appearance(window, |_, window, cx| Theme::sync_system_appearance(Some(window), cx)),
+      cx.observe_window_appearance(window, |_, window, cx| crate::window::sync_appearance(window, cx)),
     ];
     subscriptions.extend(general::subscribe(&general, window, cx));
     subscriptions.extend(agents::subscribe(&agents, window, cx));
@@ -284,48 +223,33 @@ impl SettingsView {
     }
   }
 
-  fn sidebar(&self, cx: &Context<Self>) -> Div {
-    let mut sections = v_flex()
-      .w(px(SECTIONS_WIDTH))
-      .h_full()
-      .flex_none()
-      .p_3()
-      .gap_0p5()
-      .bg(cx.theme().sidebar)
-      .border_r_1()
-      .border_color(cx.theme().sidebar_border);
-    for section in Section::ALL {
+  fn sidebar(&self, cx: &Context<Self>) -> Sidebar<SidebarGroup<SidebarMenu>> {
+    let item = |section: Section| {
       let selected = section == self.section;
-      let theme = cx.theme();
-      sections = sections.child(
-        h_flex()
-          .id(section.title())
-          .h(px(32.0))
-          .px_2p5()
-          .gap_2p5()
-          .items_center()
-          .rounded(px(8.0))
-          .text_sm()
-          .cursor_pointer()
-          .text_color(if selected {
-            theme.sidebar_accent_foreground
-          } else {
-            theme.sidebar_foreground
-          })
-          .when(selected, |item| item.bg(theme.sidebar_accent))
-          .when(!selected, |item| {
-            item.hover(|item| item.bg(theme.sidebar_accent.opacity(0.5)))
-          })
-          .on_click(cx.listener(move |view, _, window, cx| view.show(section, window, cx)))
-          .child(Icon::new(section.icon()).size_4().text_color(if selected {
-            theme.foreground
-          } else {
-            theme.muted_foreground
-          }))
-          .child(section.title()),
-      );
-    }
-    sections
+      let color = if selected {
+        crate::window::accent(cx)
+      } else {
+        cx.theme().muted_foreground
+      };
+      SidebarMenuItem::new(section.title())
+        .id(section.title())
+        .min_h(px(36.0))
+        .gap_x_3()
+        .icon(Icon::new(section.icon()).size(px(18.0)).text_color(color))
+        .active(selected)
+        .on_click(cx.listener(move |view, _, window, cx| view.show(section, window, cx)))
+    };
+    Sidebar::new("settings-sections")
+      .collapsible(false)
+      .w(px(SECTIONS_WIDTH))
+      .children(Section::GROUPS.iter().map(|&(title, sections)| {
+        SidebarGroup::new(title).child(
+          SidebarMenu::new()
+            .gap(px(6.0))
+            .pb_2()
+            .children(sections.iter().copied().map(item)),
+        )
+      }))
   }
 }
 
@@ -344,29 +268,55 @@ impl Render for SettingsView {
       Section::Devices => self.devices_page(&this, cx),
       Section::App => self.app_page(&this, cx),
     };
-    // Each section keeps its own scroll position.
-    let content = v_flex()
-      .id(SharedString::from(format!("settings-content-{}", self.section.title())))
-      .flex_1()
-      .h_full()
-      .min_w_0()
-      .px_6()
-      .pt_5()
-      .pb_10()
-      .gap_6()
+    let footer = if self.section == Section::Servers {
+      self.server_actions(&this, cx)
+    } else {
+      None
+    };
+    let page = v_flex()
+      .w_full()
+      .max_w(px(PAGE_WIDTH))
+      .flex_grow(1.0)
+      .min_h_0()
+      .px_8()
+      .py_7()
+      .gap_7()
       .child(
-        div()
-          .text_xl()
-          .font_weight(FontWeight::SEMIBOLD)
-          .child(self.section.title()),
+        Label::new(self.section.title())
+          .text_2xl()
+          .font_weight(FontWeight::SEMIBOLD),
       )
-      .children(body)
-      .overflow_y_scrollbar();
-    h_flex()
+      .children(body);
+    let content = v_flex().flex_1().min_h_0().items_center().child(page);
+    // The instructions editor scrolls its own text. Other pages and the server editor scroll independently.
+    let content = if self.section == Section::Instructions {
+      content.into_any_element()
+    } else {
+      let scroll_id = if footer.is_some() {
+        "server-editor"
+      } else {
+        self.section.title()
+      };
+      content.overflow_y_scrollbar().id(scroll_id).into_any_element()
+    };
+    let detail = v_flex()
+      .flex_1()
+      .min_w_0()
+      .h_full()
+      .child(content)
+      .children(footer.map(|actions| {
+        v_flex()
+          .flex_none()
+          .items_center()
+          .border_t_1()
+          .border_color(cx.theme().border)
+          .child(actions.w_full().max_w(px(PAGE_WIDTH)).px_8().py_4())
+      }));
+    v_flex()
       .size_full()
       .bg(cx.theme().background)
       .text_color(cx.theme().foreground)
-      .child(self.sidebar(cx))
-      .child(content)
+      .child(TitleBar::new().child(Label::new(TITLE).text_sm().font_weight(FontWeight::SEMIBOLD)))
+      .child(h_flex().flex_1().min_h_0().child(self.sidebar(cx)).child(detail))
   }
 }

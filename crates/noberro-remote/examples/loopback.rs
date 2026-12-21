@@ -6,7 +6,8 @@
 //!   [--name Studio] [--answer-seconds N] [--answer-voice tone|speech]
 //! ```
 //!
-//! Audio is Opus both ways, as the contract says. Each turn's spoken part lasts `--answer-seconds` (1 by default) and
+//! Chat replies "Two agents are working." without audio. Voice uses Opus both ways. Each spoken answer lasts
+//! `--answer-seconds` (1 by default) and
 //! is a 440 Hz tone, or with `--answer-voice speech` a synthetic voice that keeps the encoder as busy as speech.
 //!
 //! It prints one JSON line `{"uri":"noberro://pair?...","port":N}` at start and another, with a fresh offer, each time
@@ -104,7 +105,7 @@ async fn run() -> Result<(), String> {
   let args = args()?;
   let temporary = tempfile::tempdir().map_err(|error| error.to_string())?;
   let store = Store::new(args.dir.unwrap_or_else(|| temporary.path().to_owned()));
-  // There is no audio on this computer: a conversation always runs on a device's.
+  // The listener has no audio of its own. Only a remote voice stream can open audio.
   let local: AudioOpener = Arc::new(|_config| Err("the loopback listener has no audio of its own".to_owned()));
   let switch = AudioSwitch::new(local);
   let conversation = scripted::Scripted::spawn_with(switch.opener(), args.answer);

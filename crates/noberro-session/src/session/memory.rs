@@ -1,5 +1,5 @@
 //! Conversation memory: the transcript of the running session, ended transcripts a text model has not compacted yet,
-//! and the compacted memory it wrote from them. Kept in memory only: an app restart starts empty.
+//! and its summary. Recent turns stay in the prompt across voice and chat, even after compaction.
 
 use std::collections::VecDeque;
 
@@ -9,8 +9,8 @@ use crate::prompts::{self, shorten};
 
 /// Most characters of the compacted memory.
 pub const MEMORY_CHARS: usize = 1_500;
-/// Most characters of uncompacted transcript the next prompt carries.
-pub const TAIL_CHARS: usize = 3_000;
+/// Maximum bytes of recent turns carried into a fresh provider connection.
+const TAIL_BYTES: usize = 12_000;
 /// Most characters of a spoken line or a tool's arguments in a transcript.
 const LINE_CHARS: usize = 600;
 /// Most characters of a tool result in a transcript.
@@ -198,6 +198,9 @@ struct Compacted {
 #[derive(Debug, Default)]
 pub struct Memory {
   compacted: Option<Compacted>,
+  /// Independent of the compaction queue: switching from a spoken request to a typed follow-up must keep
+  /// the original exchange even if the summary left out the detail the person is referring to.
+  recent: String,
   /// Ended transcripts not yet in the compacted memory, oldest first.
   pending: Vec<Log>,
   current: Option<Log>,
@@ -235,14 +238,16 @@ impl Memory {
         .is_some_and(|(memory, opened)| memory.written >= *opened)
   }
 
-  /// The queued transcripts the prompt of the running conversation shows the end of: those that ended before it
-  /// opened, not its own parts (all of them with no conversation running).
-  fn earlier(&self) -> impl Iterator<Item = &Log> {
-    let opened = self.current.as_ref().and(self.opened.as_ref());
-    self
-      .pending
-      .iter()
-      .filter(move |log| opened.is_none_or(|opened| log.ended.as_ref().is_some_and(|ended| ended <= opened)))
+  /// Restore the visible conversation without inventing timestamps or submitting past work as a new request.
+  pub fn restore(&mut self, lines: &[super::TranscriptLine]) {
+    let mut log = Log::new();
+    for line in lines {
+      match line.role {
+        super::Role::User => log.user(&line.text),
+        super::Role::Assistant => log.assistant(&line.text),
+      }
+    }
+    tail(&log.text(), TAIL_BYTES).clone_into(&mut self.recent);
   }
 
   /// Whether the running transcript is past its cap: its oldest lines are due to leave it ([`Self::roll`]).
@@ -293,6 +298,13 @@ impl Memory {
       && !log.lines.is_empty()
     {
       log.ended = Some(ZonedDateTime::now());
+      if !self.recent.is_empty() {
+        self.recent.push('\n');
+      }
+      self.recent.push_str(&log.text());
+      if self.recent.len() > TAIL_BYTES {
+        self.recent = tail(&self.recent, TAIL_BYTES).to_owned();
+      }
       self.pending.push(log);
     }
     !self.pending.is_empty()
@@ -318,18 +330,16 @@ impl Memory {
     self.pending.drain(..covered.min(self.pending.len()));
   }
 
-  /// Characters of the compacted memory and of the uncompacted transcripts the next prompt carries, for logs.
+  /// Characters of the summary and recent turns the next prompt carries, for logs.
   pub fn sizes(&self) -> (usize, usize) {
     let memory = self
       .compacted
       .as_ref()
       .map_or(0, |compacted| compacted.text.chars().count());
-    let transcripts = self.earlier().map(Log::render).collect::<Vec<_>>().join("\n\n");
-    (memory, tail(&transcripts, TAIL_CHARS).chars().count())
+    (memory, self.recent.chars().count())
   }
 
-  /// The prompt sections of a session as they are now: the memory with its age, then the end of what it has not
-  /// compacted yet of the conversations before the running one.
+  /// The summary and the recent exchanges before this connection opened.
   pub fn prompt_sections(&self) -> Option<String> {
     let now = ZonedDateTime::now();
     let mut sections = Vec::new();
@@ -342,9 +352,8 @@ impl Memory {
         self.rewritten(),
       ));
     }
-    let transcripts = self.earlier().map(Log::render).collect::<Vec<_>>().join("\n\n");
-    if !transcripts.is_empty() {
-      sections.push(prompts::transcript_tail_section(tail(&transcripts, TAIL_CHARS)));
+    if !self.recent.is_empty() {
+      sections.push(prompts::transcript_tail_section(&self.recent));
     }
     (!sections.is_empty()).then(|| sections.join("\n\n"))
   }
@@ -452,7 +461,9 @@ mod tests {
     let sections = memory.prompt_sections().unwrap();
     assert!(sections.starts_with("# Memory of earlier conversations"));
     assert!(sections.contains("Behavior: be brief."));
-    assert!(sections.contains("Assistant: All good.") && !sections.contains("How is xvan?"));
+    assert!(sections.contains("Assistant: All good.") && sections.contains("How is xvan?"));
+    memory.forget();
+    assert!(memory.prompt_sections().is_none());
   }
 
   #[test]

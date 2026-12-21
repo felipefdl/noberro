@@ -1,7 +1,71 @@
-//! The tray glyphs: monochrome template images drawn from a few rounded strokes, so the menu bar tints them for
-//! light and dark bars. Pure rasterizing, no image files.
+//! Kit icons for windows and hand-drawn template glyphs for the menu bar.
 
+use std::borrow::Cow;
+
+use gpui_kit::assets::{Assets, icon_assets};
+use gpui_kit::{AssetSource, SharedString};
 use noberro_session::Phase;
+
+// Unlike the default component bundle, these SVGs travel with a debug binary too. Include the call
+// controls, which are outside Kit's default set, without shipping the entire Lucide catalog.
+icon_assets!(
+  WindowIcons,
+  [
+    ArrowDown,
+    ArrowUp,
+    BookOpen,
+    Bot,
+    ChevronDown,
+    ChevronLeft,
+    ChevronRight,
+    ChevronUp,
+    Check,
+    CircleCheck,
+    CircleUser,
+    Close,
+    Copy,
+    Cpu,
+    Ellipsis,
+    Eye,
+    EyeOff,
+    FileText,
+    FolderOpen,
+    Globe,
+    Loader,
+    MessageCircle,
+    Mic,
+    MicOff,
+    Minimize2,
+    Minus,
+    Network,
+    PhoneOff,
+    Play,
+    Plus,
+    RefreshCw,
+    Search,
+    Settings,
+    Square,
+    SquareTerminal,
+  ]
+);
+
+pub struct AppAssets;
+
+impl AssetSource for AppAssets {
+  fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
+    WindowIcons
+      .load(path)?
+      .map_or_else(|| Assets.load(path), |bytes| Ok(Some(bytes)))
+  }
+
+  fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
+    let mut paths = Assets.list(path)?;
+    paths.extend(WindowIcons.list(path)?);
+    paths.sort_unstable();
+    paths.dedup();
+    Ok(paths)
+  }
+}
 
 /// Glyph size in points.
 const POINTS: f32 = 18.0;

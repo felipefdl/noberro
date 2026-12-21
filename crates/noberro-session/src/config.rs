@@ -182,6 +182,8 @@ impl Default for ScreenSettings {
 pub struct AppSettings {
   /// Show the floating panel with the phase, levels, and transcript while a session is open.
   pub hud: bool,
+  /// Global shortcut for the shared chat window. An empty string disables it.
+  pub chat_hotkey: String,
   /// A second global shortcut that asks for a spoken catch-up ([`crate::Session::brief`]); blank means none.
   #[serde(skip_serializing_if = "String::is_empty")]
   pub brief_hotkey: String,
@@ -201,6 +203,7 @@ impl Default for AppSettings {
   fn default() -> Self {
     Self {
       hud: true,
+      chat_hotkey: "Ctrl+Alt+C".to_owned(),
       brief_hotkey: String::new(),
       watch_hotkey: String::new(),
       debug_logs: false,
@@ -874,6 +877,7 @@ mod tests {
     };
     config.audio.io.input_device = Some("mic-7".to_owned());
     config.app.hud = false;
+    config.app.chat_hotkey.clear();
     config.app.debug_logs = true;
     config.app.pause_media = true;
     config.agents.default_program = Some("codex --no-daemon".to_owned());

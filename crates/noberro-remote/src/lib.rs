@@ -1,17 +1,16 @@
-//! Paired devices for Noberro: a phone (with its `CarPlay` scene), a watch, or a car talking through the voice session
-//! running on this computer, over the LAN or a VPN. The wire contract is `docs/remote-protocol.md`.
+//! Paired devices for Noberro: chat and voice on a phone (with its `CarPlay` scene), watch, or car through the
+//! session on this computer, over the LAN or a VPN. The wire contract is `docs/remote-protocol.md`.
 //!
 //! - [`Store`]: the private CA, the listener's certificate, the paired devices, and pending pairing offers, in a
 //!   folder other processes share.
 //! - [`Offer`] and [`QrMatrix`]: the `noberro://pair?...` URI a device scans, and its QR code.
 //! - [`Listener`]: TLS 1.3 with ALPN `h2` only, a client certificate optional in the handshake and required per
 //!   route; pairing, offers for companion devices, unpairing, the computer's speaking speed, and the `/v1/talk`
-//!   conversation stream.
+//!   chat and voice streams.
 //! - [`Conversation`]: the seam the listener drives the session through ([`noberro_session::Session`] implements it).
 //! - [`SpeedSetting`]: the seam devices read and change the computer's speaking speed through, which each host
 //!   implements over its own settings.
-//! - [`AudioSwitch`]: the session's audio opener, the computer's own audio or a device's while one holds the
-//!   conversation.
+//! - [`AudioSwitch`]: the session's audio opener, the computer's own audio or a device's while it holds voice.
 
 mod codec;
 mod conversation;

@@ -1,5 +1,4 @@
-//! The global shortcuts: one toggles a session from any app, one asks for a spoken catch-up, one turns Watch on and
-//! off.
+//! The global shortcuts for voice, spoken catch-up, Watch, and Chat.
 
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -42,11 +41,13 @@ pub enum Shortcut {
   Brief,
   /// Turns Watch on and off.
   Watch,
+  /// Opens Chat and focuses the message field.
+  Chat,
 }
 
 impl Shortcut {
   /// Every shortcut, in registration order.
-  pub const ALL: [Self; 3] = [Self::Talk, Self::Brief, Self::Watch];
+  pub const ALL: [Self; 4] = [Self::Talk, Self::Brief, Self::Watch, Self::Chat];
 
   /// The action's name as the menu shows it.
   pub const fn name(self) -> &'static str {
@@ -54,6 +55,7 @@ impl Shortcut {
       Self::Talk => "Talk",
       Self::Brief => "Brief me",
       Self::Watch => "Tell me when an agent is ready",
+      Self::Chat => "Chat",
     }
   }
 }
@@ -64,6 +66,7 @@ pub struct Hotkeys {
   talk: Option<HotKey>,
   brief: Option<HotKey>,
   watch: Option<HotKey>,
+  chat: Option<HotKey>,
 }
 
 impl Hotkeys {
@@ -75,6 +78,7 @@ impl Hotkeys {
       talk: None,
       brief: None,
       watch: None,
+      chat: None,
     })
   }
 
@@ -109,6 +113,7 @@ impl Hotkeys {
       Shortcut::Talk => &mut self.talk,
       Shortcut::Brief => &mut self.brief,
       Shortcut::Watch => &mut self.watch,
+      Shortcut::Chat => &mut self.chat,
     }
   }
 
@@ -121,6 +126,7 @@ impl Hotkeys {
       (self.talk, Shortcut::Talk),
       (self.brief, Shortcut::Brief),
       (self.watch, Shortcut::Watch),
+      (self.chat, Shortcut::Chat),
     ]
     .into_iter()
     .find(|(hotkey, _)| hotkey.is_some_and(|hotkey| hotkey.id() == event.id()))

@@ -4,34 +4,48 @@
 //! phase what the conversation has taken: time connected, cost, context. Under the voice, live captions: the
 //! person's last line small and dim, the assistant's words as they are heard, the newest ones strongest. It is
 //! compact until there is something to read and grows smoothly when there is. While Watch is on and no session
-//! is open it shrinks to a small pill. It ignores the mouse, so it never takes focus or blocks what is under it, and
-//! it closes shortly after the session ends.
+//! is open it shrinks to a small pill. Chat opens below the same header, replacing the captions. Its lifetime
+//! is independent of voice: neither collapsing the panel nor ending voice ends the conversation.
 
+mod orb;
 mod wave;
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
+use gpui_kit::assets::IconName;
+use gpui_kit::base::Root;
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::{StyledExt as _, box_shadow, h_flex, v_flex};
 use gpui_kit::{
-  App, AppContext as _, Bounds, BoxShadow, Context, Div, Entity, FontFeatures, FontWeight, HighlightStyle, Hsla,
-  IntoElement, ParentElement as _, Render, Styled as _, StyledText, Subscription, Task, Window, WindowAppearance,
-  WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, div, hsla, point,
-  prelude::FluentBuilder as _, px, rgb, rgba, size,
+  AnyView, App, AppContext as _, Bounds, Context, DisplayId, Div, Entity, FontFeatures, HighlightStyle, Hsla,
+  InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render, Styled as _, StyledText,
+  Subscription, Task, WeakEntity, Window, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowHandle,
+  WindowKind, WindowOptions, div, hsla, point, prelude::FluentBuilder as _, px, rgb, rgba, size, transparent_white,
 };
 use noberro_session::Phase;
 
 use self::wave::{Eased, Voice};
+use crate::app::AppModel;
+use crate::chat::{ChatView, Draft};
 use crate::platform::{self, Accessibility, PanelShape};
 use crate::state::{AppState, Meter, phase_label};
+use crate::window::accent_for_dark;
 
 /// The panel's width, and the window's, which never changes.
-const WIDTH: f32 = 420.0;
+const WIDTH: f32 = 512.0;
+/// All header controls have the same diameter.
+const BUTTON_SIZE: f32 = 32.0;
 /// The panel's height with nothing to read: the voice row alone.
 const COMPACT: f32 = 58.0;
 /// The panel's height with only the person's line to read.
 const HEARD: f32 = 88.0;
-/// The panel's height with captions; the window is this tall and the panel grows inside it.
+/// The panel's height with captions.
 const EXPANDED: f32 = 140.0;
+/// The transcript and composer extend down from the fixed voice row.
+const CHAT_HEIGHT: f32 = 548.0;
 /// The Watch pill: a dot and "Watching", at one fixed size.
 const PILL_WIDTH: f32 = 172.0;
 const PILL_HEIGHT: f32 = 34.0;
@@ -39,11 +53,12 @@ const PILL_HEIGHT: f32 = 34.0;
 const TOP_GAP: f32 = 10.0;
 /// Room around the panel inside its window for the panel's shadow (none above: it hangs from the menu bar).
 const SHADOW_ROOM: f32 = 28.0;
-/// The voice row: bar width, gap, and the tallest bar.
+/// Width and height range of each waveform bar.
 const BAR_WIDTH: f32 = 3.5;
-const BAR_GAP: f32 = 3.5;
 const BAR_MIN: f32 = 3.5;
 const BAR_MAX: f32 = 30.0;
+/// Fixed spacing keeps the bars in place as the status and usage change.
+const BAR_GAP: f32 = 2.5;
 /// Time constants (seconds) of the easing: levels rise fast and fall slower; the size glides.
 const LEVEL_RISE: f32 = 0.045;
 const LEVEL_FALL: f32 = 0.18;
@@ -57,12 +72,14 @@ const ASIDE_TOP: f32 = 24.0;
 const METER_LINE: f32 = 14.0;
 const METER_TEXT: f32 = 11.0;
 /// Gap between the meter's numbers.
-const METER_GAP: f32 = 9.0;
+const METER_GAP: f32 = 6.0;
+/// Room for the pause mark and an hours-long connection.
+const TIME_SLOT: f32 = 56.0;
 /// The cost's slot, wide enough for `$000.00` in tabular digits; the number sits at its right, so a new digit
 /// moves nothing beside it.
 const COST_SLOT: f32 = 46.0;
 /// The context's slot: `000k/000k` with a known limit, `000k` without.
-const CONTEXT_SLOT: f32 = 68.0;
+const CONTEXT_SLOT: f32 = 64.0;
 const CONTEXT_SLOT_UNLIMITED: f32 = 36.0;
 /// How strong the cost stays while the connection rests and nothing is billed.
 const RESTING: f32 = 0.5;
@@ -70,7 +87,11 @@ const RESTING: f32 = 0.5;
 /// Shows and hides the panel window.
 pub struct Hud {
   state: Entity<AppState>,
-  window: Option<WindowHandle<HudView>>,
+  model: WeakEntity<AppModel>,
+  window: Option<WindowHandle<Root>>,
+  chat: Option<Entity<Draft>>,
+  minimized: bool,
+  orb_position: Option<(DisplayId, Point<Pixels>)>,
   opening: Option<Task<()>>,
   closing: Option<Task<()>>,
   wanted: bool,
@@ -78,9 +99,13 @@ pub struct Hud {
 
 impl Hud {
   /// A closed panel over `state`.
-  pub const fn new(state: Entity<AppState>) -> Self {
+  pub const fn new(state: Entity<AppState>, model: WeakEntity<AppModel>) -> Self {
     Self {
       state,
+      model,
+      chat: None,
+      minimized: false,
+      orb_position: None,
       window: None,
       opening: None,
       closing: None,
@@ -91,6 +116,11 @@ impl Hud {
   /// Opens the panel when `visible`; otherwise closes it after `linger`.
   pub fn sync(&mut self, visible: bool, linger: Duration, cx: &mut Context<Self>) {
     self.wanted = visible;
+    // A voice action may come from the panel itself. GPUI lends the window to that callback, so
+    // probing it with another update here would mistake the open Chat panel for a closed one.
+    if self.chat.is_some() {
+      return;
+    }
     if visible {
       self.closing = None;
       if self.opening.is_none() && !self.is_open(cx) {
@@ -104,6 +134,64 @@ impl Hud {
     }
   }
 
+  /// Explicit Chat requests work even when automatic voice panels are disabled.
+  pub fn set_chat(&mut self, draft: Option<Entity<Draft>>, cx: &mut Context<Self>) {
+    self.chat = draft;
+    self.closing = None;
+    if self.minimized {
+      self.restore(cx);
+      return;
+    }
+    if self.chat.is_none() && !self.wanted {
+      self.close(cx);
+    } else if self.opening.is_none() && !self.update_chat(cx) {
+      self.open(cx);
+    }
+  }
+
+  pub fn minimize(&mut self, draft: Entity<Draft>, cx: &mut Context<Self>) {
+    if !self.minimized {
+      self.chat = Some(draft);
+      self.close(cx);
+      self.minimized = true;
+      if self.opening.is_none() {
+        self.open(cx);
+      }
+    }
+  }
+
+  fn restore(&mut self, cx: &mut Context<Self>) {
+    if !self.minimized {
+      return;
+    }
+    if let Some(handle) = self.window.take() {
+      self.orb_position = handle
+        .update(cx, |_, window, cx| {
+          let position = window.display(cx).map(|display| (display.id(), window.bounds().origin));
+          window.remove_window();
+          position
+        })
+        .ok()
+        .flatten();
+    }
+    self.minimized = false;
+    if self.opening.is_none() {
+      self.open(cx);
+    }
+  }
+
+  fn update_chat(&self, cx: &mut App) -> bool {
+    self.window.is_some_and(|handle| {
+      handle
+        .update(cx, |root, window, cx| {
+          if let Ok(view) = root.view().clone().downcast::<HudView>() {
+            view.update(cx, |view, cx| view.set_chat(self.chat.as_ref(), window, cx));
+          }
+        })
+        .is_ok()
+    })
+  }
+
   fn is_open(&self, cx: &mut App) -> bool {
     self
       .window
@@ -111,24 +199,37 @@ impl Hud {
   }
 
   fn open(&mut self, cx: &mut Context<Self>) {
-    let Some(display) = cx.primary_display() else {
+    let minimized = self.minimized;
+    let saved = self.orb_position.filter(|_| minimized);
+    let display = saved
+      .and_then(|(id, _)| cx.find_display(id))
+      .or_else(|| cx.primary_display());
+    let Some(display) = display else {
       tracing::warn!("no display for the panel");
       return;
     };
     let area = display.visible_bounds();
-    let panel = size(px(SHADOW_ROOM.mul_add(2.0, WIDTH)), px(EXPANDED + SHADOW_ROOM));
-    let origin = point(area.center().x - panel.width / 2.0, area.origin.y + px(TOP_GAP));
+    let chat_height = (f32::from(area.size.height) - TOP_GAP - SHADOW_ROOM).clamp(EXPANDED, CHAT_HEIGHT);
+    let bounds = if minimized {
+      let last = saved.filter(|(id, _)| *id == display.id()).map(|(_, origin)| origin);
+      orb_bounds(area, last)
+    } else {
+      let height = if self.chat.is_some() { chat_height } else { EXPANDED };
+      let panel = window_size(height);
+      let origin = point(area.center().x - panel.width / 2.0, area.origin.y + px(TOP_GAP));
+      Bounds::new(origin, panel)
+    };
     let options = WindowOptions {
-      window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, panel))),
+      window_bounds: Some(WindowBounds::Windowed(bounds)),
       display_id: Some(display.id()),
       titlebar: None,
       focus: false,
       show: true,
       kind: WindowKind::PopUp,
-      is_movable: false,
+      is_movable: minimized,
       is_resizable: false,
       is_minimizable: false,
-      window_background: if platform::accessibility().reduce_transparency {
+      window_background: if minimized || platform::accessibility().reduce_transparency {
         WindowBackgroundAppearance::Transparent
       } else {
         WindowBackgroundAppearance::Blurred
@@ -136,9 +237,15 @@ impl Hud {
       ..WindowOptions::default()
     };
     let state = self.state.clone();
+    let model = self.model.clone();
+    let hud = cx.weak_entity();
     let opening = cx.open_window(options, move |window, cx| {
-      platform::ignore_mouse(window);
-      cx.new(|cx| HudView::new(state, cx))
+      let view: AnyView = if minimized {
+        cx.new(|cx| orb::Orb::new(state, hud, window, cx)).into()
+      } else {
+        cx.new(|cx| HudView::new(state, model, chat_height, window, cx)).into()
+      };
+      cx.new(|cx| Root::new(view, window, cx).bg(transparent_white()))
     });
     self.opening = Some(cx.spawn(async move |this, cx| {
       let window = opening.await;
@@ -147,11 +254,25 @@ impl Hud {
         match window {
           Ok(window) => {
             hud.window = Some(window);
-            if !hud.wanted && hud.closing.is_none() {
+            // The menu or a shortcut can change the requested surface while a window opens.
+            if minimized != hud.minimized {
+              hud.close(cx);
+              hud.open(cx);
+            } else if !minimized && hud.chat.is_some() {
+              hud.update_chat(cx);
+            } else if hud.chat.is_none() && !hud.wanted && hud.closing.is_none() {
               hud.close(cx);
             }
           }
-          Err(error) => tracing::warn!(%error, "could not open the panel"),
+          Err(error) => {
+            if minimized {
+              hud.minimized = false;
+              hud.open(cx);
+            } else {
+              hud.chat = None;
+            }
+            tracing::warn!(%error, "could not open the panel");
+          }
         }
       });
     }));
@@ -165,9 +286,22 @@ impl Hud {
   }
 }
 
+/// Remember a drag for the next minimize, but keep the orb reachable after a display resize.
+fn orb_bounds(area: Bounds<Pixels>, last: Option<Point<Pixels>>) -> Bounds<Pixels> {
+  let side = px(orb::SIDE);
+  let limit = point(area.right() - side, area.bottom() - side);
+  let preferred = last.unwrap_or_else(|| point(limit.x - px(18.0), area.center().y - side / 2.0));
+  Bounds::new(preferred.clamp(&area.origin, &limit), size(side, side))
+}
+
 /// The panel's content, and the motion it eases between frames.
 pub struct HudView {
   state: Entity<AppState>,
+  model: WeakEntity<AppModel>,
+  controls: platform::PanelControls,
+  chat: Option<Entity<ChatView>>,
+  chat_height: f32,
+  tall_window: bool,
   access: Accessibility,
   input: Eased,
   output: Eased,
@@ -176,17 +310,28 @@ pub struct HudView {
   /// When the motion's clock started; it starts over at every rest.
   started: Instant,
   last_frame: Option<Instant>,
-  /// The shape last given to the native blur, so it is set only when it changes.
-  shaped: Option<PanelShape>,
+  /// `AppKit` measures the blur from the bottom, so resizing the window changes its origin too.
+  shaped: Option<(PanelShape, Pixels)>,
   _observe: Subscription,
 }
 
 impl HudView {
-  fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+  fn new(
+    state: Entity<AppState>,
+    model: WeakEntity<AppModel>,
+    chat_height: f32,
+    window: &Window,
+    cx: &mut Context<Self>,
+  ) -> Self {
     let observe = cx.observe(&state, |_, _, cx| cx.notify());
     let (width, height) = target_size(state.read(cx));
     Self {
       state,
+      model,
+      controls: platform::PanelControls::new(window),
+      chat: None,
+      chat_height,
+      tall_window: window.viewport_size().height > px(EXPANDED + SHADOW_ROOM),
       access: platform::accessibility(),
       input: Eased::default(),
       output: Eased::default(),
@@ -197,6 +342,26 @@ impl HudView {
       shaped: None,
       _observe: observe,
     }
+  }
+
+  fn set_chat(&mut self, draft: Option<&Entity<Draft>>, window: &mut Window, cx: &mut Context<Self>) {
+    if let Some(draft) = draft {
+      let Some(model) = self.model.upgrade() else { return };
+      if !self.tall_window {
+        self.tall_window = true;
+        window.resize(window_size(self.chat_height));
+      }
+      window.activate_window();
+      if let Some(chat) = &self.chat {
+        chat.update(cx, |view, cx| view.focus(window, cx));
+      } else {
+        self.chat = Some(cx.new(|cx| ChatView::new(model, draft.clone(), window, cx)));
+      }
+    } else {
+      self.chat = None;
+      window.blur(cx);
+    }
+    cx.notify();
   }
 
   /// Eases the levels and the size toward the state over the time since the last frame; reports whether another
@@ -214,7 +379,11 @@ impl HudView {
     };
     self.input.step(input, dt, LEVEL_RISE, LEVEL_FALL);
     self.output.step(output, dt, LEVEL_RISE, LEVEL_FALL);
-    let (width, height) = target_size(state);
+    let (width, height) = if self.chat.is_some() {
+      (WIDTH, self.chat_height)
+    } else {
+      target_size(state)
+    };
     if self.access.reduce_motion {
       self.width.value = width;
       self.height.value = height;
@@ -242,22 +411,92 @@ impl HudView {
     }
   }
 
-  /// Fits the native blur and shadow to the panel as it is drawn this frame.
-  fn shape(&mut self, window: &Window) {
+  /// The same geometry drives the panel, its native blur and the clipping of the button hit area.
+  fn shape(&self) -> PanelShape {
     let width = self.width.value.round();
     let height = self.height.value.round();
-    let shape = PanelShape {
+    PanelShape {
       x: SHADOW_ROOM + ((WIDTH - width) / 2.0).round(),
       y: 0.0,
       width,
       height,
       radius: radius(height),
-    };
-    if self.shaped != Some(shape) {
-      self.shaped = Some(shape);
-      platform::shape_panel(window, shape);
     }
   }
+
+  fn buttons(&self, state: &AppState, palette: &Palette, cx: &App) -> Div {
+    let expanded = self.chat.is_some();
+    let model = self.model.clone();
+    let (icon, label) = if expanded {
+      (IconName::ChevronUp, "Collapse chat")
+    } else {
+      (IconName::MessageCircle, "Open chat")
+    };
+    let buttons = h_flex().flex_none().gap(px(8.0)).child(
+      call_button("panel-chat", icon, palette.text.opacity(0.1), palette.text, cx)
+        .accessibility_label(label)
+        .tooltip(label)
+        .on_click(move |_, _, cx| {
+          let _ = model.update(cx, |model, cx| {
+            if expanded {
+              model.collapse_chat(cx);
+            } else {
+              model.show_chat(cx);
+            }
+          });
+        }),
+    );
+    if !state.phase.is_active() {
+      return buttons;
+    }
+    let muted = state.muted;
+    let mute = self.model.clone();
+    let end = self.model.clone();
+    let (mic, fill, glyph) = if muted {
+      (IconName::MicOff, palette.text, palette.surface.alpha(1.0))
+    } else {
+      (IconName::Mic, palette.text.opacity(0.1), palette.text)
+    };
+    buttons
+      .child(
+        call_button("panel-mute", mic, fill, glyph, cx)
+          .accessibility_label(if muted { "Unmute microphone" } else { "Mute microphone" })
+          .toggled(muted)
+          .on_click(move |_, _, cx| {
+            let _ = mute.update(cx, |model, cx| {
+              if model.state().read(cx).phase.is_active() {
+                model.toggle_mute(cx);
+              }
+            });
+          }),
+      )
+      .child(
+        call_button(
+          "panel-end",
+          IconName::PhoneOff,
+          rgb(0x00dc_3438).into(),
+          rgb(0x00ff_ffff).into(),
+          cx,
+        )
+        .accessibility_label("End voice")
+        .on_click(move |_, _, cx| {
+          let _ = end.update(cx, |model, cx| model.end_voice(cx));
+        }),
+      )
+  }
+}
+
+fn call_button(id: &'static str, icon: IconName, fill: Hsla, glyph: Hsla, cx: &App) -> Button {
+  let style = ButtonCustomVariant::new(cx)
+    .foreground(glyph)
+    .hover(fill.blend(glyph.opacity(0.1)))
+    .active(fill.blend(glyph.opacity(0.2)));
+  Button::new(id)
+    .icon(icon)
+    .custom(style)
+    .bg(fill)
+    .size(px(BUTTON_SIZE))
+    .rounded(px(BUTTON_SIZE / 2.0))
 }
 
 /// The panel's width and height for `state`: the pill while only Watch is up, compact with nothing to read, a line
@@ -305,7 +544,7 @@ impl Palette {
         edge: rgba(0xffff_ff1f).into(),
         text: rgb(0x00f2_f3f5).into(),
         dim: rgb(0x0098_9ea8).into(),
-        speaking: rgb(0x0086_a2ff).into(),
+        speaking: accent_for_dark(true),
         thinking: rgb(0x00f0_b45a).into(),
         watching: rgb(0x0045_c4b8).into(),
         error: rgb(0x00ff_6b63).into(),
@@ -316,7 +555,7 @@ impl Palette {
         edge: rgba(0x0000_0021).into(),
         text: rgb(0x0016_181d).into(),
         dim: rgb(0x0062_6873).into(),
-        speaking: rgb(0x0034_5fe0).into(),
+        speaking: accent_for_dark(false),
         thinking: rgb(0x00b5_7410).into(),
         watching: rgb(0x0017_8f84).into(),
         error: rgb(0x00d3_3a32).into(),
@@ -326,11 +565,44 @@ impl Palette {
   }
 }
 
+fn window_size(height: f32) -> gpui_kit::Size<gpui_kit::Pixels> {
+  size(px(SHADOW_ROOM.mul_add(2.0, WIDTH)), px(height + SHADOW_ROOM))
+}
+
+fn surface(shape: PanelShape, palette: &Palette) -> Div {
+  div()
+    .w(px(shape.width))
+    .h(px(shape.height))
+    .ml(px(shape.x))
+    .shadow(vec![
+      box_shadow(
+        px(0.0),
+        px(8.0),
+        px(24.0),
+        px(-4.0),
+        hsla(0.0, 0.0, 0.0, palette.shadow),
+      ),
+      box_shadow(
+        px(0.0),
+        px(1.0),
+        px(3.0),
+        px(0.0),
+        hsla(0.0, 0.0, 0.0, palette.shadow * 0.6),
+      ),
+    ])
+    .rounded(px(shape.radius))
+    .border_1()
+    .border_color(palette.edge)
+    .bg(palette.surface)
+    .text_color(palette.text)
+    .overflow_hidden()
+}
+
 impl Render for HudView {
   fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-    let state = self.state.read(cx).clone();
-    let easing = self.advance(&state);
-    let voice = voice(&state);
+    let state = self.state.read(cx);
+    let easing = self.advance(state);
+    let voice = voice(state);
     let still = self.access.reduce_motion;
     // Every frame while anything moves: the bars move on their own while there is sound, not only when a level
     // sample arrives, so they never wait on the next event. At rest no frame is asked for, and the next event that
@@ -342,50 +614,77 @@ impl Render for HudView {
       // days while Watch is on would otherwise move in visible steps.
       self.started = Instant::now();
     }
-    self.shape(window);
+    let shape = self.shape();
+    let expanded = self.chat.is_some();
+    if self.tall_window && !expanded && shape.height <= EXPANDED {
+      self.tall_window = false;
+      window.resize(window_size(EXPANDED));
+    }
+    let geometry = (shape, window.viewport_size().height);
+    if self.shaped != Some(geometry) {
+      self.shaped = Some(geometry);
+      platform::shape_panel(window, shape);
+    }
     let palette = Palette::new(window.appearance(), self.access.reduce_transparency);
-    let width = self.width.value.round();
-    let height = self.height.value.round();
-    let panel = div()
-      .w(px(width))
-      .h(px(height))
-      .ml(px(SHADOW_ROOM + ((WIDTH - width) / 2.0).round()))
-      .shadow(vec![
-        BoxShadow {
-          color: hsla(0.0, 0.0, 0.0, palette.shadow),
-          offset: point(px(0.0), px(8.0)),
-          blur_radius: px(24.0),
-          spread_radius: px(-4.0),
-          inset: false,
-        },
-        BoxShadow {
-          color: hsla(0.0, 0.0, 0.0, palette.shadow * 0.6),
-          offset: point(px(0.0), px(1.0)),
-          blur_radius: px(3.0),
-          spread_radius: px(0.0),
-          inset: false,
-        },
-      ])
-      .rounded(px(radius(height)))
-      .border_1()
-      .border_color(palette.edge)
-      .bg(palette.surface)
-      .text_color(palette.text)
-      .overflow_hidden();
-    let pill = state.phase == Phase::Watching || (!state.phase.is_active() && state.watching());
+    let bounds = Bounds::new(point(px(shape.x), px(shape.y)), size(px(shape.width), px(shape.height)));
+    let panel = surface(shape, &palette);
+    let pill = !expanded && (state.phase == Phase::Watching || (!state.phase.is_active() && state.watching()));
+    if expanded {
+      self.controls.set_bounds(Some(bounds));
+    } else if pill {
+      self.controls.set_bounds(None);
+    }
     let content = if pill {
       watching_pill(&palette)
     } else {
       let t = self.started.elapsed().as_secs_f32();
       let level = self.level(voice);
-      div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .child(voice_row(&state, voice, level, t, still, &palette))
-        .child(captions(&state, &palette))
+      let header = h_flex()
+        .h(px(COMPACT - 2.0))
+        .flex_none()
+        .pl(px(18.0))
+        .pr(px(12.0))
+        .gap(px(16.0))
+        .child(if expanded && !state.phase.is_active() {
+          h_flex()
+            .flex_1()
+            .gap_2()
+            .child(Label::new("Noberro").font_semibold())
+            .when(state.watching(), |row| row.child(phase_aside(state, &palette)))
+        } else {
+          voice_row(state, voice, level, t, still, &palette)
+        })
+        .child(self.buttons(state, &palette, cx).when(!expanded, |buttons| {
+          let controls = self.controls.clone();
+          buttons.on_children_prepainted(move |buttons, _, _| {
+            let area = buttons.into_iter().reduce(|left, right| left.union(&right));
+            controls.set_bounds(area.map(|area| area.intersect(&bounds)));
+          })
+        }));
+      let body = v_flex().w_full().child(header);
+      if let Some(chat) = &self.chat {
+        body.child(
+          div()
+            .flex_none()
+            .h(px(self.chat_height - COMPACT))
+            .border_t_1()
+            .border_color(palette.edge)
+            .child(chat.clone()),
+        )
+      } else {
+        body.child(captions(state, &palette))
+      }
     };
-    div().size_full().child(panel.child(content))
+    let model = self.model.clone();
+    div().size_full().child(panel.child(content)).when(expanded, |panel| {
+      panel.capture_key_down(move |event, _, cx| {
+        let key = &event.keystroke;
+        if key.key == "escape" || (key.key == "w" && key.modifiers.platform) {
+          cx.stop_propagation();
+          let _ = model.update(cx, |model, cx| model.collapse_chat(cx));
+        }
+      })
+    })
   }
 }
 
@@ -413,9 +712,8 @@ fn voice_row(state: &AppState, voice: Voice, level: f32, t: f32, still: bool, pa
     _ => palette.dim,
   };
   let bars = wave::bars(voice, level, t, still);
-  let row = div()
-    .flex()
-    .items_center()
+  let row = h_flex()
+    .flex_none()
     .gap(px(BAR_GAP))
     .h(px(BAR_MAX))
     .children(bars.iter().map(|bar| {
@@ -425,47 +723,41 @@ fn voice_row(state: &AppState, voice: Voice, level: f32, t: f32, still: bool, pa
         .rounded(px(BAR_WIDTH / 2.0))
         .bg(color.opacity(bar.strength))
     }));
-  let top = state
-    .tool
-    .as_ref()
-    .map_or_else(|| phase_aside(state, palette), |tool| tool_chip(tool, palette));
-  let aside = div()
-    .flex_none()
-    .flex()
-    .flex_col()
-    .items_end()
+  let top = h_flex().h(px(ASIDE_TOP));
+  let top = if let Some(tool) = &state.tool {
+    top.child(tool_chip(tool, palette))
+  } else {
+    top.child(phase_aside(state, palette))
+  };
+  let aside = v_flex()
+    .flex_1()
+    .items_start()
     .gap(px(2.0))
-    .child(div().h(px(ASIDE_TOP)).flex().items_center().child(top))
+    .child(top)
     .child(meter_line(state.meter(), palette));
 
-  div()
-    .h(px(COMPACT - 2.0))
-    .flex_none()
-    .px(px(18.0))
-    .flex()
-    .items_center()
-    .justify_between()
-    .gap(px(12.0))
+  h_flex()
+    .flex_1()
+    .min_w_0()
+    .overflow_hidden()
+    .gap(px(14.0))
     .child(row)
     .child(aside)
 }
 
-/// The open conversation's numbers, quieter than the phase: the time connected, the cost, and the context, right
-/// aligned in tabular digits. The cost and the context keep fixed slots, so a number growing a digit moves nothing
-/// but its own left edge; the time comes first, where its growth only meets empty room. While nothing is billed
-/// (the connection rests or is not up) a pause mark stands before the time, and the time and the cost fade. An
-/// empty line of the same height without a meter.
+/// Align the timer with the phase above it. The other readings stay in fixed slots as digits
+/// change, with room for a pause mark when the connection isn't being billed.
 fn meter_line(meter: Option<Meter>, palette: &Palette) -> Div {
-  let line = div()
+  static TABULAR: LazyLock<FontFeatures> = LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)])));
+  let line = h_flex()
     .h(px(METER_LINE))
-    .flex()
-    .items_center()
-    .justify_end()
+    .w_full()
+    .justify_between()
     .gap(px(METER_GAP))
     .text_size(px(METER_TEXT))
     .line_height(px(METER_LINE))
     .text_color(palette.dim)
-    .font_features(FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)])))
+    .font_features(TABULAR.clone())
     .whitespace_nowrap();
   let Some(meter) = meter else {
     return line;
@@ -474,15 +766,14 @@ fn meter_line(meter: Option<Meter>, palette: &Palette) -> Div {
   let slot = |width: f32, text: String| div().flex_none().w(px(width)).text_right().child(text);
   line
     .child(
-      div()
+      h_flex()
         .flex_none()
-        .flex()
-        .items_center()
+        .w(px(TIME_SLOT))
         .gap(px(5.0))
+        .child(meter.connected)
         .when(meter.paused, |time| {
           time.text_color(paused).child(pause_mark(palette.dim))
-        })
-        .child(meter.connected),
+        }),
     )
     .when_some(meter.cost, |line, cost| {
       line.child(slot(COST_SLOT, cost).when(meter.paused, |cost| cost.text_color(paused)))
@@ -498,19 +789,13 @@ fn meter_line(meter: Option<Meter>, palette: &Palette) -> Div {
 }
 
 /// The running tool, named for people, as a quiet chip.
-fn tool_chip(tool: &str, palette: &Palette) -> Div {
-  div()
+fn tool_chip(tool: &str, palette: &Palette) -> Tag {
+  Tag::custom(palette.text.opacity(0.07), palette.text, transparent_white())
     .flex_none()
     .max_w(px(170.0))
-    .h(px(24.0))
-    .px(px(10.0))
-    .flex()
-    .items_center()
+    .h(px(ASIDE_TOP))
     .gap(px(6.0))
-    .rounded(px(12.0))
-    .bg(palette.text.opacity(0.07))
-    .text_size(px(12.0))
-    .text_color(palette.text)
+    .rounded_full()
     .child(div().flex_none().size(px(6.0)).rounded(px(3.0)).bg(palette.thinking))
     .child(div().truncate().child(tool.to_owned()))
 }
@@ -522,25 +807,25 @@ fn phase_aside(state: &AppState, palette: &Palette) -> Div {
   } else {
     phase_label(&state.phase, state.muted)
   };
-  div()
-      .flex_none()
-      .flex()
-      .items_center()
-      .gap(px(6.0))
-      .text_size(px(12.0))
-      .font_weight(FontWeight::MEDIUM)
-      .text_color(if matches!(state.phase, Phase::Error(_)) { palette.error } else { palette.dim })
-      // Watch stays visibly on during a session too.
-      .when(state.watching(), |aside| {
-        aside.child(div().size(px(6.0)).rounded(px(3.0)).bg(palette.watching))
-      })
-      .child(label)
+  h_flex()
+    .flex_none()
+    .gap(px(6.0))
+    .child(
+      Label::new(label)
+        .text_xs()
+        .font_medium()
+        .text_color(if matches!(state.phase, Phase::Error(_)) { palette.error } else { palette.dim }),
+    )
+    // Watch stays visibly on during a session too.
+    .when(state.watching(), |aside| {
+      aside.child(div().size(px(6.0)).rounded(px(3.0)).bg(palette.watching))
+    })
 }
 
 /// The captions under the voice: the person's last line, then the assistant's heard words, the newest strongest.
 /// Their boxes have fixed heights, so text arriving never moves anything; the panel's height reveals them.
 fn captions(state: &AppState, palette: &Palette) -> Div {
-  let body = div().w_full().px(px(18.0)).flex().flex_col().gap(px(4.0));
+  let body = v_flex().w_full().px(px(18.0)).gap(px(4.0));
   if let Phase::Error(message) = &state.phase {
     return body.child(
       div()
@@ -579,7 +864,7 @@ fn captions(state: &AppState, palette: &Palette) -> Div {
         .h(px(44.0))
         .text_size(px(15.0))
         .line_height(px(22.0))
-        .font_weight(FontWeight::MEDIUM)
+        .font_medium()
         .line_clamp(2)
         .child(assistant),
     )
@@ -587,32 +872,23 @@ fn captions(state: &AppState, palette: &Palette) -> Div {
 
 /// Watch on with no session: a dot and "Watching", nothing else.
 fn watching_pill(palette: &Palette) -> Div {
-  div()
+  h_flex()
     .size_full()
     .px(px(14.0))
-    .flex()
-    .items_center()
     .justify_center()
     .gap(px(8.0))
     .child(div().flex_none().size(px(7.0)).rounded(px(3.5)).bg(palette.watching))
     .child(
-      div()
+      Label::new(phase_label(&Phase::Watching, false))
         .min_w_0()
-        .text_size(px(12.0))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(palette.text)
-        .child(phase_label(&Phase::Watching, false)),
+        .text_xs()
+        .font_medium()
+        .text_color(palette.text),
     )
 }
 
 /// The pause mark: two small upright bars, drawn so no font has to carry the glyph.
 fn pause_mark(color: Hsla) -> Div {
   let bar = || div().w(px(2.0)).h(px(7.0)).rounded(px(1.0)).bg(color);
-  div()
-    .flex_none()
-    .flex()
-    .items_center()
-    .gap(px(2.0))
-    .child(bar())
-    .child(bar())
+  h_flex().flex_none().gap(px(2.0)).child(bar()).child(bar())
 }

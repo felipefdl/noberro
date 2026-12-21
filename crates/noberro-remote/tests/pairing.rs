@@ -49,7 +49,7 @@ async fn a_device_pairs_with_an_offer_then_makes_offers_and_unpairs_with_its_cer
   let (status, answer) = call(&mut send, Method::POST, "/v1/pairings", None).await;
   assert_eq!(status, StatusCode::OK);
   let companion = answer["uri"].as_str().unwrap();
-  assert!(companion.starts_with("noberro://pair?v=2&n=Studio&p="));
+  assert!(companion.starts_with("noberro://pair?v=3&n=Studio&p="));
   device::pair(rig.port, &rig.ca, &token(companion), "Jordan's Watch").await;
 
   let (status, _) = call(&mut send, Method::DELETE, "/v1/device", None).await;

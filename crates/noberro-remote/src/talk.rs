@@ -1,19 +1,20 @@
-//! `/v1/talk`: one HTTP/2 stream per device in the conversation, by the contract's conversation rules. One device
-//! holds the conversation at a time; while it does, the session's audio is that device's ([`crate::AudioSwitch`]). A stream
-//! that drops without `end` leaves the conversation open for the resume window; `end`, the end of the conversation
-//! at the computer, removal of the device, or the window running out ends it.
+//! `/v1/talk`: chat streams follow the shared transcript independently. Only voice streams compete for the
+//! session's audio ([`crate::AudioSwitch`]) and leave it open for a resume window after a drop.
+
+mod chat;
 
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::stream;
+use futures_util::future::Either;
+use futures_util::{StreamExt as _, stream};
 use http::{Response, StatusCode, header};
-use http_body_util::{BodyExt as _, StreamBody};
+use http_body_util::{BodyExt, StreamBody};
 use hyper::body::{Frame as BodyFrame, Incoming};
 use noberro_session::prompts::display_name;
-use noberro_session::{Phase, Role, SessionEvent, ToolState};
+use noberro_session::{Phase, SessionEvent, ToolState};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, MissedTickBehavior};
@@ -63,13 +64,10 @@ impl Holder {
 
 /// Answers `/v1/talk` at once and runs the stream behind it.
 pub fn open(shared: Arc<Shared>, device: Device, body: Incoming) -> Response<Body> {
-  let (out, frames) = mpsc::unbounded_channel::<Bytes>();
-  tokio::spawn(run(shared, device, body, out));
-  let frames = stream::unfold(frames, |mut frames| async move {
-    let frame = frames.recv().await?;
-    Some((Ok::<_, Infallible>(BodyFrame::data(frame)), frames))
-  });
-  let mut response = Response::new(StreamBody::new(frames).boxed());
+  let frames = stream::once(handshake(shared, device, body))
+    .flatten()
+    .map(|frame| Ok::<_, Infallible>(BodyFrame::data(frame)));
+  let mut response = Response::new(BodyExt::boxed(StreamBody::new(frames)));
   *response.status_mut() = StatusCode::OK;
   response.headers_mut().insert(
     header::CONTENT_TYPE,
@@ -110,43 +108,69 @@ impl Reader {
   }
 }
 
-fn send(out: &Outbox, message: &ServerMessage) {
+fn send(out: &Outbox, message: &ServerMessage<'_>) {
   let _ = out.send(crate::frame::message(message));
 }
 
-fn ended(out: &Outbox, reason: EndReason, message: Option<String>) {
-  send(out, &ServerMessage::Ended { reason, message });
+fn ended(out: &Outbox, reason: EndReason, message: Option<&str>) {
+  send(
+    out,
+    &ServerMessage::Ended {
+      reason,
+      message: message.unwrap_or_default(),
+    },
+  );
 }
 
-async fn run(shared: Arc<Shared>, device: Device, body: Incoming, out: Outbox) {
+/// Select the response queue after hello. Chat can wait for the reader without blocking voice or the session.
+async fn handshake(shared: Arc<Shared>, device: Device, body: Incoming) -> impl futures_util::Stream<Item = Bytes> {
   let mut reader = Reader {
     body,
     decoder: Decoder::default(),
   };
-  let start = match tokio::time::timeout(HELLO_WAIT, reader.next()).await {
-    Ok(Ok(Frame::Message(DeviceMessage::Hello { protocol, start }))) if protocol == PROTOCOL => start,
-    Ok(Ok(Frame::Message(DeviceMessage::Hello { protocol, .. }))) => {
-      return ended(&out, EndReason::Error, Some(version_mismatch(protocol)));
+  let start = hello(&mut reader).await;
+  if start == Ok(Start::Chat) {
+    let (out, frames) = mpsc::channel(8);
+    tokio::spawn(chat::serve(shared, device, reader, out));
+    return Either::Left(stream::unfold(frames, |mut frames| async move {
+      Some((frames.recv().await?, frames))
+    }));
+  }
+  let (out, frames) = mpsc::unbounded_channel();
+  match start {
+    Ok(start) => {
+      let stream = Stream {
+        id: shared.next_stream(),
+        shared,
+        device,
+        out,
+      };
+      tracing::info!(device = %stream.device.id, ?start, "a paired device opened a voice stream");
+      tokio::spawn(stream.talk(start, reader));
     }
-    Ok(Ok(_)) => {
-      return ended(
-        &out,
-        EndReason::Error,
-        Some("The first frame must be hello.".to_owned()),
-      );
-    }
-    Ok(Err(ReadError::Frame(error))) => return ended(&out, EndReason::Error, Some(error.to_string())),
-    Ok(Err(ReadError::Dropped)) => return,
-    Err(_) => return ended(&out, EndReason::Error, Some("No hello came in time.".to_owned())),
-  };
-  let stream = Stream {
-    id: shared.next_stream(),
-    shared,
-    device,
-    out,
-  };
-  tracing::info!(device = %stream.device.id, ?start, "a paired device opened a stream");
-  stream.talk(start, reader).await;
+    Err(Some(message)) => ended(&out, EndReason::Error, Some(&message)),
+    Err(None) => {}
+  }
+  Either::Right(stream::unfold(frames, |mut frames| async move {
+    Some((frames.recv().await?, frames))
+  }))
+}
+
+async fn hello(reader: &mut Reader) -> Result<Start, Option<String>> {
+  match tokio::time::timeout(HELLO_WAIT, reader.next()).await {
+    Ok(Ok(Frame::Message(DeviceMessage::Hello { protocol, start }))) if protocol == PROTOCOL => Ok(start),
+    Ok(Ok(Frame::Message(DeviceMessage::Hello { protocol, .. }))) => Err(Some(version_mismatch(protocol))),
+    Ok(Ok(_)) => Err(Some("The first frame must be hello.".to_owned())),
+    Ok(Err(ReadError::Frame(error))) => Err(Some(error.to_string())),
+    Ok(Err(ReadError::Dropped)) => Err(None),
+    Err(_) => Err(Some("No hello came in time.".to_owned())),
+  }
+}
+
+fn interval(period: Duration) -> tokio::time::Interval {
+  let mut interval = tokio::time::interval_at(Instant::now() + period, period);
+  interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+  interval
 }
 
 /// How a stream left the conversation.
@@ -173,7 +197,7 @@ struct Stream {
 }
 
 impl Stream {
-  fn send(&self, message: &ServerMessage) {
+  fn send(&self, message: &ServerMessage<'_>) {
     send(&self.out, message);
   }
 
@@ -191,7 +215,7 @@ impl Stream {
     };
     self.send(&ServerMessage::Ready {
       protocol: PROTOCOL,
-      server: self.shared.name.clone(),
+      server: &self.shared.name,
     });
     remote.bind(self.id, self.out.clone());
     let conversation = &self.shared.conversation;
@@ -202,7 +226,7 @@ impl Stream {
     match start {
       Start::Talk => conversation.talk().await,
       Start::Brief => conversation.brief().await,
-      Start::Resume => {}
+      Start::Resume | Start::Chat => {}
     }
     let exit = match end_of(&conversation.phase()) {
       Some((reason, message)) => Exit::Ended(reason, message),
@@ -274,10 +298,8 @@ impl Stream {
       }
     };
     let mut ending: Option<(EndReason, Option<String>, Instant)> = None;
-    let mut ping = tokio::time::interval_at(Instant::now() + PING_EVERY, PING_EVERY);
-    let mut check = tokio::time::interval_at(Instant::now() + PAIRED_CHECK, PAIRED_CHECK);
-    ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    check.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut ping = interval(PING_EVERY);
+    let mut check = interval(PAIRED_CHECK);
     loop {
       if let Some((reason, message, deadline)) = &ending
         && (remote.all_played() || Instant::now() >= *deadline)
@@ -302,7 +324,7 @@ impl Stream {
             input = ?setup.input,
             "device audio"
           ),
-          Ok(Frame::Message(DeviceMessage::Hello { .. } | DeviceMessage::Unknown)) => {}
+          Ok(Frame::Message(_)) => {}
           Err(ReadError::Dropped) => return Exit::Dropped,
           Err(ReadError::Frame(error)) => return Exit::Broken(error.to_string()),
         },
@@ -318,7 +340,7 @@ impl Stream {
             }
           },
           Ok(event) => {
-            if let Some(message) = message_for(event) {
+            if let Some(message) = message_for(&event) {
               self.send(&message);
             }
           }
@@ -354,7 +376,7 @@ impl Stream {
         if self.release() {
           switch.detach();
         }
-        ended(&self.out, reason, message);
+        ended(&self.out, reason, message.as_deref());
       }
       Exit::HangUp | Exit::Removed | Exit::Broken(_) => {
         // The device is done: nothing the end of the conversation plays or flushes goes to it.
@@ -370,7 +392,7 @@ impl Stream {
           _ => (EndReason::Ended, None),
         };
         tracing::info!(device = %self.device.id, ?reason, "the stream ended the conversation");
-        ended(&self.out, reason, message);
+        ended(&self.out, reason, message.as_deref());
       }
     }
     remote.unbind(self.id);
@@ -467,24 +489,16 @@ fn end_of(phase: &Phase) -> Option<(EndReason, Option<String>)> {
 }
 
 /// The message a session event becomes, if any.
-fn message_for(event: SessionEvent) -> Option<ServerMessage> {
+fn message_for(event: &SessionEvent) -> Option<ServerMessage<'_>> {
   match event {
-    SessionEvent::Transcript(line) => Some(ServerMessage::Transcript {
-      id: line.id,
-      role: match line.role {
-        Role::User => "user",
-        Role::Assistant => "assistant",
-      },
-      text: line.text,
-      is_final: line.is_final,
-    }),
+    SessionEvent::Transcript(line) => Some(ServerMessage::transcript(line)),
     SessionEvent::Tool { name, state } => {
       let active = match state {
         ToolState::Started { .. } | ToolState::Hosted => true,
         ToolState::Deferred { .. } | ToolState::Finished { .. } | ToolState::HostedDone => false,
       };
       Some(ServerMessage::Tool {
-        name: tool_label(&name),
+        name: tool_label(name),
         active,
       })
     }

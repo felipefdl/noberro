@@ -1,6 +1,7 @@
 //! The tokio side: the session, the key check, the optional MCP endpoint, and the listener paired devices talk to.
 //! Every call returns at once; results come back to the main thread as [`UiEvent`]s.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,9 +17,9 @@ use noberro_session::audio::{self, system_audio};
 use noberro_session::config::{AgentsSettings, EndpointSettings, RemoteSettings, Speed};
 use noberro_session::provider::{PROVIDERS, VoiceSamples};
 use noberro_session::secrets::keys;
-use noberro_session::{BoxFuture, Config, Secrets, Session, SessionEvent};
+use noberro_session::{BoxFuture, ChatState, Config, Secrets, Session, SessionEvent};
 use tokio::runtime::Handle;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 use tray_icon::TrayIconEvent;
 use tray_icon::menu::MenuEvent;
@@ -82,12 +83,13 @@ pub struct Controller {
 
 impl Controller {
   /// Starts the session on `runtime` with the system's audio, which a paired device takes while it holds the
-  /// conversation, and forwards its events to `ui`.
-  pub fn start(runtime: Handle, config: Config, secrets: Arc<dyn Secrets>, ui: UiSender) -> Self {
+  /// microphone, and forwards its events to `ui`. The shared conversation is saved at `history`.
+  pub fn start(runtime: Handle, config: Config, secrets: Arc<dyn Secrets>, ui: UiSender, history: PathBuf) -> Self {
     let switch = AudioSwitch::new(audio::opener(system_audio()));
     let session = {
       let _entered = runtime.enter();
       Session::builder(config, secrets.clone())
+        .history(history)
         .audio_opener(switch.opener())
         .spawn()
     };
@@ -213,10 +215,27 @@ impl Controller {
     });
   }
 
+  /// Ends voice without touching the shared chat.
+  pub fn stop(&self) {
+    let session = self.session.clone();
+    self.runtime.spawn(async move { session.stop().await });
+  }
+
   /// Mutes or unmutes the microphone.
   pub fn set_muted(&self, muted: bool) {
     let session = self.session.clone();
     self.runtime.spawn(async move { session.set_muted(muted).await });
+  }
+
+  /// The latest shared transcript and turn status, including changes made on paired devices.
+  pub fn chat_state(&self) -> watch::Receiver<ChatState> {
+    self.session.chat_state()
+  }
+
+  /// Waits only for admission. The reply arrives through [`Self::chat_state`].
+  pub fn chat(&self, text: String) -> JoinHandle<Result<(), String>> {
+    let session = self.session.clone();
+    self.runtime.spawn(async move { session.chat(text).await })
   }
 
   /// What the model holds of the conversation, as Markdown for a person ([`Session::context`]).
@@ -235,9 +254,7 @@ impl Controller {
     let ui = self.ui.clone();
     self.runtime.spawn(async move {
       session.reset_context().await;
-      let _ = ui.send(UiEvent::Notice(
-        "Context reset: the conversation starts over.".to_owned(),
-      ));
+      let _ = ui.send(UiEvent::Notice("Started a new conversation.".to_owned()));
     });
   }
 

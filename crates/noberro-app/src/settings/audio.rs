@@ -36,17 +36,13 @@ const MICROPHONE_PRIVACY_URL: &str = "x-apple.systempreferences:com.apple.prefer
 
 /// The engines the page offers, with what each one is.
 const ENGINES: &[(Engine, &str, &str)] = &[
-  (Engine::Auto, "Auto", "Recommended. Uses WebRTC."),
-  (
-    Engine::WebRtc,
-    "WebRTC",
-    "Echo cancellation, volume, and noise suppression done in the app.",
-  ),
+  (Engine::Auto, "Auto", "Uses WebRTC by default."),
+  (Engine::WebRtc, "WebRTC", "Process audio in Noberro."),
   #[cfg(target_os = "macos")]
   (
     Engine::SystemVoiceProcessing,
     "System",
-    "The system's voice processing, as calls use it. Cancels less echo than WebRTC.",
+    "Less echo reduction than WebRTC.",
   ),
 ];
 
@@ -250,7 +246,7 @@ impl SettingsView {
     let model = &self.model;
     let audio = &model.read(cx).config().audio;
     let devices = ui::group(
-      "Devices",
+      "Input and output",
       None,
       vec![
         self.access_row(this, cx),
@@ -261,12 +257,12 @@ impl SettingsView {
           self.audio.devices_error.as_deref(),
           cx,
         ),
-        self.level_row(this, cx),
         device_row(model, false, &self.audio.devices.outputs, None, cx),
+        self.level_row(this, cx),
         ui::row(
           "Keep the microphone ready",
           Some(ui::help(
-            "Talk starts instantly. The microphone indicator stays on while Noberro runs.",
+            "Start voice faster. The microphone indicator stays on while Noberro runs.",
             cx,
           )),
           ui::switch("keep-ready", "Keep the microphone ready", audio.keep_ready, true, {
@@ -286,7 +282,7 @@ impl SettingsView {
       None => ("Checking access", Tone::Muted, None),
       Some(MicrophonePermission::Granted | MicrophonePermission::NotRequired) => ("Allowed.", Tone::Good, None),
       Some(MicrophonePermission::Undetermined) => (
-        "Not asked yet. Allow it to hear the level and run the test.",
+        "Allow access to check your input level and test audio.",
         Tone::Muted,
         Some(ui::button("allow-microphone", "Allow").disabled(prompting).on_click({
           let this = this.clone();
@@ -296,7 +292,7 @@ impl SettingsView {
         })),
       ),
       Some(MicrophonePermission::Denied) => (
-        "Not allowed. Turn on Noberro in Privacy and Security, Microphone.",
+        "Enable Noberro in Privacy & Security > Microphone.",
         Tone::Bad,
         Some(ui::button("open-privacy", "Open Settings").on_click(|_, _, cx| cx.open_url(MICROPHONE_PRIVACY_URL))),
       ),
@@ -312,17 +308,18 @@ impl SettingsView {
   fn level_row(&self, this: &WeakEntity<Self>, cx: &App) -> AnyElement {
     let open = self.audio.opened;
     let (text, tone): (SharedString, Tone) = match (&self.audio.monitor_error, self.audio.test) {
-      _ if self.audio.session_active => ("In use by a conversation.".into(), Tone::Muted),
+      _ if self.audio.session_active => ("In use by voice.".into(), Tone::Muted),
       (Some(error), _) => (format!("Could not open audio: {error}").into(), Tone::Bad),
-      (None, Test::Recording) => ("Recording two seconds. Say something.".into(), Tone::Muted),
-      (None, Test::Playing) => ("Playing it back on the output.".into(), Tone::Muted),
-      (None, Test::Done) => ("Played back. Did it sound right?".into(), Tone::Good),
+      (None, Test::Recording) => ("Speak for two seconds.".into(), Tone::Muted),
+      (None, Test::Playing) => ("Playing your recording.".into(), Tone::Muted),
+      (None, Test::Done) => ("Playback complete.".into(), Tone::Good),
       (None, Test::Idle) if self.audio.monitor.is_some() && !open => ("Opening the microphone".into(), Tone::Muted),
-      (None, Test::Idle) if open => ("Test plays back two seconds.".into(), Tone::Muted),
+      (None, Test::Idle) if open => ("Record and play back two seconds.".into(), Tone::Muted),
       (None, Test::Idle) => ("Needs microphone access.".into(), Tone::Muted),
     };
     let testing = matches!(self.audio.test, Test::Recording | Test::Playing);
     let test_button = ui::button("audio-test", "Test")
+      .w(px(80.0)) // Keep the meter still when the spinner appears beside the label.
       .loading(testing)
       .disabled(!open || testing)
       .on_click({
@@ -354,11 +351,11 @@ fn processing_group(model: &Entity<AppModel>, io: &AudioConfig, cx: &App) -> Div
   let neural_applies = io.noise_suppression && io.engine.resolve() == Engine::WebRtc;
   ui::group(
     "Voice processing",
-    Some("The defaults suit most rooms. Change them if the test sounds wrong.".into()),
+    None,
     vec![
       ui::row(
         "Engine",
-        Some(ui::help(engine_help, cx)),
+        Some(ui::status(engine_help, Tone::Muted, cx)),
         ui::segmented(
           "engine",
           &ENGINES
@@ -377,7 +374,7 @@ fn processing_group(model: &Entity<AppModel>, io: &AudioConfig, cx: &App) -> Div
         model,
         "noise",
         "Noise suppression",
-        "Takes steady background noise out of your voice.",
+        "Reduce steady background noise.",
         io.noise_suppression,
         true,
         |io| &mut io.noise_suppression,
@@ -388,7 +385,7 @@ fn processing_group(model: &Entity<AppModel>, io: &AudioConfig, cx: &App) -> Div
         "neural",
         "Remove typing and clicks",
         if neural_applies {
-          "Also removes sharp sounds like keys. Adds about 4 ms."
+          "Reduce sharp sounds like keystrokes. Adds about 4 ms."
         } else {
           "Needs noise suppression and the WebRTC engine."
         },
@@ -401,7 +398,7 @@ fn processing_group(model: &Entity<AppModel>, io: &AudioConfig, cx: &App) -> Div
         model,
         "echo",
         "Echo cancellation",
-        "Keeps the assistant's voice from the speakers out of the microphone.",
+        "Keep speaker audio out of the microphone.",
         io.echo_cancellation,
         true,
         |io| &mut io.echo_cancellation,
@@ -411,7 +408,7 @@ fn processing_group(model: &Entity<AppModel>, io: &AudioConfig, cx: &App) -> Div
         model,
         "gain",
         "Automatic volume",
-        "Keeps your voice at a steady level.",
+        "Keep your voice at a steady level.",
         io.auto_gain,
         true,
         |io| &mut io.auto_gain,
@@ -455,14 +452,17 @@ fn device_row(
   error: Option<&str>,
   cx: &App,
 ) -> AnyElement {
-  let chosen = {
-    let io = &model.read(cx).config().audio.io;
-    if input {
-      io.input_device.clone()
-    } else {
-      io.output_device.clone()
-    }
+  let io = &model.read(cx).config().audio.io;
+  let chosen = if input {
+    io.input_device.as_deref()
+  } else {
+    io.output_device.as_deref()
   };
+  let connected = chosen.and_then(|name| {
+    listed
+      .iter()
+      .find(|device| device.id == name || device.name.eq_ignore_ascii_case(name.trim()))
+  });
   let default_name = listed
     .iter()
     .find(|device| device.is_default)
@@ -479,25 +479,18 @@ fn device_row(
       .iter()
       .map(|device| (device.name.clone().into(), device.name.clone().into())),
   );
-  if let Some(chosen) = &chosen
-    && !listed
-      .iter()
-      .any(|device| &device.name == chosen || &device.id == chosen)
+  if let Some(chosen) = chosen
+    && connected.is_none()
   {
-    options.push((chosen.clone().into(), format!("{chosen} (not connected)").into()));
+    options.push((chosen.to_owned().into(), format!("{chosen} (not connected)").into()));
   }
-  let (title, description) = if input {
-    ("Microphone", "Follows the system default unless you pick one.")
-  } else {
-    (
-      "Speakers",
-      "Where the assistant speaks. Follows the system default unless you pick one.",
-    )
+  let title = if input { "Microphone" } else { "Speakers" };
+  let detail = match error {
+    Some(error) => ui::status(format!("Could not list devices: {error}"), Tone::Bad, cx),
+    None if connected.is_some() => ui::status("Use this device when connected.", Tone::Muted, cx),
+    None if chosen.is_some() => ui::status("Not connected.", Tone::Bad, cx),
+    None => ui::status("Follow the system default.", Tone::Muted, cx),
   };
-  let detail = error.map_or_else(
-    || ui::help(description, cx),
-    |error| ui::status(format!("Could not list devices: {error}"), Tone::Bad, cx),
-  );
   let model = model.clone();
   ui::row(
     title,
@@ -506,7 +499,7 @@ fn device_row(
       if input { "input-device" } else { "output-device" },
       title,
       options,
-      chosen.as_deref().unwrap_or_default(),
+      connected.map_or_else(|| chosen.unwrap_or_default(), |device| device.name.as_str()),
       move |name, _, cx| {
         let device = (!name.is_empty()).then(|| name.to_string());
         model.update(cx, |model, cx| {

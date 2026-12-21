@@ -4,8 +4,8 @@ import Observation
 import UIKit
 import os
 
-/// The app's state: the paired computers and the selected one, the one conversation, and pairing in progress. The
-/// SwiftUI scene, the CarPlay scene, and the intents share the one instance.
+/// The shared pairing list, voice connection, and conversation on the selected computer. Only foreground phone
+/// windows need the text stream. CarPlay and the intents can use voice without opening it.
 @MainActor
 @Observable
 final class AppModel {
@@ -17,8 +17,10 @@ final class AppModel {
   private(set) var pairing: PairingStatus = .idle
   /// The pairing screen is up to pair another computer, with a way back to the selected one.
   private(set) var isAddingComputer = false
-  /// The conversation; one for the app's lifetime.
+  /// One voice connection for the app's lifetime, independent of the history stream.
   let conversation: Conversation
+  let chat: Chat
+  private(set) var draft = ChatDraft()
   /// The selected computer's speaking speed, read when Settings opens; shared with the watch app.
   let speed: SpeedSetting
 
@@ -26,6 +28,8 @@ final class AppModel {
   @ObservationIgnored private let service: PairingService
   @ObservationIgnored private let companion: CompanionLink
   @ObservationIgnored private let activities = ConversationActivities()
+  @ObservationIgnored private var chatWindows: Set<UUID> = []
+  @ObservationIgnored private var otherDrafts: [PairedLink.ID: ChatDraft] = [:]
   @ObservationIgnored private var lastOffer: PairingOffer?
   @ObservationIgnored private var termination: NotificationCenter.ObservationToken?
   private static let log = Logger(subsystem: "git.felipefdl.noberro", category: "app")
@@ -36,15 +40,25 @@ final class AppModel {
     service = PairingService(keychain: keychain)
     companion = CompanionLink(pairing: service)
     conversation = Conversation(keychain: keychain)
+    chat = Chat(keychain: keychain)
     speed = SpeedSetting(client: SpeedService(keychain: keychain))
     computers = Self.read(keychain)
     NoberroShortcuts.updateAppShortcutParameters()
     companion.activate()
-    // A conversation open when the app is terminated ends with the process; so does its activity.
+    // Ending a phone process drops its connections and activity, never the computer's history.
     termination = NotificationCenter.default.addObserver(of: UIApplication.self, for: .willTerminate) {
-      [activities] _ in activities.endBeforeExit()
+      [activities, chat] _ in
+      chat.disconnect()
+      activities.endBeforeExit()
     }
     Task { await follow() }
+    Task { [chat] in
+      for await id in Observations({ chat.removedComputerID }) {
+        guard let id, id == selected?.id else { continue }
+        if conversation.state.isLive, conversation.computerID == id { conversation.end() }
+        forget(id)
+      }
+    }
   }
 
   /// The selected computer, nil when this iPhone is not paired.
@@ -78,7 +92,13 @@ final class AppModel {
   private func refresh() {
     let read = Self.read(keychain)
     let listChanged = read.links.map(ComputerEntity.init) != computers.links.map(ComputerEntity.init)
+    if selected?.id != read.selected?.id {
+      if let id = selected?.id { otherDrafts[id] = draft }
+      draft = read.selected.flatMap { otherDrafts.removeValue(forKey: $0.id) } ?? ChatDraft()
+    }
+    if listChanged { otherDrafts = otherDrafts.filter { read.link($0.key) != nil } }
     computers = read
+    syncChat()
     if listChanged { NoberroShortcuts.updateAppShortcutParameters() }
   }
 
@@ -89,6 +109,33 @@ final class AppModel {
       log.error("reading the pairings failed: \(error.localizedDescription)")
       return ComputerList()
     }
+  }
+
+  // MARK: Chat
+
+  func setChatVisible(_ visible: Bool, in window: UUID) {
+    if visible {
+      chatWindows.insert(window)
+    } else {
+      chatWindows.remove(window)
+    }
+    syncChat()
+  }
+
+  private func syncChat() {
+    guard !chatWindows.isEmpty, let selected,
+      !conversation.state.isLive || conversation.computerID == selected.id
+    else {
+      chat.disconnect()
+      return
+    }
+    chat.connect(to: selected)
+  }
+
+  func send(_ draft: ChatDraft) async {
+    // A shortcut can switch computers between the tap and this task running.
+    guard draft === self.draft, draft.canSend(to: chat) else { return }
+    await draft.send(using: chat.send)
   }
 
   // MARK: Conversation
@@ -103,6 +150,7 @@ final class AppModel {
   func start(_ mode: ConversationStart, with computer: PairedLink) {
     guard !conversation.state.isLive else { return }
     select(computer.id)
+    guard selected?.id == computer.id else { return }
     conversation.start(mode, with: computer)
     activities.begin(computerName: computer.computerName, content: .init(conversation))
   }
@@ -135,17 +183,23 @@ final class AppModel {
     let conversation = conversation
     let snapshots = Observations { ConversationSnapshot(conversation) }
     for await snapshot in snapshots {
-      await activities.sync(snapshot, computerName: computerName)
-      guard case .ended(let end) = snapshot.state else { continue }
-      switch end.reason {
-      case .removed:
-        // The computer the conversation was with unpaired this iPhone.
-        if let id = conversation.computerID { forget(id) }
-      case .notPaired:
-        refresh()
-      default:
-        break
+      if case .ended(let end) = snapshot.state {
+        // Resolve the owner before the activity update suspends: a shortcut may start voice on another computer.
+        switch end.reason {
+        case .removed:
+          if let id = conversation.computerID, computers.link(id) != nil {
+            forget(id)
+          } else {
+            // Chat already removed this pairing while voice was still winding down.
+            syncChat()
+          }
+        case .notPaired:
+          refresh()
+        default:
+          syncChat()
+        }
       }
+      await activities.sync(snapshot, computerName: computerName)
     }
   }
 

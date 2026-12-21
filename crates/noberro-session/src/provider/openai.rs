@@ -110,7 +110,7 @@ const EFFORT_NONE_MODELS: [&str; 2] = ["gpt-6.1-terra", "gpt-6-luna"];
 
 /// The backend's reasoning effort: the lowest `model` supports when the person does not ask it to think before
 /// answering, since every second of it is silence in a spoken conversation; `high` when they do.
-fn backend_effort(reasoning: bool, model: &str) -> &'static str {
+pub(super) fn backend_effort(reasoning: bool, model: &str) -> &'static str {
   if reasoning {
     "high"
   } else if EFFORT_NONE_MODELS.iter().any(|family| model.starts_with(family)) {
@@ -1354,7 +1354,7 @@ fn history_input(history: &VecDeque<(Speaker, String)>) -> Vec<Value> {
   lines
 }
 
-fn tools_payload(tools: &[ProviderTool]) -> Vec<Value> {
+pub(super) fn tools_payload(tools: &[ProviderTool]) -> Vec<Value> {
   tools.iter().filter_map(tool_payload).collect()
 }
 

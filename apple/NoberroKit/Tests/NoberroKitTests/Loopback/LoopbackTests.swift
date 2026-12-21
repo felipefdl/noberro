@@ -82,7 +82,9 @@ struct LoopbackTests {
     let (store, link) = try await paired()
     let (conversation, transport, audio) = try await listening(store, with: link)
     #expect(
-      transport.messages.prefix(3) == [.ready(protocolVersion: 2, server: "Studio"), .muted(false), .phase(.listening)])
+      transport.messages.prefix(3) == [
+        .ready(protocolVersion: remoteProtocolVersion, server: "Studio"), .muted(false), .phase(.listening),
+      ])
     #expect(conversation.computerName == "Studio")
     #expect(conversation.startedAt != nil)
 
@@ -113,6 +115,54 @@ struct LoopbackTests {
     #expect(assistant.map(\.isFinal) == [false, false, true])
     #expect(conversation.state == .active(.listening))
     #expect(conversation.activeTool == nil)
+  }
+
+  @Test func `two observers share typed and spoken turns across voice hangup and chat reconnect`() async throws {
+    let (store, link) = try await paired()
+    let other = MemoryPairingStore()
+    let offer = try await listener.newOffer()
+    let second = try await PairingService(store: other).pair(
+      with: PairingOffer(uri: offer), deviceName: "Jordan's iPad", platform: .ios)
+    let transport = RecordingTransport(store: store)
+    let phone = Chat(transport: transport)
+    let tablet = Chat(transport: URLSessionTalkTransport(store: other))
+    phone.connect(to: link)
+    tablet.connect(to: second)
+    defer {
+      phone.disconnect()
+      tablet.disconnect()
+    }
+    try await eventually("both observers") { phone.isReady && tablet.isReady }
+    try await phone.send("Check my agents")
+    try await eventually("the typed answer on both devices") {
+      phone.lines.count == 2 && phone.lines.last?.isFinal == true && tablet.lines == phone.lines
+    }
+    #expect(phone.lines.map(\.text) == ["Check my agents", "Two agents are working."])
+    #expect(transport.sent == [.hello(.chat), .text("Check my agents")])
+
+    let (voice, _, audio) = try await listening(store, with: link)
+    await audio.speak(seconds: 1)
+    try await eventually("the spoken turn on both devices") {
+      phone.lines.count == 4 && phone.lines.last?.isFinal == true && tablet.lines == phone.lines
+        && audio.playedSamples == 24_000
+    }
+    #expect(phone.lines.suffix(2).map(\.role) == [.user, .assistant])
+    #expect(transport.audioSamples == 0)
+    voice.end()
+    try await eventually("voice hangup") { !voice.state.isLive }
+    transport.dropStream()
+    try await eventually("a fresh snapshot after reconnect") {
+      transport.opened.count == 2 && phone.isReady && phone.lines == tablet.lines && phone.lines.count == 4
+    }
+    #expect(transport.sent == [.hello(.chat), .text("Check my agents"), .hello(.chat)])
+    try await tablet.send("Check again")
+    try await eventually("the next typed answer") {
+      tablet.lines.count == 6 && tablet.lines.last?.isFinal == true && phone.lines == tablet.lines
+    }
+    tablet.reset()
+    try await eventually("both devices clear the conversation") {
+      phone.isReady && tablet.isReady && phone.lines.isEmpty && tablet.lines.isEmpty
+    }
   }
 
   @Test func `brief starts with the spoken part`() async throws {

@@ -46,6 +46,10 @@ struct SettingsView: View {
         Text("Computers")
       }
       Section {
+        NavigationLink(value: Route.history) {
+          Label("Conversation", systemImage: "text.bubble")
+        }
+        .accessibilityIdentifier("history")
         speedRow
       } header: {
         Text(model.computerName)

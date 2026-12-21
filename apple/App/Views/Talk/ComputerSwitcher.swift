@@ -18,26 +18,22 @@ struct ComputerSwitcher: View {
         model.addComputer()
       }
     } label: {
-      VStack(alignment: .leading, spacing: 2) {
-        Text("Talking with")
-          .font(.subheadline)
+      HStack(spacing: 6) {
+        Text(model.computerName)
+          .font(.title3.weight(.medium))
+          .foregroundStyle(.primary)
+          .lineLimit(1)
+          .minimumScaleFactor(0.7)
+        Image(systemName: "chevron.down")
+          .font(.caption.weight(.semibold))
           .foregroundStyle(.secondary)
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-          Text(model.computerName)
-            .font(.title2.bold())
-            .foregroundStyle(.primary)
-            .lineLimit(1)
-            .minimumScaleFactor(0.7)
-          // Hidden, not removed, while live: the header keeps its size.
-          Image(systemName: "chevron.up.chevron.down")
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(.secondary)
-            .opacity(isLive ? 0 : 1)
-        }
+          .opacity(isLive ? 0 : 1)
       }
+      .frame(minWidth: 44, minHeight: 44, alignment: .leading)
       .contentShape(.rect)
     }
     .menuStyle(.button)
+    .menuIndicator(.hidden)
     .buttonStyle(HeaderButtonStyle())
     .disabled(isLive)
     .accessibilityLabel("Talking with \(model.computerName)")

@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, h_flex, v_flex};
 use gpui_kit::{
   AnyElement, App, AppContext as _, Context, Div, Entity, IntoElement as _, ParentElement as _, SharedString,
   Styled as _, Subscription, Task, WeakEntity, Window, div, px,
@@ -563,6 +563,11 @@ impl SettingsView {
     cx.notify();
   }
 
+  /// Keep Save and Cancel in reach even when the server lists many tools.
+  pub(super) fn server_actions(&self, this: &WeakEntity<Self>, cx: &App) -> Option<Div> {
+    self.mcp.editor.as_ref().map(|editor| actions_bar(editor, this, cx))
+  }
+
   pub(super) fn mcp_page(&self, this: &WeakEntity<Self>, cx: &App) -> Vec<Div> {
     if let Some(editor) = &self.mcp.editor {
       return editor_page(editor, this, cx);
@@ -571,11 +576,16 @@ impl SettingsView {
     let mut rows: Vec<AnyElement> = servers.iter().map(|server| self.server_row(server, this, cx)).collect();
     if rows.is_empty() {
       rows.push(ui::note_row(
-        "No servers yet. Add one, or paste the JSON a server's docs give.",
+        "No servers configured. Add a server above or paste its JSON configuration.",
         cx,
       ));
     }
-    let (notice, tone) = self.mcp.notice.clone().unwrap_or_else(|| (String::new(), Tone::Muted));
+    let (notice, tone) = self.mcp.notice.clone().unwrap_or_else(|| {
+      (
+        "Add tools for Noberro to use in your conversation.".to_owned(),
+        Tone::Muted,
+      )
+    });
     let add = |id: &'static str, label: &'static str, kind: McpKind| {
       let this = this.clone();
       ui::button(id, label).on_click(move |_, window, cx| {
@@ -589,27 +599,26 @@ impl SettingsView {
       }
     });
     let actions = v_flex()
-      .gap_1()
+      .gap_2()
       .child(
         h_flex()
+          .flex_wrap()
           .gap_2()
           .child(add("mcp-add-http", "Add HTTP server", McpKind::Http))
           .child(add("mcp-add-command", "Add command server", McpKind::Stdio))
           .child(paste),
       )
       .child(ui::status(notice, tone, cx));
-    let mut page = vec![
-      ui::group(
-        "Servers",
-        Some("The assistant sees their tools as label__tool. Off keeps a server without using it.".into()),
-        rows,
-        cx,
-      ),
-      actions,
-    ];
+    let mut page = vec![actions];
     if let Some(panel) = &self.mcp.import {
       page.push(import_group(panel, this, cx));
     }
+    page.push(ui::group(
+      "Configured servers",
+      Some("Turn a server off to keep its settings without offering its tools.".into()),
+      rows,
+      cx,
+    ));
     page
   }
 
@@ -714,11 +723,7 @@ fn editor_page(editor: &Editor, this: &WeakEntity<SettingsView>, cx: &App) -> Ve
       ));
     }
   }
-  vec![
-    ui::group(&title, None, rows, cx),
-    tools_group(editor, this, cx),
-    actions_bar(editor, this, cx),
-  ]
+  vec![ui::group(title, None, rows, cx), tools_group(editor, this, cx)]
 }
 
 /// Which list of rows an action is for.
@@ -782,14 +787,14 @@ fn store_headers(
 fn label_row(editor: &Editor, cx: &App) -> AnyElement {
   let label = value(&editor.label, cx);
   let hint: SharedString = if label.is_empty() {
-    "Letters, digits, - and _. Tool names start with it.".into()
+    "Letters, digits, - and _ only.".into()
   } else {
     format!("The assistant sees its tools as {label}__tool.").into()
   };
   ui::row(
     "Label",
     Some(ui::status(hint, Tone::Muted, cx)),
-    Input::new(&editor.label).aria_label("Label").small().w(px(FIELD_WIDTH)),
+    Input::new(&editor.label).aria_label("Label").w(px(FIELD_WIDTH)),
   )
 }
 
@@ -797,7 +802,7 @@ fn field_row(title: &'static str, hint: &'static str, input: &Entity<InputState>
   ui::row(
     title,
     Some(ui::help(hint, cx)),
-    Input::new(input).aria_label(title).small().w(px(FIELD_WIDTH)),
+    Input::new(input).aria_label(title).w(px(FIELD_WIDTH)),
   )
 }
 
@@ -807,8 +812,8 @@ fn route_row(route: McpRoute, this: &WeakEntity<SettingsView>, cx: &App) -> AnyE
     "Connects from",
     Some(ui::help(
       match route {
-        McpRoute::Local => "This Mac connects. For servers here or on your network. Tool switches apply.",
-        McpRoute::Provider => "The provider connects from its cloud. For public servers. Every tool is offered.",
+        McpRoute::Local => "Local or network server. Choose which tools to share.",
+        McpRoute::Provider => "Public server. The provider gets all tools.",
       },
       cx,
     )),
@@ -863,12 +868,11 @@ fn pairs_block(
       h_flex()
         .gap_2()
         .items_center()
-        .child(Input::new(&pair.name).aria_label("Name").small().w(px(NAME_WIDTH)))
+        .child(Input::new(&pair.name).aria_label("Name").w(px(NAME_WIDTH)))
         .child(
           div().flex_1().min_w_0().child(
             Input::new(&pair.value)
               .aria_label("Value")
-              .small()
               .mask_toggle_if(what == Row::Header),
           ),
         )
@@ -891,12 +895,7 @@ fn args_block(args: &[Entity<InputState>], this: &WeakEntity<SettingsView>, cx: 
       h_flex()
         .gap_2()
         .items_center()
-        .child(
-          div()
-            .flex_1()
-            .min_w_0()
-            .child(Input::new(arg).aria_label("Argument").small()),
-        )
+        .child(div().flex_1().min_w_0().child(Input::new(arg).aria_label("Argument")))
         .child(remove_button(
           format!("remove-arg-{index}").into(),
           Row::Arg,
@@ -920,7 +919,6 @@ fn actions_bar(editor: &Editor, this: &WeakEntity<SettingsView>, cx: &App) -> Di
       .child(
         Button::new("delete-confirm")
           .label("Delete")
-          .small()
           .danger()
           .on_click(on(SettingsView::delete_server)),
       )
@@ -949,7 +947,7 @@ fn actions_bar(editor: &Editor, this: &WeakEntity<SettingsView>, cx: &App) -> Di
     (None, false) => ("Nothing changes until you save.".into(), Tone::Muted),
   };
   v_flex()
-    .gap_1()
+    .gap_2()
     .child(
       h_flex().w_full().justify_between().items_center().child(delete).child(
         h_flex()
@@ -959,7 +957,6 @@ fn actions_bar(editor: &Editor, this: &WeakEntity<SettingsView>, cx: &App) -> Di
             Button::new("editor-save")
               .label("Save")
               .primary()
-              .small()
               .w(px(72.0))
               .disabled(editor.saving)
               .on_click(on(SettingsView::save_editor)),
@@ -1033,14 +1030,14 @@ fn tool_row(tool: &SourceTool, on: bool, this: &WeakEntity<SettingsView>, cx: &A
   let name = tool.name.clone();
   h_flex()
     .w_full()
-    .py_2p5()
-    .gap_4()
+    .py_3p5()
+    .gap_5()
     .items_center()
     .child(
       v_flex()
         .flex_1()
         .min_w_0()
-        .gap_0p5()
+        .gap_1()
         .child(
           div()
             .text_sm()
@@ -1066,22 +1063,18 @@ fn filter_row(editor: &Editor, this: &WeakEntity<SettingsView>, cx: &App) -> Any
   let this = this.clone();
   h_flex()
     .w_full()
-    .py_3()
+    .py_3p5()
     .gap_3()
     .items_center()
     .child(
       div()
         .flex_1()
         .min_w_0()
-        .child(Input::new(&editor.search).aria_label("Search tools").small()),
+        .child(Input::new(&editor.search).aria_label("Search tools")),
     )
     .child(ui::segmented(
       "filter",
-      &[
-        ("All", Filter::All),
-        ("Shown on", Filter::On),
-        ("Shown off", Filter::Off),
-      ],
+      &[("All", Filter::All), ("On", Filter::On), ("Off", Filter::Off)],
       editor.filter,
       move |value, cx| {
         let _ = this.update(cx, |view, cx| {
@@ -1112,7 +1105,7 @@ fn watch_row(editor: &Editor, listed: &[SourceTool], this: &WeakEntity<SettingsV
   ui::row(
     "Watch tool",
     Some(ui::help(
-      "A tool that waits for updates. Polled in the background, never offered.",
+      "Check for updates in the background. Not offered to the assistant.",
       cx,
     )),
     ui::menu(
@@ -1160,7 +1153,6 @@ fn import_group(panel: &Import, this: &WeakEntity<SettingsView>, cx: &App) -> Di
     Button::new("import-run")
       .label("Add servers")
       .primary()
-      .small()
       .on_click(move |_, _, cx| {
         let _ = this.update(cx, SettingsView::run_import);
       })

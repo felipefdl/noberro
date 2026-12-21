@@ -165,8 +165,7 @@ struct TalkView: View {
     }
   }
 
-  /// Mute and end while a conversation is open, two equal round buttons centered under the orb; why the last one
-  /// ended, otherwise.
+  /// The same slot holds the conversation's history link, a notice, or the live controls.
   @ContentBuilder
   private func controls(_ look: TalkLook) -> some View {
     if look.status.isLive {
@@ -187,7 +186,7 @@ struct TalkView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityIdentifier("endNotice")
     } else {
-      Color.clear
+      HistoryLink(isDimmed: look.isLuminanceReduced)
     }
   }
 
@@ -227,5 +226,32 @@ struct TalkView: View {
     .accessibilityLabel("End conversation")
     .accessibilityIdentifier("end")
     .handGestureShortcut(.primaryAction)
+  }
+}
+
+/// The last answer can be news from an agent on the computer, even with no voice session on the watch.
+private struct HistoryLink: View {
+  @Environment(Chat.self) private var chat
+  let isDimmed: Bool
+
+  var body: some View {
+    NavigationLink(value: Route.history) {
+      if !isDimmed, chat.isReady, let answer = chat.lines.last(where: { $0.role == .assistant && !$0.text.isEmpty }) {
+        Text(answer.text)
+          .font(.footnote)
+          .multilineTextAlignment(.center)
+          .lineLimit(2)
+          .privacySensitive()
+          .accessibilityLabel("Noberro: \(answer.text)")
+      } else {
+        Label("Conversation", systemImage: "text.bubble")
+          .font(.footnote)
+          .lineLimit(1)
+      }
+    }
+    .buttonStyle(.plain)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .accessibilityHint("Opens the conversation.")
+    .accessibilityIdentifier("history")
   }
 }

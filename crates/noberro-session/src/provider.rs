@@ -1,10 +1,10 @@
-//! The provider seam: a realtime speech-to-speech conversation with a voice model, in provider-neutral terms.
+//! Provider-neutral events for voice conversations and typed turns.
 //!
-//! A [`ProviderFactory`] opens a [`VoiceProvider`] for one conversation. [`VoiceProvider::connect`] opens its
-//! connection and returns that connection's [`ProviderEvent`]s; calling it again resumes the same conversation.
-//! Everything the session sends is sequenced by the provider: it never splits a function call from its
-//! output and holds items while the connection is down.
+//! A [`ProviderFactory`] opens a [`VoiceProvider`]. [`VoiceProvider::connect`] returns its [`ProviderEvent`]s.
+//! Realtime providers can reconnect. A chat provider handles one turn, including all its tool calls, without
+//! opening a realtime connection. The session supplies the conversation memory for each turn.
 
+mod chat;
 pub mod openai;
 mod responses;
 mod sample;
@@ -140,7 +140,7 @@ pub struct Delegation {
 /// What a connection reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderEvent {
-  /// The session is configured and takes audio.
+  /// The provider is ready for input.
   Ready,
   /// Assistant audio.
   Audio(Pcm),
@@ -183,10 +183,10 @@ pub enum ProviderEvent {
 /// without a word leaves the session waiting for a connection that never comes.
 pub(crate) const CRASHED: &str = "the connection crashed";
 
-/// One conversation with a realtime voice model.
+/// A realtime conversation or one text-only turn.
 pub trait VoiceProvider: Send + Sync {
   /// Opens the connection (closing any open one) and returns its events, which end with [`ProviderEvent::Closed`].
-  /// Reconnecting resumes the same conversation.
+  /// Reconnecting a realtime provider resumes the same conversation.
   fn connect(&self) -> mpsc::UnboundedReceiver<ProviderEvent>;
   /// Microphone audio; dropped while the connection is not ready.
   fn send_audio(&self, pcm: Pcm);
@@ -252,6 +252,12 @@ pub trait ProviderFactory: Send + Sync {
   /// A conversation with `provider` set up with `setup`, not yet connected.
   fn open(&self, provider: &str, setup: SessionSetup) -> Result<Arc<dyn VoiceProvider>, String>;
 
+  /// One text-only turn, with the prompt and tools from `setup`. Call [`VoiceProvider::connect`] for its events,
+  /// then [`VoiceProvider::send_text`]. A failure closes the stream without retrying.
+  fn open_chat(&self, provider: &str, _setup: SessionSetup) -> Result<Arc<dyn VoiceProvider>, String> {
+    Err(format!("{provider} does not support chat."))
+  }
+
   /// `provider`'s image model `model`, when it has one.
   fn vision(&self, provider: &str, api_key: String, model: String) -> Option<Arc<dyn VisionProvider>> {
     let _ = (provider, api_key, model);
@@ -286,7 +292,7 @@ pub struct ProviderInfo {
   pub speed: bool,
   /// Its best image model, for screen captures ([`crate::config::ScreenSettings::vision_model`]).
   pub vision_model: &'static str,
-  /// Its text model for background work: compacting the conversation memory.
+  /// Its text model for compacting memory and for chat when there is no configured backend model.
   pub text_model: &'static str,
   /// The models delegated work runs on, the default first ([`crate::config::ProviderSettings::backend_model`]); empty
   /// when the voice model does the work itself.
@@ -403,6 +409,15 @@ impl ProviderFactory for BuiltinProviders {
       "openai" => Ok(Arc::new(openai::OpenAiProvider::new(setup)?)),
       other => Err(format!("unknown voice provider {other}")),
     }
+  }
+
+  fn open_chat(&self, provider: &str, setup: SessionSetup) -> Result<Arc<dyn VoiceProvider>, String> {
+    let api = match provider {
+      "xai" => chat::Api::Xai,
+      "openai" => chat::Api::OpenAi,
+      other => return Err(format!("unknown chat provider {other}")),
+    };
+    Ok(Arc::new(chat::Chat::new(api, setup)))
   }
 
   fn vision(&self, provider: &str, api_key: String, model: String) -> Option<Arc<dyn VisionProvider>> {

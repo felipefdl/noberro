@@ -18,6 +18,104 @@ final class NoberroUITests: XCTestCase {
     continueAfterFailure = false
   }
 
+  /// Uses a separate, fresh loopback offer in `TEST_RUNNER_NOBERRO_UI_CHAT_URI`. Start with microphone access
+  /// undetermined to check that the permission prompt waits for voice.
+  func testChatSharesVoiceHistoryUntilConfirmedReset() throws {
+    guard let uri = ProcessInfo.processInfo.environment["NOBERRO_UI_CHAT_URI"], let link = URL(string: uri) else {
+      throw XCTSkip("Set TEST_RUNNER_NOBERRO_UI_CHAT_URI to an unused offer from the loopback listener.")
+    }
+    app.launch()
+    open(link)
+    assertVoiceHome()
+    snap("voice-home")
+    app.buttons["open-chat"].tap()
+    let field = app.textFields["message"]
+    XCTAssertTrue(field.waitForExistence(timeout: 20))
+    let empty = app.staticTexts["empty-chat"]
+    XCTAssertTrue(empty.waitForExistence(timeout: 15))
+    snap("chat-empty")
+    let send = app.buttons["chat-send"]
+    let phase = app.staticTexts["phase"]
+    XCTAssertFalse(send.isEnabled)
+    field.tap()
+    field.typeText("Check billing")
+    XCTAssertTrue(send.wait(for: \.isEnabled, toEqual: true, timeout: 15))
+    let composerFrame = field.frame
+    send.tap()
+    let reply = app.staticTexts.matching(identifier: "assistant-message").firstMatch
+    XCTAssertTrue(reply.waitForExistence(timeout: 10))
+    wait(for: reply, label: "Noberro: Two agents are working.", timeout: 10)
+    XCTAssertEqual(app.staticTexts["user-message"].label, "You: Check billing")
+    XCTAssertTrue(app.buttons["talk"].isEnabled, "typing did not start voice")
+    XCTAssertFalse(app.buttons["end"].exists)
+    XCTAssertFalse(send.isEnabled)
+    XCTAssertEqual(field.frame, composerFrame)
+    snap("chat-reply")
+    app.buttons["show-voice"].tap()
+    assertVoiceHome()
+    app.buttons["open-chat"].tap()
+    XCTAssertTrue(reply.waitForExistence(timeout: 5))
+    XCTAssertEqual(app.staticTexts["user-message"].label, "You: Check billing")
+
+    app.buttons["catch-up"].tap()
+    allowMicrophoneIfAsked()
+    poll(phase, label: "Listening", timeout: 30)
+    let spoken = app.staticTexts.matching(identifier: "assistant-message").element(boundBy: 1)
+    XCTAssertTrue(spoken.waitForExistence(timeout: 10))
+    app.buttons["mute"].tap()
+    field.tap()
+    field.typeText("Check shipping")
+    app.buttons["show-voice"].tap()
+    XCTAssertTrue(app.buttons["open-chat"].waitForExistence(timeout: 5))
+    XCTAssertFalse(field.exists)
+    assertMutedCall()
+    snap("voice-stage")
+
+    app.buttons["open-chat"].tap()
+    XCTAssertTrue(field.waitForExistence(timeout: 5))
+    XCTAssertEqual(field.value as? String, "Check shipping")
+    assertMutedCall()
+    XCTAssertTrue(spoken.exists, "the spoken turn is still in Chat")
+    XCTAssertTrue(send.wait(for: \.isEnabled, toEqual: true, timeout: 10))
+    send.tap()
+    let shipping = app.staticTexts.matching(
+      NSPredicate(format: "identifier == 'user-message' AND label == 'You: Check shipping'")
+    ).firstMatch
+    XCTAssertTrue(shipping.waitForExistence(timeout: 10))
+    snap("chat-with-voice")
+    app.buttons["end"].tap()
+    XCTAssertTrue(app.buttons["catch-up"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.buttons["talk"].isEnabled)
+    XCTAssertTrue(shipping.exists)
+
+    app.terminate()
+    app.launch()
+    assertVoiceHome()
+    app.buttons["open-chat"].tap()
+    XCTAssertTrue(shipping.waitForExistence(timeout: 20), "the computer still has the typed turn")
+    snap("chat-history")
+    let reset = app.buttons["new-conversation"]
+    reset.tap()
+    let confirm = app.buttons["Start over"]
+    XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+    let cancel = app.buttons["Cancel"]
+    if cancel.exists {
+      cancel.tap()
+    } else {
+      // A popover has no Cancel button. Dismiss it outside the header.
+      app.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.75)).tap()
+    }
+    XCTAssertTrue(confirm.waitForNonExistence(timeout: 5))
+    XCTAssertTrue(shipping.exists)
+    reset.tap()
+    XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+    confirm.tap()
+    XCTAssertTrue(empty.waitForExistence(timeout: 10))
+    XCTAssertFalse(reply.exists)
+    XCTAssertFalse(shipping.exists)
+    unpair()
+  }
+
   func testPairsByLinkTalksMutesEndsAndUnpairs() throws {
     let environment = ProcessInfo.processInfo.environment
     guard let uri = environment["NOBERRO_UI_LOOPBACK_URI"], let link = URL(string: uri) else {
@@ -41,15 +139,17 @@ final class NoberroUITests: XCTestCase {
     XCTAssertTrue(computer.waitForExistence(timeout: 20), "paired")
     XCTAssertEqual(computer.label, "Talking with Studio", "paired with the loopback's Studio")
     let phase = app.staticTexts["phase"]
-    XCTAssertEqual(phase.label, "Tap to talk")
+    assertVoiceHome()
     snap("paired")
 
     // A catch-up speaks at once, then listens. Speaking lasts about a second, shorter than the app takes to settle
-    // for a query while the meter moves, so the caption is the proof it spoke.
+    // for a query while the meter moves, so the transcript is the proof it spoke.
     app.buttons["catch-up"].tap()
     allowMicrophoneIfAsked()
     poll(phase, label: "Listening", timeout: 30)
-    XCTAssertNotEqual(app.staticTexts["caption"].label, "", "the catch-up's last line shows as a caption")
+    let caption = app.staticTexts["caption"]
+    XCTAssertTrue(caption.waitForExistence(timeout: 5))
+    XCTAssertTrue(caption.label.contains("Two agents are working."))
     snap("listening")
 
     app.buttons["mute"].tap()
@@ -78,7 +178,8 @@ final class NoberroUITests: XCTestCase {
     end.tap()
     XCTAssertTrue(end.waitForNonExistence(timeout: 5), "End removes the Live Activity")
     app.activate()
-    wait(for: phase, label: "Tap to talk", timeout: 10)
+    XCTAssertTrue(app.buttons["catch-up"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.buttons["talk"].isEnabled)
     XCTAssertTrue(app.buttons["catch-up"].isHittable)
     snap("ended")
 
@@ -92,6 +193,22 @@ final class NoberroUITests: XCTestCase {
     snap("pairing-used-code")
     app.buttons["Dismiss"].tap()
     XCTAssertFalse(used.exists)
+  }
+
+  private func assertVoiceHome(file: StaticString = #filePath, line: UInt = #line) {
+    XCTAssertTrue(app.buttons["open-chat"].waitForExistence(timeout: 20), file: file, line: line)
+    XCTAssertTrue(app.buttons["talk"].isEnabled, file: file, line: line)
+    XCTAssertTrue(app.buttons["catch-up"].isHittable, file: file, line: line)
+    XCTAssertFalse(app.textFields["message"].exists, file: file, line: line)
+    XCTAssertFalse(app.buttons["end"].exists, file: file, line: line)
+    XCTAssertFalse(springboard.alerts.buttons["Allow"].firstMatch.exists, file: file, line: line)
+  }
+
+  private func assertMutedCall(file: StaticString = #filePath, line: UInt = #line) {
+    wait(for: app.staticTexts["phase"], label: "Muted", timeout: 10, file: file, line: line)
+    XCTAssertEqual(app.buttons["mute"].value as? String, "On", file: file, line: line)
+    XCTAssertTrue(app.buttons["audio"].isHittable, file: file, line: line)
+    XCTAssertTrue(app.buttons["end"].isHittable, file: file, line: line)
   }
 
   /// Pulls down Notification Center, which shows the Live Activity's Lock Screen presentation.
@@ -121,7 +238,7 @@ final class NoberroUITests: XCTestCase {
   }
 
   private func allowMicrophoneIfAsked() {
-    let allow = springboard.alerts.buttons["Allow"]
+    let allow = springboard.alerts.buttons["Allow"].firstMatch
     if allow.waitForExistence(timeout: 2) {
       allow.tap()
     }
@@ -139,8 +256,9 @@ final class NoberroUITests: XCTestCase {
     _ element: XCUIElement, label: String, timeout: TimeInterval, allowingMicrophone: Bool = false,
     file: StaticString = #filePath, line: UInt = #line
   ) {
+    XCTAssertTrue(element.waitForExistence(timeout: timeout), file: file, line: line)
     let deadline = Date.now.addingTimeInterval(timeout)
-    let allow = springboard.alerts.buttons["Allow"]
+    let allow = springboard.alerts.buttons["Allow"].firstMatch
     var seen = [element.label]
     while seen.last != label, Date.now < deadline {
       if allowingMicrophone, seen.count == 1, allow.exists { allow.tap() }

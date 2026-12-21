@@ -5,7 +5,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, h_flex, v_flex};
 use gpui_kit::{
   AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, Focusable as _, ParentElement as _,
   SharedString, Styled as _, Subscription, Task, WeakEntity, Window, div, px,
@@ -222,15 +222,10 @@ impl SettingsView {
   /// Custom…), and while Custom is the choice, a row with the command field under it.
   fn default_program_rows(&self, this: &WeakEntity<Self>, cx: &App) -> Vec<AnyElement> {
     let (status, tone) = match &self.agents.programs {
-      None => ("Looking up agent programs…".to_owned(), Tone::Muted),
+      None => ("Looking up agent programs...".to_owned(), Tone::Muted),
       Some(Programs { error: Some(error), .. }) => (format!("Could not ask hc: {}", one_line(error)), Tone::Bad),
-      Some(programs) if programs.names.is_empty() => {
-        ("None found. Choose Custom… to type a command.".to_owned(), Tone::Muted)
-      }
-      Some(_) => (
-        "Started when you ask for an agent without naming one.".to_owned(),
-        Tone::Muted,
-      ),
+      Some(programs) if programs.names.is_empty() => ("Choose Custom to enter a command.".to_owned(), Tone::Muted),
+      Some(_) => ("Use when no agent is named.".to_owned(), Tone::Muted),
     };
     let listed = self
       .agents
@@ -258,7 +253,6 @@ impl SettingsView {
         Some(ui::help("Any command line. Saves on Enter.", cx)),
         Input::new(&self.agents.program_input)
           .aria_label("Default program command")
-          .small()
           .w(px(ui::FIELD_WIDTH)),
       ));
     }
@@ -380,41 +374,42 @@ impl SettingsView {
   pub(super) fn agents_page(&self, this: &WeakEntity<Self>, cx: &App) -> Vec<Div> {
     let model = &self.model;
     let config = model.read(cx).config();
-    let mut tool_rows = vec![
-      config_switch(
-        model,
-        "agent-tools",
-        "Use my agents",
-        "Lets the assistant list, read, start, and message your herdr-core agents.",
-        config.agents.enabled,
-        true,
-        |config| &mut config.agents.enabled,
-        cx,
-      ),
-      config_switch(
-        model,
-        "read-only",
-        "Read only",
-        "Only lists and reads. Nothing is started or sent.",
-        config.agents.read_only,
-        config.agents.enabled,
-        |config| &mut config.agents.read_only,
-        cx,
-      ),
-      ui::row(
-        "herdr-core command",
-        Some(ui::help(
-          "The hc program. Change it only if hc is not on your PATH.",
+    let permissions = ui::group(
+      "Agent access",
+      None,
+      vec![
+        config_switch(
+          model,
+          "agent-tools",
+          "Use my agents",
+          "Let Noberro list, read, start and message herdr-core agents.",
+          config.agents.enabled,
+          true,
+          |config| &mut config.agents.enabled,
           cx,
-        )),
-        Input::new(&self.agents.hc_input)
-          .aria_label("herdr-core command")
-          .small()
-          .w(px(ui::FIELD_WIDTH)),
-      ),
-    ];
-    tool_rows.extend(self.default_program_rows(this, cx));
-    let tools = ui::group("Agent tools", None, tool_rows, cx);
+        ),
+        config_switch(
+          model,
+          "read-only",
+          "Read only",
+          "Allow listing and reading only. Never start or message agents.",
+          config.agents.read_only,
+          config.agents.enabled,
+          |config| &mut config.agents.read_only,
+          cx,
+        ),
+      ],
+      cx,
+    );
+    let mut launch = self.default_program_rows(this, cx);
+    launch.push(ui::row(
+      "herdr-core command",
+      Some(ui::help("Set a path if hc is not on your PATH.", cx)),
+      Input::new(&self.agents.hc_input)
+        .aria_label("herdr-core command")
+        .w(px(ui::FIELD_WIDTH)),
+    ));
+    let launch = ui::group("Starting agents", None, launch, cx);
     let herdr_window = ui::group(
       "Herdr window",
       None,
@@ -423,7 +418,7 @@ impl SettingsView {
           model,
           "herdr-window",
           "Show agents in the Herdr window",
-          "Peeks at the agent being answered about, lists the agents during a brief, and tells the assistant which agent is in front when a conversation opens. Does nothing while the window is closed.",
+          "Preview agents during replies and list them during a briefing. When a conversation starts, Noberro knows which agent is in front. Requires an open Herdr window.",
           config.herdr_app.enabled,
           true,
           |config| &mut config.herdr_app.enabled,
@@ -432,8 +427,8 @@ impl SettingsView {
         config_switch(
           model,
           "herdr-focus",
-          "Focus each agent as the voice reaches it",
-          "Switches the window to each agent as it is spoken about, instead of peeking.",
+          "Focus agents during replies",
+          "Switch to each agent as Noberro mentions it instead of showing a preview.",
           config.herdr_app.auto_focus,
           config.herdr_app.enabled,
           |config| &mut config.herdr_app.auto_focus,
@@ -450,7 +445,7 @@ impl SettingsView {
           model,
           "see-screen",
           "See my screen",
-          "Lets the assistant look at your front window when you ask, and show it to an agent.",
+          "Let Noberro view your front window on request and share it with an agent.",
           config.screen.enabled,
           true,
           |config| &mut config.screen.enabled,
@@ -458,17 +453,16 @@ impl SettingsView {
         ),
         ui::row(
           "Vision model",
-          Some(ui::help("Reads the screen. Leave blank for the provider's own.", cx)),
+          Some(ui::help("Leave blank to use the provider's default.", cx)),
           Input::new(&self.agents.vision_input)
             .aria_label("Vision model")
-            .small()
             .disabled(!config.screen.enabled)
             .w(px(ui::FIELD_WIDTH)),
         ),
       ],
       cx,
     );
-    vec![tools, herdr_window, screen]
+    vec![permissions, launch, herdr_window, screen]
   }
 
   pub(super) fn clients_page(&self, this: &WeakEntity<Self>, cx: &App) -> Vec<Div> {
@@ -476,14 +470,14 @@ impl SettingsView {
     let config = model.read(cx).config();
     let endpoint = format!("http://{}/mcp", reachable(config.endpoint.bind));
     let serve = ui::group(
-      "Endpoint",
+      "MCP endpoint",
       None,
       vec![
         config_switch(
           model,
           "serve",
           "Share my agent tools",
-          "Other MCP clients on this Mac get the same agent tools while Noberro runs.",
+          "Let other MCP clients use Noberro's agent tools while the app runs.",
           config.endpoint.enabled,
           true,
           |config| &mut config.endpoint.enabled,
@@ -495,12 +489,8 @@ impl SettingsView {
       cx,
     );
     let harnesses = ui::group(
-      "Add to a harness",
-      Some(if config.endpoint.enabled {
-        "Each command includes the token.".into()
-      } else {
-        "Each command includes the token. Turn on Share my agent tools for them to connect.".into()
-      }),
+      "Setup commands",
+      Some("Each command includes the token. Clients can connect while Share my agent tools is on.".into()),
       Harness::ALL
         .into_iter()
         .map(|harness| self.harness_row(this, harness, &endpoint, cx))
@@ -513,9 +503,7 @@ impl SettingsView {
   fn bind_row(&self, config: &Config, cx: &App) -> AnyElement {
     let (text, tone): (SharedString, Tone) = match &self.agents.bind_error {
       Some(error) => (error.clone().into(), Tone::Bad),
-      None if !config.endpoint.bind.ip().is_loopback() => {
-        ("Other computers on your network can reach it.".into(), Tone::Bad)
-      }
+      None if !config.endpoint.bind.ip().is_loopback() => ("Other computers can reach this address.".into(), Tone::Bad),
       None => ("Only this Mac can reach it.".into(), Tone::Muted),
     };
     ui::row(
@@ -523,7 +511,6 @@ impl SettingsView {
       Some(ui::status(text, tone, cx)),
       Input::new(&self.agents.bind_input)
         .aria_label("Address")
-        .small()
         .w(px(ui::FIELD_WIDTH)),
     )
   }

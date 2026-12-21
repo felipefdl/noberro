@@ -33,14 +33,14 @@ final class BodyWriter: @unchecked Sendable {
   // Everything below is guarded by `condition`, except `output` and `encoder`, which only the writer thread uses.
   private let condition = NSCondition()
   private let output: OutputStream
-  private let encoder: OpusEncoder
+  private let encoder: OpusEncoder?
   private let audioLimit: Int
   private var pending: [Outgoing] = []
   private var waitingAudio = 0
   private var finished = false
   private var stats = UplinkStatistics()
 
-  init(output: OutputStream, encoder: OpusEncoder, audioLimit: Int = BodyWriter.audioLimit) {
+  init(output: OutputStream, encoder: OpusEncoder?, audioLimit: Int = BodyWriter.audioLimit) {
     self.output = output
     self.encoder = encoder
     self.audioLimit = audioLimit
@@ -105,7 +105,7 @@ final class BodyWriter: @unchecked Sendable {
       case .frame(let data):
         frame = data
       case .audio(let pcm):
-        guard let packet = try? encoder.encode(pcm) else {
+        guard let encoder, let packet = try? encoder.encode(pcm) else {
           count { $0.dropped += 1 }
           continue
         }

@@ -3,8 +3,7 @@ import Synchronization
 
 /// One `POST /v1/talk` stream on URLSession: a streamed request body for the device's frames and a streaming
 /// response for the computer's. URLSession negotiates HTTP/2 (the listener offers only `h2`), which carries both
-/// directions at once. Each stream has its own Opus encoder (in the body writer) and decoder, so a new stream,
-/// including a resume, starts both afresh.
+/// directions at once. Each voice stream, including a resume, starts a fresh Opus encoder and decoder.
 final class TalkStream: NSObject, TalkChannel, URLSessionDataDelegate, Sendable {
   let events: AsyncThrowingStream<TalkEvent, any Error>
   private let continuation: AsyncThrowingStream<TalkEvent, any Error>.Continuation
@@ -19,7 +18,7 @@ final class TalkStream: NSObject, TalkChannel, URLSessionDataDelegate, Sendable 
   private struct State {
     var phase = Phase.starting
     var frames = FrameDecoder()
-    let audio: OpusDecoder
+    let audio: OpusDecoder?
     var task: URLSessionUploadTask?
     var session: URLSession?
   }
@@ -33,7 +32,7 @@ final class TalkStream: NSObject, TalkChannel, URLSessionDataDelegate, Sendable 
     case closed(any Error)
   }
 
-  private init(credentials: Credentials) throws(OpusError) {
+  private init(credentials: Credentials, hello: HelloStart) throws(OpusError) {
     (events, continuation) = AsyncThrowingStream.makeStream(of: TalkEvent.self, throwing: (any Error).self)
     challenges = TLSChallengeHandler(trust: .anchored(credentials))
     var input: InputStream?
@@ -44,8 +43,8 @@ final class TalkStream: NSObject, TalkChannel, URLSessionDataDelegate, Sendable 
       fatalError("Foundation failed to create a bound stream pair")
     }
     body = input
-    writer = BodyWriter(output: output, encoder: try OpusEncoder())
-    state = Mutex(State(audio: try OpusDecoder()))
+    state = Mutex(State(audio: hello == .chat ? nil : try OpusDecoder()))
+    writer = BodyWriter(output: output, encoder: hello == .chat ? nil : try OpusEncoder())
     super.init()
   }
 
@@ -54,7 +53,7 @@ final class TalkStream: NSObject, TalkChannel, URLSessionDataDelegate, Sendable 
   static func open(
     url: URL, hello: HelloStart, credentials: Credentials, timeout: Duration
   ) async throws -> TalkStream {
-    let stream = try TalkStream(credentials: credentials)
+    let stream = try TalkStream(credentials: credentials, hello: hello)
     stream.send(.hello(hello))
     try await stream.start(url: url, timeout: timeout)
     return stream
@@ -210,9 +209,10 @@ final class TalkStream: NSObject, TalkChannel, URLSessionDataDelegate, Sendable 
   }
 
   /// An audio frame decoded, or skipped when it does not decode; a message, or nothing for an unknown one.
-  static func event(for frame: Frame, decoder: OpusDecoder) -> TalkEvent? {
+  static func event(for frame: Frame, decoder: OpusDecoder?) -> TalkEvent? {
     switch frame {
     case .audio(let packet):
+      guard let decoder else { return nil }
       if let pcm = decoder.decode(packet) {
         return .audio(pcm)
       }

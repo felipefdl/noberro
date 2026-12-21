@@ -13,7 +13,7 @@ Paired devices: the computer side of `docs/remote-protocol.md`, which the Apple 
 
 ## Conventions
 
-- The listener drives the session only through `Conversation`, and its audio only through `AudioSwitch`.
+- The listener drives the session only through `Conversation`, and its audio only through `AudioSwitch`. Chat streams subscribe independently to the shared transcript. Never attach a chat viewer to the voice `Hub` or end voice when a viewer disconnects.
 - A device is its certificate's SHA-256, looked up among the paired devices on every request; a talk stream checks every second (`PAIRED_CHECK`) that its device is still paired. Trust is the standard verifier plus that lookup, nothing hand-written.
 - `offers.json` keeps a SHA-256 of each token, never the token. A failure of this computer reaches the device as a generic 500 with the detail in the log.
 - `played` from a device counts wire samples. `Downlink` keeps the silence padding and the samples a flush dropped apart, so it maps back to the session's samples exactly.

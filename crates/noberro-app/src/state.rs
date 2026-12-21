@@ -1,12 +1,16 @@
 //! What the app shows, folded from session events. Pure, so the tray, the panel, and the tests read the same state.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use noberro_session::prompts::display_name;
-use noberro_session::{Phase, Role, SessionEvent, ToolState, Usage};
+use noberro_session::{Phase, Role, SessionEvent, ToolState, TranscriptLine, Usage};
 
 /// How many characters of the assistant's line the panel keeps: about two lines at its width.
 pub const ASSISTANT_TAIL: usize = 96;
+
+/// The orb shows a shorter excerpt, only while the words are fresh.
+const ORB_TAIL: usize = 60;
+const ORB_HOLD: Duration = Duration::from_secs(2);
 
 /// How many of the last heard words the captions emphasize.
 const CURRENT_WORDS: usize = 4;
@@ -86,6 +90,8 @@ pub struct AppState {
   assistant_id: Option<u64>,
   /// How much of an assistant line has been heard: its id and characters.
   spoken: Option<(u64, usize)>,
+  /// The last words under the orb and when they disappear, independent of when the panel is minimized.
+  orb: Option<(String, Instant)>,
   /// The person's level (the microphone as sent), 0..=1.
   pub input_level: f32,
   /// The assistant's level (what is playing), 0..=1.
@@ -116,6 +122,7 @@ impl AppState {
       user_id: None,
       assistant_id: None,
       spoken: None,
+      orb: None,
       input_level: 0.0,
       output_level: 0.0,
       tool: None,
@@ -127,6 +134,10 @@ impl AppState {
 
   /// Folds one session event in.
   pub fn apply(&mut self, event: &SessionEvent) -> Changes {
+    self.apply_at(event, Instant::now())
+  }
+
+  fn apply_at(&mut self, event: &SessionEvent, now: Instant) -> Changes {
     let mut changes = Changes::default();
     match event {
       SessionEvent::Phase(phase) if *phase == self.phase => {}
@@ -153,23 +164,7 @@ impl AppState {
       }
       SessionEvent::Transcript(line) if line.text.trim().is_empty() => {}
       SessionEvent::Transcript(line) => {
-        match line.role {
-          Role::User => {
-            if self.user_id != Some(line.id) {
-              // A new turn: the previous answer no longer goes with the line above it.
-              self.user_id = Some(line.id);
-              self.assistant_line.clear();
-            }
-            line.text.trim().clone_into(&mut self.user_line);
-          }
-          Role::Assistant => {
-            self.assistant_id = Some(line.id);
-            let text = line.text.trim_end();
-            let trimmed = text.trim_start();
-            self.assistant_lead = text.chars().count() - trimmed.chars().count();
-            trimmed.clone_into(&mut self.assistant_line);
-          }
-        }
+        self.transcript(line, now);
         changes.content = true;
       }
       SessionEvent::Levels(levels) => {
@@ -183,7 +178,14 @@ impl AppState {
         changes.content = true;
       }
       SessionEvent::Spoken { line, chars } => {
-        self.spoken = Some((*line, *chars));
+        if self.spoken != Some((*line, *chars)) {
+          self.spoken = Some((*line, *chars));
+          if *chars == 0 {
+            self.orb = None;
+          } else if self.assistant_id == Some(*line) && !self.assistant_line.is_empty() {
+            self.refresh_orb(now);
+          }
+        }
         changes.content = true;
       }
       SessionEvent::Notice(text) => changes.notice = self.set_notice(text.clone()),
@@ -223,6 +225,55 @@ impl AppState {
     changes
   }
 
+  fn transcript(&mut self, line: &TranscriptLine, now: Instant) {
+    let text = line.text.trim();
+    match line.role {
+      Role::User => {
+        if self.user_id != Some(line.id) {
+          // A new turn: the previous answer no longer goes with the line above it.
+          self.user_id = Some(line.id);
+          self.assistant_line.clear();
+          self.orb = None;
+        }
+        text.clone_into(&mut self.user_line);
+        if self.assistant_line.is_empty() {
+          self.refresh_orb(now);
+        }
+      }
+      Role::Assistant => {
+        if self.assistant_id != Some(line.id) {
+          self.assistant_id = Some(line.id);
+          self.orb = None;
+        }
+        self.assistant_lead = line.text.chars().take_while(|c| c.is_whitespace()).count();
+        text.clone_into(&mut self.assistant_line);
+        // With playback tracking, the transcript runs ahead. Only Spoken advances the caption.
+        if self.spoken.is_none_or(|(id, _)| id != line.id) && self.assistant_heard() {
+          self.refresh_orb(now);
+        }
+      }
+    }
+  }
+
+  fn refresh_orb(&mut self, now: Instant) {
+    let words = if self.assistant_line.is_empty() {
+      &self.user_line
+    } else {
+      self.heard_text()
+    };
+    let text = tail(words, ORB_TAIL);
+    if !text.is_empty() && self.orb.as_ref().is_none_or(|(shown, _)| *shown != text) {
+      self.orb = Some((text, now + ORB_HOLD));
+    }
+  }
+
+  /// The live voice excerpt and its absolute deadline. Reading it never extends its lifetime.
+  pub fn orb_caption(&self, now: Instant) -> Option<(&str, Instant)> {
+    let (text, until) = self.orb.as_ref()?;
+    (now < *until && matches!(self.phase, Phase::Listening | Phase::Thinking | Phase::Speaking))
+      .then_some((text.as_str(), *until))
+  }
+
   /// Watch is on: the app may open a conversation on its own to announce any agent.
   pub const fn watching(&self) -> bool {
     self.watch
@@ -251,7 +302,11 @@ impl AppState {
   /// The end of what has been heard of the assistant's line that fits the panel, starting at a word: the words
   /// around the spoken position follow the voice. All of it when the audio cannot tell.
   pub fn assistant_tail(&self) -> String {
-    let heard = match self.spoken {
+    tail(self.heard_text(), ASSISTANT_TAIL)
+  }
+
+  fn heard_text(&self) -> &str {
+    match self.spoken {
       Some((line, chars)) if Some(line) == self.assistant_id => {
         let end = self
           .assistant_line
@@ -261,8 +316,7 @@ impl AppState {
         self.assistant_line.get(..end).unwrap_or_default().trim_end()
       }
       _ => self.assistant_line.as_str(),
-    };
-    tail(heard, ASSISTANT_TAIL)
+    }
   }
 
   /// The captions: [`AppState::assistant_tail`], with only its last few words bright while the voice is heard,
@@ -297,6 +351,7 @@ impl AppState {
     self.user_id = None;
     self.assistant_id = None;
     self.spoken = None;
+    self.orb = None;
     self.input_level = 0.0;
     self.output_level = 0.0;
     self.output_quiet = OUTPUT_HOLD;
@@ -412,7 +467,6 @@ pub fn update_label(version: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-  use noberro_session::TranscriptLine;
   use noberro_session::audio::Levels;
 
   use super::*;
@@ -561,6 +615,57 @@ mod tests {
     assert_eq!(state.tool.as_deref(), Some("Start agent"));
     state.apply(&tool("start_agent", finished("1")));
     assert_eq!(state.tool, None);
+  }
+
+  #[test]
+  fn orb_words_expire_without_events_and_only_new_words_extend_them() {
+    let mut state = AppState::new();
+    let start = Instant::now();
+    let later = start + Duration::from_secs(1);
+    let end = start + Duration::from_secs(2);
+    state.apply_at(&SessionEvent::Phase(Phase::Listening), start);
+    state.apply_at(&line(1, Role::User, "how"), start);
+    state.apply_at(&SessionEvent::Phase(Phase::Thinking), later);
+    state.apply_at(&line(1, Role::User, "how "), later);
+    state.apply_at(&SessionEvent::Levels(Levels::default()), later);
+    assert_eq!(state.orb_caption(later), Some(("how", end)));
+    assert_eq!(state.orb_caption(end), None);
+
+    state.apply_at(&line(1, Role::User, "how are the tests"), end);
+    assert_eq!(
+      state.orb_caption(end),
+      Some(("how are the tests", end + Duration::from_secs(2)))
+    );
+    state.apply_at(&SessionEvent::Phase(Phase::Idle), end);
+    assert_eq!(state.orb_caption(end), None);
+    state.apply_at(&SessionEvent::Phase(Phase::Listening), end);
+    assert_eq!(state.orb_caption(end), None);
+  }
+
+  #[test]
+  fn orb_follows_playback_not_the_stream_or_a_late_user_revision() {
+    let mut state = AppState::new();
+    let start = Instant::now();
+    let later = start + Duration::from_secs(1);
+    let end = start + Duration::from_secs(2);
+    state.apply_at(&SessionEvent::Phase(Phase::Listening), start);
+    state.apply_at(&line(1, Role::User, "status"), start);
+    state.apply_at(&SessionEvent::Phase(Phase::Speaking), start);
+    state.apply_at(&SessionEvent::Spoken { line: 2, chars: 0 }, start);
+    state.apply_at(&line(2, Role::Assistant, " Três testes"), start);
+    assert_eq!(state.orb_caption(start), None);
+    state.apply_at(&SessionEvent::Spoken { line: 2, chars: 5 }, start);
+    state.apply_at(&line(2, Role::Assistant, " Três testes passaram."), later);
+    state.apply_at(&SessionEvent::Spoken { line: 2, chars: 5 }, later);
+    state.apply_at(&line(1, Role::User, "status?"), later);
+    assert_eq!(state.orb_caption(later), Some(("Três", end)));
+    state.apply_at(&SessionEvent::Phase(Phase::Listening), later);
+    state.apply_at(&SessionEvent::Spoken { line: 2, chars: 12 }, later);
+    assert_eq!(
+      state.orb_caption(end),
+      Some(("Três testes", later + Duration::from_secs(2)))
+    );
+    assert_eq!(state.orb_caption(later + Duration::from_secs(2)), None);
   }
 
   #[test]

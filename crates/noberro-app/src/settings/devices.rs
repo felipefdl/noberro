@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, h_flex, v_flex};
 use gpui_kit::{
   AnyElement, App, AppContext as _, Bounds, Context, Div, Entity, IntoElement, ParentElement as _, Pixels,
   SharedString, Styled as _, Subscription, Task, WeakEntity, Window, canvas, div, fill, point, px, rgb, size,
@@ -30,7 +30,7 @@ const QR_SIDE: f32 = 264.0;
 /// Light modules around the code, as the QR standard asks.
 const QUIET_MODULES: usize = 4;
 /// Width of the Remove and Add buttons.
-const BUTTON_WIDTH: f32 = 76.0;
+const BUTTON_WIDTH: f32 = 80.0;
 
 /// Where pairing a device is.
 #[derive(Default)]
@@ -238,7 +238,7 @@ impl SettingsView {
     let controller = self.model.read(cx).controller().clone();
     let (id, name) = (device.id.clone(), device.name.clone());
     let detail =
-      format!("{name} can no longer connect to this Mac, and a conversation it holds ends. Pair it again to use it.");
+      format!("{name} will disconnect from this Mac. Your conversation stays saved. Pair it again to use it.");
     // The alert runs a nested event loop: ask from a task, outside this update.
     self.devices.remove_task = Some(cx.spawn(async move |this, cx| {
       if !platform::confirm(&format!("Remove {name}?"), &detail, "Remove", "Cancel") {
@@ -276,19 +276,19 @@ impl SettingsView {
       }),
     );
     let connection = ui::group(
-      "Connection",
-      Some("Your iPhone and Apple Watch talk through this Mac's session, on your network or over a VPN.".into()),
-      vec![connect, self.hosts_block(this, cx)],
+      "Remote access",
+      Some("Connect your iPhone or Apple Watch over your local network or VPN.".into()),
+      vec![connect, self.pair_block(this, enabled, cx)],
       cx,
     );
-    let pair = ui::group("Pair a device", None, vec![self.pair_block(this, enabled, cx)], cx);
+    let addresses = ui::group("Network", None, vec![self.hosts_block(this, cx)], cx);
     let paired = ui::group(
       "Paired devices",
-      Some("A paired device can hold a conversation and use every tool the session offers.".into()),
+      Some("Paired devices can read and clear the shared conversation and use all of Noberro's tools.".into()),
       self.device_rows(this, cx),
       cx,
     );
-    vec![connection, pair, paired]
+    vec![connection, paired, addresses]
   }
 
   fn hosts_block(&self, this: &WeakEntity<Self>, cx: &App) -> AnyElement {
@@ -296,7 +296,7 @@ impl SettingsView {
     let (text, tone): (SharedString, Tone) = self.devices.host_error.as_ref().map_or_else(
       || {
         (
-          "Pairing codes list these first, then this Mac's own addresses.".into(),
+          "New pairing codes list these before this Mac's own addresses.".into(),
           Tone::Muted,
         )
       },
@@ -334,7 +334,7 @@ impl SettingsView {
           div()
             .flex_1()
             .min_w_0()
-            .child(Input::new(&self.devices.host_input).aria_label("Extra address").small()),
+            .child(Input::new(&self.devices.host_input).aria_label("Extra address")),
         )
         .child(add),
     );
@@ -344,15 +344,15 @@ impl SettingsView {
   fn pair_block(&self, this: &WeakEntity<Self>, enabled: bool, cx: &App) -> AnyElement {
     let (text, tone): (SharedString, Tone) = match (&self.devices.pairing, enabled) {
       (Pairing::Showing { until, .. }, _) => (
-        format!("Scan with the Noberro app on your iPhone. The code works once, until {until}.").into(),
+        format!("Scan once with Noberro on iPhone before {until}.").into(),
         Tone::Muted,
       ),
       (Pairing::Paired(name), _) => (format!("Paired with {name}.").into(), Tone::Good),
       (Pairing::Making, _) => ("Making a code".into(), Tone::Muted),
       (Pairing::Expired, _) => ("The code expired. Make a new one.".into(), Tone::Bad),
       (Pairing::Failed(error), _) => (format!("Could not make a code: {error}").into(), Tone::Bad),
-      (Pairing::Idle, false) => ("Turn on Let paired devices connect to pair.".into(), Tone::Muted),
-      (Pairing::Idle, true) => ("Shows a QR code to scan with the Noberro app.".into(), Tone::Muted),
+      (Pairing::Idle, false) => ("Allow connections above to pair a device.".into(), Tone::Muted),
+      (Pairing::Idle, true) => ("Scan a QR code with Noberro on iPhone.".into(), Tone::Muted),
     };
     let label = match self.devices.pairing {
       Pairing::Idle => "Pair",
@@ -373,12 +373,17 @@ impl SettingsView {
       Pairing::Paired(name) => Some(paired_mark(name, cx).into_any_element()),
       _ => None,
     };
-    ui::block(
-      "Pairing code",
-      Some(ui::status(text, tone, cx)),
-      Some(button.into_any_element()),
-      div().children(body),
-    )
+    let status = Some(ui::status(text, tone, cx));
+    if let Some(body) = body {
+      ui::block(
+        "Pair a device",
+        status,
+        Some(button.into_any_element()),
+        h_flex().justify_center().child(body),
+      )
+    } else {
+      ui::row("Pair a device", status, button)
+    }
   }
 
   fn device_rows(&self, this: &WeakEntity<Self>, cx: &App) -> Vec<AnyElement> {

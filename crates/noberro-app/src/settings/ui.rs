@@ -2,13 +2,16 @@
 //! line of help or status on the left and its control on the right, and the controls (switch, menu, segmented
 //! choice). Sizes follow one scale, so every page reads alike.
 
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonGroup};
+use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
+use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::separator::Separator;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Selectable as _, h_flex, v_flex};
 use gpui_kit::{
-  AnyElement, App, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-  StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+  AnyElement, App, Div, ElementId, FontWeight, IntoElement, ParentElement as _, SharedString, StyleRefinement,
+  Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 
 /// Height of a status line: one line, reserved whether or not it has text, so a message never moves the rows below.
@@ -32,45 +35,34 @@ pub enum Tone {
 fn tone_color(tone: Tone, cx: &App) -> gpui_kit::Hsla {
   match tone {
     Tone::Muted => cx.theme().muted_foreground,
-    Tone::Good => cx.theme().success,
+    Tone::Good => crate::window::accent(cx),
     Tone::Bad => cx.theme().danger,
   }
 }
 
 /// A group: its title over a card holding `rows`, with a hairline between rows. `note` is one sentence about the
 /// whole group, under the card.
-pub fn group(title: &str, note: Option<SharedString>, rows: Vec<AnyElement>, cx: &App) -> Div {
-  let mut card = v_flex()
-    .px_4()
-    .rounded(px(10.0))
-    .bg(cx.theme().group_box)
-    .border_1()
-    .border_color(cx.theme().border);
-  for (ix, row) in rows.into_iter().enumerate() {
-    card = card.child(
-      div()
-        .when(ix > 0, |row| row.border_t_1().border_color(cx.theme().border))
-        .child(row),
-    );
-  }
-  v_flex()
-    .gap_2()
-    .child(
-      div()
+pub fn group(title: impl Into<SharedString>, note: Option<SharedString>, rows: Vec<AnyElement>, cx: &App) -> Div {
+  let title = title.into();
+  let mut group = GroupBox::new()
+    .id(title.clone())
+    .fill()
+    .title(
+      Label::new(title)
         .text_sm()
         .font_weight(FontWeight::SEMIBOLD)
-        .child(SharedString::from(title.to_owned())),
+        .text_color(cx.theme().foreground),
     )
-    .child(card)
+    .content_style(StyleRefinement::default().px_5().py_0().gap_0())
     .when_some(note, |group, note| {
-      group.child(
-        div()
-          .px_1()
-          .text_xs()
-          .text_color(cx.theme().muted_foreground)
-          .child(note),
-      )
-    })
+      group.footer(Label::new(note).text_xs().text_color(cx.theme().muted_foreground))
+    });
+  for (ix, row) in rows.into_iter().enumerate() {
+    group = group
+      .when(ix > 0, |group| group.child(Separator::horizontal()))
+      .child(row);
+  }
+  div().flex_none().child(group)
 }
 
 /// Help under a title: wraps, for text that never changes while the window is open.
@@ -94,21 +86,25 @@ pub fn status(text: impl Into<SharedString>, tone: Tone, cx: &App) -> Div {
 
 /// A row: the title with its help or status on the left, the control on the right, vertically centered.
 pub fn row(title: impl Into<SharedString>, detail: Option<Div>, control: impl IntoElement) -> AnyElement {
+  row_header(title, detail, Some(control.into_any_element()))
+    .py_3p5()
+    .into_any_element()
+}
+
+fn row_header(title: impl Into<SharedString>, detail: Option<Div>, control: Option<AnyElement>) -> Div {
   h_flex()
     .w_full()
-    .py_3()
-    .gap_4()
+    .gap_5()
     .items_center()
     .child(
       v_flex()
         .flex_1()
         .min_w_0()
-        .gap_0p5()
+        .gap_1()
         .child(div().text_sm().child(title.into()))
         .children(detail),
     )
-    .child(h_flex().flex_none().gap_2().items_center().child(control))
-    .into_any_element()
+    .children(control.map(|control| h_flex().flex_none().gap_2().items_center().child(control)))
 }
 
 /// A row whose control needs the whole width: the title (and an optional control on its right) above, the detail
@@ -121,23 +117,9 @@ pub fn block(
 ) -> AnyElement {
   v_flex()
     .w_full()
-    .py_3()
-    .gap_2()
-    .child(
-      h_flex()
-        .w_full()
-        .gap_4()
-        .items_center()
-        .child(
-          v_flex()
-            .flex_1()
-            .min_w_0()
-            .gap_0p5()
-            .child(div().text_sm().child(title.into()))
-            .children(detail),
-        )
-        .children(aside.map(|aside| h_flex().flex_none().gap_2().child(aside))),
-    )
+    .py_3p5()
+    .gap_3()
+    .child(row_header(title, detail, aside))
     .child(body)
     .into_any_element()
 }
@@ -145,7 +127,7 @@ pub fn block(
 /// A plain line in a card, for an empty list or a note.
 pub fn note_row(text: impl Into<SharedString>, cx: &App) -> AnyElement {
   div()
-    .py_3()
+    .py_3p5()
     .text_sm()
     .text_color(cx.theme().muted_foreground)
     .child(text.into())
@@ -167,9 +149,9 @@ pub fn switch(
     .on_click(move |on, _, cx| change(*on, cx))
 }
 
-/// A small outlined button.
+/// An outlined button at the same height as a text field.
 pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
-  Button::new(id).label(label).outline().small()
+  Button::new(id).label(label).outline()
 }
 
 /// A menu of `options` (value, label) showing the label of `current`, at [`MENU_WIDTH`]; picking one calls `pick`
@@ -203,9 +185,9 @@ pub fn sized_menu(
   Button::new(id)
     .label(shown.clone())
     .accessibility_label(format!("{title}: {shown}"))
+    .tooltip(shown)
     .dropdown_caret(true)
     .outline()
-    .small()
     .w(px(width))
     .dropdown_menu(move |menu, _, _| {
       let menu = options.iter().fold(menu, |menu, (value, label)| {
@@ -223,41 +205,23 @@ pub fn sized_menu(
 
 /// A row of short choices, one selected, in one rounded track.
 pub fn segmented<T: Copy + PartialEq + 'static>(
-  id: &str,
+  id: impl Into<ElementId>,
   choices: &[(&'static str, T)],
   current: T,
   pick: impl Fn(T, &mut App) + Clone + 'static,
   cx: &App,
-) -> Div {
-  let theme = cx.theme();
-  h_flex()
+) -> ButtonGroup {
+  let accent = crate::window::accent(cx);
+  ButtonGroup::new(id)
     .flex_none()
-    .p(px(3.0))
-    .gap_0p5()
-    .rounded(px(8.0))
-    .bg(theme.secondary)
+    .outline()
     .children(choices.iter().map(|&(label, value)| {
       let pick = pick.clone();
       let selected = value == current;
-      div()
-        .id(SharedString::from(format!("{id}-{label}")))
-        .px_3()
-        .py_0p5()
-        .rounded(px(6.0))
-        .text_sm()
-        .cursor_pointer()
-        .border_1()
-        .text_color(if selected {
-          theme.foreground
-        } else {
-          theme.muted_foreground
-        })
-        .border_color(if selected { theme.border } else { theme.secondary })
-        .when(selected, |option| option.bg(theme.background))
-        .when(!selected, |option| {
-          option.hover(|option| option.text_color(theme.foreground))
-        })
+      Button::new(label)
+        .label(label)
+        .selected(selected)
+        .when(selected, |button| button.bg(accent.opacity(0.12)).text_color(accent))
         .on_click(move |_, _, cx| pick(value, cx))
-        .child(label)
     }))
 }

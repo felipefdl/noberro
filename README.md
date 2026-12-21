@@ -5,20 +5,22 @@
 
 <h1 align="center">Noberro</h1>
 
-<p align="center">A voice coworker that sees what your coding agents are doing.</p>
+<p align="center">Direct your Herdr agents by voice or chat, in one conversation across devices.</p>
 
 ---
 
-Noberro sits with you at your computer. It lives in the menu bar, listens, and talks back like a colleague looking at the same screen: it can look at what is on the screen when you ask, and it knows which agent you have in front. Unlike a colleague, it also sees every coding agent running under [herdr-core](https://github.com/herdrdev/herdr-core): it reads their screens, sends them work, and tells you when one is ready.
+Noberro lives in your Mac's menu bar. Ask it to check your coding agents, start one in a project, or pass along a decision. It works with the agents you run under [herdr-core](https://github.com/herdrdev/herdr-core). It knows which agent is in front and can look at your screen when you ask.
 
-- **A conversation is yours.** It stays open until you end it: say goodbye, press the shortcut, or click.
+- **Talk or type.** Speak and hear the answer, or type and get a silent reply. Both appear in chat. Ending voice leaves the conversation intact.
 - **Keeps track of the agents.** When an agent the conversation worked with finishes, gets blocked, or fails, Noberro tells you at the next pause.
-- **Goes with you.** The iPhone app (with CarPlay) and the Apple Watch app hold the same conversation away from the desk.
+- **Pick up on another device.** Talk on your Mac, follow up in writing on your iPhone, then continue by voice on Apple Watch or CarPlay.
 - **An MCP server too.** The `noberro` command serves the agent tools to any MCP client, so a chat app or another coding agent can start agents, send them tasks, wait for them, and read what they printed.
 
 ## Features
 
-- **Menu bar app.** Talk, Brief me, Watch, Mute microphone, the voice provider, and Settings, from the menu bar or from global shortcuts. A floating panel shows what Noberro hears and says.
+- **Menu bar app.** Talk with `Ctrl+Alt+Space`. The floating panel has microphone and end-call buttons. The menu also offers Brief me, Watch, the provider, and Settings.
+- **Chat.** Press `Ctrl+Alt+C` or click the chat bubble to expand the conversation below the floating panel. Escape collapses Chat without losing your draft or ending voice.
+- **Mini mode.** Choose **Minimize to orb** from Chat’s **⋯** menu or right-click Noberro in the menu bar. Drag the orb anywhere. During voice, captions float below it and disappear after a pause. Click the orb to bring Chat back.
 - **Sees the screen.** On request, Noberro looks at the window in front (`look_at_screen`) or hands a screenshot to an agent (`show_screen_to_agent`).
 - **Starts and steers agents.** Starts a template or a command line in a tab of the [Herdr desktop app](https://github.com/herdrdev/herdr-app), types tasks into running agents, interrupts or stops them.
 - **Catch-ups.** Brief me speaks where your agents stand. With Watch on ("Tell me when an agent is ready" in the menu, or ask out loud), Noberro opens a conversation on its own to tell you about any agent.
@@ -32,7 +34,7 @@ Noberro sits with you at your computer. It lives in the menu bar, listens, and t
 - A Mac with Apple Silicon and macOS 13 or later, for the prebuilt app and command.
 - [herdr-core](https://github.com/herdrdev/herdr-core), with `hc` on `PATH`. Noberro talks to it through `hc connect`.
 - The [Herdr desktop app](https://github.com/herdrdev/herdr-app), with `herdr-app` on `PATH`, to start agents: each one gets a tab in its window.
-- An API key from [xAI](https://x.ai/api) or [OpenAI](https://platform.openai.com/), for the voice.
+- An API key from [xAI](https://x.ai/api) or [OpenAI](https://platform.openai.com/) for voice and chat.
 
 ## Install
 
@@ -51,14 +53,20 @@ To build either one yourself, see [Build from source](#build-from-source).
 
 1. Open Noberro. It has no Dock icon; look for its waveform in the menu bar.
 2. Choose **Settings...**, then **Voice**: pick a provider and paste its API key. The key goes to the system keychain, never to the config file. From a terminal, `noberro key set xai` (or `openai`) reads it from stdin.
-3. Press `Ctrl+Alt+Space`, or choose **Talk**, and allow the microphone when macOS asks.
+3. Choose **Chat** to type without microphone access, or press `Ctrl+Alt+Space` to talk and allow the microphone when macOS asks.
 
 macOS asks for two more permissions the first time they are needed:
 
 - **Screen & System Audio Recording**, the first time you ask Noberro to look at the screen.
 - **Accessibility**, to pause and resume what is playing while you talk (**Pause media while talking** in Settings, off by default).
 
-A short tone plays when a conversation opens, so you know Noberro is listening before the voice model has connected. Pick another tone, or none, in Settings.
+A short tone plays when voice opens, so you know Noberro is listening before the voice model has connected. Pick another tone, or none, in Settings.
+
+## One conversation
+
+Ask by voice, "Have the billing agent fix the failed test." Later, open chat on your paired iPhone and type "What did it find?" You can read the answer without starting voice. Open voice again on any device to follow up.
+
+The menu bar app saves the last 200 completed transcript lines, including spoken turns, as plain text in `noberro/conversation.json` beside `config.toml`. It restores recent context when it restarts. The model gets a bounded excerpt, not the full history. Starting a new conversation clears the saved transcript and context for everyone connected to that computer. It does not stop your agents.
 
 ## The `noberro` command
 
@@ -137,7 +145,7 @@ Work is asynchronous: start or send, then wait or read later. Agents started thr
 
 ## Paired devices
 
-The Noberro app on an iPhone (with its CarPlay scene) and on an Apple Watch talks through the session running on the computer: the device is the microphone, the speaker, and a small status screen, and everything else (the voice provider, the tools, the agents) stays on the computer. It reaches the computer on the local network or over a VPN. Audio travels as Opus, so a watch that reaches the network through its phone over Bluetooth keeps up.
+The iPhone and Apple Watch apps connect to the computer on the local network or over a VPN. The providers, tools and agents stay on the computer. Voice travels as Opus so a watch connected through its phone over Bluetooth can keep up. Update the computer and Apple apps together: they must speak the same protocol.
 
 Pair a device once, from **Settings, Devices** in the menu bar app or from a terminal:
 
@@ -148,9 +156,10 @@ noberro pair --host studio.tail1234.ts.net   # name a VPN address first
 
 - The code works once, for 5 minutes. `pair` turns on paired devices (`[remote] enabled`) if they are off and says so.
 - A device connects only while the menu bar app or `noberro talk` runs.
+- On iPhone, tap the microphone to talk or **Chat** to read and type. Closing Chat keeps your draft and leaves voice as it was.
 - A watch without a camera pairs through an iPhone already paired with the computer.
 - The iPhone and watch apps pair with several computers. Each paired computer also shows up as its own Talk and Catch me up shortcut for Siri, Spotlight, the Action button, and the Shortcuts app.
-- One device holds the conversation at a time, and the computer's microphone and speakers stay closed while it does. A device that loses its connection has 20 seconds to come back to the same conversation.
+- Multiple devices can follow chat at once. Only one holds voice. While a paired device holds voice, the computer's microphone and speakers stay closed. A dropped voice stream has 20 seconds to reconnect. Chat loads the latest messages when it reconnects.
 
 The apps run on iOS 27 and watchOS 27 and are built from `apple/` with Xcode: see [apple/AGENTS.md](apple/AGENTS.md). The CarPlay scene needs Apple's entitlement for voice-based conversational apps on a real car or phone; the simulator runs without it. The wire contract is [docs/remote-protocol.md](docs/remote-protocol.md).
 
@@ -161,6 +170,9 @@ Settings in the menu bar app writes `noberro/config.toml` in the per-user config
 ```toml
 provider = "xai"                 # or "openai"
 hotkey = "Ctrl+Alt+Space"
+
+[app]
+chat_hotkey = "Ctrl+Alt+C"       # empty string disables the shortcut
 
 [providers.xai]                  # each provider keeps its own block
 voice = "eve"
@@ -206,7 +218,7 @@ Treat the token like a password for your account. `--read-only` limits a client 
 
 The HTTP server has no TLS: requests, the token, and screen text travel unencrypted. On `127.0.0.1` that traffic stays on this computer. With `--bind 0.0.0.0`, anyone who can see the network traffic can read the token and use it, so bind a LAN address only on a network you trust, or put the server behind a VPN or a TLS proxy. Clients that cannot send a header put the token in the URL path, where proxies and client logs may record it; prefer the header form where the client supports it. If the token leaks, run `noberro token rotate` and set up each client again.
 
-A paired device can do what you can do by voice at the computer, the agent tools included, and read or change the speaking speed. It cannot read the token or reach the MCP endpoint. Pairing sets up mutual TLS with a certificate authority private to the computer: the device makes its own key, which never leaves it, and the computer signs a certificate for it. The QR code carries a one-time token, so show it only to the device you are pairing. Remove a device you lost or gave away with `noberro devices remove <id-or-name>` or from Settings.
+A paired device can read and reset the shared conversation, use the same agent tools you can, and read or change the speaking speed. It cannot read the token or reach the MCP endpoint. Pairing sets up mutual TLS with a certificate authority private to the computer: the device makes its own key, which never leaves it, and the computer signs a certificate for it. The QR code carries a one-time token, so show it only to the device you are pairing. Remove a device you lost or gave away with `noberro devices remove <id-or-name>` or from Settings.
 
 To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
@@ -239,7 +251,7 @@ just run-app                              # the menu bar app, as target/release/
 
 `just app` signs the app ad hoc; set `NOBERRO_SIGNING_IDENTITY` to an Apple Development identity to keep the microphone permission across rebuilds. A build from source does not update itself. Device builds of the Apple apps need your team in `apple/Local.xcconfig`.
 
-The workspace's crates, from the bottom up: `noberro-agents` (the agent tools, no transport), `noberro-audio`, `noberro-session` (the voice session), `noberro-mcp-server`, `noberro-remote` (paired devices), `noberro-app` (the menu bar app), and `noberro-cli` (the `noberro` command). [AGENTS.md](AGENTS.md) maps them in detail.
+The workspace's crates, from the bottom up: `noberro-agents` (the agent tools, no transport), `noberro-audio`, `noberro-session` (voice and chat), `noberro-mcp-server`, `noberro-remote` (paired devices), `noberro-app` (the menu bar app), and `noberro-cli` (the `noberro` command). [AGENTS.md](AGENTS.md) maps them in detail.
 
 ## More
 

@@ -4,7 +4,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, h_flex};
 use gpui_kit::{
   AnyElement, App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable as _, InteractiveElement as _,
   KeyDownEvent, ModifiersChangedEvent, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
@@ -19,7 +19,7 @@ use noberro_session::{Config, Secrets, SecretsError};
 
 use super::SettingsView;
 use super::shortcut::{self, Recorded};
-use super::ui::{self, Tone, help};
+use super::ui::{self, Tone};
 use crate::app::{self, AppModel};
 use crate::hotkey::{HotkeyError, Shortcut};
 use crate::platform::{self, LoginItem};
@@ -43,8 +43,8 @@ enum KeyCheck {
   NotSaved(String),
 }
 
-/// Width of the voice menu, so it and the sample button together are [`ui::MENU_WIDTH`] wide.
-const VOICE_MENU_WIDTH: f32 = ui::MENU_WIDTH - 32.0;
+/// Leave room in the control column for the 32 px sample button and an 8 px gap.
+const VOICE_MENU_WIDTH: f32 = ui::MENU_WIDTH - 40.0;
 
 /// Where the voice sample stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +72,7 @@ pub struct General {
   recorder: FocusHandle,
   brief_recorder: FocusHandle,
   watch_recorder: FocusHandle,
+  chat_recorder: FocusHandle,
   /// While a recorder listens: which shortcut, and the modifiers held so far.
   recording: Option<(Shortcut, String)>,
   /// Why the last key pressed in the recorder was not taken.
@@ -109,6 +110,7 @@ impl General {
       recorder: cx.focus_handle(),
       brief_recorder: cx.focus_handle(),
       watch_recorder: cx.focus_handle(),
+      chat_recorder: cx.focus_handle(),
       recording: None,
       refusal: None,
       login: LoginItem::Off,
@@ -142,6 +144,7 @@ pub fn subscribe(general: &General, window: &mut Window, cx: &mut Context<Settin
     cx.on_blur(&general.recorder, window, |view, _, cx| view.stop_recording(cx)),
     cx.on_blur(&general.brief_recorder, window, |view, _, cx| view.stop_recording(cx)),
     cx.on_blur(&general.watch_recorder, window, |view, _, cx| view.stop_recording(cx)),
+    cx.on_blur(&general.chat_recorder, window, |view, _, cx| view.stop_recording(cx)),
   ]
 }
 
@@ -424,6 +427,7 @@ impl SettingsView {
       Shortcut::Talk => &self.general.recorder,
       Shortcut::Brief => &self.general.brief_recorder,
       Shortcut::Watch => &self.general.watch_recorder,
+      Shortcut::Chat => &self.general.chat_recorder,
     };
     window.focus(focus, cx);
     self.general.recording = Some((which, String::new()));
@@ -467,6 +471,7 @@ impl SettingsView {
           Shortcut::Talk => config.hotkey = spec,
           Shortcut::Brief => config.app.brief_hotkey = spec,
           Shortcut::Watch => config.app.watch_hotkey = spec,
+          Shortcut::Chat => config.app.chat_hotkey = spec,
         },
         cx,
       );
@@ -522,12 +527,12 @@ impl SettingsView {
       .map(|provider| (provider.id.into(), provider.name.into()))
       .collect();
     let connection = ui::group(
-      "Provider",
+      "Connection",
       None,
       vec![
         ui::row(
           "Provider",
-          Some(ui::help("The service that hears you and speaks.", cx)),
+          Some(ui::help("Each provider has its own API key in Keychain.", cx)),
           ui::menu("provider", "Provider", providers, &config.provider, {
             let model = model.clone();
             move |id, _, cx| {
@@ -541,48 +546,49 @@ impl SettingsView {
       ],
       cx,
     );
-    let models = info
+    let voice_models = info
       .map_or(&[][..], |info| info.voice_models)
       .iter()
       .map(|name| ((*name).into(), (*name).into()))
       .collect();
-    let language = self.general.language_input.clone();
-    let mut rows = vec![
-      self.voice_row(this, &settings.voice, cx),
-      self.start_tone_row(this, config.audio.start_tone, cx),
-      ui::row(
-        "Voice model",
-        Some(ui::help("The realtime model behind the voice.", cx)),
-        ui::menu("voice-model", "Voice model", models, &settings.model, {
-          let model = model.clone();
-          move |name, _, cx| edit_provider(&model, cx, |settings| settings.model = name.to_string())
-        }),
-      ),
-    ];
-    rows.extend(backend_row(model, info, &settings, cx));
+    let language = &self.general.language_input;
+    let mut speech = vec![self.voice_row(this, &settings.voice, cx)];
     if info.is_some_and(|info| info.speed) {
-      rows.push(speed_row(model, settings.speed));
+      speech.push(speed_row(model, settings.speed));
     }
-    rows.extend([
+    speech.extend([
       ui::row(
         "Language",
-        Some(ui::help("A code such as en or pt-BR. Leave blank to detect it.", cx)),
-        Input::new(&language)
-          .aria_label("Language")
-          .small()
-          .w(px(ui::FIELD_WIDTH)),
+        Some(ui::help(
+          "Enter a code like en or pt-BR, or leave blank to detect the language.",
+          cx,
+        )),
+        Input::new(language).aria_label("Language").w(px(ui::FIELD_WIDTH)),
       ),
-      ui::row(
-        "Think before answering",
-        Some(ui::help("Slower, more careful answers.", cx)),
-        ui::switch("reasoning", "Think before answering", settings.reasoning, true, {
-          let model = model.clone();
-          move |on, cx| edit_provider(&model, cx, |settings| settings.reasoning = on)
-        }),
-      ),
+      self.start_tone_row(this, config.audio.start_tone, cx),
     ]);
-    let voice = ui::group("Voice", None, rows, cx);
-    let mut groups = vec![connection, voice];
+    let mut models = vec![ui::row(
+      "Voice model",
+      None,
+      ui::menu("voice-model", "Voice model", voice_models, &settings.model, {
+        let model = model.clone();
+        move |name, _, cx| edit_provider(&model, cx, |settings| settings.model = name.to_string())
+      }),
+    )];
+    models.extend(backend_row(model, info, &settings, cx));
+    models.push(ui::row(
+      "Think before answering",
+      Some(ui::help("Give the model more time to reason.", cx)),
+      ui::switch("reasoning", "Think before answering", settings.reasoning, true, {
+        let model = model.clone();
+        move |on, cx| edit_provider(&model, cx, |settings| settings.reasoning = on)
+      }),
+    ));
+    let mut groups = vec![
+      connection,
+      ui::group("Speech", None, speech, cx),
+      ui::group("Models and reasoning", None, models, cx),
+    ];
     groups.extend(search_group(model, info, &settings, cx));
     groups
   }
@@ -595,7 +601,7 @@ impl SettingsView {
       .collect();
     ui::row(
       "Start tone",
-      Some(ui::help("A short tone when you open a conversation.", cx)),
+      Some(ui::help("Plays when you start voice.", cx)),
       ui::menu("start-tone", "Start tone", tones, tone_id(tone), {
         let (model, this) = (self.model.clone(), this.clone());
         move |id, _, cx| {
@@ -615,7 +621,7 @@ impl SettingsView {
     let talking = self.model.read(cx).state().read(cx).phase.is_active();
     let language = self.general.sample_text.name;
     let (text, tone): (SharedString, Tone) = match &self.general.sample {
-      _ if talking => ("Samples wait until the conversation ends.".into(), Tone::Muted),
+      _ if talking => ("Samples wait until you stop voice.".into(), Tone::Muted),
       Sample::Failed(error) => (format!("Sample failed: {error}").into(), Tone::Bad),
       Sample::Loading => (format!("Loading a sample in {language}").into(), Tone::Muted),
       Sample::Playing => self.general.sample_asked.as_ref().map_or_else(
@@ -627,8 +633,8 @@ impl SettingsView {
           )
         },
       ),
-      Sample::Idle if self.general.voices.is_empty() => ("The full list loads once the key works.".into(), Tone::Muted),
-      Sample::Idle => ("Who the assistant sounds like.".into(), Tone::Muted),
+      Sample::Idle if self.general.voices.is_empty() => ("Validate the key to load voices.".into(), Tone::Muted),
+      Sample::Idle => ("Choose a voice to hear a sample.".into(), Tone::Muted),
     };
     let menu = ui::sized_menu(VOICE_MENU_WIDTH, "voice", "Voice", self.voice_options(voice), voice, {
       let (model, this) = (self.model.clone(), this.clone());
@@ -646,7 +652,6 @@ impl SettingsView {
         IconName::Play
       })
       .outline()
-      .small()
       .loading(self.general.sample == Sample::Loading)
       .disabled(talking || self.general.stored.is_none())
       .accessibility_label(label)
@@ -733,29 +738,32 @@ impl SettingsView {
         .gap_2()
         .items_center()
         .child(
-          div().flex_1().min_w_0().child(
-            Input::new(&self.general.key_input)
-              .aria_label("API key")
-              .mask_toggle()
-              .small(),
-          ),
+          div()
+            .flex_1()
+            .min_w_0()
+            .child(Input::new(&self.general.key_input).aria_label("API key").mask_toggle()),
         )
         .child(paste)
-        .child(validate)
-        .child(help("Kept in the keychain.", cx).flex_none()),
+        .child(validate),
     )
   }
 
   pub(super) fn shortcuts_page(&self, this: &WeakEntity<Self>, cx: &App) -> Vec<Div> {
-    vec![ui::group(
-      "Global shortcuts",
-      Some("They work from any app. Click one and press the new keys: Esc keeps it, Delete removes it.".into()),
-      Shortcut::ALL
+    let rows = |shortcuts: [Shortcut; 2]| {
+      shortcuts
         .into_iter()
         .map(|which| self.shortcut_row(which, this, cx))
-        .collect(),
-      cx,
-    )]
+        .collect()
+    };
+    vec![
+      ui::group("Conversation", None, rows([Shortcut::Talk, Shortcut::Chat]), cx),
+      ui::group(
+        "Agent updates",
+        Some("Shortcuts work in any app. Click a shortcut and press new keys. Esc cancels, Delete clears.".into()),
+        rows([Shortcut::Brief, Shortcut::Watch]),
+        cx,
+      ),
+    ]
   }
 
   fn shortcut_row(&self, which: Shortcut, this: &WeakEntity<Self>, cx: &App) -> AnyElement {
@@ -763,21 +771,27 @@ impl SettingsView {
     let (title, purpose, hotkey, focus) = match which {
       Shortcut::Talk => (
         "Talk",
-        "Starts or ends a conversation.",
+        "Start or stop voice without clearing chat.",
         model.config().hotkey.clone(),
         self.general.recorder.clone(),
       ),
       Shortcut::Brief => (
         "Brief me",
-        "A spoken catch-up, no microphone.",
+        "Hear a summary without using the mic.",
         model.config().app.brief_hotkey.clone(),
         self.general.brief_recorder.clone(),
       ),
       Shortcut::Watch => (
         "Tell me when an agent is ready",
-        "Speaks up when agents finish or stall.",
+        "Announce when agents finish or stall.",
         model.config().app.watch_hotkey.clone(),
         self.general.watch_recorder.clone(),
+      ),
+      Shortcut::Chat => (
+        "Chat",
+        "Open Chat and focus the message field.",
+        model.config().app.chat_hotkey.clone(),
+        self.general.chat_recorder.clone(),
       ),
     };
     let error = model.hotkey_error(which).map(hotkey_problem);
@@ -806,10 +820,15 @@ impl SettingsView {
         Shortcut::Talk => "shortcut-recorder",
         Shortcut::Brief => "brief-shortcut-recorder",
         Shortcut::Watch => "watch-shortcut-recorder",
+        Shortcut::Chat => "chat-shortcut-recorder",
       })
       .track_focus(&focus)
+      .tab_index(0)
+      .focus_visible(|style| style.border_color(theme.ring))
+      .role(gpui_kit::Role::Button)
+      .aria_label(format!("{title}: {shown}"))
       .w(px(ui::MENU_WIDTH))
-      .h(px(26.0))
+      .h_8()
       .px_3()
       .flex()
       .items_center()
@@ -851,22 +870,21 @@ impl SettingsView {
     let debug_logs = model.read(cx).config().app.debug_logs;
     let pause_media = platform::MEDIA_PAUSE_AVAILABLE && model.read(cx).config().app.pause_media;
     let pause_media_help = if platform::MEDIA_PAUSE_AVAILABLE {
-      "Pauses music, video, or a podcast playing in another app when a conversation opens, and resumes it when the \
-       conversation ends. Needs Noberro allowed in Privacy & Security, Accessibility."
+      "Pause playback in other apps during voice and resume it afterward. Requires Accessibility access."
     } else {
       "Not available on this system."
     };
     let log_folder =
       crate::logs::dir().map_or_else(String::new, |dir| format!(" The log folder is {}.", dir.display()));
-    vec![ui::group(
-      "Startup and display",
+    let behavior = ui::group(
+      "Startup and voice",
       None,
       vec![
         self.login_row(this, cx),
         ui::row(
           "Show the floating panel",
           Some(ui::help(
-            "During a conversation, shows what it hears and says at the top of the screen.",
+            "Show live captions at the top of the screen during voice.",
             cx,
           )),
           ui::switch("hud", "Show the floating panel", hud, true, {
@@ -899,10 +917,28 @@ impl SettingsView {
             },
           ),
         ),
+      ],
+      cx,
+    );
+    let history = ui::group(
+      "History and logs",
+      None,
+      vec![
+        ui::row(
+          "Conversation history",
+          Some(ui::help(
+            "This Mac saves your conversation. A new conversation clears messages and memory on all devices.",
+            cx,
+          )),
+          ui::button("app-new-conversation", "New conversation").on_click({
+            let model = model.clone();
+            move |_, _, cx| model.update(cx, |model, cx| model.confirm_reset(cx))
+          }),
+        ),
         ui::row(
           "Debug logs",
           Some(ui::help(
-            format!("Records conversations and tool and MCP calls in full, for troubleshooting.{log_folder}"),
+            format!("Record full conversations, tool calls and MCP requests for troubleshooting.{log_folder}"),
             cx,
           )),
           ui::switch("debug-logs", "Debug logs", debug_logs, true, {
@@ -912,14 +948,15 @@ impl SettingsView {
         ),
       ],
       cx,
-    )]
+    );
+    vec![behavior, history]
   }
 
   fn login_row(&self, this: &WeakEntity<Self>, cx: &App) -> AnyElement {
     let login = &self.general.login;
     let (text, tone): (SharedString, Tone) = match (&self.general.login_error, login) {
       (Some(error), _) => (error.clone().into(), Tone::Bad),
-      (None, LoginItem::On | LoginItem::Off) => ("Starts Noberro in the menu bar when you log in.".into(), Tone::Muted),
+      (None, LoginItem::On | LoginItem::Off) => ("Open Noberro in the menu bar.".into(), Tone::Muted),
       (None, LoginItem::NeedsApproval) => ("Allow Noberro in Login Items to finish.".into(), Tone::Bad),
       (None, LoginItem::Unavailable) => ("Available when Noberro runs as an app.".into(), Tone::Muted),
     };
@@ -1037,10 +1074,7 @@ fn backend_row(
   let info = info.filter(|info| !info.backend_models.is_empty())?;
   Some(ui::row(
     "Backend model",
-    Some(ui::help(
-      "The model that works out answers and runs tools for the voice.",
-      cx,
-    )),
+    Some(ui::help("Handles answers and tool calls.", cx)),
     ui::menu(
       "backend-model",
       "Backend model",

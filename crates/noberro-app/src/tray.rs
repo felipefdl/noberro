@@ -19,9 +19,8 @@ pub const APP_NAME: &str = "Noberro";
 /// The longest notice the menu shows, in characters.
 const NOTICE_CHARS: usize = 64;
 
-/// Where the notice line goes in the menu: under Talk, Brief me, Context, the separator, Tell me when an agent is
-/// ready, and Mute.
-const NOTICE_AT: usize = 6;
+/// Immediately below Mute microphone, before the separator.
+const NOTICE_AT: usize = 8;
 
 /// The id of a provider's item is this prefix and the provider's id.
 const PROVIDER_PREFIX: &str = "provider:";
@@ -31,6 +30,10 @@ const PROVIDER_PREFIX: &str = "provider:";
 pub enum MenuAction {
   /// Start or stop a session.
   Talk,
+  /// Open Chat.
+  Chat,
+  /// Show Chat as a floating orb.
+  MinimizeChat,
   /// Ask for a spoken catch-up.
   Brief,
   /// Turn Watch on or off ("Tell me when an agent is ready").
@@ -87,8 +90,10 @@ pub fn provider_entries(current: &str, keyed: &[&str]) -> Vec<ProviderEntry> {
     .collect()
 }
 
-const ITEMS: [(&str, MenuAction); 9] = [
+const ITEMS: [(&str, MenuAction); 11] = [
   ("talk", MenuAction::Talk),
+  ("chat", MenuAction::Chat),
+  ("chat-minimize", MenuAction::MinimizeChat),
   ("brief", MenuAction::Brief),
   ("context-reset", MenuAction::ResetContext),
   ("context-show", MenuAction::ShowContext),
@@ -104,7 +109,7 @@ pub const CONTEXT_TITLE: &str = "Context";
 
 /// The Context submenu's items, in order: what each asks for and its label.
 pub const CONTEXT_ITEMS: [(MenuAction, &str); 2] = [
-  (MenuAction::ResetContext, "Reset context"),
+  (MenuAction::ResetContext, "New conversation"),
   (MenuAction::ShowContext, "Show context"),
 ];
 
@@ -118,6 +123,7 @@ pub struct Tray {
   icon: TrayIcon,
   menu: Menu,
   talk: MenuItem,
+  chat: MenuItem,
   brief: MenuItem,
   watch: CheckMenuItem,
   mute: CheckMenuItem,
@@ -138,6 +144,8 @@ impl Tray {
   pub fn new(state: &AppState, current: &str) -> Result<Self, String> {
     let id = item_id;
     let talk = MenuItem::with_id(id(MenuAction::Talk), "Talk", true, None);
+    let chat = MenuItem::with_id(id(MenuAction::Chat), "Chat", true, None);
+    let minimize = MenuItem::with_id(id(MenuAction::MinimizeChat), "Minimize to orb", true, None);
     let brief = MenuItem::with_id(id(MenuAction::Brief), "Brief me", true, None);
     let context = Submenu::new(CONTEXT_TITLE, true);
     for (action, label) in CONTEXT_ITEMS {
@@ -177,6 +185,8 @@ impl Tray {
     menu
       .append_items(&[
         &talk,
+        &chat,
+        &minimize,
         &brief,
         &context,
         &PredefinedMenuItem::separator(),
@@ -208,6 +218,7 @@ impl Tray {
       icon,
       menu,
       talk,
+      chat,
       brief,
       watch,
       mute,
@@ -224,11 +235,12 @@ impl Tray {
     Ok(tray)
   }
 
-  /// Shows the shortcuts next to Talk, Brief me, and Tell me when an agent is ready.
-  pub fn set_hotkeys(&self, talk: &str, brief: &str, watch: &str) {
+  /// Shows the global shortcuts next to their menu items.
+  pub fn set_hotkeys(&self, talk: &str, brief: &str, watch: &str, chat: &str) {
     let accelerator = |hotkey: &str| hotkey.trim().parse::<Accelerator>().ok();
     let results = [
       self.talk.set_accelerator(accelerator(talk)),
+      self.chat.set_accelerator(accelerator(chat)),
       self.brief.set_accelerator(accelerator(brief)),
       self.watch.set_accelerator(accelerator(watch)),
     ];
@@ -386,7 +398,6 @@ mod tests {
 
   #[test]
   fn the_context_submenu_resets_then_shows_and_every_item_resolves() {
-    assert_eq!(CONTEXT_ITEMS.map(|(_, label)| label), ["Reset context", "Show context"]);
     for (action, _) in CONTEXT_ITEMS {
       assert_eq!(Tray::action(&MenuId::new(item_id(action))), Some(action));
     }

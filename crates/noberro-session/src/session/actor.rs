@@ -1,6 +1,8 @@
 //! The session task. Every state change happens here, one message at a time; timers and slow work run as tasks
 //! that report back with the generation they belong to, so late reports from an ended session are dropped.
 
+mod chat;
+
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -23,10 +25,12 @@ use crate::tools::{CallResult, Mention, Registry, SourceFactory, SourceStatus, T
 use crate::util::Task;
 
 use super::digests::{self, Digests};
+use super::history::History;
 use super::memory::{HISTORY_CHARS, Memory};
 use super::rest::{self, Feed};
 use super::speech::Speech;
 use super::usage::Meter;
+use chat::ChatTurn;
 
 /// How often an open conversation reports what it has taken ([`SessionEvent::Usage`]).
 const USAGE_EVERY: Duration = Duration::from_secs(1);
@@ -109,6 +113,9 @@ enum Internal {
   ToolDeadline {
     generation: u64,
     call_id: String,
+  },
+  ChatTimeout {
+    generation: u64,
   },
   ReconnectDue {
     generation: u64,
@@ -343,9 +350,6 @@ struct Turns {
   meter: Meter,
   /// The session's instructions without the memory sections.
   base: String,
-  /// The addresses of the agents this conversation touched: a tool result was about them (an overview of several
-  /// excepted), or their update was told. Their updates are told at the next pause.
-  touched: Vec<String>,
 }
 
 /// What the Herdr window shows for an answer line.
@@ -416,6 +420,9 @@ pub(super) struct Actor {
   /// Updates held for the person, one per agent: those marked to announce are told without being asked, the rest
   /// wait for `recent_updates` or a catch-up.
   pending: Vec<Held>,
+  /// The addresses of the agents this conversation touched: a tool result was about them (an overview of several
+  /// excepted), or their update was told. Their updates are told at the next pause.
+  touched: Vec<String>,
   /// Watch is on: every update is announced, and one arriving with no conversation open opens one. Never saved.
   watch: bool,
   /// Returns an error shown while watching to the watching phase.
@@ -443,6 +450,9 @@ pub(super) struct Actor {
   work: BackendWork,
   /// The memory of earlier conversations and the running session's transcript.
   memory: Memory,
+  history: History,
+  /// A single silent turn, with the voice provider parked until the answer is complete.
+  chat: Option<ChatTurn>,
   /// Compacts ended transcripts into the memory; dropped (cancelled) when a session starts first.
   compaction: Option<Task>,
   compaction_token: u64,
@@ -463,6 +473,7 @@ impl Actor {
     builder: SessionBuilder,
     events: broadcast::Sender<SessionEvent>,
     phase_tx: watch::Sender<Phase>,
+    history: History,
   ) -> Self {
     let (internal, internal_rx) = mpsc::unbounded_channel();
     let (feed, _) = watch::channel(Feed::default());
@@ -492,6 +503,7 @@ impl Actor {
       reconnect: None,
       watches: HashMap::new(),
       pending: Vec::new(),
+      touched: Vec::new(),
       watch: false,
       error_hold: None,
       reopen: None,
@@ -506,6 +518,8 @@ impl Actor {
       speech_logged: None,
       work: BackendWork::default(),
       memory: Memory::default(),
+      history,
+      chat: None,
       compaction: None,
       compaction_token: 0,
       open_line: None,
@@ -521,6 +535,7 @@ impl Actor {
     let Some(mut internal) = self.internal_rx.take() else {
       return;
     };
+    self.next_line = self.history.restore(&mut self.memory).await;
     // Updates are collected for as long as the session runs, so a catch-up always has them.
     self.sync_tools();
     self.keep_ready();
@@ -531,6 +546,11 @@ impl Actor {
             self.shutdown().await;
             let _ = ack.send(());
             return;
+          }
+          Some((Command::ResetContext, ack)) => {
+            self.reset_context();
+            self.history.flush().await;
+            let _ = ack.send(());
           }
           Some((command, ack)) => {
             self.command(command);
@@ -580,12 +600,14 @@ impl Actor {
         self.apply_mute();
       }
       Command::Text(text) => self.send_text(&text),
+      Command::Chat(text, reply) => {
+        let _ = reply.send(self.begin_chat(text));
+      }
       Command::Context(reply) => {
         let _ = reply.send(self.context());
       }
       Command::Reload(config) => self.reload(*config),
-      Command::ResetContext => self.reset_context(),
-      Command::Shutdown => {}
+      Command::ResetContext | Command::Shutdown => {}
     }
   }
 
@@ -612,6 +634,13 @@ impl Actor {
       Internal::ToolDeadline { generation, call_id } => {
         if generation == self.generation {
           self.defer_tool(&call_id);
+        }
+      }
+      Internal::ChatTimeout { generation } => {
+        if generation == self.generation {
+          self.finish_chat(Some(
+            "The reply took too long. Check the agent before repeating a request.".to_owned(),
+          ));
         }
       }
       Internal::ReconnectDue { generation } => {
@@ -688,6 +717,9 @@ impl Actor {
   }
 
   fn emit(&self, event: SessionEvent) {
+    if let SessionEvent::Transcript(line) = &event {
+      self.history.record(line);
+    }
     let _ = self.events.send(event);
   }
 
@@ -841,6 +873,8 @@ impl Actor {
         },
       });
       self.send_output(call_id, output);
+    } else if name == prompts::END_CONVERSATION && self.chat.is_some() {
+      self.send_output(call_id, format!("Error: unknown tool {name}."));
     } else if name == prompts::END_CONVERSATION {
       self.end_conversation(call_id, &arguments);
     } else if !self.turns.offered.watch
@@ -894,7 +928,7 @@ impl Actor {
         result,
       }));
     });
-    self.set_phase(Phase::Thinking);
+    self.thinking();
     self.tools.insert(
       call_id,
       ToolRun {
@@ -1039,8 +1073,26 @@ impl Actor {
     if self.phase().is_active() {
       return;
     }
+    if self.chat.is_some() {
+      self.queue_voice(opener);
+      return;
+    }
+    self.begin_voice(opener);
+  }
+
+  fn begin_record(&mut self) {
+    if self.memory.log().is_none() {
+      self.memory.begin();
+    }
+  }
+
+  fn begin_voice(&mut self, opener: Opener) {
     let Some(api_key) = self.api_key() else {
       let provider = &self.config.provider;
+      self.feed.send_replace(Feed::default());
+      if !self.config.audio.keep_ready {
+        self.audio = None;
+      }
       self.show_error(format!(
         "Add your {provider} API key with `noberro key set {provider}`."
       ));
@@ -1053,6 +1105,8 @@ impl Actor {
       // The memory stays as it was and the queued transcripts go in the prompt; the next end compacts them all.
       tracing::info!("a session started before the memory was compacted; compacting after this one");
     }
+    // Typed turns and silent updates since the last hangup now belong in the opening prompt.
+    self.memory.end();
     self.memory.begin();
     self.set_phase(Phase::Connecting);
     self.open_line = None;
@@ -1097,7 +1151,7 @@ impl Actor {
         }
       });
     }
-    if !self.phase().is_active() {
+    if self.chat.is_none() && !self.phase().is_active() {
       return;
     }
     self.note_unavailable(&prepared.statuses);
@@ -1127,7 +1181,11 @@ impl Actor {
     let delegation = self
       .turns
       .default_backend
-      .zip(update.voice_instructions)
+      .zip(
+        update
+          .voice_instructions
+          .or_else(|| self.chat.as_ref().map(|_| String::new())),
+      )
       .map(|(default, voice_instructions)| Delegation {
         backend_model: if settings.backend_model.trim().is_empty() {
           default.to_owned()
@@ -1147,6 +1205,16 @@ impl Actor {
       speed: settings.speed,
       delegation,
     };
+    if self.chat.is_some() {
+      match self.providers.open_chat(&self.config.provider, setup) {
+        Ok(provider) => {
+          self.attach(provider.connect());
+          self.provider = Some(provider);
+        }
+        Err(error) => self.finish_chat(Some(error)),
+      }
+      return;
+    }
     self.speed = setup.speed;
     tracing::info!(
       tools = setup.tools.len(),
@@ -1171,10 +1239,7 @@ impl Actor {
       }
     };
     self.provider = Some(provider.clone());
-    self.feed.send_replace(Feed {
-      provider: Some(provider.clone()),
-      hold: false,
-    });
+    self.feed.send_modify(|feed| feed.provider = Some(provider.clone()));
     if let Some(audio) = &self.audio {
       // Audio kept open between sessions may have served another provider.
       audio.device.set_playout_lead(self.playout_lead());
@@ -1207,7 +1272,7 @@ impl Actor {
       self.turns.meter.clear_note();
     }
     let own = self.turns.own_instructions.as_deref();
-    let voice_instructions = self.turns.default_backend.map(|_| {
+    let voice_instructions = self.turns.default_backend.filter(|_| self.chat.is_none()).map(|_| {
       let mut services = self.registry.services();
       for tool in &tools {
         if let ProviderTool::RemoteMcp { label, .. } = tool {
@@ -1218,10 +1283,11 @@ impl Actor {
     });
     // A voice model that delegates speaks by its own prompt: its backend gets the built-in prompt without the
     // rules for speech. The person's own prompt goes to both, unchanged.
-    let mut instructions = match (own, &voice_instructions) {
-      (Some(own), _) => own.to_owned(),
-      (None, Some(_)) => prompts::backend_instructions(offered),
-      (None, None) => prompts::default_instructions(offered),
+    let mut instructions = match (&self.chat, own, &voice_instructions) {
+      (Some(_), _, _) => prompts::chat_instructions(offered, own),
+      (None, Some(own), _) => own.to_owned(),
+      (None, None, Some(_)) => prompts::backend_instructions(offered),
+      (None, None, None) => prompts::default_instructions(offered),
     };
     if !self.turns.guidance.is_empty() {
       instructions.push_str("\n\n");
@@ -1239,6 +1305,15 @@ impl Actor {
       // Without this a session that opens by speaking first (an announcement, a catch-up) starts in English.
       instructions.push_str("\n\n");
       instructions.push_str(&prompts::language_section(language));
+    }
+    if let Some(chat) = &self.chat {
+      let mut instructions = self.with_memory(&instructions);
+      chat.append_history(&mut instructions);
+      return ToolUpdate {
+        tools,
+        instructions,
+        voice_instructions: None,
+      };
     }
     if voice_instructions.is_some() {
       instructions = format!("{}\n\n{instructions}", prompts::backend_context(offered));
@@ -1271,23 +1346,25 @@ impl Actor {
       memory_chars,
       tail_chars,
       section_chars = memory.chars().count(),
-      "session prompt includes the memory and the uncompacted tail"
+      "session prompt includes the memory and recent transcript"
     );
     tracing::debug!(%memory, "memory in the prompt");
     format!("{base}\n\n{memory}")
   }
 
-  /// The tools for the provider: `end_conversation`, the registry's functions, and the provider-hosted ones.
+  /// The registry's functions, hosted tools, and the session controls appropriate to this connection.
   fn provider_tools(&self) -> Vec<ProviderTool> {
-    let end = FunctionSpec {
-      name: prompts::END_CONVERSATION.to_owned(),
-      description: prompts::END_CONVERSATION_DESCRIPTION.to_owned(),
-      parameters: serde_json::json!({
-        "type": "object",
-        "properties": {"reason": {"type": "string", "description": "A few words on why, such as \"the person said goodbye\"."}},
-      }),
-    };
-    let mut tools = vec![ProviderTool::Function(end)];
+    let mut tools = Vec::new();
+    if self.chat.is_none() {
+      tools.push(ProviderTool::Function(FunctionSpec {
+        name: prompts::END_CONVERSATION.to_owned(),
+        description: prompts::END_CONVERSATION_DESCRIPTION.to_owned(),
+        parameters: serde_json::json!({
+          "type": "object",
+          "properties": {"reason": {"type": "string", "description": "A few words on why, such as \"the person said goodbye\"."}},
+        }),
+      }));
+    }
     if !self.watches.is_empty() {
       let check_agents = self.registry.offers("check_agents");
       for (name, description) in [
@@ -1328,7 +1405,14 @@ impl Actor {
     if matches!(self.phase(), Phase::Idle | Phase::Watching) {
       return;
     }
+    if self.chat.is_some() {
+      self.detach_voice(self.rest_phase());
+      return;
+    }
     self.teardown(Phase::Idle);
+    if !self.watch {
+      self.deliver_idle_updates();
+    }
   }
 
   /// Where the app rests without a session: watching or idle.
@@ -1358,6 +1442,10 @@ impl Actor {
   /// Ends the session. The tool connections and the watch loops stay up (updates are always collected); audio stays
   /// up with `[audio] keep_ready`, or for `restart`, a session that opens again at once.
   fn end_session(&mut self, phase: Phase, restart: bool) {
+    if let Some(mut chat) = self.chat.take() {
+      chat.stop_voice();
+      self.history.status(false, None);
+    }
     // With audio kept up, queued assistant audio would keep playing.
     self.flush_playback();
     self.end_showing();
@@ -1366,27 +1454,12 @@ impl Actor {
     self.tools.clear();
     self.work = BackendWork::default();
     let turns = std::mem::take(&mut self.turns);
-    // The conversation's touched agents are forgotten: what it held to tell, and an announcement never told, is
-    // announced from now on only by Watch.
-    let held = std::mem::take(&mut self.pending);
-    let watch = self.watch;
-    for entry in turns.announcing {
-      enqueue(
-        &mut self.pending,
-        Held {
-          announce: watch,
-          ..entry
-        },
-      );
-    }
-    for entry in held {
-      enqueue(
-        &mut self.pending,
-        Held {
-          announce: entry.announce && watch,
-          ..entry
-        },
-      );
+    // Put an interrupted announcement back before any newer news about the same agents.
+    if !turns.announcing.is_empty() {
+      let held = std::mem::take(&mut self.pending);
+      for entry in turns.announcing.into_iter().chain(held) {
+        enqueue(&mut self.pending, entry);
+      }
     }
     self.reopen = None;
     self.forwarder = None;
@@ -1418,13 +1491,14 @@ impl Actor {
     self.compaction = None;
     self.watch = false;
     self.error_hold = None;
-    if self.phase() != Phase::Idle || self.provider.is_some() {
+    if self.phase() != Phase::Idle || self.provider.is_some() || self.chat.is_some() {
       self.teardown(Phase::Idle);
     }
     self.tool_sync = None;
     self.watches.clear();
     self.audio = None;
     self.registry.close_all().await;
+    self.history.flush().await;
   }
 
   fn reload(&mut self, config: Config) {
@@ -1436,7 +1510,9 @@ impl Actor {
       || old.screen != self.config.screen
       || old.mcp_servers != self.config.mcp_servers
       || tools_window(&old) != tools_window(&self.config);
-    if old.herdr_app != self.config.herdr_app && (self.herdr.is_some() || self.phase().is_active()) {
+    if old.herdr_app != self.config.herdr_app
+      && (self.herdr.is_some() || self.phase().is_active() || self.chat.is_some())
+    {
       self.sync_herdr_app();
     }
     if old.audio.io != self.config.audio.io && self.audio.is_some() {
@@ -1451,6 +1527,24 @@ impl Actor {
       } else {
         self.audio = None;
       }
+    }
+    if self.chat.is_some() {
+      // Never replay a submitted request. A suspended voice connection picks up new settings on return.
+      self.turns.reopen_settings |= provider_changed;
+      if provider_changed && self.provider.is_none() {
+        let Some(key) = self.api_key() else {
+          self.finish_chat(Some(format!(
+            "Add your {} API key before sending a message.",
+            self.config.provider
+          )));
+          return;
+        };
+        self.turns.opening_key = key;
+        self.sync_tools();
+      } else if tools_changed {
+        self.sync_tools();
+      }
+      return;
     }
     if provider_changed && self.phase().is_active() && self.provider.is_none() {
       // No connection to reopen yet. The first one must use the latest provider and key.
@@ -1513,8 +1607,10 @@ impl Actor {
 
   /// A tool result the model answers.
   fn send_output(&mut self, call_id: String, output: String) {
-    self.wake("a tool result");
-    self.stir();
+    if self.chat.is_none() {
+      self.wake("a tool result");
+      self.stir();
+    }
     if let Some(provider) = &self.provider {
       provider.send_function_output(call_id, output);
     }
@@ -1647,7 +1743,6 @@ impl Actor {
       return;
     }
     if self.busy()
-      || turns.catch_up.is_some()
       || matches!(turns.rest.state, RestState::Waking { .. })
       || self.last_speech.elapsed() < REOPEN_QUIET
       || (!turns.reopen_settings && self.tool_sync.is_some())
@@ -1680,7 +1775,7 @@ impl Actor {
   fn sync_tools(&mut self) {
     self.tool_revision += 1;
     let revision = self.tool_revision;
-    let active = self.phase().is_active();
+    let active = self.phase().is_active() || self.chat.is_some();
     let prune = active && !self.digests.is_empty();
     let current = self.registry.clone();
     let wanted = self.sources.build(&self.config, self.secrets.as_ref());
@@ -1713,12 +1808,9 @@ impl Actor {
 
   fn send_text(&mut self, text: &str) {
     let text = text.trim();
-    if text.is_empty() || !self.phase().is_active() {
+    if text.is_empty() || !self.phase().is_active() || self.chat.is_some() || self.provider.is_none() {
       return;
     }
-    let Some(provider) = self.provider.clone() else {
-      return;
-    };
     self.wake("typed text");
     self.stir();
     self.flush_playback();
@@ -1729,12 +1821,16 @@ impl Actor {
     self.user_said(text);
     self.set_phase(Phase::Thinking);
     self.turns.front_moved = None;
-    self.check_front(false);
+    self.send_after_front_check(text.to_owned());
     self.turns.meter.text();
+  }
+
+  fn send_after_front_check(&mut self, text: String) {
+    self.check_front(false);
     if self.turns.front_check.is_some() {
-      self.turns.held_texts.push(text.to_owned());
-    } else {
-      provider.send_text(text.to_owned());
+      self.turns.held_texts.push(text);
+    } else if let Some(provider) = &self.provider {
+      provider.send_text(text);
     }
   }
 
@@ -1810,7 +1906,9 @@ impl Actor {
           tracing::info!("told the model the person put another agent in front");
           tracing::debug!(handle, label = agent.label, "the agent in front changed");
           let note = prompts::in_front_note(&agent);
-          self.turns.meter.note(&note);
+          if self.chat.is_none() {
+            self.turns.meter.note(&note);
+          }
           provider.send_context(note);
           self.turns.front_told = Some(handle);
           self.turns.front_moved = Some(agent);
@@ -1899,7 +1997,12 @@ impl Actor {
     if !self.phase().is_active() {
       self.keep_ready();
     } else if let Err(error) = self.ensure_audio() {
-      self.teardown(Phase::Error(format!("Audio unavailable: {error}")));
+      let phase = Phase::Error(format!("Audio unavailable: {error}"));
+      if self.chat.is_some() {
+        self.detach_voice(phase);
+      } else {
+        self.teardown(phase);
+      }
     }
   }
 
@@ -2002,8 +2105,8 @@ impl Actor {
     }
   }
 
-  /// Updates: one Watch covers or about an agent the open conversation touched is spoken (at the next pause of an
-  /// open session, or a session opens to announce it); the rest wait for the person to ask or for a catch-up.
+  /// Watch announces by voice. With Watch off, agents this conversation touched can still report in chat
+  /// while audio is off. Other updates wait for a question or catch-up.
   /// Turning Watch on later never announces what was held before.
   fn receive_updates(&mut self, source: &Arc<str>, updates: Vec<Update>) {
     if self.registry.offers("check_agents") {
@@ -2014,7 +2117,7 @@ impl Actor {
     }
     let mut announced = 0_usize;
     for update in updates {
-      let announce = self.watch || touches(&self.turns.touched, &update);
+      let announce = self.watch || touches(&self.touched, &update);
       announced += usize::from(announce);
       enqueue(
         &mut self.pending,
@@ -2031,9 +2134,8 @@ impl Actor {
     }
     if self.provider.is_some() {
       self.schedule_updates();
-    } else if !self.phase().is_active() {
-      tracing::info!(count = announced, "watching: opening a session to announce updates");
-      self.start(Opener::Watch);
+    } else {
+      self.deliver_idle_updates();
     }
     // While connecting, the session delivers them once its provider exists.
   }
@@ -2059,14 +2161,14 @@ impl Actor {
 
   /// Notes that this conversation touched the agent at `address`.
   fn touch(&mut self, address: &str) {
-    if !self.turns.touched.iter().any(|known| known == address) {
-      self.turns.touched.push(address.to_owned());
+    if !self.touched.iter().any(|known| known == address) {
+      self.touched.push(address.to_owned());
     }
   }
 
   /// Held updates wait for a pause: no speech from either side for [`UPDATE_PAUSE`].
   fn schedule_updates(&mut self) {
-    if !self.has_announced() || self.provider.is_none() || self.turns.update_timer.is_some() {
+    if self.chat.is_some() || !self.has_announced() || self.provider.is_none() || self.turns.update_timer.is_some() {
       return;
     }
     let generation = self.generation;
@@ -2279,7 +2381,7 @@ impl Actor {
   /// Watch from the menu or the shortcut: turning it off also ends any open session.
   fn set_watch(&mut self, on: bool) {
     if self.change_watch(on) {
-      if on {
+      if on || self.chat.is_some() {
         self.refresh_watch_prompt();
       } else if self.phase().is_active() || self.provider.is_some() {
         self.teardown(Phase::Idle);
@@ -2307,7 +2409,7 @@ impl Actor {
     tracing::info!(on, "watch");
     self.emit(SessionEvent::Watch(on));
     if !on {
-      let touched = &self.turns.touched;
+      let touched = &self.touched;
       for held in &mut self.pending {
         held.announce &= touches(touched, &held.update);
       }
@@ -2374,6 +2476,12 @@ impl Actor {
     self.tools.values().any(|run| !run.background)
   }
 
+  fn thinking(&self) {
+    if self.chat.is_none() {
+      self.set_phase(Phase::Thinking);
+    }
+  }
+
   fn run_function(&mut self, call_id: String, name: String, arguments: String) {
     let generation = self.generation;
     self.emit(SessionEvent::Tool {
@@ -2383,7 +2491,7 @@ impl Actor {
         arguments: prompts::compact_arguments(&arguments),
       },
     });
-    self.set_phase(Phase::Thinking);
+    self.thinking();
     let registry = self.registry.clone();
     let internal = self.internal.clone();
     let (task_name, task_arguments, task_id) = (name.clone(), arguments.clone(), call_id.clone());
@@ -2395,19 +2503,22 @@ impl Actor {
         result,
       });
     });
-    let internal = self.internal.clone();
-    let deadline_id = call_id.clone();
-    let patience = if name == crate::tools::screen::LOOK_AT_SCREEN {
-      LOOK_DEADLINE
-    } else {
-      TOOL_DEADLINE
-    };
-    let deadline = Task::spawn(async move {
-      tokio::time::sleep(patience).await;
-      let _ = internal.send(Internal::ToolDeadline {
-        generation,
-        call_id: deadline_id,
-      });
+    let deadline = self.chat.is_none().then(|| {
+      // Only voice needs a spoken placeholder. A typed turn can wait for the actual result.
+      let internal = self.internal.clone();
+      let deadline_id = call_id.clone();
+      let patience = if name == crate::tools::screen::LOOK_AT_SCREEN {
+        LOOK_DEADLINE
+      } else {
+        TOOL_DEADLINE
+      };
+      Task::spawn(async move {
+        tokio::time::sleep(patience).await;
+        let _ = internal.send(Internal::ToolDeadline {
+          generation,
+          call_id: deadline_id,
+        });
+      })
     });
     self.tools.insert(
       call_id,
@@ -2416,7 +2527,7 @@ impl Actor {
         arguments,
         background: false,
         _task: task,
-        deadline: Some(deadline),
+        deadline,
       },
     );
   }
@@ -2503,7 +2614,9 @@ impl Actor {
   /// Makes `events` the live stream; a stream that ends while the session runs is a drop.
   fn attach(&mut self, mut events: mpsc::UnboundedReceiver<ProviderEvent>) {
     // A network reconnect also takes the latest prompt. Changes during the handshake belong to the next connect.
-    if let Some(voice) = self.turns.pending_voice.take() {
+    if self.chat.is_none()
+      && let Some(voice) = self.turns.pending_voice.take()
+    {
       self.turns.connected_voice = Some(voice);
     }
     self.connection += 1;
@@ -2633,7 +2746,7 @@ impl Actor {
 
   /// The microphone carried sound: the person speaks, which wakes a resting connection.
   fn heard(&mut self) {
-    if self.provider.is_some() {
+    if self.chat.is_none() && self.provider.is_some() {
       // Live reports speech only once the first words are transcribed. Do not refresh under those words.
       if self.turns.connected_voice.is_some() && self.config.audio.io.speech_gate {
         self.last_speech = Instant::now();
@@ -2665,6 +2778,10 @@ impl Actor {
 
   /// Something is under way or still to come: the conversation is not quiet.
   fn busy(&self) -> bool {
+    self.chat.is_some() || self.has_announced() || self.turn_in_progress()
+  }
+
+  fn turn_in_progress(&self) -> bool {
     let turns = &self.turns;
     self.phase() != Phase::Listening
       || self.reconnect.is_some()
@@ -2672,12 +2789,12 @@ impl Actor {
       || turns.assistant_turn_open
       || turns.speaking_alone
       || turns.ending
+      || turns.catch_up.is_some()
       || turns.finish.is_some()
       || turns.front_check.is_some()
       || !turns.held_texts.is_empty()
       || !self.tools.is_empty()
       || self.work.working
-      || self.has_announced()
       || self.playing()
   }
 
@@ -2723,6 +2840,10 @@ impl Actor {
   /// Starts counting what the conversation takes, reported once a second while it is open.
   fn open_meter(&mut self) {
     self.turns.meter.open();
+    self.schedule_meter();
+  }
+
+  fn schedule_meter(&mut self) {
     let generation = self.generation;
     let internal = self.internal.clone();
     self.turns.meter.tick = Some(Task::spawn(async move {
@@ -2761,10 +2882,16 @@ impl Actor {
   fn context(&self) -> String {
     let mut doc = String::from("# What the model holds\n\n");
     if !self.phase().is_active() {
-      doc.push_str("No conversation is open.\n\n## What a new conversation carries over\n\n");
-      match self.memory.prompt_sections() {
-        Some(sections) => doc.push_str(&nested(&sections, 2)),
-        None => doc.push_str("Nothing: there is no memory of earlier conversations."),
+      doc.push_str("Voice is off.\n\n## Conversation memory\n\n");
+      let memory = self.memory.prompt_sections();
+      if let Some(sections) = &memory {
+        doc.push_str(&nested(sections, 2));
+      }
+      if let Some((record, _)) = self.memory.running_markdown() {
+        doc.push_str("\n\n## The conversation so far\n\n");
+        doc.push_str(&record);
+      } else if memory.is_none() {
+        doc.push_str("Nothing said yet.");
       }
       doc.push('\n');
       return doc;
@@ -2823,13 +2950,16 @@ impl Actor {
     tracing::info!("the conversation memory is reset");
     self.compaction = None;
     let open = self.phase().is_active();
-    if open {
+    if open || self.chat.is_some() {
       // Keep audio and tool connections, as a reopen for changed voice settings does; nothing is said for it.
-      self.end_session(Phase::Idle, true);
+      self.end_session(if open { Phase::Connecting } else { Phase::Idle }, true);
     }
     self.memory.forget();
+    self.history.clear();
+    self.touched.clear();
+    self.pending.clear();
     if open {
-      self.start(Opener::Reopen);
+      self.begin_voice(Opener::Reopen);
     }
   }
 
@@ -2891,7 +3021,7 @@ impl Actor {
       self.start(Opener::Brief);
       return;
     }
-    if self.provider.is_some() {
+    if self.provider.is_some() && self.chat.is_none() {
       self.ask_catch_up(CatchUp::InSession);
     } else {
       self.turns.catch_up_queued = Some(CatchUp::InSession);
@@ -3125,8 +3255,10 @@ impl Actor {
       (id, text)
     } else {
       self.next_line += 1;
-      self.next_speech();
-      if self.playback().is_some() {
+      if self.chat.is_none() {
+        self.next_speech();
+      }
+      if self.chat.is_none() && self.playback().is_some() {
         // Before the text, so the panel never shows words not yet heard.
         self.speech.line = Some(self.next_line);
         self.speech.shown = Some(0);
@@ -3136,7 +3268,9 @@ impl Actor {
         });
       }
       let line = self.next_line;
-      self.show_for_line(line);
+      if self.chat.is_none() {
+        self.show_for_line(line);
+      }
       (line, delta)
     };
     if self.speech.line == Some(id) {
@@ -3165,7 +3299,15 @@ impl Actor {
     }
   }
 
+  fn hosted_tool(&self, name: String, state: ToolState) {
+    self.emit(SessionEvent::Tool { name, state });
+  }
+
   fn provider_event(&mut self, event: ProviderEvent) {
+    if self.chat.is_some() {
+      self.chat_event(event);
+      return;
+    }
     self.stir();
     match event {
       ProviderEvent::Ready => {
@@ -3235,19 +3377,11 @@ impl Actor {
         arguments,
       } => self.function_call(call_id, name, arguments),
       ProviderEvent::Working(working) => self.backend_work(working),
-      ProviderEvent::HostedToolDone(name) => {
-        self.emit(SessionEvent::Tool {
-          name,
-          state: ToolState::HostedDone,
-        });
-      }
+      ProviderEvent::HostedToolDone(name) => self.hosted_tool(name, ToolState::HostedDone),
       ProviderEvent::HostedTool(name) => {
         tracing::debug!(tool = %name, "the provider runs a tool of its own");
         self.set_phase(Phase::Thinking);
-        self.emit(SessionEvent::Tool {
-          name,
-          state: ToolState::Hosted,
-        });
+        self.hosted_tool(name, ToolState::Hosted);
       }
       ProviderEvent::Error(message) => {
         tracing::warn!(%message, "provider error");

@@ -1,7 +1,7 @@
 import Foundation
 
 /// The protocol version this kit speaks.
-public let remoteProtocolVersion = 2
+public let remoteProtocolVersion = 3
 
 /// How a `hello` opens the stream.
 public enum HelloStart: String, Sendable, Codable {
@@ -11,6 +11,8 @@ public enum HelloStart: String, Sendable, Codable {
   case brief
   /// Continues the conversation this device held when its last stream dropped.
   case resume
+  /// Observes the shared conversation and sends text without taking over the audio.
+  case chat
 }
 
 /// What the session on the computer is doing.
@@ -48,6 +50,8 @@ public struct TranscriptLine: Identifiable, Equatable, Sendable {
 /// A message from the device to the computer.
 public enum DeviceMessage: Equatable, Sendable {
   case hello(HelloStart)
+  case text(String)
+  case reset
   case mute(Bool)
   case played(UInt64)
   case end
@@ -60,6 +64,10 @@ public enum DeviceMessage: Equatable, Sendable {
     switch self {
     case .hello(let start):
       object = ["type": "hello", "protocol": remoteProtocolVersion, "start": start.rawValue]
+    case .text(let text):
+      object = ["type": "text", "text": text]
+    case .reset:
+      object = ["type": "reset"]
     case .mute(let muted):
       object = ["type": "mute", "muted": muted]
     case .played(let position):
@@ -128,6 +136,10 @@ public enum ServerMessage: Equatable, Sendable {
   case muted(Bool)
   case flush
   case transcript(TranscriptLine)
+  case clear
+  case chatState(busy: Bool, error: String?)
+  case accepted
+  case rejected(String)
   case tool(name: String, active: Bool)
   case notice(String)
   case ping
@@ -165,6 +177,15 @@ public enum ServerMessage: Equatable, Sendable {
         let isFinal = object["final"] as? Bool
       else { return nil }
       return .transcript(TranscriptLine(id: id, role: role, text: text, isFinal: isFinal))
+    case "clear":
+      return .clear
+    case "chat_state":
+      guard let busy = object["busy"] as? Bool else { return nil }
+      return .chatState(busy: busy, error: object["error"] as? String)
+    case "accepted":
+      return .accepted
+    case "rejected":
+      return (object["message"] as? String).map(ServerMessage.rejected)
     case "tool":
       guard let name = object["name"] as? String, let active = object["active"] as? Bool else { return nil }
       return .tool(name: name, active: active)

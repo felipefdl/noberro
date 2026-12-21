@@ -97,7 +97,7 @@ async fn talk_opens_listens_and_answers_every_second_of_audio() {
   assert_eq!(
     messages(&opening),
     [
-      json!({ "type": "ready", "protocol": 2, "server": "Studio" }),
+      json!({ "type": "ready", "protocol": 3, "server": "Studio" }),
       json!({ "type": "muted", "muted": false }),
       phase("listening"),
     ]
@@ -166,7 +166,7 @@ async fn brief_speaks_at_once() {
   assert_eq!(
     messages(&opening)[..3],
     [
-      json!({ "type": "ready", "protocol": 2, "server": "Studio" }),
+      json!({ "type": "ready", "protocol": 3, "server": "Studio" }),
       json!({ "type": "muted", "muted": false }),
       phase("speaking"),
     ]
@@ -187,7 +187,7 @@ async fn unacceptable_hellos_end_with_a_reason() {
   );
 
   let mut talk = Talk::open(&mut send).await.unwrap();
-  talk.send(&json!({ "type": "hello", "protocol": 1, "start": "talk" }));
+  talk.send(&json!({ "type": "hello", "protocol": 2, "start": "talk" }));
   let ended = talk.until("ended").await;
   assert_eq!(ended["reason"], "error");
   assert!(
@@ -198,7 +198,7 @@ async fn unacceptable_hellos_end_with_a_reason() {
   );
 
   let mut talk = Talk::open(&mut send).await.unwrap();
-  talk.send(&json!({ "type": "hello", "protocol": 3, "start": "talk" }));
+  talk.send(&json!({ "type": "hello", "protocol": 4, "start": "talk" }));
   let ended = talk.until("ended").await;
   assert_eq!(ended["reason"], "error");
   assert!(
@@ -282,7 +282,7 @@ async fn another_device_replaces_the_holder() {
   assert_eq!(
     messages(&opening),
     [
-      json!({ "type": "ready", "protocol": 2, "server": "Studio" }),
+      json!({ "type": "ready", "protocol": 3, "server": "Studio" }),
       json!({ "type": "muted", "muted": false }),
       phase("listening"),
     ],
@@ -325,7 +325,7 @@ async fn a_dropped_stream_resumes_within_the_window() {
   assert_eq!(
     messages(&opening),
     [
-      json!({ "type": "ready", "protocol": 2, "server": "Studio" }),
+      json!({ "type": "ready", "protocol": 3, "server": "Studio" }),
       json!({ "type": "muted", "muted": false }),
       phase("listening"),
     ]
@@ -377,4 +377,193 @@ async fn an_end_at_the_computer_waits_for_the_audio_to_play() {
   // The session flushes as a conversation ends; with everything played, that drops nothing.
   assert!(rest.iter().all(|got| got.kind() == Some("flush")), "{rest:?}");
   assert!(!rig.switch.is_remote());
+}
+
+async fn snapshot(chat: &mut Talk) -> Vec<Value> {
+  assert_eq!(chat.next().await, Some(Got::Message(json!({ "type": "clear" }))));
+  let mut lines = Vec::new();
+  loop {
+    let Some(Got::Message(message)) = chat.next().await else {
+      panic!("expected a transcript or chat_state");
+    };
+    if message["type"] == "chat_state" {
+      assert_eq!(message, json!({ "type": "chat_state", "busy": false }));
+      return lines;
+    }
+    assert_eq!(message["type"], "transcript");
+    lines.push(message);
+  }
+}
+
+async fn connect_chat(send: &mut SendRequest<Body>) -> (Talk, Vec<Value>) {
+  let mut chat = Talk::open(send).await.unwrap();
+  chat.hello("chat");
+  assert_eq!(
+    chat.next().await,
+    Some(Got::Message(
+      json!({ "type": "ready", "protocol": 3, "server": "Studio" })
+    ))
+  );
+  let lines = snapshot(&mut chat).await;
+  (chat, lines)
+}
+
+/// Streaming updates may coalesce, but each final line must arrive once and in order.
+async fn final_line(chat: &mut Talk) -> Value {
+  let mut id = None;
+  loop {
+    let Some(Got::Message(message)) = chat.next().await else {
+      panic!("chat ended or received audio");
+    };
+    if message["type"] == "chat_state" {
+      continue;
+    }
+    assert_eq!(message["type"], "transcript");
+    let current = message["id"].as_u64().unwrap();
+    assert_eq!(*id.get_or_insert(current), current);
+    if message["final"] == true {
+      return message;
+    }
+  }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_observers_share_typed_turns_reconnect_and_start_over_together() {
+  let rig = rig().await;
+  let mut phone = rig.connect(&rig.device("Jordan's iPhone").await).await;
+  let mut other = rig.connect(&rig.device("Studio").await).await;
+  let (mut sender, initial) = connect_chat(&mut phone).await;
+  let (mut observer, also_initial) = connect_chat(&mut other).await;
+  assert!(initial.is_empty() && also_initial.is_empty());
+  sender.send(&json!({ "type": "text", "text": "Check on the agents." }));
+  assert_eq!(sender.next().await, Some(Got::Message(json!({ "type": "accepted" }))));
+  let user = final_line(&mut sender).await;
+  let reply = final_line(&mut sender).await;
+  assert_eq!(user["role"], "user");
+  assert_eq!(user["text"], "Check on the agents.");
+  assert_eq!(reply["role"], "assistant");
+  assert_eq!(reply["text"], "Two agents are working.");
+  assert_ne!(user["id"], reply["id"]);
+  assert_eq!(final_line(&mut observer).await, user);
+  assert_eq!(final_line(&mut observer).await, reply);
+  assert!(!rig.switch.is_remote() && !rig.conversation.phase().is_active());
+
+  sender.drop_stream();
+  assert_eq!(sender.next().await, None);
+  let (mut again, lines) = connect_chat(&mut phone).await;
+  assert_eq!(lines, [user, reply]);
+  // A final busy change can follow the observer's last line. The reconnect has no pending updates.
+  observer.send(&json!({ "type": "reset" }));
+  assert_eq!(snapshot(&mut again).await.len(), 0);
+  assert_eq!(observer.until("clear").await, json!({ "type": "clear" }));
+  assert_eq!(observer.until("chat_state").await["busy"], false);
+  again.send(&json!({ "type": "reset" }));
+  assert!(
+    snapshot(&mut again).await.is_empty(),
+    "reset also answers on an empty chat"
+  );
+  again.send(&json!({ "type": "text", "text": "Check again." }));
+  assert_eq!(again.next().await, Some(Got::Message(json!({ "type": "accepted" }))));
+  let fresh = final_line(&mut observer).await;
+  assert_eq!(fresh["text"], "Check again.");
+  assert!(fresh["id"].as_u64().unwrap() > lines[1]["id"].as_u64().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_survives_a_voice_handoff_and_neither_hangup_clears_history() {
+  let rig = rig().await;
+  let (mut phone, mut connection) = open(&rig, "Jordan's iPhone", "talk").await;
+  until_phase(&mut phone, "listening").await;
+  let (mut chat, initial) = connect_chat(&mut connection).await;
+  assert_eq!(initial.len(), 0);
+  chat.send(&json!({ "type": "mute", "muted": true }));
+  chat.send(&json!({ "type": "text", "text": "Check the agents." }));
+  assert_eq!(chat.next().await, Some(Got::Message(json!({ "type": "accepted" }))));
+  let typed = final_line(&mut chat).await;
+  let written = final_line(&mut chat).await;
+  assert_eq!(
+    phone.next().await,
+    Some(Got::Message(typed.clone())),
+    "chat never took or muted voice"
+  );
+  let (mut watch, _watch_connection) = open(&rig, "Jordan's Watch", "talk").await;
+  assert_eq!(phone.until("ended").await["reason"], "replaced");
+  until_phase(&mut watch, "listening").await;
+  watch.microphone(24_000, 500);
+  answer(&mut watch).await;
+  let spoken = final_line(&mut chat).await;
+  let heard = final_line(&mut chat).await;
+  assert_eq!(spoken["text"], "What are my agents doing?");
+  assert_eq!(heard["text"], "Two agents are working.");
+  chat.send(&json!({ "type": "end" }));
+  assert_eq!(chat.until("ended").await["reason"], "hangup");
+  assert!(rig.switch.is_remote() && rig.conversation.phase().is_active());
+  watch.send(&json!({ "type": "end" }));
+  assert_eq!(watch.until("ended").await["reason"], "hangup");
+  let (_again, history) = connect_chat(&mut connection).await;
+  assert_eq!(history, [typed, written, spoken, heard]);
+  assert!(!rig.switch.is_remote());
+}
+
+#[tokio::test]
+async fn chat_refusals_keep_the_stream_open_and_only_accepted_text_enters_history() {
+  let rig = rig().await;
+  let mut send = rig.connect(&rig.device("Jordan's iPhone").await).await;
+  let (mut chat, _) = connect_chat(&mut send).await;
+  for (text, reason) in [
+    (" \n\t".to_owned(), "Enter a message"),
+    ("é".repeat(4_097), "8192 bytes"),
+  ] {
+    chat.send(&json!({ "type": "text", "text": text }));
+    let Some(Got::Message(rejected)) = chat.next().await else {
+      panic!("expected a refusal");
+    };
+    assert_eq!(rejected["type"], "rejected");
+    assert!(rejected["message"].as_str().unwrap().contains(reason));
+  }
+  let full = "\0".repeat(8_192);
+  chat.send(&json!({ "type": "text", "text": full }));
+  assert_eq!(chat.next().await, Some(Got::Message(json!({ "type": "accepted" }))));
+  assert_eq!(final_line(&mut chat).await["text"], full);
+  let (_again, lines) = connect_chat(&mut send).await;
+  assert_eq!(lines.len(), 2);
+  assert_eq!(lines[0]["text"], full);
+}
+
+#[tokio::test]
+async fn removal_blocks_a_late_hello_and_commands_on_an_open_chat() {
+  let rig = rig().await;
+  let mut send = rig.connect(&rig.device("Jordan's iPhone").await).await;
+  let (mut chat, _) = connect_chat(&mut send).await;
+  let mut late = Talk::open(&mut send).await.unwrap();
+  let (mut idle, _) = connect_chat(&mut send).await;
+  rig.store.remove_device("Jordan's iPhone").unwrap();
+  late.hello("chat");
+  chat.send(&json!({ "type": "text", "text": "Check the agents." }));
+  for stream in [&mut late, &mut chat, &mut idle] {
+    assert_eq!(
+      stream.rest().await,
+      [Got::Message(json!({ "type": "ended", "reason": "removed" }))]
+    );
+  }
+  assert_eq!(rig.conversation.chat_state().borrow().lines.len(), 0);
+}
+
+#[tokio::test]
+async fn a_full_window_rolls_forward_without_resending_unchanged_lines() {
+  let rig = rig().await;
+  for index in 0..100 {
+    rig.conversation.chat(format!("Check {index}")).await.unwrap();
+  }
+  let mut send = rig.connect(&rig.device("Jordan's iPhone").await).await;
+  let (mut chat, lines) = connect_chat(&mut send).await;
+  assert_eq!(lines.len(), 200);
+  assert_eq!(lines[0]["text"], "Check 0");
+  rig.conversation.chat("Check 100".to_owned()).await.unwrap();
+  assert_eq!(final_line(&mut chat).await["text"], "Check 100");
+  assert_eq!(final_line(&mut chat).await["text"], "Two agents are working.");
+  let (_again, latest) = connect_chat(&mut send).await;
+  assert_eq!(latest.len(), 200);
+  assert_eq!(latest[0]["text"], "Check 1");
+  assert_eq!(latest[198]["text"], "Check 100");
 }

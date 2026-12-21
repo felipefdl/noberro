@@ -1,6 +1,6 @@
 # crates/noberro-app
 
-The `noberro-app` binary: the macOS menu bar app over `noberro-session`. GPUI through GPUI Kit (`gpui-kit`), the tray from `tray-icon` (menus are `muda`), shortcuts from `global-hotkey`. No Dock icon; Settings and Context are the only windows, one instance each. Only macOS is wired and checked: on Linux the tray needs GTK's main loop, which GPUI does not run.
+The `noberro-app` binary: the macOS menu bar app over `noberro-session`. GPUI Kit (`gpui-kit`) with `gpui-fast`, the tray from `tray-icon` (menus are `muda`), shortcuts from `global-hotkey`. No Dock icon. Chat expands the floating panel. Settings and Context have one window each. Only macOS is wired and checked: on Linux the tray needs GTK's main loop, which GPUI does not run.
 
 ## Modules
 
@@ -8,6 +8,7 @@ The `noberro-app` binary: the macOS menu bar app over `noberro-session`. GPUI th
 - `controller.rs`: `Controller`, the tokio side. Owns the `Session` (its audio through `noberro-remote`'s `AudioSwitch`), serves the MCP endpoint and, while `[remote] enabled`, the paired-device listener, and sends everything to the main thread as `UiEvent`s over one channel.
 - `app.rs`: `AppModel`, the main-thread entity: folds events into `state::AppState`, keeps tray, shortcuts, and panel in step, saves and applies config, and polls the config file for outside edits.
 - `state.rs`, `icons.rs`, `hud/wave.rs`, `settings/shortcut.rs`: pure and unit tested.
+- `chat.rs`: the conversation below the floating panel's voice row. Use the session's chat snapshots for the transcript and busy state, not voice phase or a local copy of the event stream. Keep the draft until the host accepts it, even across a collapse. Closing Chat never ends voice and ending voice never closes Chat.
 - `tray.rs`, `hotkey.rs`, `hud.rs` (the floating panel), `context.rs` (the Context window), `media.rs` (`[app] pause_media`), `platform.rs` (every AppKit, ServiceManagement, and Core Audio call), `demo.rs` (debug builds only).
 - `settings/`: a sidebar of sections (`mod.rs`) and pages built from the row helpers in `ui.rs`.
 - `updater/` (macOS only): self-update from the latest GitHub release, active only in builds made with `NOBERRO_UPDATES=1`. See `docs/release.md` before changing it.

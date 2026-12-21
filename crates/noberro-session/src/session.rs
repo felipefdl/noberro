@@ -1,4 +1,5 @@
-//! The voice session: a tokio task that owns the conversation, behind the cheap [`Session`] handle.
+//! One conversation behind a cheap [`Session`] handle. Voice connections come and go; [`ChatState`] follows the
+//! conversation across typed and spoken turns.
 //!
 //! It moves microphone audio to the provider and assistant audio to the speakers, runs tool calls (answering the
 //! model with a placeholder after 6 s and following up with the late result), and reconnects with backoff. It always
@@ -9,11 +10,13 @@
 
 mod actor;
 mod digests;
+mod history;
 mod memory;
 mod rest;
 mod speech;
 mod usage;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -23,6 +26,8 @@ use crate::config::Config;
 use crate::provider::{BuiltinProviders, ProviderFactory};
 use crate::secrets::Secrets;
 use crate::tools::{DefaultSources, SourceFactory};
+
+pub use history::{CHAT_LINES, CHAT_TEXT_BYTES, ChatState};
 
 /// What the session is doing.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -54,7 +59,8 @@ impl Phase {
 }
 
 /// Who said a transcript line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Role {
   /// The person.
   User,
@@ -63,7 +69,7 @@ pub enum Role {
 }
 
 /// One line of the conversation. Assistant lines stream: the same `id` comes again with more text until `is_final`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TranscriptLine {
   /// Stable while the line streams.
   pub id: u64,
@@ -170,6 +176,7 @@ enum Command {
   Watch(bool),
   Muted(bool),
   Text(String),
+  Chat(String, oneshot::Sender<Result<(), String>>),
   Context(oneshot::Sender<String>),
   ResetContext,
   Reload(Box<Config>),
@@ -183,6 +190,7 @@ pub struct Session {
   commands: mpsc::UnboundedSender<(Command, oneshot::Sender<()>)>,
   events: broadcast::Sender<SessionEvent>,
   phase: watch::Receiver<Phase>,
+  chat: watch::Receiver<ChatState>,
 }
 
 impl Session {
@@ -263,6 +271,25 @@ impl Session {
     self.request(Command::Text(text)).await;
   }
 
+  /// Submits a silent turn without opening a microphone. Success means the actor accepted the turn, not that
+  /// its work is done. Watch [`Self::chat_state`] for the answer or an error.
+  pub async fn chat(&self, text: String) -> Result<(), String> {
+    if text.trim().is_empty() {
+      return Err("Enter a message.".to_owned());
+    }
+    if text.len() > CHAT_TEXT_BYTES {
+      return Err(format!("Messages can contain up to {CHAT_TEXT_BYTES} bytes."));
+    }
+    let (reply, result) = oneshot::channel();
+    self.request(Command::Chat(text, reply)).await;
+    result.await.map_err(|_| "Noberro stopped.".to_owned())?
+  }
+
+  /// The shared transcript and typed turn status. A slow reader always gets the latest complete view.
+  pub fn chat_state(&self) -> watch::Receiver<ChatState> {
+    self.chat.clone()
+  }
+
   /// What the model holds of the conversation, as Markdown for a person to read: the instructions as last given to
   /// the provider and the running record of what was said and done. With no conversation open, what a new one would
   /// carry over.
@@ -297,6 +324,7 @@ pub struct SessionBuilder {
   audio: Option<AudioOpener>,
   providers: Arc<dyn ProviderFactory>,
   sources: Option<Arc<dyn SourceFactory>>,
+  history: Option<PathBuf>,
 }
 
 impl SessionBuilder {
@@ -307,7 +335,16 @@ impl SessionBuilder {
       audio: None,
       providers: Arc::new(BuiltinProviders),
       sources: None,
+      history: None,
     }
+  }
+
+  /// Restore recent turns at startup and save completed lines to this file. The desktop app owns the file;
+  /// other sessions (including one-shot CLI commands) keep their own transcript in memory.
+  #[must_use]
+  pub fn history(mut self, path: PathBuf) -> Self {
+    self.history = Some(path);
+    self
   }
 
   /// Opens audio through the audio crate's factory. Without audio the session runs on typed turns only.
@@ -346,16 +383,18 @@ impl SessionBuilder {
   }
 
   /// Starts the session task. Needs a tokio runtime.
-  pub fn spawn(self) -> Session {
+  pub fn spawn(mut self) -> Session {
     let (commands, receiver) = mpsc::unbounded_channel();
     let (events, _) = broadcast::channel(1_024);
     let (phase_tx, phase) = watch::channel(Phase::Idle);
-    let actor = actor::Actor::new(self, events.clone(), phase_tx);
+    let (history, chat) = history::History::new(self.history.take());
+    let actor = actor::Actor::new(self, events.clone(), phase_tx, history);
     tokio::spawn(actor.run(receiver));
     Session {
       commands,
       events,
       phase,
+      chat,
     }
   }
 }

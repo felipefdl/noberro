@@ -8,7 +8,8 @@ struct PairingOfferTests {
   static let token = Data((0..<32).map { UInt8($0) }).base64URLUnpadded
 
   static func uri(
-    scheme: String = "noberro", version: String = "2", name: String = "Studio", port: String = "3440",
+    scheme: String = "noberro", version: String = String(remoteProtocolVersion), name: String = "Studio",
+    port: String = "3440",
     hosts: [String] = ["192.168.1.20", "studio.local"], ca: String = fingerprint.base64URLUnpadded,
     token: String = token
   ) -> String {

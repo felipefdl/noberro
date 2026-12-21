@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
+use crate::chat;
 use crate::context;
 use crate::controller::{Controller, UiEvent};
 use crate::hotkey::{HotkeyError, Hotkeys, Shortcut};
@@ -28,9 +29,10 @@ const CONFIG_POLL: Duration = Duration::from_secs(2);
 const HUD_LINGER: Duration = Duration::ZERO;
 /// How long the panel stays after an error, so it can be read.
 const HUD_LINGER_ERROR: Duration = Duration::from_secs(3);
-/// The confirmation Reset context asks for.
-const RESET_TITLE: &str = "Reset context?";
-const RESET_DETAIL: &str = "The conversation and its memory start over, with nothing carried over.";
+/// The confirmation shared by every New conversation action.
+const RESET_TITLE: &str = "Start a new conversation?";
+const RESET_DETAIL: &str =
+  "This clears the saved messages and memory of this conversation on all your devices. You cannot undo it.";
 
 /// The running app.
 pub struct AppModel {
@@ -44,6 +46,7 @@ pub struct AppModel {
   config_stamp: Option<SystemTime>,
   state: Entity<AppState>,
   hud: Entity<Hud>,
+  draft: Entity<chat::Draft>,
   controller: Controller,
   tray: Option<Tray>,
   hotkeys: Option<Hotkeys>,
@@ -53,6 +56,8 @@ pub struct AppModel {
   brief_hotkey_error: Option<HotkeyError>,
   /// Why the Watch shortcut is not active.
   watch_hotkey_error: Option<HotkeyError>,
+  /// Why the Chat shortcut is not active.
+  chat_hotkey_error: Option<HotkeyError>,
   /// The shortcut is released while Settings records a new one.
   hotkey_paused: bool,
   /// The built-in providers with an API key, as last read; the tray marks the others as not set up.
@@ -80,7 +85,8 @@ impl AppModel {
   ) -> Self {
     let config_path = Config::path();
     let state = cx.new(|_| AppState::new());
-    let hud = cx.new(|_| Hud::new(state.clone()));
+    let model = cx.weak_entity();
+    let hud = cx.new(|_| Hud::new(state.clone(), model));
     let mut model = Self {
       config_stamp: modified(&config_path),
       applied: config.clone(),
@@ -89,12 +95,14 @@ impl AppModel {
       writable: load_error.is_none(),
       state,
       hud,
+      draft: cx.new(|_| chat::Draft::default()),
       controller,
       tray: None,
       hotkeys: None,
       hotkey_error: None,
       brief_hotkey_error: None,
       watch_hotkey_error: None,
+      chat_hotkey_error: None,
       hotkey_paused: false,
       keyed: Vec::new(),
       endpoint: None,
@@ -178,6 +186,7 @@ impl AppModel {
       Shortcut::Talk => self.hotkey_error.as_ref(),
       Shortcut::Brief => self.brief_hotkey_error.as_ref(),
       Shortcut::Watch => self.watch_hotkey_error.as_ref(),
+      Shortcut::Chat => self.chat_hotkey_error.as_ref(),
     }
   }
 
@@ -228,6 +237,8 @@ impl AppModel {
       UiEvent::Tray(_) => {}
       UiEvent::Menu(event) => match Tray::action(event.id()) {
         Some(MenuAction::Talk) => self.toggle(cx),
+        Some(MenuAction::Chat) => self.show_chat(cx),
+        Some(MenuAction::MinimizeChat) => self.minimize_chat(cx),
         Some(MenuAction::Brief) => self.brief(),
         Some(MenuAction::Watch) => self.toggle_watch(cx),
         Some(MenuAction::Mute) => self.toggle_mute(cx),
@@ -241,6 +252,7 @@ impl AppModel {
       },
       UiEvent::Hotkey(event) => match self.hotkeys.as_ref().and_then(|hotkeys| hotkeys.pressed(event)) {
         Some(Shortcut::Talk) => self.toggle(cx),
+        Some(Shortcut::Chat) => self.show_chat(cx),
         Some(Shortcut::Brief) => self.brief(),
         Some(Shortcut::Watch) => self.toggle_watch(cx),
         None => {}
@@ -332,7 +344,26 @@ impl AppModel {
     }
   }
 
-  fn toggle(&self, cx: &mut Context<Self>) {
+  /// Defer until both the model and the window that sent the click are available again.
+  pub fn show_chat(&self, cx: &mut Context<Self>) {
+    let hud = self.hud.clone();
+    let draft = self.draft.clone();
+    cx.defer(move |cx| hud.update(cx, |hud, cx| hud.set_chat(Some(draft), cx)));
+  }
+
+  pub fn minimize_chat(&self, cx: &mut Context<Self>) {
+    let hud = self.hud.clone();
+    let draft = self.draft.clone();
+    cx.defer(move |cx| hud.update(cx, |hud, cx| hud.minimize(draft, cx)));
+  }
+
+  pub fn collapse_chat(&self, cx: &mut Context<Self>) {
+    let hud = self.hud.clone();
+    cx.defer(move |cx| hud.update(cx, |hud, cx| hud.set_chat(None, cx)));
+  }
+
+  /// Starts or stops voice, using the same panel and microphone controls from every window.
+  pub fn toggle(&self, cx: &mut Context<Self>) {
     // The panel follows the click itself, not the session's later phase events; Watch keeps it up either way.
     let state = self.state.read(cx);
     let (active, watching) = (state.phase.is_active(), state.watching());
@@ -355,18 +386,25 @@ impl AppModel {
   }
 
   /// Resets the context once the person confirms; it cannot be undone.
-  fn confirm_reset(&self, cx: &Context<Self>) {
+  pub fn confirm_reset(&self, cx: &Context<Self>) {
     let controller = self.controller.clone();
     // The alert runs a nested event loop: ask from a task, outside this update, so nothing holds the app meanwhile.
     cx.spawn(async move |_, _| {
-      if platform::confirm(RESET_TITLE, RESET_DETAIL, "Reset", "Cancel") {
+      if platform::confirm(RESET_TITLE, RESET_DETAIL, "New conversation", "Cancel") {
         controller.reset_context();
       }
     })
     .detach();
   }
 
-  fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+  /// End is never a toggle: a late click after a remote hangup must not reopen the microphone.
+  pub fn end_voice(&self, cx: &mut Context<Self>) {
+    let watching = self.state.read(cx).watching();
+    self.hud.update(cx, |hud, cx| hud.sync(watching, Duration::ZERO, cx));
+    self.controller.stop();
+  }
+
+  pub fn toggle_mute(&mut self, cx: &mut Context<Self>) {
     let muted = self.state.update(cx, |state, cx| {
       state.muted = !state.muted;
       cx.notify();
@@ -414,15 +452,18 @@ impl AppModel {
     // The other shortcuts go first, so a talk shortcut moved onto one of their old combinations is free to register.
     let _ = hotkeys.set(Shortcut::Brief, "");
     let _ = hotkeys.set(Shortcut::Watch, "");
+    let _ = hotkeys.set(Shortcut::Chat, "");
     self.hotkey_error = hotkeys.set(Shortcut::Talk, &self.applied.hotkey).err();
     self.brief_hotkey_error = hotkeys.set(Shortcut::Brief, &self.applied.app.brief_hotkey).err();
     self.watch_hotkey_error = hotkeys.set(Shortcut::Watch, &self.applied.app.watch_hotkey).err();
+    self.chat_hotkey_error = hotkeys.set(Shortcut::Chat, &self.applied.app.chat_hotkey).err();
     cx.notify();
     if let Some(error) = self
       .hotkey_error
       .as_ref()
       .or(self.brief_hotkey_error.as_ref())
       .or(self.watch_hotkey_error.as_ref())
+      .or(self.chat_hotkey_error.as_ref())
     {
       self.notice(error.to_string(), cx);
     }
@@ -431,6 +472,7 @@ impl AppModel {
         &self.applied.hotkey,
         &self.applied.app.brief_hotkey,
         &self.applied.app.watch_hotkey,
+        &self.applied.app.chat_hotkey,
       );
     }
   }
@@ -484,6 +526,7 @@ impl AppModel {
     if old.hotkey != self.applied.hotkey
       || old.app.brief_hotkey != self.applied.app.brief_hotkey
       || old.app.watch_hotkey != self.applied.app.watch_hotkey
+      || old.app.chat_hotkey != self.applied.app.chat_hotkey
     {
       self.register_hotkey(cx);
     }

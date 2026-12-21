@@ -170,19 +170,31 @@ final class WatchModel {
       endNotice = Messages.ending(end, computer: computer)
       return
     }
-    if let id = conversation.computerID {
-      do {
-        try client.forget(id)
-      } catch {
-        Self.log.error("forgetting a pairing failed: \(error.localizedDescription)")
-      }
+    guard let id = conversation.computerID else { return }
+    losePairing(id, notice: Messages.ending(end, computer: computer))
+  }
+
+  func chatRemoved(_ id: PairedLink.ID) {
+    guard let selected, selected.id == id else { return }
+    if isLive { conversation.end() }
+    let notice = Messages.ending(ConversationEnd(reason: .removed), computer: selected.computerName)
+    losePairing(id, notice: notice)
+  }
+
+  private func losePairing(_ id: PairedLink.ID, notice: String?) {
+    // The voice and history connections can both report the same removal.
+    guard computers.link(id) != nil else { return }
+    do {
+      try client.forget(id)
+    } catch {
+      Self.log.error("forgetting a pairing failed: \(error.localizedDescription)")
     }
     refresh()
     if computers.isEmpty {
-      pairingNotice = Messages.ending(end, computer: computer)
+      pairingNotice = notice
       endNotice = nil
     } else {
-      endNotice = Messages.ending(end, computer: computer)
+      endNotice = notice
     }
   }
 

@@ -258,6 +258,18 @@ struct WatchModelTests {
     #expect(model.computerName == "Office")
   }
 
+  @Test func `a removed history stream cannot unpair a different computer after a switch`() {
+    let client = FakePairingClient([Sample.office, Sample.studio], selected: Sample.studio)
+    let model = Sample.model(client: client)
+    model.select(Sample.office.id)
+    model.chatRemoved(Sample.studio.id)
+    #expect(client.forgotten.isEmpty)
+    model.chatRemoved(Sample.office.id)
+    #expect(client.forgotten == [Sample.office.id])
+    #expect(model.selected == Sample.studio)
+    #expect(model.endNotice?.contains("Office") == true)
+  }
+
   // MARK: Talking
 
   @Test func `talk goes to the selected computer; an unreachable one ends with a reason and keeps the pairing`()

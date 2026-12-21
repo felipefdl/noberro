@@ -114,7 +114,7 @@ impl SettingsView {
     let (status, tone) = self
       .projects
       .message
-      .unwrap_or(("Noberro checks only immediate subfolders.", Tone::Muted));
+      .unwrap_or(("Only direct subfolders count as projects.", Tone::Muted));
     let add = ui::button("add-project-folders", "Add folders...")
       .disabled(self.projects.picker.is_some())
       .on_click({
@@ -140,8 +140,8 @@ impl SettingsView {
         h_flex()
           .id(path.clone())
           .w_full()
-          .py_3()
-          .gap_4()
+          .py_3p5()
+          .gap_5()
           .items_center()
           .child(
             div()
@@ -167,7 +167,7 @@ impl SettingsView {
     }
     vec![ui::group(
       "Search folders",
-      Some("If you keep projects in both ~/Projects and ~/Projects/studio, add both folders.".into()),
+      Some("Add each folder that contains projects. Removing a folder here leaves its files on disk.".into()),
       rows,
       cx,
     )]

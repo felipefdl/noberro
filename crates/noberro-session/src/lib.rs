@@ -1,6 +1,5 @@
-//! The Noberro voice session: a realtime speech-to-speech conversation with a voice model that uses the herdr-core
-//! agent tools and MCP servers. It tells the person when an agent the conversation worked with finishes, becomes
-//! blocked, or fails, and collects the rest quietly until asked; Watch speaks every update as it happens.
+//! Noberro's shared conversation: spoken and typed turns with the same herdr-core agent tools and MCP servers.
+//! The host keeps the transcript and follows agent updates independently of the device holding the microphone.
 //!
 //! - [`session`]: the [`Session`] handle and the task behind it (phases, transcript, tool calls, reconnects, updates,
 //!   Watch).
@@ -26,5 +25,8 @@ mod util;
 
 pub use config::{Config, ConfigError};
 pub use secrets::{KeyringSecrets, LayeredSecrets, MemorySecrets, Secrets, SecretsError};
-pub use session::{Phase, Role, Session, SessionBuilder, SessionEvent, ToolState, TranscriptLine, Usage};
+pub use session::{
+  CHAT_LINES, CHAT_TEXT_BYTES, ChatState, Phase, Role, Session, SessionBuilder, SessionEvent, ToolState,
+  TranscriptLine, Usage,
+};
 pub use util::BoxFuture;

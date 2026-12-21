@@ -5,7 +5,7 @@
 //! received (counted in decoded samples) runs one turn: `thinking`, the tool "Checking agents" starting and
 //! finishing, the user's line, `speaking`, a streaming assistant line, and the answer's audio ([`Answer`]: one second
 //! of a 440 Hz tone by default); once the device reports all of it played, it listens again. `brief` starts with the speaking part at once. [`Scripted::goodbye`] ends the conversation as a spoken
-//! farewell would, after what is playing has played.
+//! farewell would, after what is playing has played. A typed turn uses the same answer without opening audio.
 
 use std::f64::consts::TAU;
 use std::ops::Add as _;
@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use noberro_remote::Conversation;
 use noberro_session::audio::{AudioConfig, AudioDevice, AudioOpener, Pcm, SAMPLE_RATE};
-use noberro_session::{BoxFuture, Phase, Role, SessionEvent, ToolState, TranscriptLine};
+use noberro_session::{
+  BoxFuture, CHAT_LINES, CHAT_TEXT_BYTES, ChatState, Phase, Role, SessionEvent, ToolState, TranscriptLine,
+};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 /// Samples in a second.
@@ -49,8 +51,9 @@ impl Default for Answer {
   }
 }
 
-#[derive(Clone, Copy)]
 enum Command {
+  Text(String),
+  Reset,
   Talk,
   Brief,
   Stop,
@@ -63,6 +66,7 @@ pub struct Scripted {
   commands: mpsc::UnboundedSender<(Command, oneshot::Sender<()>)>,
   events: broadcast::Sender<SessionEvent>,
   phase: watch::Receiver<Phase>,
+  chat: watch::Receiver<ChatState>,
 }
 
 impl Scripted {
@@ -76,10 +80,12 @@ impl Scripted {
     let (commands, receiver) = mpsc::unbounded_channel();
     let (events, _) = broadcast::channel(1_024);
     let (phase_tx, phase) = watch::channel(Phase::Idle);
+    let (chat_tx, chat) = watch::channel(ChatState::default());
     let script = Script {
       opener,
       events: events.clone(),
       phase: phase_tx,
+      chat: chat_tx,
       audio: None,
       muted: false,
       heard: 0,
@@ -94,6 +100,7 @@ impl Scripted {
       commands,
       events,
       phase,
+      chat,
     })
   }
 
@@ -111,6 +118,27 @@ impl Scripted {
 }
 
 impl Conversation for Scripted {
+  fn chat_state(&self) -> watch::Receiver<ChatState> {
+    self.chat.clone()
+  }
+
+  fn chat(&self, text: String) -> BoxFuture<'_, Result<(), String>> {
+    Box::pin(async move {
+      if text.trim().is_empty() {
+        return Err("Enter a message.".to_owned());
+      }
+      if text.len() > CHAT_TEXT_BYTES {
+        return Err(format!("Messages can contain up to {CHAT_TEXT_BYTES} bytes."));
+      }
+      self.request(Command::Text(text)).await;
+      Ok(())
+    })
+  }
+
+  fn reset_context(&self) -> BoxFuture<'_, ()> {
+    Box::pin(self.request(Command::Reset))
+  }
+
   fn talk(&self) -> BoxFuture<'_, ()> {
     Box::pin(self.request(Command::Talk))
   }
@@ -140,6 +168,7 @@ struct Script {
   opener: AudioOpener,
   events: broadcast::Sender<SessionEvent>,
   phase: watch::Sender<Phase>,
+  chat: watch::Sender<ChatState>,
   audio: Option<(Arc<dyn AudioDevice>, mpsc::Receiver<Pcm>)>,
   muted: bool,
   /// Microphone samples received in this conversation.
@@ -180,6 +209,15 @@ impl Script {
 
   fn command(&mut self, command: Command) {
     match command {
+      Command::Text(text) => {
+        self.chat.send_modify(|state| state.busy = true);
+        self.say(Role::User, &[&text]);
+        self.answer_line();
+        self.chat.send_modify(|state| state.busy = false);
+      }
+      Command::Reset => {
+        self.chat.send_replace(ChatState::default());
+      }
       Command::Talk => {
         if !self.phase.borrow().is_active() {
           self.open();
@@ -286,10 +324,7 @@ impl Script {
 
   fn speak(&mut self) {
     self.set_phase(Phase::Speaking);
-    self.say(
-      Role::Assistant,
-      &["Two agents", "Two agents are working", "Two agents are working."],
-    );
+    self.answer_line();
     if let Some((device, _)) = &self.audio {
       device.play(match self.answer.voice {
         Voice::Tone => tone(self.answer.seconds),
@@ -299,16 +334,35 @@ impl Script {
     self.speaking = true;
   }
 
+  fn answer_line(&mut self) {
+    self.say(
+      Role::Assistant,
+      &["Two agents", "Two agents are working", "Two agents are working."],
+    );
+  }
+
   /// A line, streamed in the steps given; the last one is final.
   fn say(&mut self, role: Role, steps: &[&str]) {
     self.line += 1;
     for (index, text) in steps.iter().enumerate() {
-      self.emit(SessionEvent::Transcript(TranscriptLine {
+      let line = TranscriptLine {
         id: self.line,
         role,
         text: (*text).to_owned(),
         is_final: index + 1 == steps.len(),
-      }));
+      };
+      self.chat.send_modify(|state| {
+        let lines = &mut state.lines;
+        if let Some(last) = lines.last_mut().filter(|last| last.id == line.id) {
+          *last = Arc::new(line.clone());
+        } else {
+          if lines.len() == CHAT_LINES {
+            lines.remove(0);
+          }
+          lines.push(Arc::new(line.clone()));
+        }
+      });
+      self.emit(SessionEvent::Transcript(line));
     }
   }
 

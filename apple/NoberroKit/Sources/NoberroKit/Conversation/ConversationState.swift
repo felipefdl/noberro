@@ -48,3 +48,44 @@ struct Ticker: Sendable {
     sleepUntil = { deadline in try await clock.sleep(until: origin.advanced(by: deadline), tolerance: nil) }
   }
 }
+
+extension Array where Element == TranscriptLine {
+  mutating func record(_ line: TranscriptLine) {
+    if let index = lastIndex(where: { $0.id == line.id }) {
+      self[index] = line
+    } else {
+      append(line)
+      if count > 200 { removeFirst() }
+    }
+  }
+}
+
+/// A voice or chat stream that stops answering must close, even if the network never reports a failure.
+@MainActor
+final class StreamWatchdog {
+  private let ticker: Ticker
+  private var lastHeard: Duration
+
+  init(_ ticker: Ticker) {
+    self.ticker = ticker
+    lastHeard = ticker.now()
+  }
+
+  func heard() {
+    lastHeard = ticker.now()
+  }
+
+  func watch(_ opened: any TalkChannel) async {
+    while !Task.isCancelled {
+      do {
+        try await ticker.sleepUntil(lastHeard + Conversation.silenceLimit)
+      } catch {
+        return
+      }
+      if ticker.now() - lastHeard >= Conversation.silenceLimit {
+        opened.close()
+        return
+      }
+    }
+  }
+}

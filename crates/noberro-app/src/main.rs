@@ -1,7 +1,7 @@
-//! The Noberro menu bar app: a voice session toggled by clicking the menu bar item or pressing a global
-//! shortcut, with a floating panel that shows what is happening and a Settings window. No Dock icon.
+//! The Noberro menu bar app. Chat and voice share one conversation. No Dock icon.
 
 mod app;
+mod chat;
 mod context;
 mod controller;
 #[cfg(debug_assertions)]
@@ -20,6 +20,7 @@ mod state;
 mod tray;
 #[cfg(target_os = "macos")]
 mod updater;
+mod window;
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -85,7 +86,13 @@ fn main() -> ExitCode {
     }
   };
   let (ui, events) = mpsc::unbounded_channel();
-  let controller = Controller::start(runtime.handle().clone(), config.clone(), secrets, ui.clone());
+  let controller = Controller::start(
+    runtime.handle().clone(),
+    config.clone(),
+    secrets,
+    ui.clone(),
+    Config::path().with_file_name("conversation.json"),
+  );
   #[cfg(target_os = "macos")]
   updater::start(&controller, ui.clone());
   // A panel demo's made-up phases never reach the media key, and Show context shows a made-up document.
@@ -98,7 +105,7 @@ fn main() -> ExitCode {
   #[cfg(not(debug_assertions))]
   let media = Media::start(SystemMedia);
   gpui_kit::application()
-    .with_assets(gpui_kit::assets::Assets)
+    .with_assets(icons::AppAssets)
     .with_quit_mode(QuitMode::Explicit)
     .run(move |cx| {
       gpui_kit::init(cx);

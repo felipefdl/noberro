@@ -1,0 +1,211 @@
+//! A typed request borrows the actor's tool runner for one turn. An attached voice connection rests with
+//! its microphone held, exactly as it does through silence. Only the voice provider ever receives that audio.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::time::Instant;
+
+use super::{Actor, Internal, Opener, Phase, ProviderEvent, RestState, Role, Task, Turns, VoiceProvider};
+use crate::prompts;
+
+/// Includes listing tools, connecting, and the model's tool calls. A stalled turn must eventually release voice.
+const TURN_TIMEOUT: Duration = Duration::from_secs(180);
+
+enum Voice {
+  Off,
+  /// Voice was requested after the typed turn started.
+  Start(Opener),
+  /// The provider is disconnected, but still owns the voice session and its usage meter.
+  Resume(Arc<dyn VoiceProvider>),
+}
+
+pub(super) struct ChatTurn {
+  /// Taken exactly once, on Ready.
+  request: Option<String>,
+  /// The running record before the request. The request itself goes only in the user message.
+  previous: Option<String>,
+  voice: Voice,
+  _deadline: Task,
+}
+
+impl ChatTurn {
+  pub(super) fn append_history(&self, instructions: &mut String) {
+    if let Some(record) = &self.previous {
+      instructions.push_str("\n\n");
+      instructions.push_str(&prompts::running_section(record));
+    }
+  }
+
+  pub(super) fn stop_voice(&mut self) {
+    if let Voice::Resume(provider) = std::mem::replace(&mut self.voice, Voice::Off) {
+      provider.close();
+    }
+  }
+}
+
+impl Actor {
+  pub(super) fn begin_chat(&mut self, text: String) -> Result<(), String> {
+    if self.chat.is_some() {
+      return Err("Wait for the current reply before sending another message.".to_owned());
+    }
+    let active = self.phase().is_active();
+    if active && (self.turn_in_progress() || matches!(self.turns.rest.state, RestState::Waking { .. })) {
+      return Err("Wait for a pause in the voice conversation before sending a message.".to_owned());
+    }
+    let Some(key) = self.api_key() else {
+      return Err(format!(
+        "Add your {} API key before sending a message.",
+        self.config.provider
+      ));
+    };
+    if active && matches!(self.turns.rest.state, RestState::Awake) {
+      self.rest();
+    }
+    self.reopen = None;
+    self.turns.update_timer = None;
+    self.turns.rest.check = None;
+    self.turns.meter.tick = None;
+    self.error_hold = None;
+    self.generation += 1;
+    let generation = self.generation;
+    let internal = self.internal.clone();
+    self.chat = Some(ChatTurn {
+      request: Some(text.clone()),
+      previous: self.memory.running_history(),
+      voice: self.provider.take().map_or(Voice::Off, Voice::Resume),
+      _deadline: Task::spawn(async move {
+        tokio::time::sleep(TURN_TIMEOUT).await;
+        let _ = internal.send(Internal::ChatTimeout { generation });
+      }),
+    });
+    self.history.status(true, None);
+    self.sync_herdr_app();
+    self.new_turn();
+    self.turns.front_moved = None;
+    self.turns.opening_key = key;
+    self.begin_record();
+    self.user_said(&text);
+    self.line(Role::User, text, true);
+    self.sync_tools();
+    Ok(())
+  }
+
+  /// Opening voice while a typed request is in flight attaches audio now, but waits for its answer to connect.
+  pub(super) fn queue_voice(&mut self, opener: Opener) {
+    if let Err(error) = self.ensure_audio() {
+      self.show_error(format!("Audio unavailable: {error}"));
+      return;
+    }
+    self.feed.send_modify(|feed| feed.hold = true);
+    self.set_phase(Phase::Connecting);
+    if let Some(chat) = &mut self.chat {
+      chat.voice = Voice::Start(opener);
+    }
+  }
+
+  /// A hangup, including a remote device leaving, ends only the audio attachment.
+  pub(super) fn detach_voice(&mut self, phase: Phase) {
+    if let Some(chat) = &mut self.chat {
+      chat.stop_voice();
+    }
+    self.feed.send_replace(super::Feed::default());
+    self.turns.catch_up_queued = None;
+    if !self.config.audio.keep_ready {
+      self.audio = None;
+    }
+    self.set_phase(phase);
+  }
+
+  pub(super) fn chat_event(&mut self, event: ProviderEvent) {
+    match event {
+      ProviderEvent::Ready => {
+        let Some(text) = self.chat.as_mut().and_then(|chat| chat.request.take()) else {
+          return;
+        };
+        self.send_after_front_check(text);
+      }
+      ProviderEvent::AssistantDelta(delta) => self.assistant_delta(delta),
+      ProviderEvent::FunctionCall {
+        call_id,
+        name,
+        arguments,
+      } => self.function_call(call_id, name, arguments),
+      ProviderEvent::HostedTool(name) => self.hosted_tool(name, super::ToolState::Hosted),
+      ProviderEvent::HostedToolDone(name) => self.hosted_tool(name, super::ToolState::HostedDone),
+      ProviderEvent::TurnDone => self.finish_chat(None),
+      ProviderEvent::Closed(Some(error)) | ProviderEvent::Error(error) => self.finish_chat(Some(error)),
+      ProviderEvent::Closed(None) => {
+        self.finish_chat(Some("The connection closed before the reply arrived.".to_owned()));
+      }
+      // A typed turn never plays audio or accepts a second user message from the provider.
+      ProviderEvent::Audio(_)
+      | ProviderEvent::Silence(_)
+      | ProviderEvent::UserSpeechStarted
+      | ProviderEvent::UserSpeechStopped
+      | ProviderEvent::UserTranscript(_)
+      | ProviderEvent::Working(_) => {}
+    }
+  }
+
+  pub(super) fn finish_chat(&mut self, error: Option<String>) {
+    let Some(chat) = self.chat.take() else {
+      return;
+    };
+    self.generation += 1;
+    self.forwarder = None;
+    self.tools.clear();
+    self.turns.front_check = None;
+    self.turns.held_texts.clear();
+    self.close_open_line();
+    if let Some(provider) = self.provider.take() {
+      provider.close();
+    }
+    self.history.status(false, error);
+    self.new_turn();
+    match chat.voice {
+      Voice::Off => {
+        self.turns = Turns::default();
+        self.deliver_idle_updates();
+      }
+      Voice::Start(opener) => self.begin_voice(opener),
+      Voice::Resume(provider) if self.turns.reopen_settings => {
+        provider.close();
+        self.begin_voice(Opener::Reopen);
+      }
+      Voice::Resume(provider) => {
+        self.provider = Some(provider.clone());
+        self.turns.assistant_turn_open = false;
+        self.turns.assistant_spoke = false;
+        self.last_speech = Instant::now();
+        self.schedule_meter();
+        // Watch and the available tools may have changed while voice was resting.
+        provider.update_tools(self.tool_update());
+        self.wake("the typed turn ended");
+        self.schedule_updates();
+        if let Some(catch_up) = self.turns.catch_up_queued.take() {
+          self.ask_catch_up(catch_up);
+        }
+      }
+    }
+  }
+
+  /// Without Watch an agent the conversation touched can still report back, but it cannot turn on audio.
+  pub(super) fn deliver_idle_updates(&mut self) {
+    if !self.has_announced() || self.chat.is_some() || self.phase().is_active() {
+      return;
+    }
+    if self.watch {
+      self.start(Opener::Watch);
+      return;
+    }
+    self.begin_record();
+    for held in self.take_announced() {
+      let text = held.update.text;
+      if let Some(log) = self.memory.log() {
+        log.app(&text);
+      }
+      self.line(Role::Assistant, text, true);
+    }
+  }
+}

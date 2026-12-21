@@ -41,7 +41,6 @@ public final class Conversation {
   static let hangupTimeout: Duration = .seconds(3)
   static let meterInterval: Duration = .milliseconds(50)
   static let playedInterval: Duration = .milliseconds(100)
-  static let transcriptLimit = 200
 
   @ObservationIgnored private let transport: any TalkTransport
   @ObservationIgnored private let audio: any ConversationAudio
@@ -50,7 +49,6 @@ public final class Conversation {
   @ObservationIgnored private var task: Task<Void, Never>?
   @ObservationIgnored private var channel: (any TalkChannel)?
   @ObservationIgnored private var phase = SessionPhase.connecting
-  @ObservationIgnored private var lastHeard = Duration.zero
   @ObservationIgnored private var lastPlayedSent: UInt64 = 0
   @ObservationIgnored private var lastPlayedAt = Duration.zero
   @ObservationIgnored private var isEnding = false
@@ -217,13 +215,13 @@ public final class Conversation {
 
   /// Handles one stream's events until it ends or drops.
   private func receive(on opened: any TalkChannel) async -> Outcome {
-    lastHeard = ticker.now()
-    let watchdog = Task { await watch(opened) }
-    defer { watchdog.cancel() }
+    let watchdog = StreamWatchdog(ticker)
+    let timer = Task { await watchdog.watch(opened) }
+    defer { timer.cancel() }
     var wasReady = false
     do {
       for try await event in opened.events {
-        lastHeard = ticker.now()
+        watchdog.heard()
         switch event {
         case .audio(let pcm):
           if wasReady { audio.enqueue(pcm) }
@@ -295,7 +293,9 @@ public final class Conversation {
     case .flush:
       audio.flush()
     case .transcript(let line):
-      record(line)
+      transcript.record(line)
+    case .clear:
+      transcript = []
     case .tool(let name, let active):
       if active {
         activeTool = name
@@ -306,41 +306,15 @@ public final class Conversation {
       notice = text
     case .ended(let end):
       return end
-    case .ready, .ping, .unknown:
+    case .ready, .ping, .chatState, .accepted, .rejected, .unknown:
       break
     }
     return nil
   }
 
-  private func record(_ line: TranscriptLine) {
-    if let index = transcript.lastIndex(where: { $0.id == line.id }) {
-      transcript[index] = line
-    } else {
-      transcript.append(line)
-      if transcript.count > Self.transcriptLimit {
-        transcript.removeFirst(transcript.count - Self.transcriptLimit)
-      }
-    }
-  }
-
   private func forward(_ frame: Data) {
     guard let channel, !isMuted, !isEnding else { return }
     channel.sendAudio(frame)
-  }
-
-  /// Closes a stream that has brought nothing for `silenceLimit`.
-  private func watch(_ opened: any TalkChannel) async {
-    while !Task.isCancelled {
-      do {
-        try await ticker.sleepUntil(lastHeard + Self.silenceLimit)
-      } catch {
-        return
-      }
-      if ticker.now() - lastHeard >= Self.silenceLimit {
-        opened.close()
-        return
-      }
-    }
   }
 
   /// Updates the meters and the outputs, reports a changed audio setup, and reports `played` at least every 100 ms while it changes,

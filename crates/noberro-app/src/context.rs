@@ -2,12 +2,13 @@
 //! in the editor the Instructions page uses. It shows a snapshot, taken when it opens and on Refresh, not the
 //! conversation as it goes on.
 
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Theme, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, TitleBar, h_flex, v_flex};
 use gpui_kit::{
-  AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, Context, Entity, Global, IntoElement,
-  ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, TitlebarOptions, WeakEntity, Window,
-  WindowBounds, WindowKind, WindowOptions, div, px, relative, size,
+  App, AppContext as _, ClipboardItem, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render,
+  SharedString, Styled as _, Subscription, Task, Window, div, relative,
 };
 
 use crate::app::AppModel;
@@ -23,71 +24,16 @@ const MIN_HEIGHT: f32 = 320.0;
 /// The line shown instead of an empty text.
 const NOTHING_YET: &str = "Nothing to show yet.";
 
-/// The open Context window, if any.
-#[derive(Default)]
-struct OpenWindow {
-  window: Option<(AnyWindowHandle, WeakEntity<ContextView>)>,
-  opening: bool,
-}
-
-impl Global for OpenWindow {}
-
-/// Opens the Context window, or brings the open one forward and reads the context again, and the app with it.
+/// Opens the Context window, or brings the open one forward and reads the context again.
 pub fn open(model: Entity<AppModel>, cx: &mut App) {
-  cx.activate(true);
-  // Deferred: the caller may be updating the model, which the window reads as it builds.
-  cx.defer(move |cx| {
-    let open = cx.default_global::<OpenWindow>();
-    if open.opening {
-      return;
-    }
-    if let Some((handle, view)) = open.window.clone() {
-      let shown = handle.update(cx, |_, window, cx| {
-        window.activate_window();
-        if let Some(view) = view.upgrade() {
-          view.update(cx, |view, cx| view.load(window, cx));
-        }
-      });
-      if shown.is_ok() {
-        return;
-      }
-    }
-    cx.default_global::<OpenWindow>().opening = true;
-    let options = WindowOptions {
-      window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-        None,
-        size(px(WIDTH), px(HEIGHT)),
-        cx,
-      ))),
-      titlebar: Some(TitlebarOptions {
-        title: Some(TITLE.into()),
-        ..TitlebarOptions::default()
-      }),
-      focus: true,
-      show: true,
-      kind: WindowKind::Normal,
-      is_resizable: true,
-      is_minimizable: true,
-      window_min_size: Some(size(px(MIN_WIDTH), px(MIN_HEIGHT))),
-      app_id: Some("git.felipefdl.noberro".to_owned()),
-      ..WindowOptions::default()
-    };
-    let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-      cx.new(|cx| ContextView::new(model, window, cx))
-    });
-    cx.spawn(async move |cx| {
-      let opened = opening.await;
-      cx.update(|cx| {
-        let open = cx.default_global::<OpenWindow>();
-        open.opening = false;
-        match opened {
-          Ok((handle, view)) => open.window = Some((handle, view.downgrade())),
-          Err(error) => tracing::warn!(%error, "could not open the context window"),
-        }
-      });
-    })
-    .detach();
-  });
+  crate::window::open(
+    TITLE,
+    (WIDTH, HEIGHT),
+    (MIN_WIDTH, MIN_HEIGHT),
+    cx,
+    move |window, cx| ContextView::new(model, window, cx),
+    |view, window, cx| view.load(window, cx),
+  );
 }
 
 /// Whether `text` has anything to show; otherwise the window shows [`NOTHING_YET`].
@@ -112,15 +58,15 @@ pub struct ContextView {
   snapshot: String,
   status: Status,
   load: Option<Task<()>>,
+  _resets: Task<()>,
   _subscriptions: Vec<Subscription>,
 }
 
 impl ContextView {
   fn new(model: Entity<AppModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-    // The kit starts in light mode: follow the system, now and when it changes.
-    Theme::sync_system_appearance(Some(window), cx);
+    crate::window::sync_appearance(window, cx);
     let subscriptions =
-      vec![cx.observe_window_appearance(window, |_, window, cx| Theme::sync_system_appearance(Some(window), cx))];
+      vec![cx.observe_window_appearance(window, |_, window, cx| crate::window::sync_appearance(window, cx))];
     let text = cx.new(|cx| {
       EditorState::new(window, cx)
         .language("markdown")
@@ -128,12 +74,34 @@ impl ContextView {
         .folding(false)
         .soft_wrap(true)
     });
+    // A snapshot can stay open across a reset on another device. Drop it when the whole transcript is replaced,
+    // even if a new message followed the reset before the main thread saw it.
+    let mut chat = model.read(cx).controller().chat_state();
+    let mut last = chat.borrow_and_update().lines.last().map(|line| line.id);
+    let resets = cx.spawn_in(window, async move |this, cx| {
+      while chat.changed().await.is_ok() {
+        let replaced = {
+          let state = chat.borrow_and_update();
+          let replaced = last.is_some_and(|id| state.lines.first().is_none_or(|line| line.id > id));
+          last = state.lines.last().map(|line| line.id);
+          replaced
+        };
+        if replaced {
+          let _ = this.update_in(cx, |view, window, cx| {
+            view.snapshot.clear();
+            view.text.update(cx, |editor, cx| editor.set_value("", window, cx));
+            view.load(window, cx);
+          });
+        }
+      }
+    });
     let mut view = Self {
       model,
       text,
       snapshot: String::new(),
       status: Status::Loading,
       load: None,
+      _resets: resets,
       _subscriptions: subscriptions,
     };
     view.load(window, cx);
@@ -170,31 +138,42 @@ impl Render for ContextView {
     let shown = has_text(&self.snapshot);
     let status: SharedString = match &self.status {
       Status::Loading => "Reading what the model holds...".into(),
-      Status::Read(at) => format!("As of {at}. Refresh to read it again.").into(),
+      Status::Read(at) => format!("As of {at}").into(),
       Status::Copied => "Copied to the clipboard.".into(),
     };
-    let refresh = ui::button("context-refresh", "Refresh")
+    let refresh = Button::new("context-refresh")
+      .icon(IconName::RefreshCw)
+      .ghost()
+      .small()
+      .tooltip("Refresh")
+      .accessibility_label("Refresh")
       .disabled(self.status == Status::Loading)
       .on_click(cx.listener(|view, _, window, cx| view.load(window, cx)));
-    let copy = ui::button("context-copy", "Copy")
+    let copy = Button::new("context-copy")
+      .icon(IconName::Copy)
+      .ghost()
+      .small()
+      .tooltip("Copy context")
+      .accessibility_label("Copy context")
       .disabled(!shown)
       .on_click(cx.listener(|view, _, _, cx| view.copy(cx)));
-    let bar = h_flex()
-      .flex_none()
-      .px_4()
-      .py_2p5()
-      .gap_4()
-      .items_center()
-      .border_b_1()
-      .border_color(cx.theme().border)
-      .child(div().flex_1().min_w_0().child(ui::status(status, Tone::Muted, cx)))
-      .child(h_flex().flex_none().gap_2().child(refresh).child(copy));
+    let bar = TitleBar::new().bg(cx.theme().background).child(
+      h_flex()
+        .w_full()
+        .pr_2()
+        .gap_2()
+        .items_center()
+        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(TITLE))
+        .child(div().flex_1().min_w_0().child(ui::status(status, Tone::Muted, cx)))
+        .child(refresh)
+        .child(copy),
+    );
     let body = if shown {
       div()
         .flex_1()
         .min_h_0()
-        .px_2()
-        .py_1()
+        .px_4()
+        .py_3()
         .text_sm()
         .font_family(cx.theme().mono_font_family.clone())
         .child(
@@ -205,13 +184,18 @@ impl Render for ContextView {
             .h(relative(1.0)),
         )
     } else {
-      div()
+      v_flex()
         .flex_1()
-        .flex()
+        .gap_3()
         .items_center()
         .justify_center()
         .text_sm()
         .text_color(cx.theme().muted_foreground)
+        .child(
+          Icon::new(IconName::BookOpen)
+            .size_6()
+            .text_color(crate::window::accent(cx)),
+        )
         .child(if self.status == Status::Loading {
           ""
         } else {

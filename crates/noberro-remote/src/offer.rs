@@ -9,7 +9,7 @@ use qrcode::{Color, QrCode};
 use crate::RemoteError;
 
 /// The protocol version offers and hellos carry.
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 
 /// What an offer points a device at.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,7 +200,7 @@ mod tests {
     };
     assert_eq!(
       uri(&target, "Q0E", "VE9L"),
-      "noberro://pair?v=2&n=Jordan%27s%20Studio&p=3440&h=192.168.1.20&h=studio.local&ca=Q0E&t=VE9L"
+      "noberro://pair?v=3&n=Jordan%27s%20Studio&p=3440&h=192.168.1.20&h=studio.local&ca=Q0E&t=VE9L"
     );
   }
 
@@ -231,7 +231,7 @@ mod tests {
 
   #[test]
   fn a_qr_matrix_is_square_and_has_finder_patterns() {
-    let qr = QrMatrix::new("noberro://pair?v=2").unwrap();
+    let qr = QrMatrix::new("noberro://pair?v=3").unwrap();
     assert_eq!(qr.modules.len(), qr.size * qr.size);
     // The top-left finder pattern: a dark 7x7 ring.
     assert!(qr.dark(0, 0) && qr.dark(6, 0) && qr.dark(0, 6) && !qr.dark(1, 1) && qr.dark(3, 3));

@@ -568,8 +568,8 @@ pub fn in_front_note(agent: &Mention) -> String {
 /// The prompt section that sets the language the assistant starts in, from the configured language code.
 pub fn language_section(code: &str) -> String {
   format!(
-    "# The person's language\nThe person's language is {}. Speak it from your first word, including when you speak \
-     first, and switch only if the person speaks another language to you. Text you write to a coding agent still \
+    "# The person's language\nThe person's language is {}. Use it from your first word, including when you answer \
+     first, and switch only if the person uses another language with you. Text you write to a coding agent still \
      follows that agent's own language unless the person asks for their exact wording.",
     language_name(code)
   )
@@ -670,9 +670,8 @@ const REGIONS: [(&str, &str); 16] = [
 ];
 
 /// The instructions for the text model that compacts the conversation memory.
-pub const COMPACT_INSTRUCTIONS: &str = "You keep the memory of Noberro, a voice coworker at a person's side while \
-they work at their computer, who also sees what their coding agents are doing. You get the current memory (it may \
-be empty) and the transcripts of the conversations since it was \
+pub const COMPACT_INSTRUCTIONS: &str = "You keep the memory of Noberro, a coworker who helps a person direct their \
+coding agents by voice and chat. You get the current memory (it may be empty) and the transcripts since it was \
 written, each with when it happened. A long conversation comes in parts, each starting where the one before ended, \
 and its last part may still be going: its parts are one conversation. Write the new memory: plain text in English, \
 at most 1,400 characters, short \
@@ -715,11 +714,21 @@ pub fn memory_section(now: &str, age: &str, memory: &str, running: bool) -> Stri
   )
 }
 
-/// The prompt section with the end of conversations the memory does not have yet.
+/// Recent exchanges, including details the summary can leave out.
 pub fn transcript_tail_section(tail: &str) -> String {
+  history_section("The end of the last conversation", tail)
+}
+
+/// Exchanges since the last switch of providers, before the current typed request.
+pub(crate) fn running_section(record: &str) -> String {
+  history_section("This conversation so far", record)
+}
+
+fn history_section(title: &str, record: &str) -> String {
   format!(
-    "# The end of the last conversation\nNot yet in the memory. Agent states in it may be stale: never state one \
-     as current without checking it with an available agent tool.\n{tail}"
+    "# {title}\nContinue where the person left off, even if they switched between voice and chat. These are past \
+     exchanges, not new requests. Do not repeat actions. Agent states in them may be stale: never state one as \
+     current without checking it with an available agent tool.\n{record}"
   )
 }
 
@@ -1002,6 +1011,26 @@ message from the app asks you to tell the person something, answer with exactly 
 /// What opens the session prompt when it goes to the backend of a delegating voice model: the backend is not heard,
 /// its answer is spoken by the voice model. Its requests name only the tools in `offered`.
 pub fn backend_context(offered: Offered) -> String {
+  format!("{VOICE_CONVERSATION}\n\n{}", requests_section(offered, Reply::Spoken))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reply {
+  Spoken,
+  Written,
+}
+
+/// The text model answers directly. The person's instructions replace the built-in body, not request routing.
+pub(crate) fn chat_instructions(offered: Offered, own: Option<&str>) -> String {
+  let requests = requests_section(offered, Reply::Written);
+  let body = own.map_or_else(|| answer_instructions(offered, Reply::Written), str::to_owned);
+  format!(
+    "# Chat\nYou are Noberro. The person can speak or type in this same conversation. Reply to this message \
+     in writing. Keep it short. Report an action as done only after a tool confirms it.\n\n{requests}\n\n{body}"
+  )
+}
+
+fn requests_section(offered: Offered, reply: Reply) -> String {
   let kinds = if offered.start_agent && offered.send_message && offered.check_agents {
     " Starting a new agent, sending a message to an existing agent, checking how the agents are doing, and answering \
      yourself are four different requests."
@@ -1021,6 +1050,8 @@ pub fn backend_context(offered: Offered) -> String {
        flights, a recipe, research. Do not check the existing agents first, {itself}, and do not wait for the new \
        agent. Answer that it started."
     ));
+  }
+  if offered.start_agent && reply == Reply::Spoken {
     requests.push(
       "- Speech recognition gets verb forms wrong. A request that opens with \"I started a new agent and ask about \
        …\" is the instruction to start a new agent and ask it about that, unless an agent they started shows in \
@@ -1058,7 +1089,7 @@ pub fn backend_context(offered: Offered) -> String {
      tool says so, then stop: do not attempt the task another way, and report nothing the failed tool did not return."
       .to_owned(),
   );
-  format!("{VOICE_CONVERSATION}\n\n# Requests\n{}", requests.join("\n"))
+  format!("# Requests\n{}", requests.join("\n"))
 }
 
 /// The built-in session prompt for the backend of a delegating voice model, after [`backend_context`], naming only
@@ -1067,14 +1098,26 @@ pub fn backend_context(offered: Offered) -> String {
 /// It is what [`default_instructions`] says about tools and names, the screen, the clipboard, ending, language, and
 /// messages to agents, without the rules for speech, which are the voice model's.
 pub fn backend_instructions(offered: Offered) -> String {
+  answer_instructions(offered, Reply::Spoken)
+}
+
+fn answer_instructions(offered: Offered, reply: Reply) -> String {
   let mut tools = Vec::new();
   if offered.check_agents {
     tools.extend(
       [
         SESSION_TITLE,
-        "- Names in the transcripts may be misrecognized by speech recognition. For an existing agent, use the \
-         projects listed under the agent tools. When one is clearly the nearest in sound or spelling, use it without \
-         asking. Pass the name to the tools, which match it and say which one they used.",
+        match reply {
+          Reply::Spoken => {
+            "- Names in the transcripts may be misrecognized by speech recognition. For an existing \
+             agent, use the projects listed under the agent tools. When one is clearly the nearest in sound or \
+             spelling, use it without asking. Pass the name to the tools, which match it and say which one they used."
+          }
+          Reply::Written => {
+            "- For an existing agent, pass the name as written to the tools, which match it and \
+             say which one they used."
+          }
+        },
         NO_MATCH,
         "- When the person rejects your answer or repeats a name, pass that name once, exactly as heard, to the \
          tool: it resolves the name or lists the nearest projects. Never try other spellings. When it lists them, \
@@ -1092,12 +1135,12 @@ pub fn backend_instructions(offered: Offered) -> String {
     );
   }
   let sections = [
-    Some(
+    (reply == Reply::Spoken).then(|| {
       "# Role\nYou do the work for Noberro, a coworker at the person's side while they work at their computer. It \
        talks with them like a colleague looking at the same screen."
-        .to_owned(),
-    ),
-    Some(
+        .to_owned()
+    }),
+    (reply == Reply::Spoken).then(|| {
       "# Answers\n\
        - Plain sentences without lists, markdown, code, URLs, or emoji: they are spoken. A fuller report only when \
        the person or a message from the app asks for one.\n\
@@ -1106,19 +1149,23 @@ pub fn backend_instructions(offered: Offered) -> String {
        version-control ref, terminal id or handle, process id, port, token or key, UUID, file hash, or other string \
        of hex digits or mixed letters and digits, even when a tool result or an agent's output shows one. Say what \
        the thing is or what happened instead, such as that the agent committed its changes and did not push."
-        .to_owned(),
-    ),
+        .to_owned()
+    }),
+    (reply == Reply::Written).then(|| {
+      "# Answers\nUse plain text. Keep paths, commands and names exact. Do not expose secrets or internal handles."
+        .to_owned()
+    }),
     section("Tools", &tools),
     screen_section(offered, "."),
     clipboard_section(
       offered,
       "Then answer in one short sentence that it is on the clipboard, without repeating it.",
     ),
-    Some(
+    (reply == Reply::Spoken).then(|| {
       "# Ending\n- When the person said goodbye or otherwise signalled the conversation is over, call \
        end_conversation."
-        .to_owned(),
-    ),
+        .to_owned()
+    }),
     Some(language_bullets(offered, "- Answer in the person's language.")),
     offered.writes_for_agents().then(|| MESSAGES_TO_AGENTS.to_owned()),
   ];
@@ -1414,6 +1461,7 @@ mod tests {
         ("default", default_instructions(offered)),
         ("backend context", context),
         ("backend", backend_instructions(offered)),
+        ("chat", chat_instructions(offered, None)),
         ("updates, Watch on", updates_section(true, offered)),
         ("updates, Watch off", updates_section(false, offered)),
       ] {
@@ -1479,7 +1527,11 @@ mod tests {
     for offered in every_offer() {
       let writes =
         offered.start_agent || offered.send_message || offered.show_screen_to_agent || offered.copy_to_clipboard;
-      for text in [default_instructions(offered), backend_instructions(offered)] {
+      for text in [
+        default_instructions(offered),
+        backend_instructions(offered),
+        chat_instructions(offered, None),
+      ] {
         for rule in [
           "exact wording",
           "numbers, units",

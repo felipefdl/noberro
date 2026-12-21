@@ -2,6 +2,7 @@
 //! (audio: one Opus packet, 20 ms of 24 kHz mono; message: one JSON object with a `type`).
 
 use bytes::{Buf as _, BufMut as _, Bytes, BytesMut};
+use noberro_session::{Role, TranscriptLine};
 use serde::{Deserialize, Serialize};
 
 /// Audio frame type.
@@ -41,6 +42,13 @@ pub enum DeviceMessage {
     /// How the conversation starts.
     start: Start,
   },
+  /// A typed turn on a chat stream.
+  Text {
+    /// The person's message.
+    text: String,
+  },
+  /// Starts a new conversation on all devices.
+  Reset,
   /// Mutes or unmutes the microphone.
   Mute {
     /// Muted.
@@ -111,6 +119,8 @@ pub enum InputMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Start {
+  /// Observes the transcript and accepts typed turns without taking the audio.
+  Chat,
   /// Opens a conversation or takes over the open one.
   Talk,
   /// The same, with a spoken catch-up.
@@ -122,13 +132,32 @@ pub enum Start {
 /// What the computer says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum ServerMessage {
+pub enum ServerMessage<'a> {
   /// The answer to `hello`.
   Ready {
     /// The protocol version.
     protocol: u32,
     /// The computer's name.
-    server: String,
+    #[serde(serialize_with = "serialize_text")]
+    server: &'a str,
+  },
+  /// The following transcript replaces what the device has.
+  Clear,
+  /// Completes a chat snapshot or updates the status of a typed turn.
+  ChatState {
+    /// A typed turn is in progress.
+    busy: bool,
+    /// Why a turn failed.
+    #[serde(skip_serializing_if = "str::is_empty", serialize_with = "serialize_text")]
+    error: &'a str,
+  },
+  /// The session admitted the typed turn.
+  Accepted,
+  /// The session refused the typed turn.
+  Rejected {
+    /// Why the device should keep the draft.
+    #[serde(serialize_with = "serialize_text")]
+    message: &'a str,
   },
   /// What the session is doing.
   Phase {
@@ -149,7 +178,8 @@ pub enum ServerMessage {
     /// `user` or `assistant`.
     role: &'static str,
     /// The text so far.
-    text: String,
+    #[serde(serialize_with = "serialize_text")]
+    text: &'a str,
     /// No more text will come.
     #[serde(rename = "final")]
     is_final: bool,
@@ -157,6 +187,7 @@ pub enum ServerMessage {
   /// A tool call started or finished.
   Tool {
     /// A label for a person.
+    #[serde(serialize_with = "serialize_text")]
     name: String,
     /// Started (`true`) or finished.
     active: bool,
@@ -164,7 +195,8 @@ pub enum ServerMessage {
   /// Something worth showing.
   Notice {
     /// The text.
-    text: String,
+    #[serde(serialize_with = "serialize_text")]
+    text: &'a str,
   },
   /// Every 5 s.
   Ping,
@@ -173,9 +205,45 @@ pub enum ServerMessage {
     /// Why.
     reason: EndReason,
     /// More, for `error`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    message: Option<String>,
+    #[serde(skip_serializing_if = "str::is_empty", serialize_with = "serialize_text")]
+    message: &'a str,
   },
+}
+
+impl<'a> ServerMessage<'a> {
+  /// Both voice and chat send the same line, including updates to a streaming answer.
+  pub const fn transcript(line: &'a TranscriptLine) -> Self {
+    Self::Transcript {
+      id: line.id,
+      role: match line.role {
+        Role::User => "user",
+        Role::Assistant => "assistant",
+      },
+      text: line.text.as_str(),
+      is_final: line.is_final,
+    }
+  }
+}
+
+// Each message has at most one variable-length string. Reserve the envelope (including a 20-digit id),
+// counting escaped bytes only when even the worst-case JSON expansion could exceed the frame limit.
+fn serialize_text<S: serde::Serializer>(text: &str, serializer: S) -> Result<S::Ok, S::Error> {
+  const BUDGET: usize = MAX_PAYLOAD - 128;
+  if text.len() > BUDGET / 6 {
+    let mut remaining = BUDGET;
+    for (index, ch) in text.char_indices() {
+      let bytes = match ch {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        other if other < ' ' => 6,
+        _ => ch.len_utf8(),
+      };
+      if bytes > remaining {
+        return serializer.serialize_str(text.get(..index).unwrap_or_default());
+      }
+      remaining -= bytes;
+    }
+  }
+  serializer.serialize_str(text)
 }
 
 /// Why a stream ended.
@@ -231,7 +299,11 @@ impl Decoder {
         AUDIO => return Ok(Some(Frame::Audio(payload))),
         MESSAGE => {
           let message = serde_json::from_slice(&payload).unwrap_or_else(|error| {
-            tracing::debug!(%error, "unreadable message skipped");
+            tracing::debug!(
+              line = error.line(),
+              column = error.column(),
+              "unreadable message skipped"
+            );
             DeviceMessage::Unknown
           });
           return Ok(Some(Frame::Message(message)));
@@ -252,7 +324,7 @@ fn encode(kind: u8, payload: &[u8]) -> Bytes {
 }
 
 /// A message frame.
-pub fn message(message: &ServerMessage) -> Bytes {
+pub fn message(message: &ServerMessage<'_>) -> Bytes {
   // Serializing these types cannot fail: no maps with non-string keys, no failing serializers.
   let payload = serde_json::to_vec(message).unwrap_or_default();
   encode(MESSAGE, &payload)
@@ -275,7 +347,7 @@ mod tests {
   fn frames_split_anywhere_decode_in_order_and_unknown_types_are_skipped() {
     let mut bytes = raw(AUDIO, &[1, 0, 0xff]);
     bytes.extend(raw(0x7f, b"later versions"));
-    bytes.extend(raw(MESSAGE, br#"{"type":"hello","protocol":2,"start":"resume"}"#));
+    bytes.extend(raw(MESSAGE, br#"{"type":"hello","protocol":3,"start":"resume"}"#));
     bytes.extend(raw(MESSAGE, br#"{"type":"wave","hand":"left"}"#));
     bytes.extend(raw(MESSAGE, br#"{"type":"played","position":480}"#));
     bytes.extend(raw(
@@ -300,7 +372,7 @@ mod tests {
       [
         Frame::Audio(Bytes::from_static(&[1, 0, 0xff])),
         Frame::Message(DeviceMessage::Hello {
-          protocol: 2,
+          protocol: 3,
           start: Start::Resume
         }),
         Frame::Message(DeviceMessage::Unknown),
@@ -323,6 +395,46 @@ mod tests {
   }
 
   #[test]
+  fn chat_commands_are_distinct_from_voice_controls() {
+    let mut decoder = Decoder::default();
+    for (json, command) in [
+      (
+        r#"{"type":"hello","protocol":3,"start":"chat"}"#,
+        DeviceMessage::Hello {
+          protocol: 3,
+          start: Start::Chat,
+        },
+      ),
+      (
+        r#"{"type":"text","text":"Check\nagents"}"#,
+        DeviceMessage::Text {
+          text: "Check\nagents".to_owned(),
+        },
+      ),
+      (r#"{"type":"reset"}"#, DeviceMessage::Reset),
+    ] {
+      decoder.push(&raw(MESSAGE, json.as_bytes()));
+      assert_eq!(decoder.next_frame(), Ok(Some(Frame::Message(command))));
+    }
+  }
+
+  #[test]
+  fn escaped_text_fits_a_frame_without_splitting_unicode_or_json_escapes() {
+    let text = "\0é\n\"\\\u{10348}".repeat(10_000);
+    let frame = message(&ServerMessage::Transcript {
+      id: u64::MAX,
+      role: "assistant",
+      text: &text,
+      is_final: true,
+    });
+    assert!(frame.len() <= MAX_PAYLOAD + HEADER);
+    let json: serde_json::Value = serde_json::from_slice(&frame[HEADER..]).unwrap();
+    let prefix = json["text"].as_str().unwrap();
+    assert!(prefix.len() >= 8_192 && text.starts_with(prefix));
+    assert_eq!(json["final"], true);
+  }
+
+  #[test]
   fn oversized_payloads_are_errors_before_the_payload_arrives() {
     let mut decoder = Decoder::default();
     decoder.push(&[MESSAGE, 0, 1, 0, 1]);
@@ -342,7 +454,7 @@ mod tests {
   #[test]
   fn an_audio_frame_wraps_one_packet_and_messages_match_the_contract() {
     assert_eq!(&audio(&[9, 8, 7])[..], &[AUDIO, 0, 0, 0, 3, 9, 8, 7]);
-    let json = |message: &ServerMessage| {
+    let json = |message: &ServerMessage<'_>| {
       let frame = super::message(message);
       assert_eq!(frame[0], MESSAGE);
       String::from_utf8(frame[HEADER..].to_vec()).unwrap()
@@ -351,7 +463,7 @@ mod tests {
       json(&ServerMessage::Transcript {
         id: 3,
         role: "assistant",
-        text: "Hi".to_owned(),
+        text: "Hi",
         is_final: false
       }),
       r#"{"type":"transcript","id":3,"role":"assistant","text":"Hi","final":false}"#
@@ -359,10 +471,27 @@ mod tests {
     assert_eq!(
       json(&ServerMessage::Ended {
         reason: EndReason::Gone,
-        message: None
+        message: ""
       }),
       r#"{"type":"ended","reason":"gone"}"#
     );
     assert_eq!(json(&ServerMessage::Flush), r#"{"type":"flush"}"#);
+    assert_eq!(json(&ServerMessage::Clear), r#"{"type":"clear"}"#);
+    assert_eq!(json(&ServerMessage::Accepted), r#"{"type":"accepted"}"#);
+    assert_eq!(
+      json(&ServerMessage::Rejected { message: "Busy" }),
+      r#"{"type":"rejected","message":"Busy"}"#
+    );
+    assert_eq!(
+      json(&ServerMessage::ChatState { busy: true, error: "" }),
+      r#"{"type":"chat_state","busy":true}"#
+    );
+    assert_eq!(
+      json(&ServerMessage::ChatState {
+        busy: false,
+        error: "No key"
+      }),
+      r#"{"type":"chat_state","busy":false,"error":"No key"}"#
+    );
   }
 }

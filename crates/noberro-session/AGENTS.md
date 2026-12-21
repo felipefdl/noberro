@@ -1,10 +1,10 @@
 # crates/noberro-session
 
-The voice session: a conversation between the person, a voice provider, and the tools, behind the cheap `Session` handle. The module docs of `session.rs`, `session/*.rs`, `provider/*.rs`, and `herdr_app.rs` describe the behavior; this file holds what an editor must keep.
+One computer-hosted conversation behind the cheap `Session` handle. Voice connections and typed turns share the tools, memory, and transcript. The module docs of `session.rs`, `session/*.rs`, `provider/*.rs`, and `herdr_app.rs` describe the behavior; this file holds what an editor must keep.
 
 ## Modules
 
-- `session.rs` and `session/`: `Session` and the actor (`actor.rs`), conversation memory (`memory.rs`), agent digests (`digests.rs`), the microphone side of a resting connection (`rest.rs`), usage (`usage.rs`), and how much of an answer has been heard (`speech.rs`).
+- `session.rs` and `session/`: `Session` and the actor (`actor.rs`), shared transcript (`history.rs`), model memory (`memory.rs`), agent digests (`digests.rs`), the microphone side of a resting connection (`rest.rs`), usage (`usage.rs`), and how much of an answer has been heard (`speech.rs`).
 - `provider.rs` and `provider/`: the `VoiceProvider` seam and the provider catalog; `xai.rs` and `openai.rs` (GPT-Live with Responses delegation), each with its `sequencer.rs`; `responses.rs` (the shared Responses HTTP API); `sample.rs` (voice samples).
 - `tools.rs` and `tools/`: the `Registry` over `ToolSource`s: `agents.rs`, `screen.rs`, `clipboard.rs`, `mcp.rs`, and `import.rs` (MCP JSON import).
 - `prompts.rs`: every text the session adds to a conversation; see `docs/prompts.md` before changing one. `tone.rs`: the start tone.
@@ -21,7 +21,8 @@ The voice session: a conversation between the person, a voice provider, and the 
 - On a tool or Watch change, keep the open conversation's tools, instructions for both models and base prompt for reconnects in sync. Check the initial setup and the live `ToolUpdate` in `tests/session.rs`, and the provider payloads in the wire tests.
 - Model-facing text calls the human "the person", never "the user"; `User:` stays only as the role label of transcript lines and in a provider's `role` field.
 - Tool names: built-in agent tools unprefixed, MCP tools `<label>__<tool>`, sanitized and made unique in `tools::routes`. The session gets the guide directly, never the built-in `skill`, `watch_agents` or `wait_agent` tools. Drop `send_message`'s `wait_seconds` argument and its sentence from the description: the session never waits on an agent.
-- A conversation, whoever opened it, ends only by the person (`end_conversation` after a spoken farewell, `Session::stop`, `Session::toggle`) or a failure (no API key, an audio error, the reconnect window running out). Only the person mutes the microphone (`Session::set_muted`) and only the person starts a catch-up.
+- Voice ends only by the person (`end_conversation` after a spoken farewell, `Session::stop`, `Session::toggle`) or a failure. Only the person mutes the microphone (`Session::set_muted`) and only the person starts a catch-up.
+- `Session::chat` is silent and must work without audio or a realtime voice connection. `Session::send_text` is the CLI path into an open voice session. Only `reset_context` clears shared history. Tests opt into persistence with a temporary path, never the app's file.
 - Built-in tool outputs and the app messages in `prompts.rs` state facts for the model, never a line it could relay to the person, and never let it promise to check back.
 - `herdr-app` calls for peeks, briefs, and the agent in front are optional: each is bounded by `herdr_app::CALL_TIMEOUT` and a failure is a debug line. Starting agents is not optional: the agents source builds `Agents` with `HerdrAppSettings::window` whether `[herdr_app] enabled` is on or off.
 - After the person puts another agent in front, the turn's first call to a tool whose `agent` resolves to a different agent is declined once with `prompts::other_agent_call`: the in-front note (`prompts::in_front_note`) alone did not stop a model deep in a conversation about one agent from sending to it.

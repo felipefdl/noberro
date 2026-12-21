@@ -1,35 +1,124 @@
-//! Native calls GPUI and the tray crate do not offer: the panel ignores the mouse and has a rounded blur and a
+//! Native calls GPUI and the tray crate do not offer: the panel's click-through area, rounded blur and
 //! shadow, the system's Reduce Motion and Reduce Transparency, the menu bar item's name for screen readers,
 //! opening at login, the other processes playing audio and the play/pause media key, for pausing media, and
 //! opening the app again after it quits, for an update.
 
 use gpui_kit::Window;
 
-/// Lets clicks pass through `window` to what is under it, so it can never become the key window.
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code, reason = "GPUI exposes the window only as a raw AppKit view pointer")]
-pub fn ignore_mouse(window: &Window) {
-  use objc2_app_kit::NSView;
-  use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+pub use panel::PanelControls;
 
-  let Ok(handle) = HasWindowHandle::window_handle(window) else {
-    tracing::warn!("the panel has no native window");
-    return;
-  };
-  let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
-    return;
-  };
-  // SAFETY: an AppKit window handle points at the window's live content view, and GPUI calls this on the main
-  // thread while the window exists.
-  let view: &NSView = unsafe { appkit.ns_view.cast::<NSView>().as_ref() };
-  if let Some(native) = view.window() {
-    native.setIgnoresMouseEvents(true);
+/// Keep the compact panel click-through except for its controls. When Chat expands, accept input over
+/// the whole conversation, but never over the invisible space reserved for the shadow.
+#[cfg(target_os = "macos")]
+mod panel {
+  use std::cell::Cell;
+  use std::ptr::NonNull;
+  use std::rc::Rc;
+
+  use block2::RcBlock;
+  use gpui_kit::{Bounds, Pixels, Window};
+  use objc2::rc::Retained;
+  use objc2::runtime::AnyObject;
+  use objc2_app_kit::{NSEvent, NSEventMask, NSWindow};
+
+  #[derive(Clone)]
+  pub struct PanelControls(Option<Rc<Tracking>>);
+
+  struct Tracking {
+    window: Retained<NSWindow>,
+    bounds: Cell<Option<Bounds<Pixels>>>,
+    monitors: [Option<Retained<AnyObject>>; 2],
+  }
+
+  impl PanelControls {
+    #[allow(
+      unsafe_code,
+      reason = "AppKit's local event monitor must return the original event unchanged"
+    )]
+    pub fn new(window: &Window) -> Self {
+      let Some(window) = super::native_view(window).and_then(objc2_app_kit::NSView::window) else {
+        return Self(None);
+      };
+      window.setIgnoresMouseEvents(true);
+      Self(Some(Rc::new_cyclic(|weak: &std::rc::Weak<Tracking>| {
+        // A move goes to either Noberro or the app underneath, never both. Monitor only moves, not input.
+        let outside = weak.clone();
+        let global = RcBlock::new(move |_: NonNull<NSEvent>| {
+          if let Some(panel) = outside.upgrade() {
+            panel.update();
+          }
+        });
+        let inside = weak.clone();
+        let local = RcBlock::new(move |event: NonNull<NSEvent>| {
+          if let Some(panel) = inside.upgrade() {
+            panel.update();
+          }
+          event.as_ptr()
+        });
+        let moves = NSEventMask::MouseMoved;
+        Tracking {
+          window,
+          bounds: Cell::new(None),
+          monitors: [
+            NSEvent::addGlobalMonitorForEventsMatchingMask_handler(moves, &global),
+            // SAFETY: AppKit invokes both handlers on the main thread. The local block returns its input.
+            unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(moves, &local) },
+          ],
+        }
+      })))
+    }
+
+    pub fn set_bounds(&self, bounds: Option<Bounds<Pixels>>) {
+      if let Some(panel) = &self.0
+        && panel.bounds.replace(bounds) != bounds
+      {
+        panel.update();
+      }
+    }
+  }
+
+  impl Tracking {
+    fn update(&self) {
+      let interactive = self.bounds.get().is_some_and(|bounds| {
+        let mouse = self.window.mouseLocationOutsideOfEventStream();
+        let x = mouse.x - f64::from(bounds.origin.x);
+        let y = self.window.frame().size.height - mouse.y - f64::from(bounds.origin.y);
+        (0.0..f64::from(bounds.size.width)).contains(&x) && (0.0..f64::from(bounds.size.height)).contains(&y)
+      });
+      if self.window.ignoresMouseEvents() == interactive {
+        self.window.setIgnoresMouseEvents(!interactive);
+      }
+    }
+  }
+
+  impl Drop for Tracking {
+    #[allow(
+      unsafe_code,
+      reason = "AppKit requires a monitor token returned by its registration API"
+    )]
+    fn drop(&mut self) {
+      for monitor in self.monitors.iter().flatten() {
+        // SAFETY: each token came directly from AppKit and is removed once on the main thread.
+        unsafe { NSEvent::removeMonitor(monitor) };
+      }
+    }
   }
 }
 
-/// Lets clicks pass through `window`. Other platforms keep the default.
+/// Other platforms use the window system's normal hit testing.
 #[cfg(not(target_os = "macos"))]
-pub const fn ignore_mouse(_window: &Window) {}
+#[derive(Clone)]
+pub struct PanelControls;
+
+#[cfg(not(target_os = "macos"))]
+impl PanelControls {
+  pub const fn new(_window: &Window) -> Self {
+    Self
+  }
+
+  pub const fn set_bounds(&self, _bounds: Option<gpui_kit::Bounds<gpui_kit::Pixels>>) {}
+}
 
 /// The native view behind `window`.
 #[cfg(target_os = "macos")]
@@ -41,9 +130,42 @@ fn native_view(window: &Window) -> Option<&objc2_app_kit::NSView> {
   let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
     return None;
   };
-  // SAFETY: as in `ignore_mouse`; the reference does not outlive the window GPUI is drawing.
+  // SAFETY: the AppKit handle points to the live content view. The reference is tied to the GPUI window.
   Some(unsafe { appkit.ns_view.cast::<objc2_app_kit::NSView>().as_ref() })
 }
+
+/// The orb and its detached caption draw their own edges, not a shadow around the window rectangle.
+#[cfg(target_os = "macos")]
+pub fn floating_overlay(window: &Window, interactive: bool) {
+  if let Some(native) = native_view(window).and_then(objc2_app_kit::NSView::window) {
+    native.setHasShadow(false);
+    native.setIgnoresMouseEvents(!interactive);
+  }
+}
+
+/// Move the caption with the orb, including across displays. The offset is top-left relative.
+#[cfg(target_os = "macos")]
+pub fn move_caption(orb: &Window, caption: &Window, offset: gpui_kit::Point<gpui_kit::Pixels>) {
+  use objc2_app_kit::NSView;
+  use objc2_foundation::NSPoint;
+
+  if let Some(anchor) = native_view(orb).and_then(NSView::window)
+    && let Some(popup) = native_view(caption).and_then(NSView::window)
+  {
+    let frame = anchor.frame();
+    popup.setFrameTopLeftPoint(NSPoint::new(
+      frame.origin.x + f64::from(offset.x),
+      frame.origin.y + frame.size.height - f64::from(offset.y),
+    ));
+  }
+}
+
+// Elsewhere the popup uses GPUI's initial window bounds and default hit testing.
+#[cfg(not(target_os = "macos"))]
+pub const fn floating_overlay(_window: &Window, _interactive: bool) {}
+
+#[cfg(not(target_os = "macos"))]
+pub const fn move_caption(_orb: &Window, _caption: &Window, _offset: gpui_kit::Point<gpui_kit::Pixels>) {}
 
 /// A panel's shape inside its window, in points from the window's top left.
 #[derive(Debug, Clone, Copy, PartialEq)]

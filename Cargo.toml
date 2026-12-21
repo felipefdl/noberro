@@ -87,10 +87,11 @@ rubato = { version = "5.1", default-features = false }
 sonora = "0.3"
 # The menu bar app (noberro-app).
 global-hotkey = "0.11"
-gpui-kit = "0.13"
+gpui-kit = { version = "0.13", default-features = false, features = ["gpui-fast", "component", "assets", "x11"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
   "std",
   "NSAccessibilityProtocols",
+  "block2",
   "NSButton",
   "NSControl",
   "NSEvent",

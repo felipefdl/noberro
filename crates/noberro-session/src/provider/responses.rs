@@ -14,8 +14,25 @@ pub(super) static HTTP: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLo
     .unwrap_or_default()
 });
 
-/// `POST {base}/responses` with `body` on the shared client; the answer's bytes, or why it failed, naming
-/// `provider`.
+/// Send a serialized Responses request. The caller chooses whether to read an error body: one for a chat
+/// request can echo a tool credential or the person's message.
+pub(super) async fn post(
+  base: &str,
+  api_key: &str,
+  body: Vec<u8>,
+  timeout: std::time::Duration,
+) -> Result<reqwest::Response, reqwest::Error> {
+  HTTP
+    .post(format!("{base}/responses"))
+    .bearer_auth(api_key)
+    .header(reqwest::header::CONTENT_TYPE, "application/json")
+    .body(body)
+    .timeout(timeout)
+    .send()
+    .await
+}
+
+/// The answer's bytes or why the request failed, naming `provider`.
 pub(super) async fn create(
   base: &str,
   provider: &str,
@@ -23,13 +40,7 @@ pub(super) async fn create(
   body: &Value,
   timeout: std::time::Duration,
 ) -> Result<Vec<u8>, String> {
-  let response = HTTP
-    .post(format!("{base}/responses"))
-    .bearer_auth(api_key)
-    .header(reqwest::header::CONTENT_TYPE, "application/json")
-    .body(body.to_string())
-    .timeout(timeout)
-    .send()
+  let response = post(base, api_key, body.to_string().into_bytes(), timeout)
     .await
     .map_err(|error| error.to_string())?;
   let status = response.status();
@@ -43,9 +54,12 @@ pub(super) async fn create(
 /// The `output_text` of every `message` in a Responses API answer, joined.
 pub(super) fn output_text(body: &[u8]) -> Option<String> {
   let value: Value = serde_json::from_slice(body).ok()?;
-  let text: String = value
-    .get("output")?
-    .as_array()?
+  text_from_output(value.get("output")?.as_array()?)
+}
+
+/// The visible answer, excluding reasoning and tool items.
+pub(super) fn text_from_output(output: &[Value]) -> Option<String> {
+  let text: String = output
     .iter()
     .filter(|item| item.get("type").and_then(Value::as_str) == Some("message"))
     .filter_map(|item| item.get("content").and_then(Value::as_array))
