@@ -46,6 +46,9 @@
 //! label = "home"
 //! url = "http://10.0.0.2:8123/mcp"
 //! headers = ["Authorization"] # values live in the keychain
+//! enabled = false             # turn on the connector separately from its tools
+//! enabled_tools = []          # tool names to share when this computer connects
+//! all_tools = false           # share every tool, including new ones
 //! watch_tool = "watch_updates"
 //! ```
 
@@ -551,8 +554,8 @@ pub enum McpRoute {
   Provider,
 }
 
-/// One MCP server.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One MCP connector. Both the connector and its tools start off.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct McpServerConfig {
   /// Short name; tool names become `<label>__<tool>`.
@@ -577,33 +580,17 @@ pub struct McpServerConfig {
   pub headers: Vec<String>,
   /// Who connects to it.
   pub route: McpRoute,
-  /// Its tools not offered to the model.
+  /// Local tools selected by their original names. An empty list selects none.
   #[serde(skip_serializing_if = "Vec::is_empty")]
-  pub disabled_tools: Vec<String>,
-  /// A tool that long-polls for updates (`{cursor?, wait_seconds}` in, `{cursor, updates[]}` out), polled in the
-  /// background for updates and never offered to the model.
+  pub enabled_tools: Vec<String>,
+  /// Offer every tool, including ones added later. Required for the provider route.
+  pub all_tools: bool,
+  /// A local tool that long-polls for updates (`{cursor?, wait_seconds}` in, `{cursor, updates[]}` out).
+  /// It runs in the background and stays out of the local tool list even with `all_tools`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub watch_tool: Option<String>,
   /// Off keeps the entry without using it.
   pub enabled: bool,
-}
-
-impl Default for McpServerConfig {
-  fn default() -> Self {
-    Self {
-      label: String::new(),
-      kind: McpKind::Http,
-      url: None,
-      command: None,
-      args: Vec::new(),
-      env: BTreeMap::new(),
-      headers: Vec::new(),
-      route: McpRoute::Local,
-      disabled_tools: Vec::new(),
-      watch_tool: None,
-      enabled: true,
-    }
-  }
 }
 
 /// Longest MCP server label, so `<label>__<tool>` keeps room for the tool's own name within
@@ -611,12 +598,17 @@ impl Default for McpServerConfig {
 pub const MAX_LABEL: usize = 24;
 
 impl McpServerConfig {
+  /// Whether the local selection includes `name`. Settings can list tools even when the connector is off.
+  pub fn offers_local_tool(&self, name: &str) -> bool {
+    self.watch_tool.as_deref() != Some(name) && (self.all_tools || self.enabled_tools.iter().any(|tool| tool == name))
+  }
+
   /// Why `label` cannot name a server next to servers labeled `others`, or `None` when it can. A label prefixes tool
   /// names and keys header secrets ([`crate::secrets::keys::mcp_header`]), so it is short, uses only letters, digits,
   /// `-`, and `_`, and is unique ignoring case.
   pub fn label_problem<'a>(label: &str, others: impl IntoIterator<Item = &'a str>) -> Option<String> {
     if label.is_empty() {
-      return Some("Give the server a label.".to_owned());
+      return Some("Give the connector a label.".to_owned());
     }
     if !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
       return Some(format!("{label} can use only letters, digits, - and _."));
@@ -627,7 +619,7 @@ impl McpServerConfig {
     others
       .into_iter()
       .any(|other| other.eq_ignore_ascii_case(label))
-      .then(|| format!("Another server is already labeled {label}."))
+      .then(|| format!("Another connector is already labeled {label}."))
   }
 }
 
@@ -878,7 +870,23 @@ mod tests {
     let server = &config.mcp_servers[0];
     assert_eq!(server.kind, McpKind::Http);
     assert_eq!(server.route, McpRoute::Local);
-    assert!(server.enabled);
+    assert!(!server.enabled);
+    assert!(!server.offers_local_tool("read"));
+  }
+
+  #[test]
+  fn local_tools_require_selection_and_never_include_the_watch_tool() {
+    let mut server = McpServerConfig {
+      enabled_tools: vec!["read".to_owned(), "watch".to_owned()],
+      watch_tool: Some("watch".to_owned()),
+      ..McpServerConfig::default()
+    };
+    assert!(server.offers_local_tool("read"));
+    assert!(!server.offers_local_tool("write"));
+    assert!(!server.offers_local_tool("watch"));
+    server.all_tools = true;
+    assert!(server.offers_local_tool("write"));
+    assert!(!server.offers_local_tool("watch"));
   }
 
   #[test]
@@ -903,6 +911,8 @@ mod tests {
       command: Some("files-mcp".to_owned()),
       args: vec!["--root".to_owned(), "/tmp".to_owned()],
       env: BTreeMap::from([("LEVEL".to_owned(), "2".to_owned())]),
+      enabled: true,
+      enabled_tools: vec!["read".to_owned()],
       watch_tool: Some("watch".to_owned()),
       ..McpServerConfig::default()
     });
@@ -911,7 +921,8 @@ mod tests {
       url: Some("https://docs.example.com/mcp".to_owned()),
       headers: vec!["Authorization".to_owned()],
       route: McpRoute::Provider,
-      disabled_tools: vec!["delete".to_owned()],
+      enabled: true,
+      all_tools: true,
       ..McpServerConfig::default()
     });
     config.save_to(&path).unwrap();

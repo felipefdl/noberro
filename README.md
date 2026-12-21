@@ -26,7 +26,7 @@ Noberro lives in your Mac's menu bar. Ask it to check your coding agents, start 
 - **Catch-ups.** Brief me speaks where your agents stand. With Watch on ("Tell me when an agent is ready" in the menu, or ask out loud), Noberro opens a conversation on its own to tell you about any agent.
 - **Two voice providers.** xAI or OpenAI, each with its own key, model, voice, and options. Switch from the menu.
 - **No billing for silence.** With xAI, which bills a voice session by its duration, the connection rests after 20 seconds in which nobody spoke and comes back at your next word, with what was said so far. The panel shows the time, an estimated cost, and how much context the model holds.
-- **Other MCP servers.** Give the conversation more tools from your own MCP servers, over Streamable HTTP or stdio, in Settings, MCP servers.
+- **Connectors.** Add your own MCP servers over Streamable HTTP or stdio in **Settings > Connectors**. New and imported connectors and their tools start off. Turn on the connector and only the tools you need.
 - **Updates itself.** The latest published release installs in the background, then the menu offers **Restart to update to \<version\>**.
 
 ## Requirements
@@ -119,7 +119,7 @@ noberro serve --bind 0.0.0.0:3040
 noberro setup json --endpoint http://192.168.1.20:3040/mcp
 ```
 
-The menu bar app serves the same endpoint while **Share my agent tools** is on in Settings, Other clients (`[endpoint] enabled`, off by default). That page also copies the token and each harness command.
+The menu bar app serves the same endpoint while **Share my agent tools** is on in **Settings > Other clients** (`[endpoint] enabled`, off by default). Choose **Add to an agent**, select a client, and copy its setup command or JSON. You can also copy the token separately.
 
 ### Tools
 
@@ -200,8 +200,12 @@ hosts = ["studio.tail1234.ts.net"] # addresses pairing codes name first
 label = "docs"
 url = "https://mcp.example.com/mcp"
 headers = ["Authorization"]      # values live in the keychain
+enabled = false                  # turn on the connector separately from its tools
+enabled_tools = []               # tool names to share when this computer connects
+all_tools = false                # share every tool, including new ones
 ```
 
+- **Connectors.** Choose **This Mac** to select individual tools after **Test connection**. **Voice provider** requires **All tools** because the provider connects to the whole server. If you used `disabled_tools`, select the tools you want to keep using in **Settings > Connectors**.
 - **Providers.** A switch from the menu or Settings is saved as `provider` and applies to the next conversation; the command has no switch, so set `provider` in the file. Settings plays a sample of each voice.
 - **Speaking speed.** Set the pace in Settings > Voice or on a paired device. xAI applies the multiplier directly. GPT-Live treats it as a request. It can slow down, but settings above 1x may make little difference. Changes take effect at the next quiet moment.
 - **Reasoning.** xAI always uses high reasoning effort for voice and chat. For OpenAI, **Backend reasoning effort** in Settings > Voice affects both voice and chat. On selects high effort. Off (the default) selects low or none, depending on the backend model.

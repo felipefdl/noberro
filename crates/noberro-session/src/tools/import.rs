@@ -17,7 +17,7 @@ const RESERVED_HEADERS: &[&str] = &["accept", "mcp-session-id", "last-event-id",
 /// One server read from the JSON.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedServer {
-  /// The config entry; its `headers` lists the header names.
+  /// The connector starts off with no tools selected. Its `headers` lists the header names.
   pub config: McpServerConfig,
   /// The header values, by name, for the secret store.
   pub header_values: BTreeMap<String, String>,
@@ -246,7 +246,8 @@ mod tests {
     let imported = parse(
       r#"{"mcpServers": {
         "home": {"type": "http", "url": "http://10.0.0.2:8123/mcp", "headers": {"Authorization": " Bearer t "}},
-        "files": {"command": "files-mcp", "args": ["--root", "/tmp"], "env": {"LEVEL": "2"}},
+        "files": {"command": "files-mcp", "args": ["--root", "/tmp"], "env": {"LEVEL": "2"},
+                  "enabled": true, "all_tools": true, "enabled_tools": ["read"]},
         "docs": {"transport": "streamable-http", "url": "https://docs.example.com/mcp"}
       }}"#,
     )
@@ -258,6 +259,11 @@ mod tests {
       .map(|server| server.config.label.as_str())
       .collect();
     assert_eq!(names, ["docs", "files", "home"]);
+    for server in &imported.servers {
+      assert!(!server.config.enabled);
+      assert!(!server.config.all_tools);
+      assert_eq!(server.config.enabled_tools, Vec::<String>::new());
+    }
     let home = &imported.servers[2];
     assert_eq!(home.config.headers, ["Authorization"]);
     assert_eq!(home.header_values["Authorization"], "Bearer t");

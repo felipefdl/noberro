@@ -527,7 +527,7 @@ impl SourceFactory for FakeSources {
   fn build(&self, config: &Config, _secrets: &dyn Secrets) -> Vec<Arc<dyn ToolSource>> {
     let mut sources = self.0.clone();
     sources.retain(|source| config.agents.enabled || source.key() != "agents");
-    // Each local server has one tool unless hidden. A missing address fails the listing.
+    // Each local server lists ping. A missing address fails the listing.
     for server in config
       .enabled_servers()
       .filter(|server| server.route == McpRoute::Local)
@@ -538,11 +538,11 @@ impl SourceFactory for FakeSources {
         output: "pong",
       };
       sources.push(Arc::new(FakeSource {
-        key: format!("extra:{}", server.label),
+        key: format!("extra:{server:?}"),
         label: server.label.clone(),
         prefixed: true,
         tools: std::iter::once(ping)
-          .filter(|tool| !server.disabled_tools.iter().any(|name| name == tool.name))
+          .filter(|tool| server.offers_local_tool(tool.name))
           .collect(),
         list_error: server.url.is_none().then_some("no address"),
         instructions: "",
@@ -817,6 +817,22 @@ fn base_config() -> Config {
   // Played audio counts only what a test sends; the start tone has its own tests.
   config.audio.start_tone = StartTone::Off;
   config
+}
+
+fn connector(label: &str) -> McpServerConfig {
+  McpServerConfig {
+    label: label.to_owned(),
+    enabled: true,
+    url: Some("https://studio.example.com/mcp".to_owned()),
+    ..McpServerConfig::default()
+  }
+}
+
+fn ping_connector(label: &str) -> McpServerConfig {
+  McpServerConfig {
+    enabled_tools: vec!["ping".to_owned()],
+    ..connector(label)
+  }
 }
 
 fn audio() -> (Arc<FakeAudio>, MicSlot) {
@@ -1594,11 +1610,7 @@ async fn reload_updates_tools_in_place_and_reopens_for_voice_changes() {
     ..Options::default()
   });
   let provider = h.talk().await;
-  config.mcp_servers.push(McpServerConfig {
-    label: "extra".to_owned(),
-    url: Some("http://10.0.0.3/mcp".to_owned()),
-    ..McpServerConfig::default()
-  });
+  config.mcp_servers.push(ping_connector("extra"));
   h.session.reload(config.clone()).await;
   let update = provider.next_tool_update().await;
   tokio::time::sleep(Duration::from_secs(6)).await;
@@ -2708,29 +2720,26 @@ async fn read_only_changes_the_tools_and_both_prompts_in_the_open_conversation()
 async fn the_voice_lists_only_services_that_reach_the_backend() {
   let mut config = base_config();
   config.provider = "openai".to_owned();
-  let server = |label: &str| McpServerConfig {
-    label: label.to_owned(),
-    url: Some("https://studio.example.com/mcp".to_owned()),
-    ..McpServerConfig::default()
+  let hosted = |label: &str| McpServerConfig {
+    route: McpRoute::Provider,
+    all_tools: true,
+    ..connector(label)
   };
   config.mcp_servers = vec![
-    server("calendar"),
+    ping_connector("calendar"),
     McpServerConfig {
       url: None,
-      ..server("offline")
+      ..ping_connector("offline")
     },
-    McpServerConfig {
-      disabled_tools: vec!["ping".to_owned()],
-      ..server("hidden")
-    },
+    connector("hidden"),
+    hosted("weather"),
     McpServerConfig {
       route: McpRoute::Provider,
-      ..server("weather")
+      ..ping_connector("partial")
     },
     McpServerConfig {
-      route: McpRoute::Provider,
       url: None,
-      ..server("unrouted")
+      ..hosted("unrouted")
     },
   ];
   let mut h = harness(Options {
@@ -2741,18 +2750,28 @@ async fn the_voice_lists_only_services_that_reach_the_backend() {
   let names = tool_names(&provider.setup.tools);
   assert!(names.iter().any(|name| name == "calendar__ping"));
   assert!(names.iter().any(|name| name == "remote:weather"));
+  assert!(!names.iter().any(|name| name == "remote:partial"));
   let voice = &provider.setup.delegation.as_ref().unwrap().voice_instructions;
   let services = voice.lines().find(|line| line.contains("Connected services:")).unwrap();
   assert!(
     services.contains("calendar") && services.contains("weather"),
     "{services}"
   );
-  for missing in ["offline", "hidden", "unrouted"] {
+  for missing in ["offline", "hidden", "partial", "unrouted"] {
     assert!(!services.contains(missing), "{services}");
   }
-  config.mcp_servers.clear();
+  for server in &mut config.mcp_servers {
+    server.enabled_tools.clear();
+    server.all_tools = false;
+  }
   h.session.reload(config).await;
   let update = provider.next_tool_update().await;
+  let names = tool_names(&update.tools);
+  assert!(
+    !names
+      .iter()
+      .any(|name| name == "calendar__ping" || name == "remote:weather")
+  );
   let voice = update.voice_instructions.unwrap();
   assert!(!voice.contains("calendar") && !voice.contains("weather"), "{voice}");
 }
@@ -2769,11 +2788,7 @@ async fn live_conversation() -> (Harness, Arc<FakeProvider>) {
 /// Replace the extra services with one that changes the voice model's delegation instructions.
 async fn offer_service(h: &Harness, provider: &FakeProvider, label: &str) {
   let mut config = settings_config("openai");
-  config.mcp_servers.push(McpServerConfig {
-    label: label.to_owned(),
-    url: Some("https://studio.example.com/mcp".to_owned()),
-    ..McpServerConfig::default()
-  });
+  config.mcp_servers.push(ping_connector(label));
   h.session.reload(config).await;
   let update = provider.next_tool_update().await;
   assert!(tool_names(&update.tools).contains(&format!("{label}__ping")));
@@ -2902,16 +2917,15 @@ async fn disabling_agents_drops_their_digests_but_keeps_an_independent_watcher()
   assert!(digest_section(&provider.setup.instructions).is_some());
   config.agents.enabled = false;
   config.mcp_servers.push(McpServerConfig {
-    label: "studio".to_owned(),
-    url: Some("https://studio.example.com/mcp".to_owned()),
     watch_tool: Some("watch".to_owned()),
-    ..McpServerConfig::default()
+    ..connector("studio")
   });
   h.session.reload(config).await;
   let update = provider.next_tool_update().await;
   let names = tool_names(&update.tools);
   assert!(names.iter().any(|name| name == "recent_updates"));
   assert!(!names.iter().any(|name| name == "check_agents"));
+  assert!(!names.iter().any(|name| name == "studio__ping"));
   assert!(digest_section(&update.instructions).is_none());
   assert!(update.instructions.contains("Keep answers short."));
   assert!(!update.instructions.contains("## agents tools"));
@@ -4251,11 +4265,7 @@ async fn the_agents_that_exist_are_digested_once_and_working_ones_skipped() {
   let asked = h.providers.digests();
   assert_eq!(asked.len(), 2, "{asked:?}");
   assert!(asked[0].contains("Screen of t-web.") && asked[1].contains("Screen of t-atlas."));
-  config.mcp_servers.push(McpServerConfig {
-    label: "extra".to_owned(),
-    url: Some("http://10.0.0.3/mcp".to_owned()),
-    ..McpServerConfig::default()
-  });
+  config.mcp_servers.push(ping_connector("extra"));
   h.session.reload(config).await;
   settle().await;
   assert_eq!(h.providers.digests().len(), 2, "seeded once");

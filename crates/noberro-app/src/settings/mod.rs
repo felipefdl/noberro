@@ -44,7 +44,7 @@ enum Section {
   Shortcuts,
   Agents,
   Projects,
-  Servers,
+  Connectors,
   Instructions,
   Clients,
   Devices,
@@ -55,7 +55,7 @@ impl Section {
   const GROUPS: &[(&str, &[Self])] = &[
     ("General", &[Self::Voice, Self::Audio, Self::Shortcuts, Self::App]),
     ("Workspace", &[Self::Agents, Self::Projects, Self::Instructions]),
-    ("Connections", &[Self::Devices, Self::Servers, Self::Clients]),
+    ("Connections", &[Self::Devices, Self::Connectors, Self::Clients]),
   ];
 
   const fn title(self) -> &'static str {
@@ -65,7 +65,7 @@ impl Section {
       Self::Shortcuts => "Shortcuts",
       Self::Agents => "Agents",
       Self::Projects => "Projects",
-      Self::Servers => "MCP servers",
+      Self::Connectors => "Connectors",
       Self::Instructions => "Instructions",
       Self::Clients => "Other clients",
       Self::Devices => "Devices",
@@ -81,7 +81,7 @@ impl Section {
       Self::Shortcuts => IconName::SquareTerminal,
       Self::Agents => IconName::Bot,
       Self::Projects => IconName::FolderOpen,
-      Self::Servers => IconName::Network,
+      Self::Connectors => IconName::Network,
       Self::Instructions => IconName::FileText,
       Self::Clients => IconName::Globe,
       Self::Devices => IconName::Cpu,
@@ -262,32 +262,58 @@ impl Render for SettingsView {
       Section::Shortcuts => self.shortcuts_page(&this, cx),
       Section::Agents => self.agents_page(&this, cx),
       Section::Projects => self.projects_page(&this, cx),
-      Section::Servers => self.mcp_page(&this, cx),
+      Section::Connectors => self.mcp_page(&this, cx),
       Section::Instructions => self.instructions_page(&this, cx),
       Section::Clients => self.clients_page(&this, cx),
       Section::Devices => self.devices_page(&this, cx),
       Section::App => self.app_page(&this, cx),
     };
-    let footer = if self.section == Section::Servers {
+    let footer = if self.section == Section::Connectors {
       self.server_actions(&this, cx)
     } else {
       None
     };
-    let page = v_flex()
+    let title = Label::new(self.section.title())
+      .text_2xl()
+      .font_weight(FontWeight::SEMIBOLD);
+    let mut page = v_flex()
       .w_full()
       .max_w(px(PAGE_WIDTH))
       .flex_grow(1.0)
       .min_h_0()
       .px_8()
-      .py_7()
-      .gap_7()
-      .child(
-        Label::new(self.section.title())
-          .text_2xl()
-          .font_weight(FontWeight::SEMIBOLD),
+      .pb_7()
+      .gap_7();
+    let note = match self.section {
+      Section::Connectors => Some(
+        "Turn on only the tools you need. Too many tools can make it harder for the voice assistant to choose \
+         the right one.",
+      ),
+      Section::Clients => Some(
+        "Once Grok Bot, your dot in ChatGPT, or Claude Duet has access to Noberro's tools, ask by voice or text: \
+         \"Which agents need me?\" You can also let one agent assign work to the others.",
+      ),
+      _ => None,
+    };
+    let header = if let Some(note) = note {
+      Some(
+        v_flex().flex_none().items_center().child(
+          v_flex()
+            .w_full()
+            .max_w(px(PAGE_WIDTH))
+            .px_8()
+            .pt_7()
+            .pb_5()
+            .gap_2()
+            .child(title)
+            .child(ui::help(note, cx)),
+        ),
       )
-      .children(body);
-    let content = v_flex().flex_1().min_h_0().items_center().child(page);
+    } else {
+      page = page.pt_7().child(title);
+      None
+    };
+    let content = v_flex().flex_1().min_h_0().items_center().child(page.children(body));
     // The instructions editor scrolls its own text. Other pages and the server editor scroll independently.
     let content = if self.section == Section::Instructions {
       content.into_any_element()
@@ -303,6 +329,7 @@ impl Render for SettingsView {
       .flex_1()
       .min_w_0()
       .h_full()
+      .children(header)
       .child(content)
       .children(footer.map(|actions| {
         v_flex()

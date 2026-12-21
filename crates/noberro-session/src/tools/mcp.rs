@@ -136,13 +136,9 @@ impl McpSource {
         .is_some_and(|watch| tools.iter().any(|tool| tool.name == watch)),
       Ordering::Relaxed,
     );
-    let hidden = |name: &str| {
-      self.config.disabled_tools.iter().any(|disabled| disabled == name)
-        || self.config.watch_tool.as_deref() == Some(name)
-    };
     let tools = tools
       .into_iter()
-      .filter(|tool| !hidden(&tool.name))
+      .filter(|tool| self.config.offers_local_tool(&tool.name))
       .map(|tool| SourceTool {
         description: tool
           .description

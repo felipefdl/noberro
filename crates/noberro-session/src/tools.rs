@@ -50,7 +50,7 @@ pub struct SourceTool {
 /// What a source offers.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Listing {
-  /// Its tools, the hidden ones (disabled, the watch tool) already left out.
+  /// The selected tools, excluding the watch tool.
   pub tools: Vec<SourceTool>,
   /// Its guidance for models, for the session prompt.
   pub instructions: Option<String>,
@@ -212,8 +212,8 @@ pub trait SourceFactory: Send + Sync {
   fn build(&self, config: &Config, secrets: &dyn Secrets) -> Vec<Arc<dyn ToolSource>>;
 }
 
-/// The built-in agent tools and screen tools (each when enabled), the clipboard tool, and every enabled local MCP
-/// server.
+/// The built-in agent and screen tools (each when enabled), the clipboard tool, and enabled local MCP connectors
+/// with selected tools or a watch.
 pub struct DefaultSources {
   providers: Arc<dyn ProviderFactory>,
   capturer: Arc<dyn Capturer>,
@@ -301,6 +301,7 @@ impl SourceFactory for DefaultSources {
     for server in config
       .enabled_servers()
       .filter(|server| server.route == McpRoute::Local)
+      .filter(|server| server.all_tools || !server.enabled_tools.is_empty() || server.watch_tool.is_some())
     {
       sources.push(Arc::new(mcp::McpSource::new(
         server.clone(),
@@ -326,12 +327,12 @@ pub fn header_values(server: &McpServerConfig, secrets: &dyn Secrets) -> BTreeMa
     .collect()
 }
 
-/// The tools the provider runs itself: its searches and the MCP servers routed through it.
+/// The provider runs its searches and connects to whole MCP servers, never individual tool selections.
 pub fn hosted_tools(config: &Config, secrets: &dyn Secrets) -> Vec<ProviderTool> {
   let settings = config.provider_settings();
   let mut tools: Vec<ProviderTool> = config
     .enabled_servers()
-    .filter(|server| server.route == McpRoute::Provider && server.kind == McpKind::Http)
+    .filter(|server| server.route == McpRoute::Provider && server.kind == McpKind::Http && server.all_tools)
     .filter_map(|server| {
       let url = server.url.as_deref()?.trim();
       let parsed = reqwest::Url::parse(url).ok()?;
@@ -926,6 +927,34 @@ mod tests {
   }
 
   #[test]
+  fn local_connectors_only_start_for_selected_tools_or_a_watch() {
+    let config = Config::parse(
+      r#"
+        agents.enabled = false
+        screen.enabled = false
+        mcp_servers = [
+          { label = "off", all_tools = true, watch_tool = "watch" },
+          { label = "none", enabled = true },
+          { label = "empty", enabled = true, enabled_tools = [] },
+          { label = "selected", enabled = true, enabled_tools = ["read"] },
+          { label = "all", enabled = true, all_tools = true },
+          { label = "updates", enabled = true, watch_tool = "watch" },
+          { label = "remote", enabled = true, route = "provider", all_tools = true },
+        ]
+      "#,
+    )
+    .unwrap();
+    let factory = DefaultSources::new(Arc::new(crate::provider::BuiltinProviders));
+    let sources = factory.build(&config, &MemorySecrets::new());
+    let labels: Vec<_> = sources
+      .iter()
+      .filter(|source| source.prefixed())
+      .map(|source| source.label())
+      .collect();
+    assert_eq!(labels, ["selected", "all", "updates"]);
+  }
+
+  #[test]
   fn hosted_tools_follow_the_config_and_carry_header_secrets() {
     let mut config = Config::default();
     config.mcp_servers.push(McpServerConfig {
@@ -933,11 +962,30 @@ mod tests {
       url: Some("https://docs.example.com/mcp".to_owned()),
       headers: vec!["Authorization".to_owned(), "X-Missing".to_owned()],
       route: McpRoute::Provider,
+      enabled: true,
+      all_tools: true,
       ..McpServerConfig::default()
     });
     config.mcp_servers.push(McpServerConfig {
       label: "local".to_owned(),
       url: Some("http://10.0.0.2/mcp".to_owned()),
+      enabled: true,
+      all_tools: true,
+      ..McpServerConfig::default()
+    });
+    config.mcp_servers.push(McpServerConfig {
+      label: "off".to_owned(),
+      url: Some("https://off.example.com/mcp".to_owned()),
+      route: McpRoute::Provider,
+      all_tools: true,
+      ..McpServerConfig::default()
+    });
+    config.mcp_servers.push(McpServerConfig {
+      label: "partial".to_owned(),
+      url: Some("https://partial.example.com/mcp".to_owned()),
+      route: McpRoute::Provider,
+      enabled: true,
+      enabled_tools: vec!["read".to_owned()],
       ..McpServerConfig::default()
     });
     let secrets = MemorySecrets::with([("mcp/docs/Authorization", "Bearer t")]);

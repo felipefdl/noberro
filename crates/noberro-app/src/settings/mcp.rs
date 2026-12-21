@@ -1,7 +1,6 @@
-//! The MCP servers page: the list with enable switches, the editor for HTTP and command servers (headers kept in the
-//! keychain), Test connection with per-tool switches and the watch tool, MCP JSON import, and deletion.
+//! Connectors: MCP server settings, JSON import, connection testing, and tool selection.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -60,7 +59,8 @@ struct Editor {
   /// The header names stored before editing, whose secrets go when they are removed or the label changes.
   stored_headers: Vec<String>,
   route: McpRoute,
-  disabled_tools: Vec<String>,
+  enabled_tools: BTreeSet<String>,
+  all_tools: bool,
   watch_tool: Option<String>,
   probe: Probe,
   search: Entity<InputState>,
@@ -153,9 +153,13 @@ impl SettingsView {
       env,
       headers,
       stored_headers: existing.as_ref().map_or_else(Vec::new, |server| server.headers.clone()),
-      route: server.route,
-      disabled_tools: server.disabled_tools.clone(),
-      watch_tool: server.watch_tool.clone(),
+      route: match server.kind {
+        McpKind::Http => server.route,
+        McpKind::Stdio => McpRoute::Local,
+      },
+      enabled_tools: server.enabled_tools.into_iter().collect(),
+      all_tools: server.all_tools,
+      watch_tool: server.watch_tool,
       probe: Probe::Idle,
       search,
       filter: Filter::All,
@@ -256,24 +260,19 @@ impl SettingsView {
     if let Some(problem) = McpServerConfig::label_problem(&label, others) {
       return Err(problem);
     }
-    let base = editor
+    let enabled = editor
       .original
       .as_ref()
       .and_then(|original| config.mcp_servers.iter().find(|server| &server.label == original))
-      .cloned()
-      .unwrap_or_default();
+      .is_some_and(|server| server.enabled);
     let mut server = McpServerConfig {
       label,
       kind: editor.kind,
-      disabled_tools: editor.disabled_tools.clone(),
+      enabled,
+      enabled_tools: editor.enabled_tools.iter().cloned().collect(),
+      all_tools: editor.all_tools,
       watch_tool: editor.watch_tool.clone(),
-      url: None,
-      command: None,
-      args: Vec::new(),
-      env: BTreeMap::new(),
-      headers: Vec::new(),
-      route: McpRoute::Local,
-      ..base
+      ..McpServerConfig::default()
     };
     let mut header_values = BTreeMap::new();
     match editor.kind {
@@ -416,7 +415,7 @@ impl SettingsView {
     cx.notify();
   }
 
-  /// Connects with the editor's settings (saved or not) and lists every tool, the hidden ones too.
+  /// Discover the full catalog from this computer without changing the connector or its tool selection.
   fn test_connection(&mut self, cx: &mut Context<Self>) {
     let Some(editor) = &self.mcp.editor else {
       return;
@@ -435,7 +434,9 @@ impl SettingsView {
     };
     editor.probe = Probe::Running;
     let probe = McpServerConfig {
-      disabled_tools: Vec::new(),
+      enabled: true,
+      route: McpRoute::Local,
+      all_tools: true,
       watch_tool: None,
       ..server
     };
@@ -465,10 +466,10 @@ impl SettingsView {
 
   fn set_tool_shown(&mut self, tool: &str, shown: bool, cx: &mut Context<Self>) {
     if let Some(editor) = &mut self.mcp.editor {
-      editor.disabled_tools.retain(|name| name != tool);
-      if !shown {
-        editor.disabled_tools.push(tool.to_owned());
-        editor.disabled_tools.sort();
+      if shown {
+        editor.enabled_tools.insert(tool.to_owned());
+      } else {
+        editor.enabled_tools.remove(tool);
       }
       cx.notify();
     }
@@ -576,13 +577,13 @@ impl SettingsView {
     let mut rows: Vec<AnyElement> = servers.iter().map(|server| self.server_row(server, this, cx)).collect();
     if rows.is_empty() {
       rows.push(ui::note_row(
-        "No servers configured. Add a server above or paste its JSON configuration.",
+        "No connectors configured. Add a connector above or paste its MCP JSON.",
         cx,
       ));
     }
     let (notice, tone) = self.mcp.notice.clone().unwrap_or_else(|| {
       (
-        "Add tools for Noberro to use in your conversation.".to_owned(),
+        "New connectors and their tools are off by default.".to_owned(),
         Tone::Muted,
       )
     });
@@ -604,8 +605,8 @@ impl SettingsView {
         h_flex()
           .flex_wrap()
           .gap_2()
-          .child(add("mcp-add-http", "Add HTTP server", McpKind::Http))
-          .child(add("mcp-add-command", "Add command server", McpKind::Stdio))
+          .child(add("mcp-add-http", "Add HTTP connector", McpKind::Http))
+          .child(add("mcp-add-command", "Add command connector", McpKind::Stdio))
           .child(paste),
       )
       .child(ui::status(notice, tone, cx));
@@ -614,8 +615,8 @@ impl SettingsView {
       page.push(import_group(panel, this, cx));
     }
     page.push(ui::group(
-      "Configured servers",
-      Some("Turn a server off to keep its settings without offering its tools.".into()),
+      "Configured connectors",
+      Some("Edit a connector to choose its tools. Turn it on here to use them.".into()),
       rows,
       cx,
     ));
@@ -624,21 +625,45 @@ impl SettingsView {
 
   fn server_row(&self, server: &McpServerConfig, this: &WeakEntity<Self>, cx: &App) -> AnyElement {
     let label = server.label.clone();
-    let mut summary = match server.kind {
-      McpKind::Http => server.url.clone().unwrap_or_default(),
-      McpKind::Stdio => std::iter::once(server.command.clone().unwrap_or_default())
-        .chain(server.args.iter().cloned())
-        .collect::<Vec<_>>()
-        .join(" "),
-    };
+    let mut summary = String::new();
     if server.kind == McpKind::Http && server.route == McpRoute::Provider {
-      summary.push_str(", through the voice provider");
+      summary.push_str(if server.all_tools {
+        "Voice provider: all tools"
+      } else {
+        "Voice provider: no tools selected"
+      });
+    } else if server.all_tools {
+      summary.push_str(if server.watch_tool.is_some() {
+        "All tools except the watch tool"
+      } else {
+        "All tools"
+      });
+    } else {
+      match server
+        .enabled_tools
+        .iter()
+        .filter(|name| Some(name.as_str()) != server.watch_tool.as_deref())
+        .count()
+      {
+        0 => summary.push_str("No tools selected"),
+        1 => summary.push_str("1 tool selected"),
+        count => {
+          let _ = write!(summary, "{count} tools selected");
+        }
+      }
+      if let Some(watch) = &server.watch_tool {
+        let _ = write!(summary, ", watch: {watch}");
+      }
     }
-    match server.disabled_tools.len() {
-      0 => {}
-      1 => summary.push_str(", 1 tool off"),
-      count => {
-        let _ = write!(summary, ", {count} tools off");
+    summary.push_str(", ");
+    match server.kind {
+      McpKind::Http => summary.push_str(server.url.as_deref().unwrap_or_default()),
+      McpKind::Stdio => {
+        summary.push_str(server.command.as_deref().unwrap_or_default());
+        for arg in &server.args {
+          summary.push(' ');
+          summary.push_str(arg);
+        }
       }
     }
     let edit = ui::button(SharedString::from(format!("edit-{label}")), "Edit").on_click({
@@ -681,8 +706,8 @@ impl SettingsView {
 fn editor_page(editor: &Editor, this: &WeakEntity<SettingsView>, cx: &App) -> Vec<Div> {
   let title = match (&editor.original, editor.kind) {
     (Some(label), _) => format!("Edit {label}"),
-    (None, McpKind::Http) => "New HTTP server".to_owned(),
-    (None, McpKind::Stdio) => "New command server".to_owned(),
+    (None, McpKind::Http) => "New HTTP connector".to_owned(),
+    (None, McpKind::Stdio) => "New command connector".to_owned(),
   };
   let mut rows = vec![label_row(editor, cx)];
   match editor.kind {
@@ -813,7 +838,7 @@ fn route_row(route: McpRoute, this: &WeakEntity<SettingsView>, cx: &App) -> AnyE
     Some(ui::help(
       match route {
         McpRoute::Local => "Local or network server. Choose which tools to share.",
-        McpRoute::Provider => "Public server. The provider gets all tools.",
+        McpRoute::Provider => "Public server. The provider can use all tools or none.",
       },
       cx,
     )),
@@ -930,7 +955,7 @@ fn actions_bar(editor: &Editor, this: &WeakEntity<SettingsView>, cx: &App) -> Di
       })))
   } else {
     h_flex().children(editor.original.is_some().then(|| {
-      ui::button("delete", "Delete server").on_click(on(|view, cx| {
+      ui::button("delete", "Delete connector").on_click(on(|view, cx| {
         if let Some(editor) = &mut view.mcp.editor {
           editor.confirm_delete = true;
         }
@@ -941,9 +966,10 @@ fn actions_bar(editor: &Editor, this: &WeakEntity<SettingsView>, cx: &App) -> Di
   let (text, tone): (SharedString, Tone) = match (&editor.error, editor.confirm_delete) {
     (Some(error), _) => (error.clone().into(), Tone::Bad),
     (None, true) => (
-      "Deletes the server and its header values. This cannot be undone.".into(),
+      "Deletes the connector and its header values. This cannot be undone.".into(),
       Tone::Bad,
     ),
+    (None, false) if editor.original.is_none() => ("Save, then turn on the connector in the list.".into(), Tone::Muted),
     (None, false) => ("Nothing changes until you save.".into(), Tone::Muted),
   };
   v_flex()
@@ -966,12 +992,51 @@ fn actions_bar(editor: &Editor, this: &WeakEntity<SettingsView>, cx: &App) -> Di
     .child(ui::status(text, tone, cx))
 }
 
+fn all_tools_row(editor: &Editor, this: &WeakEntity<SettingsView>, cx: &App) -> AnyElement {
+  let hint = match editor.route {
+    McpRoute::Local => "Include tools added later, except the watch tool. Turn off to use your individual selections.",
+    McpRoute::Provider => "Share every tool with the voice provider, including tools added later. Off shares none.",
+  };
+  let this = this.clone();
+  ui::row(
+    "All tools",
+    Some(ui::help(hint, cx)),
+    ui::switch("all-tools", "All tools", editor.all_tools, true, move |on, cx| {
+      let _ = this.update(cx, |view, cx| {
+        if let Some(editor) = &mut view.mcp.editor {
+          editor.all_tools = on;
+          cx.notify();
+        }
+      });
+    }),
+  )
+}
+
 fn tools_group(editor: &Editor, this: &WeakEntity<SettingsView>, cx: &App) -> Div {
+  let local = editor.route == McpRoute::Local;
+  let listed: &[SourceTool] = match &editor.probe {
+    Probe::Listed(tools) => tools,
+    _ => &[],
+  };
+  let available = listed
+    .iter()
+    .filter(|tool| !local || editor.watch_tool.as_deref() != Some(tool.name.as_str()));
+  let selected = |tool: &SourceTool| editor.all_tools || (local && editor.enabled_tools.contains(&tool.name));
   let (text, tone): (SharedString, Tone) = match &editor.probe {
-    Probe::Idle => ("Connects with the settings above, saved or not.".into(), Tone::Muted),
+    Probe::Idle => ("Test from this Mac without changing your settings.".into(), Tone::Muted),
     Probe::Running => ("Connecting".into(), Tone::Muted),
-    Probe::Listed(tools) if tools.len() == 1 => ("Connected. 1 tool.".into(), Tone::Good),
-    Probe::Listed(tools) => (format!("Connected. {} tools.", tools.len()).into(), Tone::Good),
+    Probe::Listed(_) if local => {
+      let total = available.clone().count();
+      let on = available.clone().filter(|tool| selected(tool)).count();
+      (
+        format!("Connected. Tools selected: {on} of {total}.").into(),
+        Tone::Good,
+      )
+    }
+    Probe::Listed(tools) => (
+      format!("Connected from this Mac. Tools found: {}.", tools.len()).into(),
+      Tone::Good,
+    ),
     Probe::Failed(error) => (format!("Could not connect: {error}").into(), Tone::Bad),
   };
   let connect = {
@@ -982,52 +1047,72 @@ fn tools_group(editor: &Editor, this: &WeakEntity<SettingsView>, cx: &App) -> Di
         let _ = this.update(cx, SettingsView::test_connection);
       })
   };
-  let listed: Vec<SourceTool> = match &editor.probe {
-    Probe::Listed(tools) => tools.clone(),
-    _ => Vec::new(),
-  };
   let mut rows = vec![
     ui::row("Connection", Some(ui::status(text, tone, cx)), connect),
-    watch_row(editor, &listed, this, cx),
+    all_tools_row(editor, this, cx),
   ];
+  if local {
+    rows.push(watch_row(editor, listed, this, cx));
+  }
   if listed.is_empty() {
-    let line = if editor.disabled_tools.is_empty() {
-      "Test the connection to see the tools and switch them on or off.".to_owned()
-    } else {
-      format!(
-        "Off now: {}. Test the connection to change them.",
-        editor.disabled_tools.join(", ")
-      )
-    };
-    rows.push(ui::note_row(line, cx));
+    if matches!(editor.probe, Probe::Listed(_)) {
+      rows.push(ui::note_row("The server listed no tools.", cx));
+    } else if local {
+      let names = editor
+        .enabled_tools
+        .iter()
+        .map(String::as_str)
+        .filter(|name| Some(*name) != editor.watch_tool.as_deref())
+        .collect::<Vec<_>>();
+      let line = if names.is_empty() {
+        "Test the connection to choose individual tools.".to_owned()
+      } else {
+        format!(
+          "Individual selection: {}. Test the connection to make changes.",
+          names.join(", ")
+        )
+      };
+      rows.push(ui::note_row(line, cx));
+    }
     return ui::group("Tools", None, rows, cx);
   }
   let query = editor.search.read(cx).value().to_lowercase();
-  let shown = |tool: &SourceTool| !editor.disabled_tools.contains(&tool.name);
-  let visible: Vec<&SourceTool> = listed
-    .iter()
-    .filter(|tool| editor.watch_tool.as_deref() != Some(tool.name.as_str()))
-    .filter(|tool| match editor.filter {
-      Filter::All => true,
-      Filter::On => shown(tool),
-      Filter::Off => !shown(tool),
-    })
-    .filter(|tool| {
-      query.is_empty() || tool.name.to_lowercase().contains(&query) || tool.description.to_lowercase().contains(&query)
-    })
-    .collect();
   rows.push(filter_row(editor, this, cx));
-  if visible.is_empty() {
+  let before_tools = rows.len();
+  for tool in available {
+    let on = selected(tool);
+    if local && matches!((editor.filter, on), (Filter::On, false) | (Filter::Off, true)) {
+      continue;
+    }
+    if !query.is_empty()
+      && !tool.name.to_lowercase().contains(&query)
+      && !tool.description.to_lowercase().contains(&query)
+    {
+      continue;
+    }
+    rows.push(tool_row(tool, editor, on, this, cx));
+  }
+  if rows.len() == before_tools {
     rows.push(ui::note_row("No tools match.", cx));
   }
-  rows.extend(visible.into_iter().map(|tool| tool_row(tool, shown(tool), this, cx)));
   ui::group("Tools", None, rows, cx)
 }
 
-/// One tool with its switch.
-fn tool_row(tool: &SourceTool, on: bool, this: &WeakEntity<SettingsView>, cx: &App) -> AnyElement {
-  let this = this.clone();
-  let name = tool.name.clone();
+/// Provider tools are read-only. Local switches show the effective selection without overwriting individual choices.
+fn tool_row(tool: &SourceTool, editor: &Editor, on: bool, this: &WeakEntity<SettingsView>, cx: &App) -> AnyElement {
+  let switch = (editor.route == McpRoute::Local).then(|| {
+    let this = this.clone();
+    let name = tool.name.clone();
+    ui::switch(
+      SharedString::from(format!("tool-{name}")),
+      format!("Offer {name}"),
+      on,
+      !editor.all_tools,
+      move |shown, cx| {
+        let _ = this.update(cx, |view, cx| view.set_tool_shown(&name, shown, cx));
+      },
+    )
+  });
   h_flex()
     .w_full()
     .py_3p5()
@@ -1047,31 +1132,22 @@ fn tool_row(tool: &SourceTool, on: bool, this: &WeakEntity<SettingsView>, cx: &A
         )
         .child(ui::status(one_line(&tool.description), Tone::Muted, cx)),
     )
-    .child(ui::switch(
-      SharedString::from(format!("tool-{}", tool.name)),
-      format!("Offer {}", tool.name),
-      on,
-      true,
-      move |shown, cx| {
-        let _ = this.update(cx, |view, cx| view.set_tool_shown(&name, shown, cx));
-      },
-    ))
+    .children(switch)
     .into_any_element()
 }
 
 fn filter_row(editor: &Editor, this: &WeakEntity<SettingsView>, cx: &App) -> AnyElement {
+  let search = h_flex().w_full().py_3p5().gap_3().items_center().child(
+    div()
+      .flex_1()
+      .min_w_0()
+      .child(Input::new(&editor.search).aria_label("Search tools")),
+  );
+  if editor.route == McpRoute::Provider {
+    return search.into_any_element();
+  }
   let this = this.clone();
-  h_flex()
-    .w_full()
-    .py_3p5()
-    .gap_3()
-    .items_center()
-    .child(
-      div()
-        .flex_1()
-        .min_w_0()
-        .child(Input::new(&editor.search).aria_label("Search tools")),
-    )
+  search
     .child(ui::segmented(
       "filter",
       &[("All", Filter::All), ("On", Filter::On), ("Off", Filter::Off)],
@@ -1128,11 +1204,11 @@ fn watch_row(editor: &Editor, listed: &[SourceTool], this: &WeakEntity<SettingsV
 fn import_group(panel: &Import, this: &WeakEntity<SettingsView>, cx: &App) -> Div {
   let (line, tone): (SharedString, Tone) = match &panel.result {
     None => (
-      "HTTP and command servers are added. Header values go to the keychain.".into(),
+      "Imported connectors and tools start off. Header values go to the keychain.".into(),
       Tone::Muted,
     ),
     Some(Err(error)) => (error.clone().into(), Tone::Bad),
-    Some(Ok((added, _))) if added.is_empty() => ("No servers added.".into(), Tone::Bad),
+    Some(Ok((added, _))) if added.is_empty() => ("No connectors added.".into(), Tone::Bad),
     Some(Ok((added, _))) => (format!("Added {}.", added.join(", ")).into(), Tone::Good),
   };
   let skipped: Vec<Skipped> = match &panel.result {
@@ -1151,7 +1227,7 @@ fn import_group(panel: &Import, this: &WeakEntity<SettingsView>, cx: &App) -> Di
   let run = {
     let this = this.clone();
     Button::new("import-run")
-      .label("Add servers")
+      .label("Add connectors")
       .primary()
       .on_click(move |_, _, cx| {
         let _ = this.update(cx, SettingsView::run_import);

@@ -4,8 +4,11 @@
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::{Dialog, DialogFooter};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, h_flex, v_flex};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
   AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, Focusable as _, ParentElement as _,
   SharedString, Styled as _, Subscription, Task, WeakEntity, Window, div, px,
@@ -23,7 +26,7 @@ use crate::app::AppModel;
 /// How long a Copy button reads "Copied".
 const COPIED_FOR: Duration = Duration::from_secs(2);
 /// What stands for the token on screen; Copy copies the real one.
-const HIDDEN_TOKEN: &str = "••••••••••••";
+const HIDDEN_TOKEN: &str = "<token>";
 /// Width of the Copy and Rotate buttons, so "Copied" does not resize them.
 const BUTTON_WIDTH: f32 = 76.0;
 
@@ -46,6 +49,8 @@ pub struct AgentsPane {
   token: Option<Result<String, String>>,
   /// What the last token action did.
   token_note: Option<(String, Tone)>,
+  /// The agent selected in the setup dialog.
+  harness: Harness,
   /// The Copy button that last copied, for its "Copied" label.
   copied: Option<SharedString>,
   token_task: Option<Task<()>>,
@@ -85,6 +90,7 @@ impl AgentsPane {
       bind_error: None,
       token: None,
       token_note: None,
+      harness: Harness::ClaudeCode,
       copied: None,
       token_task: None,
       copied_task: None,
@@ -468,7 +474,6 @@ impl SettingsView {
   pub(super) fn clients_page(&self, this: &WeakEntity<Self>, cx: &App) -> Vec<Div> {
     let model = &self.model;
     let config = model.read(cx).config();
-    let endpoint = format!("http://{}/mcp", reachable(config.endpoint.bind));
     let serve = ui::group(
       "MCP endpoint",
       None,
@@ -477,7 +482,7 @@ impl SettingsView {
           model,
           "serve",
           "Share my agent tools",
-          "Let other MCP clients use Noberro's agent tools while the app runs.",
+          "Clients can connect while Noberro is running.",
           config.endpoint.enabled,
           true,
           |config| &mut config.endpoint.enabled,
@@ -488,16 +493,13 @@ impl SettingsView {
       ],
       cx,
     );
-    let harnesses = ui::group(
-      "Setup commands",
-      Some("Each command includes the token. Clients can connect while Share my agent tools is on.".into()),
-      Harness::ALL
-        .into_iter()
-        .map(|harness| self.harness_row(this, harness, &endpoint, cx))
-        .collect(),
-      cx,
-    );
-    vec![serve, harnesses]
+    let this = this.clone();
+    let add = ui::button("add-to-agent", "Add to an agent").on_click(move |_, window, cx| {
+      if let Some(view) = this.upgrade() {
+        window.open_dialog(cx, move |dialog, _, cx| Self::agent_dialog(dialog, &view, cx));
+      }
+    });
+    vec![serve, h_flex().flex_none().justify_end().child(add)]
   }
 
   fn bind_row(&self, config: &Config, cx: &App) -> AnyElement {
@@ -549,45 +551,99 @@ impl SettingsView {
     )
   }
 
-  fn harness_row(&self, this: &WeakEntity<Self>, harness: Harness, endpoint: &str, cx: &App) -> AnyElement {
-    let token = self
-      .agents
-      .token
-      .as_ref()
-      .and_then(|token| token.as_ref().ok())
-      .cloned();
-    let command = token.map(|token| harness.setup(endpoint, &token));
-    let shown = one_line(&harness.setup(endpoint, HIDDEN_TOKEN));
-    let id = SharedString::from(format!("copy-{}", harness.id()));
-    let copied = self.agents.copied.as_ref() == Some(&id);
-    let copy = ui::button(id.clone(), if copied { "Copied" } else { "Copy" })
+  fn agent_dialog(dialog: Dialog, this: &Entity<Self>, cx: &App) -> Dialog {
+    let view = this.read(cx);
+    let harness = view.agents.harness;
+    let options = Harness::ALL
+      .into_iter()
+      .map(|agent| (agent.id().into(), agent.label().into()))
+      .collect();
+    let picker = ui::menu("setup-agent", "Agent", options, harness.id(), {
+      let this = this.clone();
+      move |id, _, cx| {
+        if let Some(agent) = Harness::from_id(&id) {
+          this.update(cx, |view, cx| {
+            view.agents.harness = agent;
+            cx.notify();
+          });
+        }
+      }
+    });
+    let preview = div()
+      .w_full()
+      .rounded_lg()
+      .bg(cx.theme().secondary)
+      .overflow_hidden()
+      .child(
+        div()
+          .w_full()
+          .h(px(78.0))
+          .p_3()
+          .text_xs()
+          .line_height(px(18.0))
+          .font_family(cx.theme().mono_font_family.clone())
+          .text_color(cx.theme().foreground)
+          .child(harness.setup(&view.client_endpoint(cx), HIDDEN_TOKEN))
+          .overflow_y_scrollbar()
+          .id(harness.id()),
+      );
+    let copied = view.agents.copied.as_deref() == Some(harness.id());
+    let copy = Button::new("copy-setup")
+      .label(if copied { "Copied" } else { "Copy" })
+      .primary()
       .w(px(BUTTON_WIDTH))
-      .disabled(command.is_none())
+      .disabled(!matches!(view.agents.token, Some(Ok(_))))
       .on_click({
         let this = this.clone();
-        move |_, _, cx| {
-          if let Some(command) = command.clone() {
-            let _ = this.update(cx, |view, cx| view.copy(id.clone(), command, cx));
-          }
-        }
+        move |_, _, cx| this.update(cx, Self::copy_setup)
       });
-    ui::row(
-      harness.label(),
-      Some(
+    let close = Button::new("close-setup")
+      .label("Close")
+      .ghost()
+      .on_click(|_, window, cx| window.close_dialog(cx));
+    let footer = DialogFooter::new()
+      .border_t_1()
+      .border_color(cx.theme().border)
+      .pt_3()
+      .items_center()
+      .child(ui::help("Copied text may include your token.", cx).flex_1())
+      .child(close)
+      .child(copy);
+    let this = this.clone();
+    dialog
+      .title("Add to an agent")
+      .centered()
+      .w(px(560.0))
+      .child(
         v_flex()
-          .gap_1()
+          .w_full()
+          .gap_2()
+          .child(h_flex().child(picker))
           .child(
-            div()
-              .text_xs()
-              .font_family(cx.theme().mono_font_family.clone())
-              .text_color(cx.theme().foreground)
-              .truncate()
-              .child(shown),
+            v_flex()
+              .h(px(36.0))
+              .justify_center()
+              .child(ui::help(harness.note(), cx)),
           )
-          .child(ui::help(harness.note(), cx)),
-      ),
-      copy,
-    )
+          .child(preview),
+      )
+      .footer(footer)
+      .on_ok(move |_, _, cx| {
+        this.update(cx, Self::copy_setup);
+        false
+      })
+  }
+
+  fn client_endpoint(&self, cx: &App) -> String {
+    format!("http://{}/mcp", reachable(self.model.read(cx).config().endpoint.bind))
+  }
+
+  fn copy_setup(&mut self, cx: &mut Context<Self>) {
+    if let Some(Ok(token)) = &self.agents.token {
+      let harness = self.agents.harness;
+      let setup = harness.setup(&self.client_endpoint(cx), token);
+      self.copy(harness.id().into(), setup, cx);
+    }
   }
 }
 

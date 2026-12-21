@@ -20,29 +20,59 @@ fn names(source_tools: &[noberro_session::tools::SourceTool]) -> Vec<&str> {
   source_tools.iter().map(|tool| tool.name.as_str()).collect()
 }
 
+fn stdio_server() -> McpServerConfig {
+  McpServerConfig {
+    label: "herdr".to_owned(),
+    enabled: true,
+    kind: McpKind::Stdio,
+    command: Some(env!("CARGO_BIN_EXE_noberro").to_owned()),
+    args: ["stdio", "--hc", MISSING_HC].map(str::to_owned).to_vec(),
+    watch_tool: Some("watch_agents".to_owned()),
+    ..McpServerConfig::default()
+  }
+}
+
 #[tokio::test]
-async fn a_stdio_server_runs_as_a_child_and_hides_disabled_and_watch_tools() {
-  let source = McpSource::new(
-    McpServerConfig {
-      label: "herdr".to_owned(),
-      kind: McpKind::Stdio,
-      command: Some(env!("CARGO_BIN_EXE_noberro").to_owned()),
-      args: ["stdio", "--read-only", "--hc", MISSING_HC].map(str::to_owned).to_vec(),
-      disabled_tools: vec!["read_agent".to_owned()],
-      watch_tool: Some("watch_agents".to_owned()),
-      ..McpServerConfig::default()
-    },
-    BTreeMap::new(),
-  );
+async fn an_enabled_stdio_server_offers_nothing_until_tools_are_selected() {
+  let mut config = stdio_server();
+  config.args.push("--read-only".to_owned());
+  let empty = McpSource::new(config.clone(), BTreeMap::new());
+  assert_eq!(empty.list().await.unwrap().tools, []);
+  empty.close().await;
+
+  config.enabled_tools = vec!["list_agents".to_owned(), "watch_agents".to_owned()];
+  let source = McpSource::new(config, BTreeMap::new());
   let listing = source.list().await.unwrap();
-  let tools = names(&listing.tools);
-  assert!(tools.contains(&"check_agents"), "{tools:?}");
-  assert!(!tools.contains(&"read_agent"), "disabled");
-  assert!(!tools.contains(&"watch_agents"), "the watch tool is the session's own");
+  assert_eq!(names(&listing.tools), ["list_agents"]);
+  assert!(source.watches(), "the session owns the watch tool");
   assert!(listing.instructions.is_some_and(|text| !text.is_empty()));
   let result = source.call("list_agents".to_owned(), json!({})).await;
   assert!(result.is_error, "no hc: {}", result.text);
   assert!(source.watch(None, Duration::from_secs(1)).await.is_err());
+  source.close().await;
+}
+
+#[tokio::test]
+async fn newly_available_stdio_tools_require_an_explicit_opt_in() {
+  let mut config = stdio_server();
+  config.enabled_tools = vec!["list_agents".to_owned()];
+  let mut read_only = config.clone();
+  read_only.args.push("--read-only".to_owned());
+  for server in [read_only, config.clone()] {
+    let source = McpSource::new(server, BTreeMap::new());
+    assert_eq!(names(&source.list().await.unwrap().tools), ["list_agents"]);
+    source.close().await;
+  }
+
+  config.all_tools = true;
+  let source = McpSource::new(config, BTreeMap::new());
+  let listing = source.list().await.unwrap();
+  let tools = names(&listing.tools);
+  assert!(
+    tools.contains(&"send_message"),
+    "newly available on the writable server"
+  );
+  assert!(!tools.contains(&"watch_agents"));
   source.close().await;
 }
 
@@ -65,6 +95,8 @@ async fn an_http_server_gets_the_stored_headers() {
     McpSource::new(
       McpServerConfig {
         label: "herdr".to_owned(),
+        enabled: true,
+        enabled_tools: vec!["check_agents".to_owned()],
         url: Some(url.clone()),
         headers: vec!["Authorization".to_owned()],
         ..McpServerConfig::default()
