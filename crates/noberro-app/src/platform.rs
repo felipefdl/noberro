@@ -106,20 +106,6 @@ mod panel {
   }
 }
 
-/// Other platforms use the window system's normal hit testing.
-#[cfg(not(target_os = "macos"))]
-#[derive(Clone)]
-pub struct PanelControls;
-
-#[cfg(not(target_os = "macos"))]
-impl PanelControls {
-  pub const fn new(_window: &Window) -> Self {
-    Self
-  }
-
-  pub const fn set_bounds(&self, _bounds: Option<gpui_kit::Bounds<gpui_kit::Pixels>>) {}
-}
-
 /// The native view behind `window`.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code, reason = "GPUI exposes the window only as a raw AppKit view pointer")]

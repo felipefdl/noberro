@@ -298,6 +298,7 @@ fn orb_bounds(area: Bounds<Pixels>, last: Option<Point<Pixels>>) -> Bounds<Pixel
 pub struct HudView {
   state: Entity<AppState>,
   model: WeakEntity<AppModel>,
+  #[cfg(target_os = "macos")]
   controls: platform::PanelControls,
   chat: Option<Entity<ChatView>>,
   chat_height: f32,
@@ -328,6 +329,7 @@ impl HudView {
     Self {
       state,
       model,
+      #[cfg(target_os = "macos")]
       controls: platform::PanelControls::new(window),
       chat: None,
       chat_height,
@@ -626,9 +628,11 @@ impl Render for HudView {
       platform::shape_panel(window, shape);
     }
     let palette = Palette::new(window.appearance(), self.access.reduce_transparency);
+    #[cfg(target_os = "macos")]
     let bounds = Bounds::new(point(px(shape.x), px(shape.y)), size(px(shape.width), px(shape.height)));
     let panel = surface(shape, &palette);
     let pill = !expanded && (state.phase == Phase::Watching || (!state.phase.is_active() && state.watching()));
+    #[cfg(target_os = "macos")]
     if expanded {
       self.controls.set_bounds(Some(bounds));
     } else if pill {
@@ -639,6 +643,15 @@ impl Render for HudView {
     } else {
       let t = self.started.elapsed().as_secs_f32();
       let level = self.level(voice);
+      let buttons = self.buttons(state, &palette, cx);
+      #[cfg(target_os = "macos")]
+      let buttons = buttons.when(!expanded, |buttons| {
+        let controls = self.controls.clone();
+        buttons.on_children_prepainted(move |buttons, _, _| {
+          let area = buttons.into_iter().reduce(|left, right| left.union(&right));
+          controls.set_bounds(area.map(|area| area.intersect(&bounds)));
+        })
+      });
       let header = h_flex()
         .h(px(COMPACT - 2.0))
         .flex_none()
@@ -654,13 +667,7 @@ impl Render for HudView {
         } else {
           voice_row(state, voice, level, t, still, &palette)
         })
-        .child(self.buttons(state, &palette, cx).when(!expanded, |buttons| {
-          let controls = self.controls.clone();
-          buttons.on_children_prepainted(move |buttons, _, _| {
-            let area = buttons.into_iter().reduce(|left, right| left.union(&right));
-            controls.set_bounds(area.map(|area| area.intersect(&bounds)));
-          })
-        }));
+        .child(buttons);
       let body = v_flex().w_full().child(header);
       if let Some(chat) = &self.chat {
         body.child(
