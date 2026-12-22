@@ -3082,6 +3082,7 @@ impl Actor {
       &updates,
       &self.language_rule(),
       self.turns.offered.check_agents,
+      self.config.own_catch_up(),
     ));
   }
 

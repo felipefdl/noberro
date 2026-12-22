@@ -101,6 +101,9 @@ pub struct Config {
   /// The session prompt; absent means the built-in one ([`crate::prompts::default_instructions`]).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub instructions: Option<String>,
+  /// How a catch-up is told; absent means the built-in way ([`crate::prompts::AGENT_BRIEFING`]).
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub catch_up_instructions: Option<String>,
   /// Per-provider voice settings, keyed by provider id. What a block leaves out takes that provider's defaults.
   #[serde(deserialize_with = "providers_from_file")]
   pub providers: BTreeMap<String, ProviderSettings>,
@@ -128,6 +131,7 @@ impl Default for Config {
       provider: DEFAULT_PROVIDER.to_owned(),
       hotkey: "Ctrl+Alt+Space".to_owned(),
       instructions: None,
+      catch_up_instructions: None,
       providers: BTreeMap::from([(
         DEFAULT_PROVIDER.to_owned(),
         ProviderSettings::default_for(DEFAULT_PROVIDER),
@@ -373,6 +377,11 @@ impl ProviderSettings {
 
 fn first(models: &[&str]) -> String {
   models.first().copied().unwrap_or_default().to_owned()
+}
+
+/// A text the person wrote, trimmed; `None` when absent or blank.
+fn own_text(text: Option<&str>) -> Option<&str> {
+  text.map(str::trim).filter(|text| !text.is_empty())
 }
 
 /// `[providers.<id>]` blocks, each over the defaults of its own provider rather than the default provider's.
@@ -722,11 +731,12 @@ impl Config {
 
   /// The person's own session prompt, trimmed; `None` when absent or blank, which means the built-in one.
   pub fn own_instructions(&self) -> Option<&str> {
-    self
-      .instructions
-      .as_deref()
-      .map(str::trim)
-      .filter(|text| !text.is_empty())
+    own_text(self.instructions.as_deref())
+  }
+
+  /// The person's own way to tell a catch-up, trimmed; `None` when absent or blank, which means the built-in one.
+  pub fn own_catch_up(&self) -> Option<&str> {
+    own_text(self.catch_up_instructions.as_deref())
   }
 
   /// The image model for screen captures: the one set for the provider in use, else that provider's best, else none.
@@ -995,8 +1005,13 @@ mod tests {
   fn blank_instructions_mean_the_built_in_prompt() {
     let mut config = Config {
       instructions: Some("  \n".to_owned()),
+      catch_up_instructions: Some("  \n".to_owned()),
       ..Config::default()
     };
+    assert_eq!(config.own_catch_up(), None);
+    config.catch_up_instructions = Some(" Failures first.\n".to_owned());
+    assert_eq!(config.own_catch_up(), Some("Failures first."));
+    assert_eq!(Config::parse(&config.to_toml().unwrap()).unwrap(), config);
     assert_eq!(config.own_instructions(), None);
     config.instructions = Some(" Be brief.\n".to_owned());
     assert_eq!(config.own_instructions(), Some("Be brief."));

@@ -275,20 +275,39 @@ pub const END_CONVERSATION_OUTPUT: &str = "Ending the conversation.";
 pub const CATCH_UP: &str = "[Automatic request from the app, not spoken by the person] The person asked the app for a \
 catch-up on where their work stands and has said nothing to you: nobody asked you a question.";
 
-const AGENT_BRIEFING: &str = "First call check_agents with scope \"all\" (and any other tool that reports the \
-status of the person's work); say nothing before the tool calls. The person does not remember what each agent is \
-doing, so orient them before you report. \
-Speak in this order. First, a headline that counts the agents by state: how many there are, then how many need the \
-person, failed, finished, and are still working. Name only the states that have agents: never a zero count, never \
-that none need the person or none failed. Then one sentence per agent: start with its project, then what it last \
-did, from what it last said; say its session title only to tell apart two agents of one project, and never as what \
-it did. Order the agents by what needs the person: blocked or waiting on the person, then failed, then finished, \
-then still working. With more than five agents, speak only the ones that need the person and the most recently \
-finished ones, at most five sentences, and give the rest as a count. Last, if a decision is waiting on the person, \
-name it in one closing sentence. With no agents at all, say so in one sentence instead. Never speak a commit hash, \
-handle, or other machine identifier from the results: say what it stands for. Open with the headline itself, as the \
-one bringing the news: no greeting and no acknowledgement of a request. Do not ask a question or offer help; then \
-stop.";
+/// What a catch-up does before anything is said. The person's own text never replaces it, so a catch-up always
+/// reports what the agents are doing now.
+const AGENT_BRIEFING_FIRST: &str = "First call check_agents with scope \"all\" (and any other tool that reports the \
+status of the person's work); say nothing before the tool calls. Then tell the person by the instructions below.";
+
+/// How a catch-up is told, unless the person wrote their own ([`crate::Config::own_catch_up`]). The Catch-up editor
+/// shows it.
+pub const AGENT_BRIEFING: &str = "\
+# Headline
+- The person does not remember what each agent is doing, so orient them before you report.
+- Open by counting the agents by state: how many there are, then how many need the person, failed, finished, and are \
+still working.
+- Name only the states that have agents: never a zero count, never that none need the person or none failed.
+
+# Agents
+- Then say one sentence per agent: start with its project, then what it last did, from what it last said.
+- Say a session title only to tell apart two agents of one project.
+- Order the agents by what needs the person: blocked or waiting on the person, then failed, then finished, then still \
+working.
+- With more than five agents, speak only the ones that need the person and the most recently finished ones, at most \
+five sentences, and give the rest as a count.
+
+# Decision
+- Last, if a decision is waiting on the person, name it in one closing sentence.";
+
+/// What holds however the catch-up is told. [`catch_up`] adds the language as its last rule.
+const AGENT_BRIEFING_RULES: &str = "\
+# Always
+- With no agents at all, say so in one sentence instead.
+- A session title is never what an agent did.
+- Never speak a commit hash, handle, or other machine identifier from the results: say what it stands for.
+- Open with the news itself, as the one bringing it: no greeting and no acknowledgement of a request.
+- Do not ask a question or offer help; stop when the news is told.";
 
 /// What `look_at_screen` does, for the model.
 pub const LOOK_AT_SCREEN_DESCRIPTION: &str = "Look at the person's screen: the window in front and what the mouse \
@@ -452,26 +471,33 @@ pub const fn recent_updates_description(check_agents: bool) -> &'static str {
   }
 }
 
-/// A catch-up request in `language` ([`language_rule`]), carrying the updates collected since the person was last
-/// told, verbatim.
-pub fn catch_up(updates: &[Update], language: &str, check_agents: bool) -> String {
+/// A catch-up request in `language` ([`language_rule`]), with the updates collected since the person was last told.
+///
+/// The updates are carried verbatim. `own` is the person's text for how to tell it, used when there are agents to
+/// check. The conversation's own instructions hold as well: this is a message in it, not a prompt of its own.
+pub fn catch_up(updates: &[Update], language: &str, check_agents: bool, own: Option<&str>) -> String {
   let briefing = if check_agents {
-    AGENT_BRIEFING
+    let telling = own.unwrap_or(AGENT_BRIEFING);
+    format!("{AGENT_BRIEFING_FIRST}\n\n{telling}\n\n{AGENT_BRIEFING_RULES}\n- {language}")
   } else if updates.is_empty() {
-    "No updates are available. Say in one sentence that you cannot check the current status, not that there are \
-     no agents or nothing happened. Do not call any tools, greet the person, ask a question, or offer help."
+    format!(
+      "No updates are available. Say in one sentence that you cannot check the current status, not that there are \
+       no agents or nothing happened. Do not call any tools, greet the person, ask a question, or offer help. \
+       {language}"
+    )
   } else {
-    "Report only what the updates below establish, without calling any tools. These are reports of changes, not \
-     a complete list or a check of current status. Open with the news directly, one short sentence per update. \
-     For an agent, give its project first and never use a session title as what it did. Never speak a machine \
-     identifier. Do not greet the person, ask a question, or offer help."
+    format!(
+      "Report only what the updates below establish, without calling any tools. These are reports of changes, not \
+       a complete list or a check of current status. Open with the news directly, one short sentence per update. \
+       For an agent, give its project first and never use a session title as what it did. Never speak a machine \
+       identifier. Do not greet the person, ask a question, or offer help. {language}"
+    )
   };
   if updates.is_empty() {
-    return format!("{CATCH_UP} {briefing} {language}");
+    return format!("{CATCH_UP} {briefing}");
   }
   format!(
-    "{CATCH_UP} {briefing} {language}\n\nThe app collected these updates since the person was last told; \
-     include them:\n{}",
+    "{CATCH_UP} {briefing}\n\nThe app collected these updates since the person was last told; include them:\n{}",
     bullets(updates)
   )
 }
@@ -1641,16 +1667,37 @@ mod tests {
   fn catch_up_without_agent_tools_reports_only_available_news() {
     let updates = [update("A build failed.", None)];
     let language = language_rule(Some("de"));
-    let news = catch_up(&updates, &language, false);
-    let empty = catch_up(&[], &language, false);
+    let news = catch_up(&updates, &language, false, None);
+    let empty = catch_up(&[], &language, false, None);
     assert!(news.contains("- A build failed.") && news.contains("not a complete list"));
     assert!(empty.contains("cannot check the current status"));
     for request in [news, empty] {
       assert!(request.contains(&language));
       assert!(!request.contains("check_agents") && !request.contains("screen"));
     }
-    let full = catch_up(&updates, &language, true);
+    let full = catch_up(&updates, &language, true, None);
     assert!(full.contains("check_agents with scope \"all\"") && full.contains("- A build failed."));
+    assert!(full.contains(AGENT_BRIEFING));
+  }
+
+  #[test]
+  fn the_persons_own_catch_up_changes_how_it_is_told_and_nothing_else() {
+    let updates = [update("A build failed.", None)];
+    let language = language_rule(Some("de"));
+    let own = "- Name only the agents that need me.";
+    let request = catch_up(&updates, &language, true, Some(own));
+    assert!(request.contains(own) && !request.contains(AGENT_BRIEFING));
+    for kept in [
+      CATCH_UP,
+      AGENT_BRIEFING_FIRST,
+      AGENT_BRIEFING_RULES,
+      language.as_str(),
+      "- A build failed.",
+    ] {
+      assert!(request.contains(kept), "{kept}");
+    }
+    let without_agents = catch_up(&updates, &language, false, Some(own));
+    assert_eq!(without_agents, catch_up(&updates, &language, false, None));
   }
 
   #[test]

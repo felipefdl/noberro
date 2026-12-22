@@ -862,7 +862,7 @@ fn assert_catch_up_only(provider: &FakeProvider) {
   let told = follow_ups(provider);
   assert_eq!(told.len(), 1, "{told:?}");
   assert!(told[0].starts_with(noberro_session::prompts::CATCH_UP));
-  assert!(!told[0].contains("\n- "), "{told:?}");
+  assert!(!told[0].contains("The app collected these updates"), "{told:?}");
 }
 
 fn follow_ups(provider: &FakeProvider) -> Vec<String> {
@@ -3041,6 +3041,32 @@ async fn a_network_reconnect_picks_up_the_latest_live_voice_prompt_once() {
     2,
     "no extra refresh after the network retry"
   );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_edited_catch_up_joins_the_normal_instructions_without_a_new_connection() {
+  let mut config = base_config();
+  config.instructions = Some("Keep answers short.".to_owned());
+  let mut h = harness(Options {
+    config: config.clone(),
+    agents: vec![agent("web", "done")],
+    ..Options::default()
+  });
+  settle().await;
+  let provider = h.talk().await;
+  assert!(provider.setup.instructions.contains("Keep answers short."));
+  let own = "- Name only the agents that need me.";
+  config.catch_up_instructions = Some(own.to_owned());
+  h.session.reload(config).await;
+  settle().await;
+  h.session.brief().await;
+  let told = follow_ups(&provider);
+  assert_eq!(told.len(), 1, "the open connection carries it");
+  assert!(
+    told[0].contains(own) && told[0].contains("First call check_agents"),
+    "{told:?}"
+  );
+  assert_eq!(h.providers.opened().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
