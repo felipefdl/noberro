@@ -12,6 +12,7 @@
 //! voice = "eve"
 //! web_search = true
 //! x_search = true
+//! # vision_model = "grok-4.7" # looks at the screen; absent: the provider's best image model
 //!
 //! [providers.openai]         # used when provider = "openai"; both blocks can be present
 //! model = "gpt-live-1.1"
@@ -25,7 +26,6 @@
 //!
 //! [screen]
 //! enabled = true              # look_at_screen and show_screen_to_agent
-//! # vision_model = "grok-4.7" # absent: the provider's best image model
 //!
 //! [agents]
 //! enabled = true
@@ -164,18 +164,11 @@ pub struct AudioSettings {
 pub struct ScreenSettings {
   /// Offer the screen tools.
   pub enabled: bool,
-  /// The image model that describes captures; absent means the provider's best
-  /// ([`crate::provider::ProviderInfo::vision_model`]).
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub vision_model: Option<String>,
 }
 
 impl Default for ScreenSettings {
   fn default() -> Self {
-    Self {
-      enabled: true,
-      vision_model: None,
-    }
+    Self { enabled: true }
   }
 }
 
@@ -260,6 +253,10 @@ pub struct ProviderSettings {
   /// ([`crate::provider::ProviderInfo::backend_models`]); empty otherwise.
   #[serde(skip_serializing_if = "String::is_empty")]
   pub backend_model: String,
+  /// The image model that describes screen captures; absent means the provider's best
+  /// ([`crate::provider::ProviderInfo::vision_model`]).
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub vision_model: Option<String>,
 }
 
 /// A speaking speed: a multiplier of the voice's normal pace, kept within [`Speed::MIN`] and [`Speed::MAX`] (the
@@ -346,6 +343,7 @@ impl ProviderSettings {
         x_search: true,
         speed: Speed::NORMAL,
         backend_model: String::new(),
+        vision_model: None,
       },
       "openai" => Self {
         model: first(crate::provider::openai::VOICE_MODELS),
@@ -356,6 +354,7 @@ impl ProviderSettings {
         x_search: false,
         speed: Speed::NORMAL,
         backend_model: first(crate::provider::openai::BACKEND_MODELS),
+        vision_model: None,
       },
       _ => Self {
         model: String::new(),
@@ -366,6 +365,7 @@ impl ProviderSettings {
         x_search: false,
         speed: Speed::NORMAL,
         backend_model: String::new(),
+        vision_model: None,
       },
     }
   }
@@ -389,6 +389,7 @@ fn providers_from_file<'de, D: serde::Deserializer<'de>>(
     x_search: Option<bool>,
     speed: Option<Speed>,
     backend_model: Option<String>,
+    vision_model: Option<String>,
   }
   let blocks = BTreeMap::<String, Block>::deserialize(deserializer)?;
   Ok(
@@ -405,6 +406,7 @@ fn providers_from_file<'de, D: serde::Deserializer<'de>>(
           x_search: block.x_search.unwrap_or(defaults.x_search),
           speed: block.speed.unwrap_or(defaults.speed),
           backend_model: block.backend_model.unwrap_or(defaults.backend_model),
+          vision_model: block.vision_model.or(defaults.vision_model),
         };
         (id, settings)
       })
@@ -727,12 +729,11 @@ impl Config {
       .filter(|text| !text.is_empty())
   }
 
-  /// The image model for screen captures: the configured one, else the provider's best, else none.
+  /// The image model for screen captures: the one set for the provider in use, else that provider's best, else none.
   pub fn vision_model(&self) -> Option<String> {
     self
-      .screen
+      .provider_settings()
       .vision_model
-      .clone()
       .filter(|model| !model.trim().is_empty())
       .or_else(|| crate::provider::info(&self.provider).map(|info| info.vision_model.to_owned()))
   }
@@ -822,6 +823,17 @@ mod tests {
     assert_eq!(only_xai.provider, "xai", "a file that names no provider still uses xAI");
     assert_eq!(only_xai.provider_settings().model, "grok-voice-latest");
     assert!(!only_xai.providers.contains_key("openai"));
+  }
+
+  #[test]
+  fn a_vision_model_stays_with_its_provider() {
+    let mut config = Config::parse("provider = \"xai\"\n\n[providers.xai]\nvision_model = \"grok-custom\"").unwrap();
+    assert_eq!(config.vision_model().as_deref(), Some("grok-custom"));
+    config.provider = "openai".to_owned();
+    assert_eq!(config.vision_model().as_deref(), Some("gpt-6.3-astra"));
+    let mut saved = Config::parse(&config.to_toml().unwrap()).unwrap();
+    saved.provider = "xai".to_owned();
+    assert_eq!(saved.vision_model().as_deref(), Some("grok-custom"));
   }
 
   #[test]

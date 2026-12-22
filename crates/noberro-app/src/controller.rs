@@ -46,9 +46,9 @@ pub enum UiEvent {
   ProviderChosen { provider: &'static str, ready: bool },
   /// Something to show in the menu.
   Notice(String),
-  /// An update is installed and waits for a restart: its version.
+  /// Where the app's own update stands now.
   #[cfg(target_os = "macos")]
-  UpdateReady(String),
+  Update(crate::state::Update),
   /// The listener of paired devices started by [`Controller::serve_remote`] call `generation` listens: the address
   /// devices reach (`Ok`), or why it could not listen.
   Remote {

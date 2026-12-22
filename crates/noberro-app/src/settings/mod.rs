@@ -2,6 +2,7 @@
 //! at once through [`AppModel::edit`], which saves the config file and applies it; API keys and header values go to
 //! the keychain. Opening it brings the app to the front; closing it leaves the app running in the menu bar.
 
+mod about;
 mod agents;
 mod audio;
 mod devices;
@@ -46,16 +47,18 @@ enum Section {
   Projects,
   Connectors,
   Instructions,
-  Clients,
+  ExternalApps,
   Devices,
   App,
+  About,
 }
 
 impl Section {
   const GROUPS: &[(&str, &[Self])] = &[
     ("General", &[Self::Voice, Self::Audio, Self::Shortcuts, Self::App]),
     ("Workspace", &[Self::Agents, Self::Projects, Self::Instructions]),
-    ("Connections", &[Self::Devices, Self::Connectors, Self::Clients]),
+    ("Connections", &[Self::Devices, Self::Connectors, Self::ExternalApps]),
+    ("Noberro", &[Self::About]),
   ];
 
   const fn title(self) -> &'static str {
@@ -67,9 +70,10 @@ impl Section {
       Self::Projects => "Projects",
       Self::Connectors => "Connectors",
       Self::Instructions => "Instructions",
-      Self::Clients => "Other clients",
+      Self::ExternalApps => "External apps",
       Self::Devices => "Devices",
       Self::App => "App",
+      Self::About => "About",
     }
   }
 
@@ -83,9 +87,10 @@ impl Section {
       Self::Projects => IconName::FolderOpen,
       Self::Connectors => IconName::Network,
       Self::Instructions => IconName::FileText,
-      Self::Clients => IconName::Globe,
+      Self::ExternalApps => IconName::Globe,
       Self::Devices => IconName::Cpu,
       Self::App => IconName::Settings,
+      Self::About => IconName::Info,
     }
   }
 }
@@ -264,9 +269,10 @@ impl Render for SettingsView {
       Section::Projects => self.projects_page(&this, cx),
       Section::Connectors => self.mcp_page(&this, cx),
       Section::Instructions => self.instructions_page(&this, cx),
-      Section::Clients => self.clients_page(&this, cx),
+      Section::ExternalApps => self.external_apps_page(&this, cx),
       Section::Devices => self.devices_page(&this, cx),
       Section::App => self.app_page(&this, cx),
+      Section::About => self.about_page(cx),
     };
     let footer = if self.section == Section::Connectors {
       self.server_actions(&this, cx)
@@ -289,10 +295,7 @@ impl Render for SettingsView {
         "Turn on only the tools you need. Too many tools can make it harder for the voice assistant to choose \
          the right one.",
       ),
-      Section::Clients => Some(
-        "Once Grok Bot, your dot in ChatGPT, or Claude Duet has access to Noberro's tools, ask by voice or text: \
-         \"Which agents need me?\" You can also let one agent assign work to the others.",
-      ),
+      Section::ExternalApps => Some("Let apps like ChatGPT, Claude Code, and Codex use Noberro's agent tools."),
       _ => None,
     };
     let header = if let Some(note) = note {

@@ -67,6 +67,37 @@ impl Changes {
   }
 }
 
+/// Where the app's own update stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+  not(target_os = "macos"),
+  allow(dead_code, reason = "only macOS builds update themselves")
+)]
+pub enum Update {
+  /// This build does not update itself.
+  Off,
+  /// Nothing has been checked yet.
+  Idle,
+  /// A check runs; it downloads and installs what it finds.
+  Checking,
+  /// The last check found nothing newer.
+  Current,
+  /// The last check could not finish, or cannot replace this copy; the text says why.
+  Failed(String),
+  /// This version is installed and waits for a restart.
+  Ready(String),
+}
+
+impl Update {
+  /// The version that waits for a restart, if one does.
+  pub const fn ready(&self) -> Option<&str> {
+    match self {
+      Self::Ready(version) => Some(version.as_str()),
+      _ => None,
+    }
+  }
+}
+
 /// The state behind the tray and the panel.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppState {
@@ -78,8 +109,8 @@ pub struct AppState {
   pub watch: bool,
   /// The last notice or error, shown in the menu.
   pub notice: Option<String>,
-  /// The version of an update that is installed and waits for a restart.
-  pub update: Option<String>,
+  /// Where the app's own update stands.
+  pub update: Update,
   /// The person's last line.
   pub user_line: String,
   /// The assistant's latest line, streaming (all of it, heard or not).
@@ -115,7 +146,7 @@ impl AppState {
       muted: false,
       watch: false,
       notice: None,
-      update: None,
+      update: Update::Off,
       user_line: String::new(),
       assistant_line: String::new(),
       assistant_lead: 0,

@@ -434,7 +434,7 @@ impl Tray {
     self.mute.set_checked(state.muted);
     self.show_notice(state.notice.as_deref());
     let update_shown = self.update_shown;
-    self.show_update(state.update.as_deref().map(update_label));
+    self.show_update(state.update.ready().map(update_label));
     let active = state.phase.is_active();
     if self.shown.active != active || self.update_shown != update_shown {
       self.shown.active = active;
@@ -490,12 +490,19 @@ impl Tray {
 }
 
 fn tooltip(state: &AppState) -> String {
-  let update = if state.update.is_some() { ", update ready" } else { "" };
+  let update = if state.update.ready().is_some() {
+    ", update ready"
+  } else {
+    ""
+  };
   format!("{APP_NAME}: {}{update}", phase_label(&state.phase, state.muted))
 }
 
 const fn glyph(state: &AppState) -> (Glyph, bool) {
-  (Glyph::for_phase(&state.phase, state.muted), state.update.is_some())
+  (
+    Glyph::for_phase(&state.phase, state.muted),
+    state.update.ready().is_some(),
+  )
 }
 
 /// The icon for `glyph`, drawn once and kept.

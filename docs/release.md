@@ -107,6 +107,7 @@ The updater lives in `crates/noberro-app/src/updater/`.
 
 - There is no setting. Only builds made with `NOBERRO_UPDATES=1` check for updates, so local builds never update.
 - It reads `https://github.com/felipefdl/noberro/releases/latest/download/latest.json`, downloads the tarball for a newer version, and checks its minisign signature. Drafts and prereleases are never the latest release, so only a published stable release reaches it.
+- It checks 15 seconds after launch and every four hours. **Check for updates** in Settings > About wakes the same loop, and the page shows how the last check ended.
 - When an update is ready, the tray menu shows `Restart to update to <version>`. By then the new bundle is installed over the running one; choosing the item quits Noberro and opens the new version.
 - A bundle that cannot be replaced without a password is not updated: a dmg run in place or a translocated copy, a folder or bundle the user cannot write, or a volume other than the temporary folder's. It downloads nothing and logs `update skipped: <reason>` once per run, in `~/Library/Logs/noberro/app.log`.
 

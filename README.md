@@ -27,7 +27,7 @@ Noberro lives in your Mac's menu bar. Ask it to check your coding agents, start 
 - **Two voice providers.** xAI or OpenAI, each with its own key, model, voice, and options. Switch from the menu.
 - **No billing for silence.** With xAI, which bills a voice session by its duration, the connection rests after 20 seconds in which nobody spoke and comes back at your next word, with what was said so far. The panel shows the time, an estimated cost, and how much context the model holds.
 - **Connectors.** Add your own MCP servers over Streamable HTTP or stdio in **Settings > Connectors**. New and imported connectors and their tools start off. Turn on the connector and only the tools you need.
-- **Updates itself.** The latest published release installs in the background, then the menu offers **Restart to update to \<version\>**.
+- **Updates itself.** The latest published release installs in the background, then the menu offers **Restart to update to \<version\>**. To check right away, use **Check for updates** in **Settings > About**.
 
 ## Requirements
 
@@ -119,7 +119,7 @@ noberro serve --bind 0.0.0.0:3040
 noberro setup json --endpoint http://192.168.1.20:3040/mcp
 ```
 
-The menu bar app serves the same endpoint while **Share my agent tools** is on in **Settings > Other clients** (`[endpoint] enabled`, off by default). Choose **Add to an agent**, select a client, and copy its setup command or JSON. You can also copy the token separately.
+The menu bar app serves the same endpoint while **Share my agent tools** is on in **Settings > External apps** (`[endpoint] enabled`, off by default). Choose **Add to an app**, select one, and copy its setup command or JSON. You can also copy the token separately.
 
 ### Tools
 

@@ -14,6 +14,7 @@ use noberro_session::prompts::{Offered, default_instructions};
 
 use super::SettingsView;
 use super::ui;
+use crate::platform;
 
 /// The page's own state.
 pub struct InstructionsPane {
@@ -81,6 +82,22 @@ impl SettingsView {
     }
   }
 
+  /// Puts the built-in prompt back once the person confirms.
+  fn confirm_reset_instructions(window: &Window, cx: &Context<Self>) {
+    // The alert runs a nested event loop: ask from a task, outside this update.
+    cx.spawn_in(window, async move |this, cx| {
+      if platform::confirm(
+        "Replace your instructions?",
+        "The built-in prompt takes the place of your text. You cannot undo it.",
+        "Replace",
+        "Cancel",
+      ) {
+        let _ = this.update_in(cx, |view, window, cx| view.reset_instructions(window, cx));
+      }
+    })
+    .detach();
+  }
+
   fn reset_instructions(&self, window: &mut Window, cx: &mut Context<Self>) {
     self
       .instructions
@@ -106,7 +123,7 @@ impl SettingsView {
     let reset = ui::button("instructions-reset", "Reset to default")
       .disabled(!custom)
       .on_click(move |_, window, cx| {
-        let _ = this.update(cx, |view, cx| view.reset_instructions(window, cx));
+        let _ = this.update(cx, |_, cx| Self::confirm_reset_instructions(window, cx));
       });
     let heading = if custom { "Custom prompt" } else { "Built-in prompt" };
     let toolbar = h_flex()

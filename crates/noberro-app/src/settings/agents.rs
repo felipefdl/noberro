@@ -1,5 +1,5 @@
-//! The Agents page (the agent tools, the screen, the catch-up) and the Other clients page (the endpoint that
-//! shares the agent tools, its token, and the command that adds it to each harness).
+//! The Agents page (the agent tools, the screen, the catch-up) and the External apps page (the endpoint that
+//! shares the agent tools, its token, and the command that adds it to each app).
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
@@ -19,9 +19,10 @@ use noberro_mcp_server::setup::Harness;
 use noberro_mcp_server::token::TokenFile;
 use noberro_session::{Config, provider};
 
-use super::SettingsView;
 use super::ui::{self, Tone};
+use super::{SettingsView, provider_block};
 use crate::app::AppModel;
+use crate::platform;
 
 /// How long a Copy button reads "Copied".
 const COPIED_FOR: Duration = Duration::from_secs(2);
@@ -63,7 +64,7 @@ pub struct AgentsPane {
 impl AgentsPane {
   pub fn new(config: &Config, window: &mut Window, cx: &mut Context<SettingsView>) -> Self {
     let bind = config.endpoint.bind.to_string();
-    let vision = config.screen.vision_model.clone().unwrap_or_default();
+    let vision = config.provider_settings().vision_model.unwrap_or_default();
     let default_vision = provider::info(&config.provider).map_or("", |info| info.vision_model);
     let hc = config.agents.hc.clone();
     let program = config.agents.default_program().unwrap_or_default();
@@ -265,13 +266,24 @@ impl SettingsView {
     rows
   }
 
+  /// Replaces the token once the person confirms.
   fn rotate_token(&mut self, cx: &Context<Self>) {
-    let rotate = self.model.read(cx).controller().spawn_blocking(|| {
-      let file = TokenFile::default_location()?;
-      file.rotate()?;
-      file.load()
-    });
+    let controller = self.model.read(cx).controller().clone();
+    // The alert runs a nested event loop: ask from a task, outside this update.
     self.agents.token_task = Some(cx.spawn(async move |this, cx| {
+      if !platform::confirm(
+        "Replace the token?",
+        "Apps that use the current token lose access until you give them the new one.",
+        "Replace",
+        "Cancel",
+      ) {
+        return;
+      }
+      let rotate = controller.spawn_blocking(|| {
+        let file = TokenFile::default_location()?;
+        file.rotate()?;
+        file.load()
+      });
       let rotated = rotate
         .await
         .map_err(|error| error.to_string())
@@ -281,7 +293,7 @@ impl SettingsView {
           Ok(token) => {
             view.agents.token = Some(Ok(token));
             view.agents.token_note = Some((
-              "New token made. Clients that used the old one need the new command.".to_owned(),
+              "New token made. Apps that used the old one need the new command.".to_owned(),
               Tone::Good,
             ));
           }
@@ -336,9 +348,9 @@ impl SettingsView {
   pub(super) fn commit_vision(&self, cx: &mut Context<Self>) {
     let text = self.agents.vision_input.read(cx).value().trim().to_owned();
     let model = (!text.is_empty()).then_some(text);
-    if model != self.model.read(cx).config().screen.vision_model {
+    if model != self.model.read(cx).config().provider_settings().vision_model {
       self.model.update(cx, |app, cx| {
-        app.edit(|config| config.screen.vision_model = model, cx);
+        app.edit(|config| provider_block(config).vision_model = model, cx);
       });
     }
   }
@@ -357,13 +369,16 @@ impl SettingsView {
       let input = &self.agents.program_input;
       input.update(cx, |input, cx| input.set_value(program, window, cx));
     }
-    let vision = config.screen.vision_model.clone().unwrap_or_default();
+    let vision = config.provider_settings().vision_model.unwrap_or_default();
     let default_vision = provider::info(&config.provider).map_or("", |info| info.vision_model);
     let input = &self.agents.vision_input;
-    if !input.read(cx).focus_handle(cx).is_focused(window) && input.read(cx).value() != vision {
+    // Another provider has its own model: replace the text even while the field has focus, or leaving the field
+    // would save the old provider's model for the new one.
+    let switched = self.agents.vision_placeholder != default_vision;
+    if (switched || !input.read(cx).focus_handle(cx).is_focused(window)) && input.read(cx).value() != vision {
       input.update(cx, |input, cx| input.set_value(vision, window, cx));
     }
-    if self.agents.vision_placeholder != default_vision {
+    if switched {
       default_vision.clone_into(&mut self.agents.vision_placeholder);
       input.update(cx, |input, cx| {
         input.set_placeholder(default_vision.to_owned(), window, cx);
@@ -471,7 +486,7 @@ impl SettingsView {
     vec![permissions, launch, herdr_window, screen]
   }
 
-  pub(super) fn clients_page(&self, this: &WeakEntity<Self>, cx: &App) -> Vec<Div> {
+  pub(super) fn external_apps_page(&self, this: &WeakEntity<Self>, cx: &App) -> Vec<Div> {
     let model = &self.model;
     let config = model.read(cx).config();
     let serve = ui::group(
@@ -482,7 +497,7 @@ impl SettingsView {
           model,
           "serve",
           "Share my agent tools",
-          "Clients can connect while Noberro is running.",
+          "Apps can connect while Noberro is running.",
           config.endpoint.enabled,
           true,
           |config| &mut config.endpoint.enabled,
@@ -494,9 +509,9 @@ impl SettingsView {
       cx,
     );
     let this = this.clone();
-    let add = ui::button("add-to-agent", "Add to an agent").on_click(move |_, window, cx| {
+    let add = ui::button("add-to-app", "Add to an app").on_click(move |_, window, cx| {
       if let Some(view) = this.upgrade() {
-        window.open_dialog(cx, move |dialog, _, cx| Self::agent_dialog(dialog, &view, cx));
+        window.open_dialog(cx, move |dialog, _, cx| Self::setup_dialog(dialog, &view, cx));
       }
     });
     vec![serve, h_flex().flex_none().justify_end().child(add)]
@@ -524,7 +539,7 @@ impl SettingsView {
       (Some((note, tone)), _) => (SharedString::from(note.clone()), *tone),
       (None, Some(Err(error))) => (format!("Could not read the token: {error}").into(), Tone::Bad),
       (None, None) => ("Reading the token".into(), Tone::Muted),
-      (None, Some(Ok(_))) => ("Clients send it with every request.".into(), Tone::Muted),
+      (None, Some(Ok(_))) => ("Apps send it with every request.".into(), Tone::Muted),
     };
     let value = token.as_ref().and_then(|token| token.as_ref().ok()).cloned();
     let copy = ui::button("copy-token", if copied { "Copied" } else { "Copy" })
@@ -551,14 +566,14 @@ impl SettingsView {
     )
   }
 
-  fn agent_dialog(dialog: Dialog, this: &Entity<Self>, cx: &App) -> Dialog {
+  fn setup_dialog(dialog: Dialog, this: &Entity<Self>, cx: &App) -> Dialog {
     let view = this.read(cx);
     let harness = view.agents.harness;
     let options = Harness::ALL
       .into_iter()
       .map(|agent| (agent.id().into(), agent.label().into()))
       .collect();
-    let picker = ui::menu("setup-agent", "Agent", options, harness.id(), {
+    let picker = ui::menu("setup-app", "App", options, harness.id(), {
       let this = this.clone();
       move |id, _, cx| {
         if let Some(agent) = Harness::from_id(&id) {
@@ -611,7 +626,7 @@ impl SettingsView {
       .child(copy);
     let this = this.clone();
     dialog
-      .title("Add to an agent")
+      .title("Add to an app")
       .centered()
       .w(px(560.0))
       .child(

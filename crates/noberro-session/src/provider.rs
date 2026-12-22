@@ -290,7 +290,7 @@ pub struct ProviderInfo {
   pub x_search: bool,
   /// It can change how fast its voice speaks ([`crate::config::ProviderSettings::speed`]).
   pub speed: bool,
-  /// Its best image model, for screen captures ([`crate::config::ScreenSettings::vision_model`]).
+  /// Its best image model, for screen captures ([`crate::config::ProviderSettings::vision_model`]).
   pub vision_model: &'static str,
   /// Its text model for compacting memory and for chat when there is no configured backend model.
   pub text_model: &'static str,

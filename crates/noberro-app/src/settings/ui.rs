@@ -8,10 +8,11 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Selectable as _, h_flex, v_flex};
 use gpui_kit::{
-  AnyElement, App, Div, ElementId, FontWeight, IntoElement, ParentElement as _, SharedString, StyleRefinement,
-  Styled as _, Window, div, prelude::FluentBuilder as _, px,
+  AnyElement, App, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+  StatefulInteractiveElement as _, StyleRefinement, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 
 /// Height of a status line: one line, reserved whether or not it has text, so a message never moves the rows below.
@@ -20,6 +21,8 @@ const STATUS_HEIGHT: f32 = 16.0;
 pub const MENU_WIDTH: f32 = 220.0;
 /// Width of a text field next to its title.
 pub const FIELD_WIDTH: f32 = 220.0;
+/// The widest a tooltip gets before its text wraps, so a long error stays inside the window.
+const TOOLTIP_WIDTH: f32 = 420.0;
 
 /// How a line of help or status reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,15 +76,24 @@ pub fn help(text: impl Into<SharedString>, cx: &App) -> Div {
     .child(text.into())
 }
 
-/// Status under a title: one line of fixed height, cut with an ellipsis, for text that changes.
+/// Status under a title: one line of fixed height, cut with an ellipsis, for text that changes. An error also shows
+/// whole in a tooltip, since its end often says what to do.
 pub fn status(text: impl Into<SharedString>, tone: Tone, cx: &App) -> Div {
-  div()
-    .h(px(STATUS_HEIGHT))
+  let text = text.into();
+  let line = div()
+    .id(text.clone())
     .w_full()
     .text_xs()
     .text_color(tone_color(tone, cx))
     .truncate()
-    .child(text.into())
+    .child(text.clone())
+    .when(tone == Tone::Bad, |line| {
+      line.tooltip(move |window, cx| {
+        let text = text.clone();
+        Tooltip::element(move |_, _| div().max_w(px(TOOLTIP_WIDTH)).child(text.clone())).build(window, cx)
+      })
+    });
+  div().h(px(STATUS_HEIGHT)).w_full().child(line)
 }
 
 /// A row: the title with its help or status on the left, the control on the right, vertically centered.

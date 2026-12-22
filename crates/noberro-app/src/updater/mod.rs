@@ -1,15 +1,18 @@
-//! Self-update. Release builds check GitHub for a newer version, install it over the running bundle, and send
-//! [`UiEvent::UpdateReady`] so the menu offers a restart. There is no setting: every release build updates itself.
-//! Local builds never update, because `NOBERRO_UPDATES` is set only by the release workflow. Only macOS has an
-//! updater; `macos.rs` installs the downloaded bundle, and only where that needs no password or dialog.
+//! Self-update. Release builds check GitHub for a newer version, install it over the running bundle, and report each
+//! step with [`UiEvent::Update`], so the menu offers a restart and Settings shows where it stands. There is no
+//! setting: every release build updates itself. Local builds never update, because `NOBERRO_UPDATES` is set only by
+//! the release workflow. Only macOS has an updater; `macos.rs` installs the downloaded bundle, and only where that
+//! needs no password or dialog.
 
 mod macos;
 
 use std::time::Duration;
 
 use cargo_packager_updater::{Config, UpdaterBuilder, semver::Version};
+use tokio::sync::Notify;
 
 use crate::controller::{Controller, UiEvent, UiSender};
+use crate::state::Update;
 
 /// Manifest the release workflow attaches to every GitHub release.
 const ENDPOINT: &str = "https://github.com/felipefdl/noberro/releases/latest/download/latest.json";
@@ -22,35 +25,62 @@ const FIRST_CHECK: Duration = Duration::from_secs(15);
 const INTERVAL: Duration = Duration::from_hours(4);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_mins(10);
+/// What a person reads when a check fails; the log has the cause.
+const UNFINISHED: &str = "The update did not finish. Check your connection and try again.";
+
+/// Wakes the check loop before its interval ends. One loop does every check, so two never install at once.
+static ASKED: Notify = Notify::const_new();
+
+/// Whether this build updates itself.
+pub fn enabled() -> bool {
+  option_env!("NOBERRO_UPDATES") == Some("1")
+}
+
+/// Checks now instead of at the next interval.
+pub fn check_now() {
+  ASKED.notify_one();
+}
 
 /// Starts the background check loop in release builds. It stops once an update is installed.
 pub fn start(controller: &Controller, ui: UiSender) {
-  if option_env!("NOBERRO_UPDATES") != Some("1") {
+  if !enabled() {
     return;
   }
   let work = controller.clone();
   controller.spawn(async move {
-    tokio::time::sleep(FIRST_CHECK).await;
+    let _ = tokio::time::timeout(FIRST_CHECK, ASKED.notified()).await;
     let mut told = false;
     loop {
-      match work.spawn_blocking(check_and_install).await {
+      let _ = ui.send(UiEvent::Update(Update::Checking));
+      let update = match work.spawn_blocking(check_and_install).await {
         Ok(Ok(Outcome::Ready(version))) => {
           tracing::info!(%version, "update installed; it waits for a restart");
-          let _ = ui.send(UiEvent::UpdateReady(version));
+          let _ = ui.send(UiEvent::Update(Update::Ready(version)));
           return;
         }
-        Ok(Ok(Outcome::Current)) => tracing::debug!("no newer version is published"),
-        // Once per run: the reason holds until the person moves the app, and the loop keeps checking.
+        Ok(Ok(Outcome::Current)) => {
+          tracing::debug!("no newer version is published");
+          Update::Current
+        }
+        // Logged once per run: the reason holds until the person moves the app, and the loop keeps checking.
         Ok(Ok(Outcome::Blocked(reason))) => {
           if !told {
             tracing::warn!("update skipped: {reason}");
             told = true;
           }
+          Update::Failed(format!("Could not update: {reason}"))
         }
-        Ok(Err(error)) => tracing::warn!(%error, "update failed"),
-        Err(error) => tracing::warn!(%error, "update check stopped"),
-      }
-      tokio::time::sleep(INTERVAL).await;
+        Ok(Err(error)) => {
+          tracing::warn!(%error, "update failed");
+          Update::Failed(UNFINISHED.to_owned())
+        }
+        Err(error) => {
+          tracing::warn!(%error, "update check stopped");
+          Update::Failed(UNFINISHED.to_owned())
+        }
+      };
+      let _ = ui.send(UiEvent::Update(update));
+      let _ = tokio::time::timeout(INTERVAL, ASKED.notified()).await;
     }
   });
 }

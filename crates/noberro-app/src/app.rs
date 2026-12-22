@@ -21,7 +21,7 @@ use crate::hud::Hud;
 use crate::media::Media;
 use crate::platform;
 use crate::settings::{self, Focus};
-use crate::state::{AppState, Changes};
+use crate::state::{AppState, Changes, Update};
 use crate::tray::{MenuAction, Tray};
 
 /// How often the config file is checked for outside edits.
@@ -112,6 +112,10 @@ impl AppModel {
 
   /// Adds the tray item, registers the shortcut, serves the endpoint, and starts handling `events`.
   pub fn start(&mut self, mut events: mpsc::UnboundedReceiver<UiEvent>, cx: &mut Context<Self>) {
+    #[cfg(target_os = "macos")]
+    if crate::updater::enabled() {
+      self.state.update(cx, |state, _| state.update = Update::Idle);
+    }
     match Tray::new(self.state.read(cx), &self.config.provider) {
       Ok(tray) => self.tray = Some(tray),
       Err(error) => tracing::error!(%error, "could not add the menu bar item"),
@@ -276,13 +280,7 @@ impl AppModel {
       UiEvent::ProviderChosen { provider, ready } => self.provider_chosen(provider, ready, cx),
       UiEvent::Notice(text) => self.notice(text, cx),
       #[cfg(target_os = "macos")]
-      UiEvent::UpdateReady(version) => {
-        self.state.update(cx, |state, cx| {
-          state.update = Some(version);
-          cx.notify();
-        });
-        self.refresh_tray(cx);
-      }
+      UiEvent::Update(update) => self.set_update(update, cx),
       UiEvent::Remote { generation, listening } => {
         if generation == self.remote_generation && self.remote.is_some() {
           self.remote_status = match listening {
@@ -608,8 +606,24 @@ impl AppModel {
     }
   }
 
+  /// Checks for a newer version now; the answer arrives as a [`UiEvent::Update`].
+  pub fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+    self.set_update(Update::Checking, cx);
+    #[cfg(target_os = "macos")]
+    crate::updater::check_now();
+  }
+
+  fn set_update(&mut self, update: Update, cx: &mut Context<Self>) {
+    self.state.update(cx, |state, cx| {
+      state.update = update;
+      cx.notify();
+    });
+    self.refresh_tray(cx);
+    cx.notify();
+  }
+
   /// Opens the installed update once this process has exited, then quits as Quit does.
-  fn restart_to_update(&mut self, cx: &mut Context<Self>) {
+  pub fn restart_to_update(&mut self, cx: &mut Context<Self>) {
     match platform::relaunch() {
       Ok(()) => self.quit(cx),
       Err(error) => tracing::warn!(%error, "restart failed"),

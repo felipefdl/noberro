@@ -31,6 +31,7 @@ icon_assets!(
     FileText,
     FolderOpen,
     Globe,
+    Info,
     Loader,
     MessageCircle,
     Mic,
