@@ -66,7 +66,7 @@ A short tone plays when voice opens, so you know Noberro is listening before the
 
 Ask by voice, "Have the billing agent fix the failed test." Later, open chat on your paired iPhone and type "What did it find?" You can read the answer without starting voice. Open voice again on any device to follow up.
 
-The menu bar app saves the last 200 completed transcript lines, including spoken turns, as plain text in `noberro/conversation.json` beside `config.toml`. It restores recent context when it restarts. The model gets a bounded excerpt, not the full history. Starting a new conversation clears the saved transcript and context for everyone connected to that computer. It does not stop your agents.
+The menu bar app saves the last 200 completed transcript lines, including spoken turns, as plain text in `noberro/conversation.json` beside `config.toml`. It restores recent context when it restarts. The model gets a bounded excerpt, not the full history. After 12 hours without a new line, the model no longer gets the old ones and starts from what your agents are doing now; chat still shows them. Starting a new conversation clears the saved transcript and context for everyone connected to that computer. It does not stop your agents.
 
 ## The `noberro` command
 

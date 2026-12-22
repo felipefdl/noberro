@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use super::{ProviderEvent, ProviderTool, SessionSetup, ToolUpdate, VoiceProvider, openai, responses, xai};
+use super::{ProviderEvent, ProviderTool, Record, SessionSetup, ToolUpdate, VoiceProvider, openai, responses, xai};
 use crate::audio::Pcm;
 use crate::util::{BoxFuture, Task};
 
@@ -122,8 +122,8 @@ impl VoiceProvider for Chat {
     self.send(Command::Context(text));
   }
 
-  fn send_history(&self, text: String) {
-    self.send(Command::History(text));
+  fn send_history(&self, record: Record) {
+    self.send(Command::History(record.text));
   }
 
   fn send_instructions(&self, text: String) {

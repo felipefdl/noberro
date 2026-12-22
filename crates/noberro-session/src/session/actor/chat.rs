@@ -7,7 +7,6 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use super::{Actor, Internal, Opener, Phase, ProviderEvent, RestState, Role, Task, Turns, VoiceProvider};
-use crate::prompts;
 
 /// Includes listing tools, connecting, and the model's tool calls. A stalled turn must eventually release voice.
 const TURN_TIMEOUT: Duration = Duration::from_secs(180);
@@ -23,7 +22,7 @@ enum Voice {
 pub(super) struct ChatTurn {
   /// Taken exactly once, on Ready.
   request: Option<String>,
-  /// The running record before the request. The request itself goes only in the user message.
+  /// The prompt section with the running record before the request. The request itself goes only in the user message.
   previous: Option<String>,
   voice: Voice,
   _deadline: Task,
@@ -31,9 +30,9 @@ pub(super) struct ChatTurn {
 
 impl ChatTurn {
   pub(super) fn append_history(&self, instructions: &mut String) {
-    if let Some(record) = &self.previous {
+    if let Some(section) = &self.previous {
       instructions.push_str("\n\n");
-      instructions.push_str(&prompts::running_section(record));
+      instructions.push_str(section);
     }
   }
 
@@ -70,9 +69,10 @@ impl Actor {
     self.generation += 1;
     let generation = self.generation;
     let internal = self.internal.clone();
+    self.begin_record();
     self.chat = Some(ChatTurn {
       request: Some(text.clone()),
-      previous: self.memory.running_history(),
+      previous: self.memory.running_section(),
       voice: self.provider.take().map_or(Voice::Off, Voice::Resume),
       _deadline: Task::spawn(async move {
         tokio::time::sleep(TURN_TIMEOUT).await;
@@ -83,10 +83,12 @@ impl Actor {
     self.sync_herdr_app();
     self.new_turn();
     self.turns.front_moved = None;
+    if self.turns.front_told.is_none() {
+      // As voice opens: the prompt names the agent in front, and nobody just moved.
+      self.check_front(true);
+    }
     self.turns.opening_key = key;
-    self.begin_record();
-    self.user_said(&text);
-    self.line(Role::User, text, true);
+    self.user_said(text);
     self.sync_tools();
     Ok(())
   }
@@ -165,7 +167,11 @@ impl Actor {
     self.new_turn();
     match chat.voice {
       Voice::Off => {
-        self.turns = Turns::default();
+        // The next message is told of another agent in front only when the person moved after this one.
+        self.turns = Turns {
+          front_told: self.turns.front_told.take(),
+          ..Turns::default()
+        };
         self.deliver_idle_updates();
       }
       Voice::Start(opener) => self.begin_voice(opener),
@@ -175,6 +181,9 @@ impl Actor {
       }
       Voice::Resume(provider) => {
         self.provider = Some(provider.clone());
+        // The typed turn took the news of a move, and its prompt named the agent in front.
+        self.turns.front_moved = None;
+        self.drop_front_note();
         self.turns.assistant_turn_open = false;
         self.turns.assistant_spoke = false;
         self.last_speech = Instant::now();
@@ -206,7 +215,7 @@ impl Actor {
       };
       if let Some(log) = self.memory.log() {
         log.app(&held.update.text);
-        log.assistant(&text);
+        log.assistant(self.next_line + 1, &text);
       }
       self.line(Role::Assistant, text, true);
     }

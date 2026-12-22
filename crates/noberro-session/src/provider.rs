@@ -19,6 +19,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::audio::Pcm;
+use crate::session::Role;
 use crate::util::BoxFuture;
 
 /// Times a provider's wire events for the detailed log ([`crate::logging`]): since the connection opened and since
@@ -183,6 +184,15 @@ pub enum ProviderEvent {
 /// without a word leaves the session waiting for a connection that never comes.
 pub(crate) const CRASHED: &str = "the connection crashed";
 
+/// The running conversation before a new connection.
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub struct Record {
+  /// Recent speech, typed turns, tool calls with shortened results, and app messages.
+  pub text: String,
+  /// Spoken and typed entries from the same log, including any interruption marks.
+  pub said: Vec<(Role, String)>,
+}
+
 /// A realtime conversation or one text-only turn.
 pub trait VoiceProvider: Send + Sync {
   /// Opens the connection (closing any open one) and returns its events, which end with [`ProviderEvent::Closed`].
@@ -197,11 +207,13 @@ pub trait VoiceProvider: Send + Sync {
   /// App context the model takes in without answering it (the agent the person put in front): nothing is spoken for
   /// it, and the answers that follow have it.
   fn send_context(&self, text: String);
-  /// The conversation so far as text, for the connections after the first: a provider whose service may lose the
-  /// conversation it resumes keeps it where the next connection's model reads it. A newer text replaces the older.
-  fn send_history(&self, text: String);
-  /// The system prompt again, for the connections after the first: replaces [`SessionSetup::instructions`] once the
-  /// memory in it was rewritten while the conversation is open.
+  /// The instructions now state the latest [`VoiceProvider::send_context`]. A provider that keeps the note in its
+  /// instructions forgets it. One that added it to the conversation cannot take it back.
+  fn clear_context(&self) {}
+  /// Supplies the conversation so far before connecting. An empty record clears the old one.
+  fn send_history(&self, record: Record);
+  /// Replaces [`SessionSetup::instructions`] before every connection after the first, with the memory's dates
+  /// as they are then.
   fn send_instructions(&self, text: String);
   /// The output of a function call.
   fn send_function_output(&self, call_id: String, output: String);

@@ -5,6 +5,7 @@ use std::io::{self, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use jiff::ZonedDateTime;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::TranscriptLine;
@@ -56,18 +57,22 @@ impl History {
     let Some(path) = self.path.clone() else {
       return 0;
     };
-    let Ok(Ok(lines)) = tokio::task::spawn_blocking(move || load(&path)).await else {
-      self.status(
-        false,
-        Some("Couldn't read the saved conversation on this computer.".to_owned()),
-      );
-      return 0;
+    let (lines, modified) = match tokio::task::spawn_blocking(move || load(&path)).await {
+      Ok(Ok(saved)) => saved,
+      Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => return 0,
+      _ => {
+        self.status(
+          false,
+          Some("Couldn't read the saved conversation on this computer.".to_owned()),
+        );
+        return 0;
+      }
     };
     let Some(last) = lines.last() else {
       return 0;
     };
     let last_id = last.id;
-    memory.restore(&lines);
+    memory.restore(&lines, modified);
     self
       .state
       .send_modify(|state| state.lines = lines.into_iter().map(Arc::new).collect());
@@ -149,12 +154,10 @@ async fn write_changes(path: Arc<PathBuf>, state: watch::Sender<ChatState>, mut 
   }
 }
 
-fn load(path: &Path) -> io::Result<Vec<TranscriptLine>> {
-  let file = match std::fs::File::open(path) {
-    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-    result => result?,
-  };
-  if file.metadata()?.len() > 13_000_000 {
+fn load(path: &Path) -> io::Result<(Vec<TranscriptLine>, ZonedDateTime)> {
+  let file = std::fs::File::open(path)?;
+  let metadata = file.metadata()?;
+  if metadata.len() > 13_000_000 {
     return Err(io::ErrorKind::InvalidData.into());
   }
   let lines: Vec<TranscriptLine> = serde_json::from_reader(io::BufReader::new(file))?;
@@ -167,7 +170,8 @@ fn load(path: &Path) -> io::Result<Vec<TranscriptLine>> {
   {
     return Err(io::ErrorKind::InvalidData.into());
   }
-  Ok(lines)
+  let modified = ZonedDateTime::try_from(metadata.modified()?).map_err(io::Error::other)?;
+  Ok((lines, modified))
 }
 
 fn save(path: &Path, lines: &[Arc<TranscriptLine>]) -> io::Result<()> {
@@ -231,7 +235,27 @@ mod tests {
     restored.clear();
     restored.flush().await;
     assert_eq!(*chat.borrow(), ChatState::default());
-    assert_eq!(load(&path).unwrap(), Vec::<TranscriptLine>::new());
+    assert_eq!(load(&path).unwrap().0, Vec::<TranscriptLine>::new());
+  }
+
+  #[tokio::test]
+  async fn an_old_file_restores_chat_lines_but_not_prompt_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("conversation.json");
+    let lines = [Arc::new(line(7, Role::User, "Check xvan.", true))];
+    save(&path, &lines).unwrap();
+    let week_ago = std::time::SystemTime::now() - std::time::Duration::from_hours(7 * 24);
+    std::fs::File::options()
+      .write(true)
+      .open(&path)
+      .unwrap()
+      .set_modified(week_ago)
+      .unwrap();
+    let (history, chat) = History::new(Some(path));
+    let mut memory = Memory::default();
+    assert_eq!(history.restore(&mut memory).await, 7);
+    assert_eq!(chat.borrow().lines, lines);
+    assert!(memory.prompt_sections().is_none());
   }
 
   #[tokio::test]

@@ -18,7 +18,7 @@ use noberro_session::prompts::{
   default_instructions, updates_section,
 };
 use noberro_session::provider::{
-  ProviderEvent, ProviderFactory, ProviderTool, SessionSetup, TextProvider, ToolUpdate, VoiceProvider,
+  ProviderEvent, ProviderFactory, ProviderTool, Record, SessionSetup, TextProvider, ToolUpdate, VoiceProvider,
 };
 use noberro_session::tone::StartTone;
 use noberro_session::tools::{CallResult, Listing, Mention, SourceFactory, SourceTool, ToolSource, WatchReply};
@@ -41,10 +41,12 @@ enum Sent {
     output: String,
   },
   Tools,
-  /// The conversation so far, before a later connection.
-  History(String),
+  /// The conversation so far and the number of connects before it arrived.
+  History(Record, usize),
   /// The system prompt again, before a later connection.
   Instructions(String),
+  /// The latest context no longer holds.
+  ContextCleared,
   Disconnect,
   Ack(String),
   Close,
@@ -151,8 +153,12 @@ impl VoiceProvider for FakeProvider {
     self.tool_updates.send(update).unwrap();
   }
 
-  fn send_history(&self, text: String) {
-    self.record(Sent::History(text));
+  fn send_history(&self, record: Record) {
+    self.record(Sent::History(record, self.connects.lock().unwrap().len()));
+  }
+
+  fn clear_context(&self) {
+    self.record(Sent::ContextCleared);
   }
 
   fn send_instructions(&self, text: String) {
@@ -372,6 +378,8 @@ struct FakeSource {
   updates: Option<tokio::sync::Mutex<mpsc::UnboundedReceiver<Vec<String>>>>,
   /// The agents that exist, most recently active first (the agents source only).
   agents: Vec<Mention>,
+  /// What its guidance says is so now; empty for none.
+  context: Arc<Mutex<String>>,
 }
 
 impl ToolSource for FakeSource {
@@ -462,7 +470,7 @@ impl ToolSource for FakeSource {
   }
 
   fn context(&self) -> BoxFuture<'_, Option<String>> {
-    let context = (self.key == "agents").then(|| "Projects with agents now: web, api.".to_owned());
+    let context = Some(self.context.lock().unwrap().clone()).filter(|context| !context.is_empty());
     Box::pin(std::future::ready(context))
   }
 
@@ -569,6 +577,7 @@ impl SourceFactory for FakeSources {
           .as_ref()
           .map(|_| tokio::sync::Mutex::new(mpsc::unbounded_channel().1)),
         agents: Vec::new(),
+        context: Arc::default(),
       }));
     }
     sources
@@ -641,6 +650,8 @@ struct Harness {
   providers: Arc<FakeProviders>,
   events: broadcast::Receiver<SessionEvent>,
   updates: mpsc::UnboundedSender<Vec<String>>,
+  /// What the agents source says is so now.
+  context: Arc<Mutex<String>>,
 }
 
 /// Where the fake audio puts the sender of the microphone it opened.
@@ -691,6 +702,7 @@ fn harness(options: Options) -> Harness {
     },
   ];
   agent_tools.extend(options.tools);
+  let context = Arc::new(Mutex::new("Projects with agents now: web, api.".to_owned()));
   let agents: Arc<dyn ToolSource> = Arc::new(FakeSource {
     key: "agents".to_owned(),
     label: "agents".to_owned(),
@@ -700,6 +712,7 @@ fn harness(options: Options) -> Harness {
     instructions: "Agents are coding programs.",
     updates: Some(tokio::sync::Mutex::new(updates_rx)),
     agents: options.agents,
+    context: context.clone(),
   });
   let home: Arc<dyn ToolSource> = Arc::new(FakeSource {
     key: "home".to_owned(),
@@ -714,6 +727,7 @@ fn harness(options: Options) -> Harness {
     instructions: "Lights are in rooms.",
     updates: None,
     agents: Vec::new(),
+    context: Arc::default(),
   });
   let secrets: Arc<dyn Secrets> = Arc::new(if options.key {
     MemorySecrets::with([("api-key/xai", "test-key"), ("api-key/openai", "test-key")])
@@ -745,6 +759,7 @@ fn harness(options: Options) -> Harness {
     providers,
     events,
     updates,
+    context,
   }
 }
 
@@ -1184,11 +1199,40 @@ async fn chat_during_voice_holds_the_microphone_and_resumes_with_the_silent_answ
   settle().await;
   assert_eq!(voice.connect_times().len(), 2);
   assert_eq!(voice.audio(), [(true, 73)]);
-  assert!(voice.sent().iter().any(|event| matches!(event, Sent::History(text)
-    if text.contains("User: What is it doing?") && text.contains("Assistant: Testing invoices."))));
+  let record = latest_record(&voice);
+  assert!(record.text.contains("User: What is it doing?"));
+  assert!(record.text.contains("Assistant: Testing invoices."));
   assert!(texts(&voice).is_empty() && follow_ups(&voice).is_empty());
   assert_eq!(phases_and_notices(&mut events), Vec::<SessionEvent>::new());
   assert_eq!(h.session.phase(), Phase::Listening);
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_resumes_with_the_spoken_exchange_and_the_typed_turn_including_its_tool_result() {
+  let (mut h, voice) = live_conversation().await;
+  exchange(&mut h, &voice, "Who has billing?", "The web agent.").await;
+  h.session.chat("How many are working?".to_owned()).await.unwrap();
+  settle().await;
+  let chat = h.providers.chat();
+  call(&chat, "check", "check_agents", &json!({}));
+  tokio::time::sleep(Duration::from_secs(2)).await;
+  assert!(output(&chat, "check").contains("Two agents are working."));
+  assistant_says(&chat, "Two.");
+  settle().await;
+
+  assert_eq!(voice.connect_times().len(), 2);
+  let record = latest_record(&voice);
+  assert!(record.text.contains("Tool check_agents"));
+  assert!(record.text.contains("Two agents are working."));
+  assert_eq!(
+    said(&record),
+    [
+      (Role::User, "Who has billing?"),
+      (Role::Assistant, "The web agent."),
+      (Role::User, "How many are working?"),
+      (Role::Assistant, "Two."),
+    ]
+  );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1232,6 +1276,7 @@ async fn resetting_during_chat_discards_late_events_and_reopens_voice_empty() {
   assert_eq!(*state.borrow(), noberro_session::ChatState::default());
   let voice = h.providers.last();
   assert!(!voice.setup.instructions.contains("A private question"));
+  assert!(!voice.sent().iter().any(|sent| matches!(sent, Sent::History(..))));
   assert_eq!(h.session.phase(), Phase::Listening);
   exchange(&mut h, &voice, "Start over", "All right.").await;
   assert!(state.borrow().lines[0].id > last);
@@ -1263,6 +1308,22 @@ async fn chat_failure_is_not_retried_and_voice_requested_during_chat_starts_afte
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_next_chat_turn_keeps_long_messages_and_line_breaks() {
+  let h = harness(Options::default());
+  let long = "é".repeat(2_000);
+  let lines = "Check web.\n\n# Billing\n- Keep the tests.";
+  for text in [long.as_str(), lines, "What did I ask?"] {
+    h.session.chat(text.to_owned()).await.unwrap();
+    settle().await;
+    assistant_says(&h.providers.chat(), "All right.");
+    settle().await;
+  }
+  let last = h.providers.chat();
+  assert!(last.setup.instructions.contains(&long));
+  assert!(last.setup.instructions.contains(lines));
+}
+
+#[tokio::test(start_paused = true)]
 async fn chat_never_interrupts_speech_and_a_reload_does_not_replay_the_request() {
   let mut h = harness(Options::default());
   let voice = h.talk().await;
@@ -1284,7 +1345,17 @@ async fn chat_never_interrupts_speech_and_a_reload_does_not_replay_the_request()
   assert_eq!(h.providers.chats.lock().unwrap().len(), 1);
   let next = h.providers.last();
   assert!(next.setup.delegation.is_some());
-  assert!(next.setup.instructions.contains("Sent to web."));
+  assert!(!next.setup.instructions.contains("Sent to web."));
+  assert!(matches!(next.sent().first(), Some(Sent::History(_, 0))));
+  assert_eq!(
+    said(&latest_record(&next)),
+    [
+      (Role::User, "Which one?"),
+      (Role::Assistant, "Web."),
+      (Role::User, "Ask it to continue."),
+      (Role::Assistant, "Sent to web."),
+    ]
+  );
   assert_eq!(texts(&next), Vec::<String>::new());
   assert_eq!(h.session.phase(), Phase::Listening);
 }
@@ -2539,6 +2610,7 @@ fn settings_harness(config: Config, clipboard: bool) -> Harness {
     session,
     providers,
     updates: mpsc::unbounded_channel().0,
+    context: Arc::default(),
   }
 }
 
@@ -2810,12 +2882,85 @@ async fn chat_offers_agent_interruption_only_with_write_access() {
   }
 }
 
+const PADDED: &str = "Summarize your changes: what was added, what was removed, what was refactored, and what is \
+still open. Do not change any code.";
+
+#[tokio::test(start_paused = true)]
+async fn a_message_that_asks_for_much_more_than_the_person_did_is_sent_back_once() {
+  let mut h = with_send_message(base_config());
+  let provider = h.talk().await;
+  let send = |id: &str, text: &str| {
+    call(&provider, id, "send_message", &json!({"agent": "web", "text": text}));
+  };
+  provider.emit(ProviderEvent::UserTranscript(
+    "Ask web to sum up its changes.".to_owned(),
+  ));
+  send("c1", PADDED);
+  settle().await;
+  let declined = output(&provider, "c1");
+  assert!(
+    declined.starts_with("Not run") && declined.contains("\"Ask web to sum up its changes.\""),
+    "{declined}"
+  );
+  send("c2", PADDED);
+  sent().await;
+  assert!(output(&provider, "c2").starts_with("Sent."), "the model stands by it");
+
+  provider.emit(ProviderEvent::UserTranscript("Tell it to commit.".to_owned()));
+  send("c3", "Commit your changes.");
+  sent().await;
+  assert!(output(&provider, "c3").starts_with("Sent."), "as short as it was said");
+
+  // The agent is named in a second utterance: both count as what was asked.
+  provider.emit(ProviderEvent::UserTranscript(format!("Now this one. {PADDED}")));
+  provider.emit(ProviderEvent::UserTranscript("The one in front.".to_owned()));
+  send("c4", PADDED);
+  sent().await;
+  assert!(output(&provider, "c4").starts_with("Sent."));
+}
+
+/// Waits out the second the fake `send_message` takes.
+async fn sent() {
+  tokio::time::sleep(Duration::from_secs(2)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_typed_turn_and_a_delegating_provider_send_long_messages_at_once() {
+  let h = with_send_message(base_config());
+  h.session
+    .chat("Ask web to sum up its changes.".to_owned())
+    .await
+    .unwrap();
+  settle().await;
+  let chat = h.providers.chat();
+  call(&chat, "c1", "send_message", &json!({"agent": "web", "text": PADDED}));
+  sent().await;
+  assert!(output(&chat, "c1").starts_with("Sent."));
+
+  let mut config = base_config();
+  config.provider = "openai".to_owned();
+  let mut h = with_send_message(config);
+  let provider = h.talk().await;
+  provider.emit(ProviderEvent::UserTranscript(
+    "Ask web to sum up its changes.".to_owned(),
+  ));
+  call(
+    &provider,
+    "c1",
+    "send_message",
+    &json!({"agent": "web", "text": PADDED}),
+  );
+  sent().await;
+  assert!(output(&provider, "c1").starts_with("Sent."));
+}
+
 #[tokio::test]
 async fn a_correction_stops_a_pending_agent_interruption() {
   let mut h = settings_harness(settings_config("openai"), true);
   let provider = h.talk().await;
   provider.emit(ProviderEvent::Working(true));
   provider.emit(ProviderEvent::UserTranscript("No, let it finish.".to_owned()));
+  provider.emit(ProviderEvent::UserTranscript("And check the tests.".to_owned()));
   call(&provider, "interrupt", "interrupt_agent", &json!({"agent": "t1"}));
   h.until(
     Duration::from_secs(5),
@@ -2824,7 +2969,7 @@ async fn a_correction_stops_a_pending_agent_interruption() {
   .await;
   let declined = output(&provider, "interrupt");
   assert!(
-    declined.starts_with("Not run") && declined.contains("let it finish"),
+    declined.starts_with("Not run") && declined.contains("No, let it finish. And check the tests."),
     "{declined}"
   );
   h.session.shutdown().await;
@@ -2970,7 +3115,7 @@ async fn a_live_voice_prompt_change_waits_for_the_tool_and_the_speaker_then_resu
   assert_eq!(h.providers.opened().len(), 1);
   assert_eq!(provider.connect_times().len(), 2);
   assert!(provider.sent().iter().any(|sent| {
-    matches!(sent, Sent::History(text) if text.contains("User: How is web?\nAssistant: Web is working."))
+    matches!(sent, Sent::History(record, _) if record.text.contains("User: How is web?\nAssistant: Web is working."))
   }));
   let report = "web: Ada finished. Should login support passkeys?";
   let decision = "web needs a decision on passkey support.";
@@ -3223,6 +3368,38 @@ async fn announce(h: &mut Harness, update: &str) -> Arc<FakeProvider> {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_announcement_lost_with_its_connection_is_told_again() {
+  let (mut h, _device, _mic) = watching_with_audio().await;
+  let provider = announce(&mut h, "web: Ada finished the login fix.").await;
+  provider.emit(ProviderEvent::AssistantDelta("Ada fin".to_owned()));
+  settle().await;
+  provider.emit(ProviderEvent::Closed(None));
+  reconnected(&mut h).await;
+  tokio::time::sleep(Duration::from_secs(10)).await;
+  let told = follow_ups(&provider);
+  assert_eq!(told.len(), 2, "{told:?}");
+  assert!(told[1].contains("- web: Ada finished the login fix."));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_announcement_still_waiting_for_its_first_connection_is_told_once() {
+  let (mut h, _device, _mic) = watching_with_audio().await;
+  h.providers.mode.store(REFUSE, Ordering::SeqCst);
+  h.updates
+    .send(vec!["web: Ada finished the login fix.".to_owned()])
+    .unwrap();
+  h.phase(Phase::Reconnecting).await;
+  h.providers.mode.store(READY, Ordering::SeqCst);
+  reconnected(&mut h).await;
+  tokio::time::sleep(Duration::from_secs(10)).await;
+  assert_eq!(
+    follow_ups(&h.providers.last()).len(),
+    1,
+    "the provider still holds the first"
+  );
+}
+
+#[tokio::test(start_paused = true)]
 async fn watching_without_an_update_never_connects_or_opens_the_microphone() {
   let (h, _device, mic) = watching_with_audio().await;
   tokio::time::sleep(Duration::from_secs(600)).await;
@@ -3433,6 +3610,66 @@ async fn barge_in_freezes_the_text_where_the_audio_stopped() {
   assert!(quarter < ANSWER.chars().count() / 2);
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_record_marks_only_unheard_words_during_streaming_and_after_turn_done() {
+  for (done, typed, heard) in [
+    (false, false, 24_000),
+    (true, false, 24_000),
+    (false, true, 24_000),
+    (true, false, 96_000),
+  ] {
+    let (device, mic) = audio();
+    device.hear(0);
+    let mut h = harness(Options {
+      audio: Some((device.clone(), mic)),
+      ..Options::default()
+    });
+    let provider = h.talk().await;
+    provider.emit(ProviderEvent::AssistantDelta(ANSWER.to_owned()));
+    provider.emit(ProviderEvent::Audio(vec![0; 96_000]));
+    if done {
+      provider.emit(ProviderEvent::TurnDone);
+    }
+    settle().await;
+    device.hear(heard);
+    let chars = *spoken(&mut h, Duration::from_millis(300)).await.last().unwrap();
+    if typed {
+      h.session.send_text("Check billing.".to_owned()).await;
+    } else {
+      provider.emit(ProviderEvent::UserSpeechStarted);
+    }
+    settle().await;
+    // By the second flush the device has advanced past the dropped audio.
+    device.hear(96_000);
+    if !done {
+      provider.emit(ProviderEvent::TurnDone);
+    }
+    provider.emit(ProviderEvent::Closed(None));
+    reconnected(&mut h).await;
+    let record = latest_record(&provider);
+    let words = said(&record);
+    let (role, answer) = words[0];
+    assert_eq!(role, Role::Assistant);
+    assert!(record.text.starts_with(&format!("Assistant: {answer}")));
+    assert_eq!(h.session.chat_state().borrow().lines[0].text, ANSWER);
+    if typed {
+      assert_eq!(words[1], (Role::User, "Check billing."));
+    }
+    if heard == 96_000 {
+      assert_eq!(answer, ANSWER);
+    } else {
+      assert!(chars > 0 && chars < ANSWER.len());
+      let (start, rest) = ANSWER.split_at(chars);
+      assert!(
+        answer.starts_with(start.trim_end()) && answer.contains(rest.trim_start()),
+        "{answer}"
+      );
+      assert_ne!(answer, ANSWER);
+    }
+    h.session.shutdown().await;
+  }
+}
+
 // MARK: Settings changed mid-conversation
 
 #[tokio::test(start_paused = true)]
@@ -3458,6 +3695,12 @@ async fn a_voice_change_waits_for_the_answer_to_end_and_reopens() {
   h.phase(Phase::Listening).await;
   let reopened = h.providers.last();
   assert_eq!(reopened.setup.voice, "ara");
+  assert!(!reopened.setup.instructions.contains("Three agents finished"));
+  assert!(matches!(reopened.sent().first(), Some(Sent::History(_, 0))));
+  assert_eq!(
+    latest_record(&reopened).text,
+    "User: How are my agents?\nAssistant: Three agents finished"
+  );
 }
 
 #[tokio::test(start_paused = true)]
@@ -4121,6 +4364,70 @@ mod herdr_window {
   }
 
   #[tokio::test]
+  async fn a_typed_message_claims_a_move_only_after_the_person_moved() {
+    let window = FakeWindow::new();
+    window.front("t-web");
+    let (mut h, _device) = window_harness(&window, false);
+    h.session.chat("What did it find?".to_owned()).await.unwrap();
+    let first = h.providers.chat();
+    eventually("the typed text", || !texts(&first).is_empty()).await;
+    assert_eq!(contexts(&first), Vec::<String>::new(), "nobody moved");
+    call(
+      &mut h,
+      &first,
+      "send_message",
+      json!({"agent": "api", "text": "Go ahead."}),
+    )
+    .await;
+    assert!(output(&first, "call-send_message").starts_with("Sent."));
+    assistant_says(&first, "Sent to api.");
+    let mut view = h.session.chat_state();
+    view.wait_for(|state| !state.busy).await.unwrap();
+
+    h.session.chat("And now?".to_owned()).await.unwrap();
+    let second = h.providers.chat();
+    eventually("the typed text", || !texts(&second).is_empty()).await;
+    assert_eq!(contexts(&second), Vec::<String>::new(), "still the same agent in front");
+    assistant_says(&second, "It works.");
+    view.wait_for(|state| !state.busy).await.unwrap();
+
+    window.front("t-api");
+    h.session.chat("Run the tests.".to_owned()).await.unwrap();
+    let third = h.providers.chat();
+    eventually("the typed text", || !texts(&third).is_empty()).await;
+    let told = contexts(&third);
+    assert!(
+      told.len() == 1 && told[0].contains("the omp agent in api"),
+      "moved since the last message: {told:?}"
+    );
+  }
+
+  #[tokio::test]
+  async fn a_new_connection_withdraws_the_note_of_an_earlier_turn_only() {
+    let window = FakeWindow::new();
+    let (mut h, _device, provider) = opened_with_web_in_front(&window, false).await;
+    window.front("t-api");
+    speak(&window, &provider).await;
+    eventually("a note", || !contexts(&provider).is_empty()).await;
+    provider.emit(ProviderEvent::Closed(None));
+    reconnected(&mut h).await;
+    eventually("the prompt again", || provider.sent().contains(&Sent::Tools)).await;
+    assert!(
+      !provider.sent().contains(&Sent::ContextCleared),
+      "the person moved in this very turn"
+    );
+
+    speak(&window, &provider).await;
+    provider.emit(ProviderEvent::Closed(None));
+    reconnected(&mut h).await;
+    eventually("the note withdrawn", || provider.sent().contains(&Sent::ContextCleared)).await;
+    let sent = provider.sent();
+    let cleared = sent.iter().position(|sent| *sent == Sent::ContextCleared);
+    let prompt = sent.iter().rposition(|sent| *sent == Sent::Tools);
+    assert!(cleared < prompt, "the prompt that names the agent follows: {sent:?}");
+  }
+
+  #[tokio::test]
   async fn an_agent_start_agent_put_in_front_draws_no_note() {
     let window = FakeWindow::new();
     let (mut h, _device, provider) = opened_with_web_in_front(&window, false).await;
@@ -4380,7 +4687,15 @@ async fn the_speaking_speed_opens_with_the_session_and_a_change_waits_for_a_quie
     })
     .await;
     h.phase(Phase::Listening).await;
-    assert_eq!(h.providers.last().setup.speed.value(), 0.75);
+    let reopened = h.providers.last();
+    assert_eq!(reopened.setup.speed.value(), 0.75);
+    assert!(matches!(reopened.sent().first(), Some(Sent::History(_, 0))));
+    assert_eq!(
+      said(&latest_record(&reopened)),
+      [(Role::Assistant, "Three agents finished")]
+    );
+    assert!(!reopened.setup.instructions.contains("Three agents finished"));
+    assert_eq!(h.providers.compactions(), Vec::<String>::new());
   }
 }
 
@@ -4739,6 +5054,85 @@ async fn an_announced_update_wakes_a_resting_connection() {
   let told = follow_ups(&provider);
   assert_eq!(told.len(), 1);
   assert!(told[0].contains("- web: Ada finished."));
+  assert!(
+    !provider
+      .sent()
+      .iter()
+      .any(|sent| matches!(sent, Sent::History(record, _) if record.text.contains("Ada finished"))),
+    "the record of what was said does not hold news still to be told"
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_comes_back_gets_the_prompt_as_things_are_now() {
+  let mut h = harness(Options::default());
+  let provider = h.talk().await;
+  assert!(
+    provider
+      .setup
+      .instructions
+      .contains("Projects with agents now: web, api.")
+  );
+  "Projects with agents now: billing.".clone_into(&mut h.context.lock().unwrap());
+  tokio::time::sleep(Duration::from_secs(21)).await;
+  assert!(rested(&provider));
+  h.session.send_text("How is billing?".to_owned()).await;
+  let update = provider.next_tool_update().await;
+  assert!(update.instructions.contains("Projects with agents now: billing."));
+  assert!(!update.instructions.contains("web, api."));
+  assert_eq!(update.tools, provider.setup.tools);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drop_while_the_person_speaks_keeps_their_words_and_leaves_nothing_stuck() {
+  let (mut h, _device, mic) = with_microphone(base_config());
+  h.session.set_watch(true).await;
+  let provider = h.talk().await;
+  provider.emit(ProviderEvent::UserSpeechStarted);
+  settle().await;
+  let before = provider.audio().len();
+  provider.emit(ProviderEvent::Closed(None));
+  h.phase(Phase::Reconnecting).await;
+  for word in 1..=3 {
+    mic_chunk(&mic, word).await;
+  }
+  reconnected(&mut h).await;
+  settle().await;
+  assert_eq!(provider.audio().split_off(before), [(true, 1), (true, 2), (true, 3)]);
+
+  h.updates.send(vec!["web: Ada finished.".to_owned()]).unwrap();
+  tokio::time::sleep(Duration::from_secs(10)).await;
+  assert_eq!(follow_ups(&provider).len(), 1, "nobody speaks any more");
+  assistant_says(&provider, "Ada finished.");
+  settle().await;
+  h.session.chat("Which project?".to_owned()).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drop_while_the_backend_works_leaves_nothing_stuck() {
+  let mut config = base_config();
+  config.provider = "openai".to_owned();
+  let mut h = harness(Options {
+    config,
+    ..Options::default()
+  });
+  let provider = h.talk().await;
+  provider.emit(ProviderEvent::Working(true));
+  provider.emit(ProviderEvent::AssistantDelta("Checking.".to_owned()));
+  settle().await;
+  provider.emit(ProviderEvent::Closed(None));
+  reconnected(&mut h).await;
+  settle().await;
+  assert_eq!(h.session.phase(), Phase::Listening);
+  h.session.chat("Which project?".to_owned()).await.unwrap();
+}
+
+/// Waits until a lost connection is back.
+async fn reconnected(h: &mut Harness) {
+  h.until(Duration::from_secs(5), |event| {
+    *event == SessionEvent::Notice("Reconnected.".to_owned())
+  })
+  .await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -4822,22 +5216,29 @@ async fn a_reconnect_is_given_the_conversation_so_far() {
   let provider = h.talk().await;
   exchange(&mut h, &provider, "How is web?", "Web is working.").await;
   provider.emit(ProviderEvent::Closed(None));
-  h.until(Duration::from_secs(5), |event| {
-    *event == SessionEvent::Notice("Reconnected.".to_owned())
-  })
-  .await;
-  let history = provider
-    .sent()
-    .into_iter()
-    .find_map(|sent| match sent {
-      Sent::History(text) => Some(text),
-      _ => None,
-    })
-    .expect("the conversation so far");
+  reconnected(&mut h).await;
+  let history = latest_record(&provider).text;
   assert!(
     history.contains("User: How is web?\nAssistant: Web is working."),
     "{history}"
   );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_during_an_answer_follows_that_answer_in_the_resumed_transcript() {
+  let (mut h, voice) = live_conversation().await;
+  voice.emit(ProviderEvent::AssistantDelta("Web is ".to_owned()));
+  voice.emit(ProviderEvent::UserTranscript("And billing?".to_owned()));
+  assistant_says(&voice, "working.");
+  voice.emit(ProviderEvent::Closed(None));
+  reconnected(&mut h).await;
+
+  let record = latest_record(&voice);
+  assert_eq!(
+    said(&record),
+    [(Role::Assistant, "Web is working."), (Role::User, "And billing?")]
+  );
+  assert_eq!(record.text, "Assistant: Web is working.\nUser: And billing?");
 }
 
 /// Exchanges enough to push the running record past its cap, then a reconnect: the history it was given.
@@ -4859,12 +5260,20 @@ async fn history_after_a_long_talk(h: &mut Harness, provider: &FakeProvider) -> 
     *event == SessionEvent::Notice("Reconnected.".to_owned())
   })
   .await;
+  latest_record(provider).text
+}
+
+fn said(record: &Record) -> Vec<(Role, &str)> {
+  record.said.iter().map(|(role, text)| (*role, text.as_str())).collect()
+}
+
+fn latest_record(provider: &FakeProvider) -> Record {
   provider
     .sent()
     .into_iter()
     .rev()
     .find_map(|sent| match sent {
-      Sent::History(text) => Some(text),
+      Sent::History(record, _) => Some(record),
       _ => None,
     })
     .expect("the conversation so far")
@@ -4931,8 +5340,11 @@ async fn without_a_text_model_a_long_conversation_only_loses_its_oldest_lines() 
   let history = history_after_a_long_talk(&mut h, &provider).await;
   assert_eq!(h.providers.compactions().len(), 0);
   assert!(
-    !provider.sent().iter().any(|sent| matches!(sent, Sent::Instructions(_))),
-    "the instructions it opened with still hold"
+    !provider
+      .sent()
+      .iter()
+      .any(|sent| matches!(sent, Sent::Instructions(text) if text.contains(MEMORY))),
+    "no summary was written"
   );
   assert!(history.starts_with("User: Question ") || history.starts_with("Assistant: Answer "));
   assert!(history.contains("Answer 25: ") && !history.contains("Question 0: "));
@@ -5069,7 +5481,7 @@ async fn a_reset_reopens_an_empty_conversation_without_compacting() {
   assert!(
     !reopened.sent().iter().any(|sent| matches!(
       sent,
-      Sent::History(_) | Sent::Instructions(_) | Sent::FollowUp(_) | Sent::Text(_) | Sent::Context(_)
+      Sent::History(..) | Sent::Instructions(_) | Sent::FollowUp(_) | Sent::Text(_) | Sent::Context(_)
     )),
     "nothing carried over and nothing asks for an answer: {:?}",
     reopened.sent()

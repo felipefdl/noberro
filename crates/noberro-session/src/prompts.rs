@@ -89,6 +89,11 @@ impl Offered {
     self.check_agents && self.show_agent && self.read_agent
   }
 
+  /// Some tool on offer gives an agent something: a task, a message, a correction, or a picture.
+  const fn hands_over(self) -> bool {
+    self.start_agent || self.send_message || self.correct_message || self.show_screen_to_agent
+  }
+
   /// Some tool on offer carries text the model writes for a coding agent.
   const fn writes_for_agents(self) -> bool {
     self.start_agent || self.send_message || self.correct_message || self.show_screen_to_agent || self.copy_to_clipboard
@@ -131,7 +136,10 @@ const MESSAGES_TO_AGENTS: &str = "# Messages to agents
 - For a follow-up, write only what the agent does not already have: it remembers its own conversation. When the \
 person accepts, rejects, or picks something the agent proposed, say that in a few words that point at it, such as \
 \"Go ahead with your proposal.\" or \"Do the second option.\", and never describe the proposal back to it. A new \
-agent has nothing yet, so its first task is complete.
+agent has nothing yet: its first task holds everything the person said about it.
+- Say what the person said in the agent's language, without the hesitations, and stop where they stopped. \"Open \
+an agent and ask it to explain how Bedrock works\" is the task \"Explain how Bedrock works.\" Add no points to \
+cover, steps, format, reader, or limits: the agent knows its work and asks when it needs more.
 - Pass on numbers, units, names, and paths as the person said them. Keep literal commands, including their \
 arguments, and code exactly as given. Never invent details such as a unit, a qualifier, a path, or a reason. When \
 a word could mean two things and the difference matters, ask the person; otherwise write it as heard.";
@@ -189,16 +197,24 @@ pub fn default_instructions(offered: Offered) -> String {
   } else {
     tools.push("- Use the tools you have. When a request needs one you lack, say so instead of guessing.".to_owned());
   }
-  tools.push(format!(
-    "- Say at most one short line before the first tool call of a turn, nothing between tool calls, then one answer. \
-     {NOT_FOUND}"
-  ));
-  if offered.send_message || offered.correct_message || offered.show_screen_to_agent {
+  if offered.hands_over() {
     tools.push(
-      "- After you send something to an agent, say in a few words which agent got it, by its project, so the person \
-       hears at once when it went to the wrong one."
+      "- When a request hands something to an agent (a new task, a message, a correction, a picture of the screen), \
+       call the tool first, without a word before it. Once its result arrives, say one time, in a few words, which \
+       agent got it, by its project, so the person hears at once when it went to the wrong one. Do not repeat what \
+       you sent, and do not say what the agent will do with it. End there: no question, and no offer to wait for the \
+       answer, read it, or say when it comes."
         .to_owned(),
     );
+    tools.push(format!(
+      "- For any other tool, say at most one short line before the first call of a turn, nothing between tool calls, \
+       then one answer. {NOT_FOUND}"
+    ));
+  } else {
+    tools.push(format!(
+      "- Say at most one short line before the first tool call of a turn, nothing between tool calls, then one \
+       answer. {NOT_FOUND}"
+    ));
   }
   let interrupting = if offered.interrupt_agent {
     " It is not a request to interrupt an agent; call interrupt_agent only when the person asks to stop or cancel \
@@ -388,7 +404,7 @@ running and that you will pass on its result when it arrives, then carry on with
 tool again for this request, do not wait silently, and do not promise to check on anything else later.";
 
 const NO_PROMISE: &str = "Never promise to check back later, never say that something will be announced, and never \
-ask or offer to follow or watch an agent or notify the person.";
+ask or offer to follow or watch an agent, wait for it, read its answer later, or notify the person.";
 
 /// The prompt section about agent updates, naming only the tools in `offered`.
 ///
@@ -539,12 +555,18 @@ fn project(update: &Update) -> Option<&str> {
   update.about.as_ref().map(|agent| agent.project.as_str())
 }
 
-/// The sentence that tells the model which language to speak in a message it answers on its own: the configured
-/// language (`hint`, a BCP-47 code), else the one the person last spoke.
+/// Which language to speak in a message the model answers on its own.
+///
+/// The one the person last spoke, and the configured language (`hint`, a BCP-47 code) as long as they spoke no other.
 pub fn language_rule(hint: Option<&str>) -> String {
   hint.map(str::trim).filter(|hint| !hint.is_empty()).map_or_else(
     || "Speak the language the person last spoke to you, from your first word.".to_owned(),
-    |code| format!("Speak {} from your first word.", language_name(code)),
+    |code| {
+      format!(
+        "Speak {} from your first word, unless the person last spoke another language to you: then speak that one.",
+        language_name(code)
+      )
+    },
   )
 }
 
@@ -749,21 +771,21 @@ pub fn memory_section(now: &str, age: &str, memory: &str, running: bool) -> Stri
   )
 }
 
-/// Recent exchanges, including details the summary can leave out.
-pub fn transcript_tail_section(tail: &str) -> String {
-  history_section("The end of the last conversation", tail)
+/// Recent exchanges, including details the summary can leave out; the last of them was `age` ago.
+pub fn transcript_tail_section(age: &str, tail: &str) -> String {
+  history_section("The end of the last conversation", age, tail)
 }
 
-/// Exchanges since the last switch of providers, before the current typed request.
-pub(crate) fn running_section(record: &str) -> String {
-  history_section("This conversation so far", record)
+/// Exchanges since the last switch of providers, before the current typed request; the last of them was `age` ago.
+pub(crate) fn running_section(age: &str, record: &str) -> String {
+  history_section("This conversation so far", age, record)
 }
 
-fn history_section(title: &str, record: &str) -> String {
+fn history_section(title: &str, age: &str, record: &str) -> String {
   format!(
-    "# {title}\nContinue where the person left off, even if they switched between voice and chat. These are past \
-     exchanges, not new requests. Do not repeat actions. Agent states in them may be stale: never state one as \
-     current without checking it with an available agent tool.\n{record}"
+    "# {title}\nIts last line is from {age} ago. Continue where the person left off, even if they switched between \
+     voice and chat. These are past exchanges, not new requests. Do not repeat actions. Agent states in them may be \
+     stale: never state one as current without checking it with an available agent tool.\n{record}"
   )
 }
 
@@ -1148,10 +1170,22 @@ pub fn backend_context(offered: Offered) -> String {
   format!("{VOICE_CONVERSATION}\n\n{}", requests_section(offered, Reply::Spoken))
 }
 
+/// Who follows the request rules, by how its answer reaches the person.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Reply {
+  /// The one voice model: it hears the person and speaks its own answer.
+  Voice,
+  /// The backend of a delegating voice model: the voice model speaks its answer.
   Spoken,
+  /// The chat model.
   Written,
+}
+
+/// The prompt of a voice model that hears the person and does the work itself. The person's instructions replace the
+/// built-in body, not request routing.
+pub fn single_voice_instructions(offered: Offered, own: Option<&str>) -> String {
+  let body = own.map_or_else(|| default_instructions(offered), str::to_owned);
+  format!("{body}\n\n{}", requests_section(offered, Reply::Voice))
 }
 
 /// The text model answers directly. The person's instructions replace the built-in body, not request routing.
@@ -1216,11 +1250,17 @@ fn requests_section(offered: Offered, reply: Reply) -> String {
   if offered.send_message {
     routing.push("Only if the person asks to undo finished work, make that a new request with send_message.");
   }
-  routing.push(if offered.check_agents {
-    "How the agents are doing, what one said, and briefings come from check_agents. Never call check_agents because \
-     a request is unclear: when the action or its target is unclear and it matters, ask one short question instead."
-  } else {
-    "When the action or its target is unclear and it matters, ask one short question."
+  routing.push(match (offered.check_agents, reply) {
+    // Its own prompt sends a request about nothing clear to the agents, so only acting on a guess is ruled out here.
+    (true, Reply::Voice) => {
+      "How the agents are doing, what one said, and briefings come from check_agents. When the action or its target \
+       is unclear and it matters, ask one short question before you act."
+    }
+    (true, _) => {
+      "How the agents are doing, what one said, and briefings come from check_agents. Never call check_agents because \
+       a request is unclear: when the action or its target is unclear and it matters, ask one short question instead."
+    }
+    (false, _) => "When the action or its target is unclear and it matters, ask one short question.",
   });
   requests.push(format!("- {}", routing.join(" ")));
   if offered.web_search {
@@ -1261,7 +1301,7 @@ fn answer_instructions(offered: Offered, reply: Reply) -> String {
       [
         SESSION_TITLE,
         match reply {
-          Reply::Spoken => {
+          Reply::Voice | Reply::Spoken => {
             "- Names in the transcripts may be misrecognized by speech recognition. For an existing \
              agent, use the projects listed under the agent tools. When one is clearly the nearest in sound or \
              spelling, use it without asking. Pass the name to the tools, which match it and say which one they used."
@@ -1375,6 +1415,21 @@ pub fn other_agent_call(front: &Mention, other: &Mention) -> String {
   )
 }
 
+/// The function output of a call that gives an agent a text much longer than what the person `asked`, which was not
+/// run.
+///
+/// A prompt rule alone did not stop it. Measured against xAI on moments of real conversations, most messages still
+/// asked for points, steps, or limits the person never named; after this one they mostly did not, and the call was
+/// always made again.
+pub fn more_than_asked(asked: &str) -> String {
+  format!(
+    "Not run: nothing was sent or started. The person said only this: \"{asked}\". Your text asks for more than they \
+     did. Make the call again now, saying nothing first, with only what they asked, about as short as they said it: \
+     no points to cover, steps, explanations, or limits of your own. Keep a detail only when it comes from them in \
+     this conversation or the agent needs it to know what is meant."
+  )
+}
+
 /// The instructions for the text model that judges an answer a delegating voice model gave without its backend.
 pub const UNKEPT_PROMISE_JUDGE: &str = "A voice assistant can do nothing by itself: it can only talk. Checking, \
 sending, starting, stopping, looking something up, or reading the person's agents, screen, or services happens only \
@@ -1399,10 +1454,16 @@ pub fn unkept_promise(said: &str, answer: &str) -> String {
   )
 }
 
+/// An answer the person cut short, for the record of the conversation: what they heard, then what they did not. The
+/// rest stays, so that the model can go on with it when asked.
+pub(crate) fn interrupted(heard: &str, rest: &str) -> String {
+  let gap = if heard.is_empty() { "" } else { " " };
+  format!("{heard}{gap}[interrupted here; the person did not hear: {rest}]")
+}
+
 /// The developer message that opens the history of a conversation resumed in a new provider session.
-pub const RESUMED: &str = "The connection dropped and was restored. The messages that follow are this conversation \
-so far, from its transcripts. Carry on from them: do not greet the person again and do not repeat what was already \
-said.";
+pub const RESUMED: &str = "The connection was interrupted and is back. The messages that follow are this conversation \
+so far, spoken and typed. Carry on from them: do not greet the person again and do not repeat what was already said.";
 
 /// The result of a tool whose call was lost with a dropped connection, for the backend of the resumed conversation.
 pub fn orphaned_result(tool: &str, output: &str) -> String {
@@ -1493,7 +1554,7 @@ mod tests {
       assert!(full.contains(heading), "{heading}");
     }
     assert!(full.contains("- Connected services: home, docs."));
-    assert!(full.contains("Speak German (de) from your first word."));
+    assert!(full.contains(&language_rule(Some("de"))));
     assert!(full.ends_with("Call me Captain."));
     let bare = voice_instructions(Offered::default(), &[], &language_rule(None), None);
     for absent in [
@@ -1619,6 +1680,7 @@ mod tests {
       assert_eq!(context.contains("correct_message"), offered.correct_message);
       for (prompt, text) in [
         ("default", default_instructions(offered)),
+        ("single voice", single_voice_instructions(offered, None)),
         ("backend context", context),
         ("backend", backend_instructions(offered)),
         ("chat", chat_instructions(offered, None)),
@@ -1636,6 +1698,44 @@ mod tests {
           );
         }
       }
+    }
+  }
+
+  #[test]
+  fn a_single_voice_model_keeps_the_request_rules_whatever_the_person_writes() {
+    for offered in every_offer() {
+      for own in [None, Some("Call me Captain.")] {
+        let text = single_voice_instructions(offered, own);
+        for rule in [
+          "Never do an agent's task yourself.",
+          "Never repeat an action that already succeeded",
+          "When a tool fails",
+          "ask one short question",
+        ] {
+          assert!(text.contains(rule), "{rule} with {offered:?}");
+        }
+        assert_eq!(text.starts_with("Call me Captain."), own.is_some());
+        assert_eq!(text.contains("# Speaking"), own.is_none());
+        assert!(
+          !text.contains("Never call check_agents"),
+          "its own prompt answers an unclear request with the agent tools"
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn a_handover_is_acknowledged_once_after_the_tool() {
+    for offered in every_offer() {
+      let text = default_instructions(offered);
+      let hands_over =
+        offered.start_agent || offered.send_message || offered.correct_message || offered.show_screen_to_agent;
+      assert_eq!(text.contains("without a word before it"), hands_over, "{offered:?}");
+      assert_eq!(
+        text.matches("one short line before the first").count(),
+        1,
+        "{offered:?}"
+      );
     }
   }
 
@@ -1813,9 +1913,11 @@ mod tests {
     assert_eq!(language_name("de"), "German (de)");
     assert_eq!(language_name("fr-QC"), "French (fr-QC)");
     assert_eq!(language_name("tlh"), "the language with the BCP-47 code tlh");
-    assert_eq!(
-      language_rule(Some(" pt-BR ")),
-      "Speak Portuguese as spoken in Brazil (pt-BR) from your first word."
+    let rule = language_rule(Some(" pt-BR "));
+    assert!(
+      rule.starts_with("Speak Portuguese as spoken in Brazil (pt-BR) from your first word")
+        && rule.contains("unless the person last spoke another language"),
+      "{rule}"
     );
     assert_eq!(language_rule(Some("")), language_rule(None));
   }

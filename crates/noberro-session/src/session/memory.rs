@@ -3,15 +3,22 @@
 
 use std::collections::VecDeque;
 
-use jiff::ZonedDateTime;
+use jiff::{SignedDuration, ZonedDateTime};
 
 use crate::prompts::{self, shorten};
+use crate::provider::Record;
+use crate::session::Role;
 
 /// Most characters of the compacted memory.
 pub const MEMORY_CHARS: usize = 1_500;
 /// Maximum bytes of recent turns carried into a fresh provider connection.
 const TAIL_BYTES: usize = 12_000;
-/// Most characters of a spoken line or a tool's arguments in a transcript.
+/// After twelve hours of quiet, the prompt starts from live agent digests instead of old lines.
+/// The chat window still shows them.
+const QUIET_LIMIT: SignedDuration = SignedDuration::from_hours(12);
+/// Most characters kept from what the person or assistant said or typed, before an ellipsis.
+const WORDS_CHARS: usize = 8_192;
+/// Most characters of an app message or a tool's arguments.
 const LINE_CHARS: usize = 600;
 /// Most characters of a tool result in a transcript.
 const RESULT_CHARS: usize = 240;
@@ -27,6 +34,7 @@ const COMPACT_INPUT_CHARS: usize = 48_000;
 #[derive(Debug, Clone)]
 pub struct Log {
   started: ZonedDateTime,
+  last: ZonedDateTime,
   ended: Option<ZonedDateTime>,
   lines: VecDeque<Line>,
   chars: usize,
@@ -38,14 +46,33 @@ pub struct Log {
 #[derive(Debug, Clone)]
 struct Line {
   text: String,
-  /// Where a tool call's result starts in `text`.
-  result: Option<usize>,
+  kind: Kind,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Kind {
+  User(u64),
+  /// The transcript id until playback has been cut.
+  Assistant(Option<u64>),
+  App,
+  /// Where the result starts.
+  Tool(usize),
+}
+
+/// Keeps the original line breaks, including in code the person pasted.
+fn words(label: &str, text: &str) -> String {
+  match text.char_indices().nth(WORDS_CHARS) {
+    Some((end, _)) => format!("{label}: {}…", text.split_at(end).0),
+    None => format!("{label}: {text}"),
+  }
 }
 
 impl Log {
   fn new() -> Self {
+    let started = ZonedDateTime::now();
     Self {
-      started: ZonedDateTime::now(),
+      last: started.clone(),
+      started,
       ended: None,
       lines: VecDeque::new(),
       chars: 0,
@@ -54,13 +81,41 @@ impl Log {
   }
 
   /// Something the person said or typed.
-  pub fn user(&mut self, text: &str) {
-    self.push(format!("User: {}", shorten(text, LINE_CHARS)), None);
+  pub fn user(&mut self, id: u64, text: &str) {
+    self.push(words("User", text), Kind::User(id));
   }
 
   /// Something the assistant said.
-  pub fn assistant(&mut self, text: &str) {
-    self.push(format!("Assistant: {}", shorten(text, LINE_CHARS)), None);
+  pub fn assistant(&mut self, id: u64, text: &str) {
+    self.push(words("Assistant", text), Kind::Assistant(Some(id)));
+  }
+
+  /// Marks the unheard part once, while the answer is still in the running transcript.
+  pub fn interrupt(&mut self, id: u64, heard: usize) {
+    let Some(line) = self
+      .lines
+      .iter_mut()
+      .rev()
+      .find(|line| matches!(line.kind, Kind::Assistant(Some(n)) if n == id))
+    else {
+      return;
+    };
+    line.kind = Kind::Assistant(None);
+    let Some(text) = line.text.strip_prefix("Assistant: ") else {
+      return;
+    };
+    let Some((at, _)) = text.char_indices().nth(heard) else {
+      return;
+    };
+    let (start, rest) = text.split_at(at);
+    if !rest.trim().is_empty() {
+      self.chars -= line.text.len();
+      line.text = format!(
+        "Assistant: {}",
+        prompts::interrupted(start.trim_end(), rest.trim_start())
+      );
+      self.chars += line.text.len();
+    }
   }
 
   /// A tool call with its compact arguments and its result, shortened.
@@ -71,18 +126,30 @@ impl Log {
     let result_at = head.len();
     self.push(
       format!("{head}{outcome}{}", shorten(result, RESULT_CHARS)),
-      Some(result_at),
+      Kind::Tool(result_at),
     );
   }
 
   /// Something the app did in the conversation, such as an announced update.
   pub fn app(&mut self, text: &str) {
-    self.push(format!("App: {}", shorten(text, LINE_CHARS)), None);
+    self.push(format!("App: {}", shorten(text, LINE_CHARS)), Kind::App);
   }
 
-  fn push(&mut self, text: String, result: Option<usize>) {
+  fn push(&mut self, text: String, kind: Kind) {
+    self.last = ZonedDateTime::now();
     self.chars += text.len() + 1;
-    self.lines.push_back(Line { text, result });
+    // A question can arrive while an earlier answer is still streaming.
+    let mut at = self.lines.len();
+    if let Kind::Assistant(Some(id)) = kind {
+      for (index, line) in self.lines.iter().enumerate().rev() {
+        match line.kind {
+          Kind::User(later) if later > id => at = index,
+          Kind::User(_) | Kind::Assistant(_) => break,
+          Kind::Tool(_) | Kind::App => {}
+        }
+      }
+    }
+    self.lines.insert(at, Line { text, kind });
   }
 
   /// Takes the oldest lines out, down to [`HISTORY_CHARS`], as a part that ends now; the rest starts now.
@@ -90,12 +157,13 @@ impl Log {
     let now = ZonedDateTime::now();
     let mut part = Self {
       started: std::mem::replace(&mut self.started, now.clone()),
+      last: self.last.clone(),
       ended: Some(now),
       lines: VecDeque::new(),
       chars: 0,
       part: true,
     };
-    while self.chars > HISTORY_CHARS {
+    while self.chars > HISTORY_CHARS && self.lines.len() > 1 {
       let Some(line) = self.lines.pop_front() else {
         break;
       };
@@ -107,14 +175,12 @@ impl Log {
     part
   }
 
-  /// The lines as text, one a line.
-  fn text(&self) -> String {
-    self
-      .lines
-      .iter()
-      .map(|line| line.text.as_str())
-      .collect::<Vec<_>>()
-      .join("\n")
+  fn entries(&self) -> impl DoubleEndedIterator<Item = &str> {
+    self.lines.iter().map(|line| line.text.as_str())
+  }
+
+  fn history(&self) -> String {
+    tail(self.entries(), HISTORY_CHARS).join("\n")
   }
 
   /// The lines as Markdown for a person to read: each a paragraph, a tool's result in a fenced block of its own.
@@ -124,35 +190,28 @@ impl Log {
       if !text.is_empty() {
         text.push_str("\n\n");
       }
-      match line
-        .result
-        .and_then(|at| Some((line.text.get(..at)?, line.text.get(at..)?)))
+      if let Kind::Tool(at) = line.kind
+        && let Some((head, result)) = line.text.split_at_checked(at)
       {
-        Some((head, result)) => {
-          text.push_str(&escape(head.trim_end_matches(" -> ")));
-          text.push_str(":\n\n");
-          text.push_str(&fenced(result));
-        }
-        None => text.push_str(&escape(&line.text)),
+        text.push_str(&escape(head.trim_end_matches(" -> ")));
+        text.push_str(":\n\n");
+        text.push_str(&fenced(result));
+      } else {
+        text.push_str(&escape(&line.text));
       }
     }
     text
   }
 
-  /// The transcript under a line that says when it happened.
-  fn render(&self) -> String {
+  /// When the transcript happened.
+  fn heading(&self) -> String {
     let end = self.ended.as_ref().map_or_else(|| "now".to_owned(), clock);
     let kind = if self.part {
       "Part of a long conversation,"
     } else {
       "Conversation on"
     };
-    let mut text = format!("{kind} {} to {end}:", day_and_clock(&self.started));
-    for line in &self.lines {
-      text.push('\n');
-      text.push_str(&line.text);
-    }
-    text
+    format!("{kind} {} to {end}:", day_and_clock(&self.started))
   }
 }
 
@@ -194,13 +253,20 @@ struct Compacted {
   written: ZonedDateTime,
 }
 
+/// The last exchanges and when the last line was recorded.
+#[derive(Debug)]
+struct Recent {
+  entries: Vec<String>,
+  last: ZonedDateTime,
+}
+
 /// What the session remembers of earlier conversations.
 #[derive(Debug, Default)]
 pub struct Memory {
   compacted: Option<Compacted>,
   /// Independent of the compaction queue: switching from a spoken request to a typed follow-up must keep
   /// the original exchange even if the summary left out the detail the person is referring to.
-  recent: String,
+  recent: Option<Recent>,
   /// Ended transcripts not yet in the compacted memory, oldest first.
   pending: Vec<Log>,
   current: Option<Log>,
@@ -220,11 +286,47 @@ impl Memory {
     self.current.as_mut()
   }
 
-  /// The running conversation for a later connection: the most recent [`HISTORY_CHARS`] bytes of its transcript in
-  /// whole lines; `None` with nothing recorded yet.
-  pub fn running_history(&self) -> Option<String> {
-    let log = self.current.as_ref().filter(|log| !log.lines.is_empty())?;
-    Some(tail(&log.text(), HISTORY_CHARS).to_owned())
+  /// Whether the running conversation has gone quiet long enough to start another.
+  pub fn lapsed(&self) -> bool {
+    self
+      .current
+      .as_ref()
+      .is_some_and(|log| !log.lines.is_empty() && ZonedDateTime::now().duration_since(&log.last) >= QUIET_LIMIT)
+  }
+
+  /// The running conversation for a later connection, unless empty or quiet for twelve hours.
+  pub fn running_history(&self) -> Option<Record> {
+    let log = self.running(&ZonedDateTime::now())?;
+    let said = log
+      .lines
+      .iter()
+      .filter_map(|line| {
+        let role = match line.kind {
+          Kind::User(_) => Role::User,
+          Kind::Assistant(_) => Role::Assistant,
+          Kind::Tool(_) | Kind::App => return None,
+        };
+        Some((role, line.text.split_once(": ")?.1.to_owned()))
+      })
+      .collect();
+    Some(Record {
+      text: log.history(),
+      said,
+    })
+  }
+
+  /// The running transcript for a typed turn, dated by its last line.
+  pub fn running_section(&self) -> Option<String> {
+    let now = ZonedDateTime::now();
+    let log = self.running(&now)?;
+    Some(prompts::running_section(&age(&log.last, &now), &log.history()))
+  }
+
+  fn running(&self, now: &ZonedDateTime) -> Option<&Log> {
+    self
+      .current
+      .as_ref()
+      .filter(|log| !log.lines.is_empty() && now.duration_since(&log.last) < QUIET_LIMIT)
   }
 
   /// Whether the memory was rewritten since the running conversation opened: it then holds lines that left the
@@ -239,15 +341,18 @@ impl Memory {
   }
 
   /// Restore the visible conversation without inventing timestamps or submitting past work as a new request.
-  pub fn restore(&mut self, lines: &[super::TranscriptLine]) {
+  pub fn restore(&mut self, lines: &[super::TranscriptLine], last: ZonedDateTime) {
     let mut log = Log::new();
     for line in lines {
       match line.role {
-        super::Role::User => log.user(&line.text),
-        super::Role::Assistant => log.assistant(&line.text),
+        super::Role::User => log.user(line.id, &line.text),
+        super::Role::Assistant => log.assistant(line.id, &line.text),
       }
     }
-    tail(&log.text(), TAIL_BYTES).clone_into(&mut self.recent);
+    self.recent = (!log.lines.is_empty()).then(|| Recent {
+      entries: tail(log.entries(), TAIL_BYTES).into_iter().map(str::to_owned).collect(),
+      last,
+    });
   }
 
   /// Whether the running transcript is past its cap: its oldest lines are due to leave it ([`Self::roll`]).
@@ -263,6 +368,16 @@ impl Memory {
       return false;
     };
     let part = log.split();
+    // One entry of multi-byte characters can exceed even the running log's byte budget.
+    if log.chars > LOG_CHARS
+      && let Some(line) = log.lines.front_mut()
+    {
+      line.text.truncate(line.text.floor_char_boundary(LOG_CHARS - 1));
+      log.chars = line.text.len() + 1;
+    }
+    if part.lines.is_empty() {
+      return false;
+    }
     if queue {
       self.pending.push(part);
     }
@@ -288,7 +403,9 @@ impl Memory {
 
   /// About how many bytes [`Self::running_history`] gives, without building it.
   pub fn running_len(&self) -> usize {
-    self.current.as_ref().map_or(0, |log| log.chars.min(HISTORY_CHARS))
+    self
+      .running(&ZonedDateTime::now())
+      .map_or(0, |log| log.chars.min(HISTORY_CHARS))
   }
 
   /// Ends the running session's transcript and queues it for compaction when it has anything. Returns whether a
@@ -298,13 +415,16 @@ impl Memory {
       && !log.lines.is_empty()
     {
       log.ended = Some(ZonedDateTime::now());
-      if !self.recent.is_empty() {
-        self.recent.push('\n');
-      }
-      self.recent.push_str(&log.text());
-      if self.recent.len() > TAIL_BYTES {
-        self.recent = tail(&self.recent, TAIL_BYTES).to_owned();
-      }
+      let previous = self
+        .recent
+        .iter()
+        .filter(|recent| log.started.duration_since(&recent.last) < QUIET_LIMIT)
+        .flat_map(|recent| recent.entries.iter().map(String::as_str));
+      let entries = tail(previous.chain(log.entries()), TAIL_BYTES);
+      self.recent = Some(Recent {
+        entries: entries.into_iter().map(str::to_owned).collect(),
+        last: log.last.clone(),
+      });
       self.pending.push(log);
     }
     !self.pending.is_empty()
@@ -312,11 +432,16 @@ impl Memory {
 
   /// The compaction request's input, and how many queued transcripts it covers.
   pub fn compaction_input(&self) -> (String, usize) {
-    let transcripts = self.pending.iter().map(Log::render).collect::<Vec<_>>().join("\n\n");
-    let transcripts = tail(&transcripts, COMPACT_INPUT_CHARS);
+    let headings = self.pending.iter().map(Log::heading).collect::<Vec<_>>();
+    let entries = self
+      .pending
+      .iter()
+      .zip(&headings)
+      .flat_map(|(log, heading)| ["", heading.as_str()].into_iter().chain(log.entries()));
+    let transcripts = tail(entries, COMPACT_INPUT_CHARS).join("\n");
     let memory = self.compacted.as_ref().map(|compacted| compacted.text.as_str());
     (
-      prompts::compact_input(&day_and_clock(&ZonedDateTime::now()), memory, transcripts),
+      prompts::compact_input(&day_and_clock(&ZonedDateTime::now()), memory, transcripts.trim_start()),
       self.pending.len(),
     )
   }
@@ -330,13 +455,23 @@ impl Memory {
     self.pending.drain(..covered.min(self.pending.len()));
   }
 
+  fn fresh_tail(&self, now: &ZonedDateTime) -> Option<&Recent> {
+    self
+      .recent
+      .as_ref()
+      .filter(|recent| now.duration_since(&recent.last) < QUIET_LIMIT)
+  }
+
   /// Characters of the summary and recent turns the next prompt carries, for logs.
   pub fn sizes(&self) -> (usize, usize) {
     let memory = self
       .compacted
       .as_ref()
       .map_or(0, |compacted| compacted.text.chars().count());
-    (memory, self.recent.chars().count())
+    let turns = self.fresh_tail(&ZonedDateTime::now()).map_or(0, |recent| {
+      recent.entries.iter().map(|entry| entry.chars().count()).sum::<usize>() + recent.entries.len().saturating_sub(1)
+    });
+    (memory, turns)
   }
 
   /// The summary and the recent exchanges before this connection opened.
@@ -352,8 +487,11 @@ impl Memory {
         self.rewritten(),
       ));
     }
-    if !self.recent.is_empty() {
-      sections.push(prompts::transcript_tail_section(&self.recent));
+    if let Some(recent) = self.fresh_tail(&now) {
+      sections.push(prompts::transcript_tail_section(
+        &age(&recent.last, &now),
+        &recent.entries.join("\n"),
+      ));
     }
     (!sections.is_empty()).then(|| sections.join("\n\n"))
   }
@@ -378,19 +516,22 @@ pub fn cap(text: &str) -> String {
   kept
 }
 
-/// The end of `text`, at most `limit` bytes, starting at a line.
-fn tail(text: &str, limit: usize) -> &str {
-  if text.len() <= limit {
-    return text;
+/// Newest whole entries that fit, or the start of the newest if even that one is too large.
+fn tail<'a>(entries: impl DoubleEndedIterator<Item = &'a str>, mut limit: usize) -> Vec<&'a str> {
+  let mut kept = Vec::new();
+  for entry in entries.rev() {
+    let size = entry.len() + usize::from(!kept.is_empty());
+    if size > limit {
+      if kept.is_empty() {
+        kept.push(entry.split_at(entry.floor_char_boundary(limit)).0);
+      }
+      break;
+    }
+    limit -= size;
+    kept.push(entry);
   }
-  let start = text.len() - limit;
-  let cut = text
-    .char_indices()
-    .map(|(index, _)| index)
-    .find(|index| *index >= start)
-    .unwrap_or(text.len());
-  let rest = text.get(cut..).unwrap_or_default();
-  rest.split_once('\n').map_or(rest, |(_, after)| after)
+  kept.reverse();
+  kept
 }
 
 /// A day and time for the model: "Fri Dec 11, 14:05".
@@ -439,7 +580,7 @@ mod tests {
     memory.begin();
     assert!(!memory.end(), "an empty session queues nothing");
     memory.begin();
-    memory.log().unwrap().user("How is xvan?");
+    memory.log().unwrap().user(1, "How is xvan?");
     memory.log().unwrap().tool(
       "check_agents",
       Some(r#"{"project":"xvan"}"#),
@@ -448,7 +589,7 @@ mod tests {
     );
     assert!(memory.end());
     memory.begin();
-    memory.log().unwrap().assistant("All good.");
+    memory.log().unwrap().assistant(1, "All good.");
     memory.end();
     let (input, covered) = memory.compaction_input();
     assert_eq!(covered, 2);
@@ -456,7 +597,7 @@ mod tests {
     assert!(input.contains("User: How is xvan?\nTool check_agents {\"project\":\"xvan\"} -> 1 agent finished."));
     assert!(input.contains("Assistant: All good."));
     let tail = memory.prompt_sections().unwrap();
-    assert!(tail.starts_with("# The end of the last conversation"));
+    assert!(tail.contains("under a minute") && tail.contains("How is xvan?"));
     memory.compacted("Behavior: be brief.", 1);
     let sections = memory.prompt_sections().unwrap();
     assert!(sections.starts_with("# Memory of earlier conversations"));
@@ -467,6 +608,81 @@ mod tests {
   }
 
   #[test]
+  fn the_tail_expires_after_twelve_hours_but_the_summary_stays() {
+    let mut memory = Memory::default();
+    memory.begin();
+    memory.log().unwrap().user(1, "Check xvan.");
+    memory.end();
+    memory.compacted("Be brief.", 1);
+    let now = ZonedDateTime::now();
+    memory.recent.as_mut().unwrap().last = now.checked_sub(SignedDuration::from_hours(11)).unwrap();
+    let prompt = memory.prompt_sections().unwrap();
+    assert!(prompt.contains("11 hours") && prompt.contains("Check xvan."));
+    assert_eq!(memory.sizes(), ("Be brief.".len(), "User: Check xvan.".len()));
+
+    memory.recent.as_mut().unwrap().last = now.checked_sub(SignedDuration::from_hours(12)).unwrap();
+    let prompt = memory.prompt_sections().unwrap();
+    assert!(prompt.contains("Be brief.") && !prompt.contains("Check xvan."));
+    assert_eq!(memory.sizes(), ("Be brief.".len(), 0));
+  }
+
+  #[test]
+  fn ending_a_log_joins_only_exchanges_close_to_its_start() {
+    let mut memory = Memory::default();
+    memory.begin();
+    memory.log().unwrap().user(1, "Old request.");
+    memory.end();
+    memory.begin();
+    let started = memory.log().unwrap().started.clone();
+    memory.recent.as_mut().unwrap().last = started.checked_sub(SignedDuration::from_hours(12)).unwrap();
+    memory.log().unwrap().user(1, "Check web.");
+    memory.end();
+    memory.begin();
+    memory.log().unwrap().assistant(1, "It passed.");
+    memory.end();
+    let prompt = memory.prompt_sections().unwrap();
+    assert!(!prompt.contains("Old request."));
+    assert!(prompt.contains("User: Check web.\nAssistant: It passed."));
+  }
+
+  #[test]
+  fn quiet_is_measured_from_the_last_line_not_when_the_log_ends() {
+    let mut memory = Memory::default();
+    memory.begin();
+    assert!(!memory.lapsed());
+    assert!(memory.running_section().is_none());
+    memory.log().unwrap().user(1, "Check web.");
+    let now = ZonedDateTime::now();
+    memory.log().unwrap().last = now.checked_sub(SignedDuration::from_mins(12)).unwrap();
+    assert!(!memory.lapsed());
+    let section = memory.running_section().unwrap();
+    assert!(section.contains("12 min") && section.contains("Check web."));
+
+    memory.log().unwrap().last = now.checked_sub(SignedDuration::from_hours(12)).unwrap();
+    assert!(memory.lapsed());
+    assert!(memory.running_section().is_none());
+    assert!(memory.running_history().is_none());
+    assert_eq!(memory.running_len(), 0);
+    memory.end();
+    assert!(memory.prompt_sections().is_none());
+  }
+
+  #[test]
+  fn a_clock_that_went_back_keeps_the_conversation_fresh() {
+    let mut memory = Memory::default();
+    memory.begin();
+    memory.log().unwrap().user(1, "Check web.");
+    memory.log().unwrap().last = ZonedDateTime::now()
+      .checked_add(SignedDuration::from_hours(24))
+      .unwrap();
+    assert!(!memory.lapsed());
+    assert!(memory.running_section().unwrap().contains("under a minute"));
+    memory.end();
+    let prompt = memory.prompt_sections().unwrap();
+    assert!(prompt.contains("under a minute") && prompt.contains("Check web."));
+  }
+
+  #[test]
   fn an_overflowing_transcript_rolls_its_oldest_lines_into_the_queue_or_drops_them() {
     let pad = "x".repeat(480);
     let mut memory = Memory::default();
@@ -474,7 +690,7 @@ mod tests {
     let mut said = 0;
     while !memory.overflowing() {
       assert!(!memory.roll(true), "nothing rolls under the cap");
-      memory.log().unwrap().user(&format!("line {said}: {pad}"));
+      memory.log().unwrap().user(said, &format!("line {said}: {pad}"));
       said += 1;
     }
     assert!(memory.roll(true));
@@ -482,7 +698,7 @@ mod tests {
     let (input, covered) = memory.compaction_input();
     assert_eq!(covered, 1);
     assert!(input.contains("Part of a long conversation,") && input.contains("User: line 0: "));
-    let history = memory.running_history().unwrap();
+    let history = memory.running_history().unwrap().text;
     let first_kept = history.lines().next().unwrap().to_owned();
     assert!(history.len() <= HISTORY_CHARS && !history.contains("User: line 0: "));
     assert!(
@@ -502,11 +718,11 @@ mod tests {
     assert!(
       sections.contains("Last conversation: forty lines.") && sections.contains("older part of this conversation")
     );
-    let history = memory.running_history().unwrap();
+    let history = memory.running_history().unwrap().text;
     assert!(history.starts_with("User: line ") && history.ends_with(&format!("line {}: {pad}", said - 1)));
 
     while !memory.overflowing() {
-      memory.log().unwrap().user(&format!("line {said}: {pad}"));
+      memory.log().unwrap().user(said, &format!("line {said}: {pad}"));
       said += 1;
     }
     assert!(!memory.roll(false), "without a text model the lines are dropped");
@@ -525,9 +741,73 @@ mod tests {
   }
 
   #[test]
-  fn tails_start_at_a_line_and_ages_read_in_words() {
-    assert_eq!(tail("one\ntwo\nthree", 100), "one\ntwo\nthree");
-    assert_eq!(tail("one\ntwo\nthree", 7), "three");
+  fn an_interruption_marks_the_right_answer_once_in_both_forms_of_the_record() {
+    let mut memory = Memory::default();
+    memory.begin();
+    let log = memory.log().unwrap();
+    log.assistant(1, "Até aqui. Mais uma linha.");
+    log.assistant(2, "All done.  ");
+    log.interrupt(1, 9);
+    log.interrupt(1, 0);
+    log.interrupt(2, 9);
+    let marked = prompts::interrupted("Até aqui.", "Mais uma linha.");
+    let record = memory.running_history().unwrap();
+    assert_eq!(record.text, format!("Assistant: {marked}\nAssistant: All done.  "));
+    assert_eq!(
+      record.said,
+      [(Role::Assistant, marked), (Role::Assistant, "All done.  ".to_owned())]
+    );
+    assert_eq!(memory.running_markdown().unwrap().1, record.text.len() + 1);
+  }
+
+  #[test]
+  fn running_and_ended_history_drop_whole_entries() {
+    let mut memory = Memory::default();
+    memory.begin();
+    let log = memory.log().unwrap();
+    log.user(1, &format!("{}\nold fragment", "a".repeat(6_000)));
+    log.user(2, &format!("{}\nnext fragment", "b".repeat(7_000)));
+    let latest = format!("{}\n# Billing", "c".repeat(8_000));
+    log.user(3, &latest);
+    let running = memory.running_section().unwrap();
+    let history = memory.running_history().unwrap().text;
+    assert!(history.starts_with("User: b") && history.ends_with(&latest));
+    assert!(!running.contains("old fragment") && running.contains("next fragment") && running.contains(&latest));
+    assert!(memory.running_markdown().unwrap().0.contains("\n\\# Billing"));
+    memory.end();
+    let ended = memory.prompt_sections().unwrap();
+    assert!(!ended.contains("next fragment") && ended.contains(&latest));
+  }
+
+  #[test]
+  fn oversized_entries_keep_a_utf8_prefix_and_a_character_limit() {
+    let mut memory = Memory::default();
+    memory.begin();
+    let log = memory.log().unwrap();
+    log.user(1, &"é".repeat(8_193));
+    let markdown = memory.running_markdown().unwrap().0;
+    assert_eq!(markdown, format!("User: {}…", "é".repeat(8_192)));
+    memory.end();
+    let ended = memory.prompt_sections().unwrap();
+    assert!(ended.contains(&format!("User: {}", "é".repeat((TAIL_BYTES - 6) / 2))));
+  }
+
+  #[test]
+  fn rolling_keeps_the_start_of_a_single_oversized_message() {
+    let mut memory = Memory::default();
+    memory.begin();
+    memory.log().unwrap().user(1, "Before.");
+    memory.log().unwrap().user(2, &"界".repeat(8_192));
+    assert!(memory.roll(true));
+    assert!(!memory.overflowing());
+    let history = memory.running_history().unwrap().text;
+    assert_eq!(history, format!("User: {}", "界".repeat((HISTORY_CHARS - 6) / 3)));
+    let (input, _) = memory.compaction_input();
+    assert!(input.contains("Before.") && !input.contains('界'));
+  }
+
+  #[test]
+  fn ages_read_in_words() {
     let now = ZonedDateTime::now();
     assert_eq!(age(&now, &now), "under a minute");
     let earlier = now.checked_sub(jiff::SignedDuration::from_mins(90)).unwrap();

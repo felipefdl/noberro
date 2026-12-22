@@ -19,14 +19,14 @@
 //! ([`ProviderEvent::TurnDone`]) when the assistant's speech has stopped, the backend is idle, and a result the
 //! backend returned has been spoken.
 //!
-//! A connection is one Live session and cannot be reattached. Reconnecting after a drop or a change to the voice
-//! instructions starts a new session seeded with the text history of the conversation (`session.input`).
+//! A connection is one Live session and cannot be reattached. On reconnect the session's shared transcript seeds
+//! Live (`session.input`). The backend gets the text record, including tool results, in its instructions.
 
 mod sequencer;
 #[cfg(test)]
 mod wire_tests;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -44,11 +44,12 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use self::sequencer::{RESPONSE_CREATE, Sequencer};
 use super::responses::{self, HTTP, api_message};
 use super::{
-  CatalogError, Delegation, ProviderEvent, ProviderTool, SampleText, SessionSetup, ToolUpdate, VoiceOption,
-  VoiceProvider, WireClock,
+  CatalogError, Delegation, ProviderEvent, ProviderTool, Record, SampleText, SessionSetup, ToolUpdate, VoiceOption,
+  VoiceProvider, WireClock, xai,
 };
 use crate::audio::{Pcm, SAMPLE_RATE};
 use crate::prompts::{self, shorten};
+use crate::session::Role;
 use crate::util::{BoxFuture, Task};
 
 /// The primary Live WebSocket endpoint.
@@ -290,8 +291,9 @@ impl VoiceProvider for OpenAiProvider {
     self.send(Command::Context(text));
   }
 
-  /// A reconnect seeds the new Live session with this provider's own text history.
-  fn send_history(&self, _text: String) {}
+  fn send_history(&self, record: Record) {
+    self.send(Command::History(record));
+  }
 
   fn send_instructions(&self, text: String) {
     self.send(Command::Instructions(text));
@@ -324,6 +326,7 @@ enum Command {
   Text(String),
   FollowUp(String),
   Context(String),
+  History(Record),
   Instructions(String),
   FunctionOutput { call_id: String, output: String },
   Acknowledge { call_id: String, output: String },
@@ -420,13 +423,6 @@ impl Timers {
   }
 }
 
-/// Who said a line of the history a resumed session is seeded with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Speaker {
-  User,
-  Assistant,
-}
-
 #[expect(
   clippy::struct_excessive_bools,
   reason = "independent facts about the stream and the turn, as the protocol has them"
@@ -453,8 +449,8 @@ struct Client {
   connection: Option<Connection>,
   next_id: u64,
   timers: Timers,
-  /// What was said, for seeding the session of a reconnect.
-  history: VecDeque<(Speaker, String)>,
+  /// The session's record at the start of this connection.
+  record: Record,
   /// The user's utterance so far, from transcript fragments.
   user: String,
   /// [`ProviderEvent::UserSpeechStarted`] was sent for this utterance.
@@ -527,7 +523,7 @@ impl Client {
       connection: None,
       next_id: 0,
       timers: Timers::default(),
-      history: VecDeque::new(),
+      record: Record::default(),
       user: String::new(),
       user_started: false,
       assistant: String::new(),
@@ -571,7 +567,7 @@ impl Client {
         let out = self.sequencer.queue_note(text);
         self.send_or_explain(out, "the context");
       }
-      // The backend of the next Live session gets them.
+      Command::History(record) => self.record = record,
       Command::Instructions(text) => self.setup.instructions = text,
       Command::FunctionOutput { call_id, output } => {
         let out = self.sequencer.function_output(&call_id, &output);
@@ -614,7 +610,7 @@ impl Client {
     let (out, out_receiver) = mpsc::unbounded_channel();
     self.clock.open();
     self.trace = Trace::default();
-    let resumed = !self.history.is_empty();
+    let resumed = !self.record.text.is_empty() || !self.record.said.is_empty();
     tracing::info!(
       resumed,
       "Live session {}",
@@ -623,7 +619,7 @@ impl Client {
     // Queued before the handshake finishes; the socket task sends it first.
     let start = json!({
       "type": "session.start",
-      "session": session_payload(&self.setup, &self.delegation, &self.history),
+      "session": session_payload(&self.setup, &self.delegation, &self.record),
     });
     self.clock.log("sent", &start);
     let _ = out.send(Outgoing::Event(start.to_string()));
@@ -643,8 +639,7 @@ impl Client {
     });
   }
 
-  /// Ends the open connection, if any: its stream gets [`ProviderEvent::Closed`] and the turn state resets. What was
-  /// said so far is kept for the next session, with the backend work that was waiting.
+  /// Flush the last words before [`ProviderEvent::Closed`]. Pending backend work waits for the next session.
   fn teardown(&mut self, reason: Option<String>) {
     self.settle();
     if let Some(connection) = self.connection.take() {
@@ -667,7 +662,7 @@ impl Client {
     self.sequencer.reset();
   }
 
-  /// Closes what the connection had open: the user's utterance and the assistant's answer go to the history.
+  /// Deliver the last transcript fragments to the session before closing the event stream.
   fn settle(&mut self) {
     self.timers = Timers::default();
     self.turn_open = false;
@@ -678,7 +673,7 @@ impl Client {
     self.working = false;
     self.app_work = false;
     self.flush_user();
-    self.remember_answer();
+    self.assistant.clear();
   }
 
   fn emit(&self, event: ProviderEvent) {
@@ -697,7 +692,7 @@ impl Client {
     }
   }
 
-  /// Replace the backend prompt and all tools, MCP credentials included. Live rejects the whole update with
+  /// Replace the backend prompt and tools, keeping the record. Live rejects the whole update with
   /// `unknown_parameter` if it includes `session.instructions`, so the voice prompt waits for `session.start`.
   fn send_tool_update(&self) {
     self.send_json(&json!({
@@ -706,7 +701,7 @@ impl Client {
         "delegation": {
           "type": "responses",
           "responses": {
-            "instructions": self.setup.instructions,
+            "instructions": backend_instructions(&self.setup, &self.record),
             "tools": tools_payload(&self.setup.tools),
           },
         },
@@ -787,12 +782,9 @@ impl Client {
     }
   }
 
-  /// A typed user turn. The Live model answers it as it would speech; text too long for one context append goes to
-  /// the backend in full, with a note to the Live model.
   /// Typed text is exact (a name, a command, a message for an agent), so it goes to the backend as it is,
   /// whatever its length; the voice model is told, and speaks the result.
   fn typed(&mut self, text: String) {
-    self.remember(Speaker::User, &text);
     tracing::debug!(%text, "typed text for the backend");
     self.turn_open = true;
     self.handed_over = true;
@@ -1150,7 +1142,7 @@ impl Client {
     }
     tracing::debug!("the answer ended: speech stopped, the backend is idle, nothing is due");
     self.turn_open = false;
-    let answer = self.remember_answer();
+    let answer = std::mem::take(&mut self.assistant);
     self.emit(ProviderEvent::TurnDone);
     let from = std::mem::take(&mut self.answer_from);
     self.judge_answer(answer.get(from..).unwrap_or_default().to_owned());
@@ -1193,12 +1185,6 @@ impl Client {
       .queue_message("developer", prompts::unkept_promise(&asked, &answer));
     self.send_or_explain(out, "the request the voice model kept");
     self.set_working(true);
-  }
-
-  fn remember_answer(&mut self) -> String {
-    let said = std::mem::take(&mut self.assistant);
-    self.remember(Speaker::Assistant, &said);
-    said
   }
 
   fn user_fragment(&mut self, delta: &str) {
@@ -1245,7 +1231,6 @@ impl Client {
         self.asked.push(' ');
       }
       self.asked.push_str(said);
-      self.remember(Speaker::User, said);
       self.emit(ProviderEvent::UserTranscript(said.to_owned()));
     }
     for delta in std::mem::take(&mut self.held) {
@@ -1253,17 +1238,6 @@ impl Client {
       self.emit(ProviderEvent::AssistantDelta(delta));
     }
     self.maybe_turn_done();
-  }
-
-  fn remember(&mut self, speaker: Speaker, text: &str) {
-    let text = text.trim();
-    if text.is_empty() {
-      return;
-    }
-    self.history.push_back((speaker, text.to_owned()));
-    if self.history.len() > HISTORY_MESSAGES {
-      self.history.pop_front();
-    }
   }
 }
 
@@ -1294,10 +1268,15 @@ fn pcm_from_bytes(bytes: &[u8]) -> Pcm {
     .collect()
 }
 
-/// The `session` of `session.start`. The Live model gets its own short prompt and the voice; the backend gets the
-/// session prompt, the tools, and the reasoning effort. `history` seeds a resumed conversation. Apply the pace to
-/// the latest voice prompt here so it survives tool changes and reconnects without accumulating instructions.
-fn session_payload(setup: &SessionSetup, delegation: &Delegation, history: &VecDeque<(Speaker, String)>) -> Value {
+/// Keep the same record in the backend prompt on `session.start` and every tool update.
+fn backend_instructions(setup: &SessionSetup, record: &Record) -> String {
+  let history = (!record.text.is_empty()).then_some(record.text.as_str());
+  xai::instructions(setup, history, None)
+}
+
+/// Seed Live with the shared transcript and the backend with the text record. Apply the pace to the latest
+/// voice prompt here so it survives tool changes and reconnects without accumulating instructions.
+fn session_payload(setup: &SessionSetup, delegation: &Delegation, record: &Record) -> Value {
   let mut output = Map::new();
   if !setup.voice.is_empty() {
     output.insert("voice".to_owned(), json!(setup.voice));
@@ -1312,7 +1291,7 @@ fn session_payload(setup: &SessionSetup, delegation: &Delegation, history: &VecD
       "type": "responses",
       "responses": {
         "model": delegation.backend_model,
-        "instructions": setup.instructions,
+        "instructions": backend_instructions(setup, record),
         "reasoning": {"effort": backend_effort(setup.reasoning, &delegation.backend_model)},
         "tools": tools_payload(&setup.tools),
         "tool_choice": "auto",
@@ -1323,7 +1302,7 @@ fn session_payload(setup: &SessionSetup, delegation: &Delegation, history: &VecD
   if let Some(fields) = session.as_object_mut() {
     let instructions = prompts::paced_voice_instructions(&delegation.voice_instructions, setup.speed);
     fields.insert("instructions".to_owned(), Value::String(instructions));
-    let input = history_input(history);
+    let input = history_input(&record.said);
     if !input.is_empty() {
       fields.insert("input".to_owned(), Value::Array(input));
     }
@@ -1331,23 +1310,30 @@ fn session_payload(setup: &SessionSetup, delegation: &Delegation, history: &VecD
   session
 }
 
-/// The newest lines of `history` that fit a session's `input`, oldest first, after a note that the conversation
-/// resumes. Empty when nothing was said yet.
-fn history_input(history: &VecDeque<(Speaker, String)>) -> Vec<Value> {
+/// The newest finished lines that fit after the resume note, oldest first. Keep at least the start of the
+/// newest line even if that line alone is too long.
+fn history_input(said: &[(Role, String)]) -> Vec<Value> {
   let mut budget = HISTORY_BYTES.saturating_sub(prompts::RESUMED.len());
   let mut lines = Vec::new();
-  for (speaker, text) in history.iter().rev().take(HISTORY_MESSAGES) {
-    if text.len() > budget {
+  for (role, text) in said.iter().rev() {
+    let mut text = text.trim();
+    if text.is_empty() {
+      continue;
+    }
+    if lines.len() == HISTORY_MESSAGES || (text.len() > budget && !lines.is_empty()) {
       break;
     }
+    if text.len() > budget {
+      text = text.split_at(text.floor_char_boundary(budget)).0;
+    }
     budget -= text.len();
-    lines.push(match speaker {
-      Speaker::User => json!({
+    lines.push(match role {
+      Role::User => json!({
         "type": "message",
         "role": "user",
         "content": [{"type": "input_text", "text": text}],
       }),
-      Speaker::Assistant => json!({
+      Role::Assistant => json!({
         "type": "message",
         "role": "assistant",
         "content": [{"type": "output_text", "text": text}],
@@ -1849,15 +1835,19 @@ mod tests {
     }
   }
 
-  fn payload(setup: &SessionSetup, history: &VecDeque<(Speaker, String)>) -> Value {
-    session_payload(setup, setup.delegation.as_ref().unwrap(), history)
+  pub(super) fn line(role: Role, text: &str) -> (Role, String) {
+    (role, text.to_owned())
+  }
+
+  fn payload(setup: &SessionSetup) -> Value {
+    session_payload(setup, setup.delegation.as_ref().unwrap(), &Record::default())
   }
 
   #[test]
   fn the_session_splits_the_prompts_and_sends_only_settings_the_api_has() {
     let mut normal = setup(vec![ProviderTool::WebSearch, ProviderTool::XSearch]);
     normal.speed = Speed::NORMAL;
-    let session = payload(&normal, &VecDeque::new());
+    let session = payload(&normal);
     assert_eq!(session["model"], "gpt-live-1.1");
     assert_eq!(session["instructions"], "Voice prompt.");
     assert_eq!(
@@ -1877,14 +1867,11 @@ mod tests {
     assert!(session.get("input").is_none(), "a new conversation has no history");
     let text = session.to_string();
     assert!(!text.contains("pt-BR"), "Live has no transcription language setting");
-    let careful = payload(
-      &SessionSetup {
-        reasoning: true,
-        voice: String::new(),
-        ..setup(Vec::new())
-      },
-      &VecDeque::new(),
-    );
+    let careful = payload(&SessionSetup {
+      reasoning: true,
+      voice: String::new(),
+      ..setup(Vec::new())
+    });
     assert_eq!(careful["delegation"]["responses"]["reasoning"]["effort"], "high");
     // Without it, the lowest effort the backend model takes: every second of reasoning is silence.
     for (model, effort) in [
@@ -1955,11 +1942,12 @@ mod tests {
 
   #[test]
   fn the_history_of_a_resumed_session_is_the_newest_lines_that_fit_after_a_note() {
-    let mut history = VecDeque::new();
-    assert_eq!(history_input(&history), Vec::<Value>::new());
-    history.push_back((Speaker::User, "x".repeat(HISTORY_BYTES)));
-    history.push_back((Speaker::User, "How are my agents?".to_owned()));
-    history.push_back((Speaker::Assistant, "Two are working.".to_owned()));
+    assert_eq!(history_input(&[]), Vec::<Value>::new());
+    let history = [
+      line(Role::User, &"x".repeat(HISTORY_BYTES)),
+      line(Role::User, "How are my agents?"),
+      line(Role::Assistant, "Two are working."),
+    ];
     let input = history_input(&history);
     assert_eq!(
       input.len(),
@@ -1977,6 +1965,14 @@ mod tests {
       input[2]["content"][0],
       json!({"type": "output_text", "text": "Two are working."})
     );
+  }
+
+  #[test]
+  fn an_oversized_last_line_keeps_its_start_up_to_a_character_boundary() {
+    let prefix = "x".repeat(HISTORY_BYTES - prompts::RESUMED.len() - 1);
+    let input = history_input(&[line(Role::User, &format!("{prefix}é more")), line(Role::Assistant, " ")]);
+    assert_eq!(input.len(), 2);
+    assert_eq!(input[1]["content"][0]["text"], prefix);
   }
 
   #[test]

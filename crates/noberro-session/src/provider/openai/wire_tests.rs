@@ -11,7 +11,7 @@ use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 
-use super::tests::setup;
+use super::tests::{line, setup};
 use super::*;
 use crate::config::Speed;
 use crate::provider::FunctionSpec;
@@ -846,6 +846,10 @@ async fn errors_are_reported_and_a_refused_response_does_not_block_the_backend()
 async fn a_dropped_connection_resumes_in_a_new_session_seeded_with_what_was_said() {
   let (provider, mut events, mut server, mut servers, first) = started(Vec::new()).await;
   assert!(first["session"].get("input").is_none());
+  assert_eq!(
+    first["session"]["delegation"]["responses"]["instructions"],
+    "Backend prompt."
+  );
   server.hears("Check my agents").await;
   server.says("On it.").await;
   server.backend(Some("del_1"), created()).await;
@@ -860,10 +864,26 @@ async fn a_dropped_connection_resumes_in_a_new_session_seeded_with_what_was_said
   provider.send_function_output("c1".to_owned(), "Two agents.".to_owned());
   provider.send_follow_up("An agent finished.".to_owned());
 
+  let history = "User: Check my agents\nAssistant: On it.\nUser: How is web?\nTool read_agent -> Testing billing.\n\
+                 Assistant: Testing billing.";
+  provider.send_history(Record {
+    text: history.to_owned(),
+    said: vec![
+      line(Role::User, "Check my agents"),
+      line(Role::Assistant, "On it."),
+      line(Role::User, "How is web?"),
+      line(Role::Assistant, "Testing billing."),
+    ],
+  });
   let mut events = provider.connect();
   let mut server = servers.accept().await;
   let start = server.next().await;
   assert_eq!(start["type"], "session.start");
+  let mut backend = setup(Vec::new());
+  assert_eq!(
+    start["session"]["delegation"]["responses"]["instructions"],
+    xai::instructions(&backend, Some(history), None)
+  );
   let input = start["session"]["input"]
     .as_array()
     .expect("the history seeds the new session");
@@ -881,7 +901,9 @@ async fn a_dropped_connection_resumes_in_a_new_session_seeded_with_what_was_said
     [
       ("developer", prompts::RESUMED),
       ("user", "Check my agents"),
-      ("assistant", "On it.")
+      ("assistant", "On it."),
+      ("user", "How is web?"),
+      ("assistant", "Testing billing.")
     ]
   );
   server
@@ -900,6 +922,19 @@ async fn a_dropped_connection_resumes_in_a_new_session_seeded_with_what_was_said
   assert!(text.contains("check_agents") && text.contains("Two agents."), "{text}");
   assert_eq!(server.next().await["item"]["content"][0]["text"], "An agent finished.");
   assert_eq!(server.next().await["type"], "response.create");
+
+  backend.instructions = "Read the agent.".to_owned();
+  provider.update_tools(ToolUpdate {
+    tools: vec![function("read_agent")],
+    instructions: backend.instructions.clone(),
+    voice_instructions: None,
+  });
+  let update = server.next().await;
+  assert_eq!(update["type"], "session.update");
+  assert_eq!(
+    update["session"]["delegation"]["responses"]["instructions"],
+    xai::instructions(&backend, Some(history), None)
+  );
 }
 
 #[tokio::test(start_paused = true)]

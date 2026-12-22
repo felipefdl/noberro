@@ -1,19 +1,24 @@
 //! The one ordered queue of a realtime conversation: function outputs, user text and follow-ups, and
 //! `response.create`, sent only when it is safe.
 //!
-//! Every method returns the client events to send now, in order. Items are held while the connection is down;
-//! messages wait between responses so they never split a function call from its output; and `response.create` goes
-//! out only when no response is in flight, no function output is missing, and the user is not mid-utterance.
+//! Items wait while the connection is down. Function outputs go out as soon as it is ready. Messages and
+//! `response.create` wait for all outputs and for any response to finish. The server ignores text added during
+//! speech, so they also wait for its answer to the spoken turn or a short pause if it never answers.
 
 use std::collections::HashSet;
 
 use serde_json::{Value, json};
 
 #[derive(Debug, Default)]
-#[expect(
-  clippy::struct_excessive_bools,
-  reason = "four independent facts about the turn, as the protocol has them"
-)]
+enum Speech {
+  #[default]
+  Idle,
+  Speaking,
+  /// Speech stopped. Give the server time to start its own answer.
+  Settling,
+}
+
+#[derive(Debug, Default)]
 pub struct Sequencer {
   ready: bool,
   /// Function calls of the current turn still waiting for an output.
@@ -21,8 +26,7 @@ pub struct Sequencer {
   response_in_progress: bool,
   /// Items were added that the model has not answered yet; sent as `response.create` once safe.
   response_owed: bool,
-  /// Server VAD heard the user start speaking and not yet stop.
-  user_speaking: bool,
+  speech: Speech,
   /// Items created while the connection was down, sent once the resumed session is ready.
   outbox: Vec<Value>,
   /// User text and app follow-ups, added only between responses. Survives reconnects.
@@ -39,7 +43,7 @@ impl Sequencer {
     self.ready = false;
     self.pending_calls.clear();
     self.response_in_progress = false;
-    self.user_speaking = false;
+    self.speech = Speech::Idle;
   }
 
   pub fn ready(&mut self) -> Vec<Value> {
@@ -82,6 +86,7 @@ impl Sequencer {
   }
 
   pub const fn response_created(&mut self) {
+    self.clear_settling();
     self.response_in_progress = true;
     // Items already added are in this response's context.
     self.response_owed = false;
@@ -93,20 +98,31 @@ impl Sequencer {
   }
 
   pub const fn speech_started(&mut self) {
-    self.user_speaking = true;
+    self.speech = Speech::Speaking;
   }
 
   pub const fn speech_stopped(&mut self) {
-    self.user_speaking = false;
+    self.speech = Speech::Settling;
+  }
+
+  const fn clear_settling(&mut self) {
+    if matches!(self.speech, Speech::Settling) {
+      self.speech = Speech::Idle;
+    }
+  }
+
+  pub fn settled(&mut self) -> Vec<Value> {
+    self.clear_settling();
+    self.pump()
   }
 
   /// What is safe to send now.
-  pub fn pump(&mut self) -> Vec<Value> {
+  fn pump(&mut self) -> Vec<Value> {
     if !self.ready {
       return Vec::new();
     }
     let mut out: Vec<Value> = self.outbox.drain(..).map(item_create).collect();
-    if self.response_in_progress || !self.pending_calls.is_empty() {
+    if self.response_in_progress || !self.pending_calls.is_empty() || !matches!(self.speech, Speech::Idle) {
       return out;
     }
     for text in self.queued.drain(..) {
@@ -118,10 +134,6 @@ impl Sequencer {
       self.response_owed = true;
     }
     if !self.response_owed {
-      return out;
-    }
-    if self.user_speaking {
-      tracing::debug!("response owed; waiting for the user's turn to end");
       return out;
     }
     self.response_owed = false;
@@ -232,23 +244,118 @@ mod tests {
   #[test]
   fn an_owed_response_waits_while_the_user_speaks() {
     let mut s = ready();
+    s.function_called("c1");
     s.speech_started();
     assert_eq!(
-      kinds(&s.queue_message("x".to_owned())),
-      ["conversation.item.create:message"]
+      kinds(&s.function_output("c1", "done")),
+      ["conversation.item.create:function_call_output"]
     );
     s.speech_stopped();
-    assert_eq!(kinds(&s.pump()), ["response.create"]);
+    assert_eq!(kinds(&s.pump()), NONE);
+    assert_eq!(kinds(&s.settled()), ["response.create"]);
+  }
+
+  #[test]
+  fn an_earlier_response_ending_during_speech_does_not_release_text() {
+    let mut s = ready();
+    s.speech_started();
+    s.response_created();
+    assert_eq!(kinds(&s.queue_message("web finished".to_owned())), NONE);
+    assert_eq!(kinds(&s.response_done()), NONE);
+    s.speech_stopped();
+    assert_eq!(
+      kinds(&s.settled()),
+      ["conversation.item.create:message", "response.create"]
+    );
   }
 
   #[test]
   fn the_server_answering_the_turn_covers_owed_items() {
     let mut s = ready();
+    s.function_called("c1");
     s.speech_started();
-    let _ = s.queue_message("x".to_owned());
     s.speech_stopped();
+    assert_eq!(
+      kinds(&s.function_output("c1", "done")),
+      ["conversation.item.create:function_call_output"]
+    );
     s.response_created();
     assert_eq!(kinds(&s.response_done()), NONE);
+  }
+
+  #[test]
+  fn text_during_speech_gets_its_own_answer_after_the_spoken_turn() {
+    let mut s = ready();
+    s.speech_started();
+    assert_eq!(kinds(&s.queue_message("web finished".to_owned())), NONE);
+    s.speech_stopped();
+    s.response_created();
+    assert_eq!(
+      kinds(&s.response_done()),
+      ["conversation.item.create:message", "response.create"]
+    );
+    s.response_created();
+    assert_eq!(kinds(&s.response_done()), NONE);
+  }
+
+  #[test]
+  fn text_after_speech_waits_for_the_server_answer_and_its_function_output() {
+    let mut s = ready();
+    s.speech_started();
+    s.speech_stopped();
+    assert_eq!(kinds(&s.queue_message("web finished".to_owned())), NONE);
+    s.response_created();
+    s.function_called("c1");
+    assert_eq!(kinds(&s.response_done()), NONE);
+    assert_eq!(
+      kinds(&s.function_output("c1", "done")),
+      [
+        "conversation.item.create:function_call_output",
+        "conversation.item.create:message",
+        "response.create"
+      ]
+    );
+  }
+
+  #[test]
+  fn text_goes_out_after_the_pause_if_the_server_does_not_answer() {
+    let mut s = ready();
+    s.speech_started();
+    assert_eq!(kinds(&s.queue_message("web finished".to_owned())), NONE);
+    s.speech_stopped();
+    assert_eq!(
+      kinds(&s.settled()),
+      ["conversation.item.create:message", "response.create"]
+    );
+  }
+
+  #[test]
+  fn speaking_again_keeps_text_queued_past_the_first_pause() {
+    let mut s = ready();
+    s.speech_started();
+    s.speech_stopped();
+    assert_eq!(kinds(&s.queue_message("web finished".to_owned())), NONE);
+    s.speech_started();
+    assert_eq!(kinds(&s.settled()), NONE);
+    s.speech_stopped();
+    assert_eq!(
+      kinds(&s.settled()),
+      ["conversation.item.create:message", "response.create"]
+    );
+  }
+
+  #[test]
+  fn reset_during_the_pause_keeps_the_message_but_not_the_wait() {
+    let mut s = ready();
+    s.speech_started();
+    s.speech_stopped();
+    assert_eq!(kinds(&s.queue_message("web finished".to_owned())), NONE);
+    s.reset();
+    assert_eq!(
+      kinds(&s.ready()),
+      ["conversation.item.create:message", "response.create"]
+    );
+    assert_eq!(kinds(&s.settled()), NONE);
   }
 
   #[test]

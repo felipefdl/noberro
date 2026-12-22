@@ -18,7 +18,7 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use self::sequencer::Sequencer;
 use super::responses::{self, HTTP, api_message, output_text as response_text};
 use super::{
-  CatalogError, ProviderEvent, ProviderTool, SampleText, SessionSetup, ToolUpdate, VoiceOption, VoiceProvider,
+  CatalogError, ProviderEvent, ProviderTool, Record, SampleText, SessionSetup, ToolUpdate, VoiceOption, VoiceProvider,
   WireClock,
 };
 use crate::audio::{Pcm, SAMPLE_RATE};
@@ -89,8 +89,12 @@ impl VoiceProvider for XaiProvider {
     self.send(Command::Context(text));
   }
 
-  fn send_history(&self, text: String) {
-    self.send(Command::History(text));
+  fn clear_context(&self) {
+    self.send(Command::ClearContext);
+  }
+
+  fn send_history(&self, record: Record) {
+    self.send(Command::History(record.text));
   }
 
   fn send_instructions(&self, text: String) {
@@ -123,6 +127,7 @@ enum Command {
   Audio(Pcm),
   Message { text: String, follow_up: bool },
   Context(String),
+  ClearContext,
   History(String),
   Instructions(String),
   FunctionOutput { call_id: String, output: String },
@@ -224,10 +229,12 @@ impl Client {
         let instructions = instructions(&self.setup, self.history.as_deref(), self.context.as_deref());
         self.send_json(&json!({"type": "session.update", "session": {"instructions": instructions}}));
       }
+      // The tool update that follows sends the replacement instructions.
+      Command::ClearContext => self.context = None,
       // Kept for the next connection's session payload: the service may have dropped the conversation it resumes.
       Command::History(text) => {
         tracing::debug!(chars = text.len(), "conversation so far for the next connection");
-        self.history = Some(text);
+        self.history = (!text.is_empty()).then_some(text);
       }
       Command::Instructions(text) => {
         tracing::debug!(chars = text.len(), "instructions for the next connection");
@@ -245,14 +252,19 @@ impl Client {
         if self.context.is_some() && !Offered::of(&update.tools).can_read_front() {
           self.context = None;
         }
-        self.setup.tools = update.tools;
+        let tools_changed = self.setup.tools != update.tools;
+        if tools_changed {
+          self.setup.tools = update.tools;
+        }
         self.setup.instructions = update.instructions;
         if self.connection.is_some() {
           let instructions = instructions(&self.setup, self.history.as_deref(), self.context.as_deref());
-          self.send_json(&json!({
-            "type": "session.update",
-            "session": {"instructions": instructions, "tools": tools_payload(&self.setup.tools)},
-          }));
+          let mut session = Map::new();
+          session.insert("instructions".to_owned(), Value::String(instructions));
+          if tools_changed {
+            session.insert("tools".to_owned(), Value::Array(tools_payload(&self.setup.tools)));
+          }
+          self.send_json(&json!({"type": "session.update", "session": session}));
         }
       }
       Command::Disconnect => self.teardown(Some("disconnected".to_owned())),
@@ -352,7 +364,7 @@ impl Client {
       Report::Closed(id, reason) if self.is_current(id) => self.teardown(reason),
       Report::Settled(token) if token == self.settle_token => {
         self.settle = None;
-        let out = self.sequencer.pump();
+        let out = self.sequencer.settled();
         self.send_all(out);
       }
       _ => {}
@@ -396,8 +408,8 @@ impl Client {
       }
       "input_audio_buffer.speech_stopped" => {
         self.sequencer.speech_stopped();
-        // Server VAD normally answers the turn, and that answer covers owed items. If it does not (noise, an empty
-        // turn), ask for the owed response after a short pause.
+        // Server VAD normally answers the turn, including any function outputs. If it does not (noise, an empty
+        // turn), release queued messages and any owed response after a short pause.
         self.settle_token += 1;
         let token = self.settle_token;
         let reports = self.reports.clone();
@@ -532,7 +544,7 @@ pub(super) fn instructions(setup: &SessionSetup, history: Option<&str>, context:
     let _ = write!(
       text,
       "\n\n# This conversation so far\nThe record of this same conversation up to now: everything in it counts as \
-       already said.\n{history}"
+       already said, except what it marks as not heard.\n{history}"
     );
   }
   if let Some(context) = context {
@@ -1040,22 +1052,33 @@ mod tests {
       .expect("the context section");
     assert!(sent.starts_with("Be brief."), "{sent}");
     assert!(history < lines && lines < context, "{sent}");
+    assert!(sent.contains("except what it marks as not heard"), "{sent}");
     assert!(sent.ends_with("Another agent is in front."), "{sent}");
   }
 
-  #[tokio::test]
-  async fn tool_updates_keep_history_but_drop_the_front_note_when_its_tools_go_away() {
-    let agents = ["check_agents", "show_agent", "read_agent"].map(|name| {
-      ProviderTool::Function(FunctionSpec {
-        name: name.to_owned(),
-        description: "Check.".to_owned(),
-        parameters: json!({"type": "object"}),
-      })
-    });
-    let mut client = Client::new(setup(agents.to_vec()));
+  #[test]
+  fn empty_history_removes_the_record_from_the_next_connection() {
+    let mut client = Client::new(setup(Vec::new()));
     client.command(Command::History("User: How is web?".to_owned()));
-    client.command(Command::Context("Use read_agent for web.".to_owned()));
-    let (out, mut wire) = mpsc::unbounded_channel();
+    client.command(Command::History(String::new()));
+    let payload = session_payload(&client.setup, client.history.as_deref(), client.context.as_deref());
+    assert_eq!(payload["instructions"], "Be brief.");
+  }
+
+  fn agent_tools() -> Vec<ProviderTool> {
+    ["check_agents", "show_agent", "read_agent"]
+      .map(|name| {
+        ProviderTool::Function(FunctionSpec {
+          name: name.to_owned(),
+          description: "Check.".to_owned(),
+          parameters: json!({"type": "object"}),
+        })
+      })
+      .into()
+  }
+
+  fn connect_wire(client: &mut Client) -> mpsc::UnboundedReceiver<Message> {
+    let (out, wire) = mpsc::unbounded_channel();
     let (events, _events) = mpsc::unbounded_channel();
     client.connection = Some(Connection {
       id: 1,
@@ -1063,8 +1086,52 @@ mod tests {
       events,
       _socket: Task::spawn(std::future::pending()),
     });
+    wire
+  }
+
+  #[tokio::test]
+  async fn unchanged_tools_go_only_in_the_next_connection_payload() {
+    let mut client = Client::new(setup(vec![ProviderTool::WebSearch]));
+    let mut wire = connect_wire(&mut client);
+    client.command(Command::UpdateTools(ToolUpdate {
+      tools: vec![ProviderTool::WebSearch],
+      instructions: "Search the web.".to_owned(),
+      voice_instructions: None,
+    }));
+    let frame = wire.try_recv().unwrap();
+    let update: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(update["session"], json!({"instructions": "Search the web."}));
+    let resumed = session_payload(&client.setup, client.history.as_deref(), client.context.as_deref());
+    assert_eq!(resumed["tools"][0]["type"], "web_search");
+  }
+
+  #[tokio::test]
+  async fn clearing_context_waits_for_the_tool_update_and_removes_the_old_note() {
+    let mut client = Client::new(setup(agent_tools()));
+    client.command(Command::Context("web is in front.".to_owned()));
+    let mut wire = connect_wire(&mut client);
+    client.command(Command::ClearContext);
+    assert!(wire.is_empty());
+    client.command(Command::UpdateTools(ToolUpdate {
+      tools: agent_tools(),
+      instructions: "xvan is in front.".to_owned(),
+      voice_instructions: None,
+    }));
+    let frame = wire.try_recv().unwrap();
+    let update: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(update["session"]["instructions"], "xvan is in front.");
+    let resumed = session_payload(&client.setup, client.history.as_deref(), client.context.as_deref());
+    assert_eq!(resumed["instructions"], "xvan is in front.");
+  }
+
+  #[tokio::test]
+  async fn tool_updates_keep_history_but_drop_the_front_note_when_its_tools_go_away() {
+    let mut client = Client::new(setup(agent_tools()));
+    client.command(Command::History("User: How is web?".to_owned()));
+    client.command(Command::Context("Use read_agent for web.".to_owned()));
+    let mut wire = connect_wire(&mut client);
     for (tools, prompt, keep_note) in [
-      (Vec::from(agents), "Watch is on.", true),
+      (agent_tools(), "Watch is on.", true),
       (vec![ProviderTool::WebSearch], "Search the web.", false),
     ] {
       client.command(Command::UpdateTools(ToolUpdate {
@@ -1080,14 +1147,15 @@ mod tests {
       assert!(sent.starts_with(prompt));
       assert!(sent.contains("User: How is web?"));
       assert_eq!(sent.contains("Use read_agent for web."), keep_note);
-      if keep_note {
-        assert_eq!(session["tools"][2]["name"], "read_agent");
-      } else {
-        assert_eq!(session["tools"][0]["type"], "web_search");
-      }
       let resumed = session_payload(&client.setup, client.history.as_deref(), client.context.as_deref());
       assert_eq!(resumed["instructions"], sent);
-      assert_eq!(resumed["tools"], session["tools"]);
+      if keep_note {
+        assert!(session.get("tools").is_none());
+        assert_eq!(resumed["tools"][2]["name"], "read_agent");
+      } else {
+        assert_eq!(session["tools"][0]["type"], "web_search");
+        assert_eq!(resumed["tools"], session["tools"]);
+      }
     }
   }
 

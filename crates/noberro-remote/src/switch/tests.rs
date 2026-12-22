@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use noberro_session::provider::{ProviderEvent, ProviderFactory, SessionSetup, ToolUpdate, VoiceProvider};
+use noberro_session::provider::{ProviderEvent, ProviderFactory, Record, SessionSetup, ToolUpdate, VoiceProvider};
 use noberro_session::secrets::Secrets;
 use noberro_session::tools::{SourceFactory, ToolSource};
 use noberro_session::{Config, MemorySecrets, Phase, Session};
@@ -230,7 +230,7 @@ impl VoiceProvider for FakeVoice {
   fn send_text(&self, _text: String) {}
   fn send_follow_up(&self, _text: String) {}
   fn send_context(&self, _text: String) {}
-  fn send_history(&self, _text: String) {}
+  fn send_history(&self, _record: Record) {}
   fn send_instructions(&self, _text: String) {}
   fn send_function_output(&self, _call_id: String, _output: String) {}
   fn update_tools(&self, _update: ToolUpdate) {}

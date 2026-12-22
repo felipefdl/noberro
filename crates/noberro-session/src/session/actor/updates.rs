@@ -6,17 +6,23 @@ use serde::Deserialize;
 use super::{Actor, Held, Mention, ToolRun};
 use crate::prompts;
 
-/// A direct assignment, unlike looking at an agent or asking for a status report.
-pub(super) fn assignment(run: &ToolRun) -> Option<String> {
-  let key = match run.name.as_str() {
+/// The text a call gives an agent as work, unlike looking at an agent or asking for a status report. A correction is
+/// not one: it repeats what still holds of an earlier text.
+pub(super) fn assigned_text(tool: &str, arguments: &str) -> Option<String> {
+  let key = match tool {
     "send_message" => "text",
     "start_agent" => "task",
     crate::tools::screen::SHOW_SCREEN_TO_AGENT => "message",
     _ => return None,
   };
-  let args: serde_json::Value = serde_json::from_str(&run.arguments).ok()?;
-  let task = args.get(key)?.as_str()?.trim();
-  (!task.is_empty()).then(|| prompts::shorten(task, 2_000))
+  let args: serde_json::Value = serde_json::from_str(arguments).ok()?;
+  let text = args.get(key)?.as_str()?.trim();
+  (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// What a finished call assigned, shortened for the review of the agent's reports.
+pub(super) fn assignment(run: &ToolRun) -> Option<String> {
+  assigned_text(&run.name, &run.arguments).map(|text| prompts::shorten(&text, 2_000))
 }
 
 pub(super) enum News {

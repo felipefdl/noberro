@@ -183,8 +183,9 @@ anyway, and the tools use the one name clearly closest and say which one they ma
 candidates, ask the person which one they mean. Never tell the person that a name was not found without trying it. \
 When a name matches nothing, the result lists the projects and agents that exist, closest first: use the only \
 plausible one without asking, or ask the person which one, naming two or three. Never look for a name the person \
-gave among terminals that are not agents. When the person rejects an answer or repeats a name, do not try other \
-spellings: name the two or three nearest projects and ask which one they mean.\n\n\
+gave among terminals that are not agents. When the person rejects an answer or repeats a name, pass that name once \
+more, exactly as given, and never try other spellings: when no agent matches, name the two or three nearest projects \
+and ask which one they mean.\n\n\
 When you tell the person about an agent, name it by its project, and by its session title only when the project \
 has several agents (its program when two are alike); never give a handle, terminal id, address, or any other \
 identifier unless the person asks for it.";
