@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+use super::super::ChatReply;
 use super::{Actor, Internal, Opener, Phase, ProviderEvent, RestState, Role, Task, Turns, VoiceProvider};
 
 /// Includes listing tools, connecting, and the model's tool calls. A stalled turn must eventually release voice.
@@ -22,6 +23,7 @@ enum Voice {
 pub(super) struct ChatTurn {
   /// Taken exactly once, on Ready.
   request: Option<String>,
+  pub(super) reply: Option<ChatReply>,
   /// The prompt section with the running record before the request. The request itself goes only in the user message.
   previous: Option<String>,
   voice: Voice,
@@ -44,7 +46,7 @@ impl ChatTurn {
 }
 
 impl Actor {
-  pub(super) fn begin_chat(&mut self, text: String) -> Result<(), String> {
+  pub(super) fn begin_chat(&mut self, text: String, reply: Option<ChatReply>) -> Result<(), String> {
     if self.chat.is_some() {
       return Err("Wait for the current reply before sending another message.".to_owned());
     }
@@ -72,6 +74,7 @@ impl Actor {
     self.begin_record();
     self.chat = Some(ChatTurn {
       request: Some(text.clone()),
+      reply,
       previous: self.memory.running_section(),
       voice: self.provider.take().map_or(Voice::Off, Voice::Resume),
       _deadline: Task::spawn(async move {
@@ -159,11 +162,20 @@ impl Actor {
     self.tools.clear();
     self.turns.front_check = None;
     self.turns.held_texts.clear();
-    self.close_open_line();
+    let answer = self.close_open_line();
     if let Some(provider) = self.provider.take() {
       provider.close();
     }
-    self.history.status(false, error);
+    if let Some(reply) = chat.reply {
+      let result = error.map_or_else(
+        || answer.ok_or_else(|| "The chat model returned no text.".to_owned()),
+        Err,
+      );
+      self.history.status(false, result.as_ref().err().cloned());
+      let _ = reply.send(result);
+    } else {
+      self.history.status(false, error);
+    }
     self.new_turn();
     match chat.voice {
       Voice::Off => {

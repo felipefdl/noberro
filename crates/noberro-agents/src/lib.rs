@@ -21,6 +21,7 @@ pub mod voice;
 pub mod window;
 
 pub use tools::{
-  Agents, DigestScreen, KNOWN_AGENT_COMMANDS, Mention, Pace, Programs, ToolDef, ToolOutcome, WatchResult, tool_defs,
+  ASK_NOBERRO, Agents, DigestScreen, ExternalTools, KNOWN_AGENT_COMMANDS, Mention, Pace, Programs, SESSION_HEADER,
+  ToolDef, ToolOutcome, WatchResult, tool_defs,
 };
 pub use window::Window;

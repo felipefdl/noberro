@@ -30,7 +30,12 @@ base64.workspace = true
 dirs.workspace = true
 getrandom.workspace = true
 noberro-agents.workspace = true
-rmcp.workspace = true
+reqwest.workspace = true
+rmcp = { workspace = true, features = [
+  "client",
+  "reqwest",
+  "transport-streamable-http-client-reqwest",
+] }
 serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

@@ -5725,6 +5725,7 @@ dependencies = [
  "dirs 7.0.0",
  "getrandom 0.4.4",
  "noberro-agents",
+ "reqwest 0.13.5",
  "rmcp",
  "serde_json",
  "tempfile",

@@ -128,17 +128,20 @@ impl McpSource {
       Ok(Err(error)) => return Err((Some(client), error.to_string())),
       Err(_) => return Err((Some(client), "listing tools timed out".to_owned())),
     };
+    // Noberro's handshake and skill are for external clients, not for the session behind this connector.
+    let allowed = |name: &str| !external_only(&client, name);
     self.watch_listed.store(
       self
         .config
         .watch_tool
         .as_deref()
+        .filter(|watch| allowed(watch))
         .is_some_and(|watch| tools.iter().any(|tool| tool.name == watch)),
       Ordering::Relaxed,
     );
     let tools = tools
       .into_iter()
-      .filter(|tool| self.config.offers_local_tool(&tool.name))
+      .filter(|tool| self.config.offers_local_tool(&tool.name) && allowed(&tool.name))
       .map(|tool| SourceTool {
         description: tool
           .description
@@ -150,7 +153,11 @@ impl McpSource {
         parameters: Value::Object((*tool.input_schema).clone()),
       })
       .collect();
-    let instructions = client.peer_info().and_then(|info| info.instructions.clone());
+    let instructions = if is_noberro(&client) {
+      None
+    } else {
+      client.peer_info().and_then(|info| info.instructions.clone())
+    };
     Ok(Listing { tools, instructions })
   }
 
@@ -162,6 +169,11 @@ impl McpSource {
     arguments: Map<String, Value>,
     limit: Duration,
   ) -> Result<CallToolResult, CallFailure> {
+    if external_only(client, tool) {
+      return Err(CallFailure::Tool(
+        "This tool is only available to external clients.".to_owned(),
+      ));
+    }
     let params = CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments);
     match tokio::time::timeout(limit, client.call_tool(params)).await {
       Ok(Ok(result)) => Ok(result),
@@ -170,6 +182,16 @@ impl McpSource {
       Err(_) => Err(CallFailure::Transport(format!("timed out after {} s", limit.as_secs()))),
     }
   }
+}
+
+fn is_noberro(client: &Client) -> bool {
+  client
+    .peer_info()
+    .is_some_and(|info| info.server_info.as_ref().is_some_and(|server| server.name == "noberro"))
+}
+
+fn external_only(client: &Client, tool: &str) -> bool {
+  super::asks_noberro(tool) || (tool == super::agents::SKILL_TOOL && is_noberro(client))
 }
 
 enum CallFailure {

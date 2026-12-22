@@ -12,13 +12,15 @@ use std::process::ExitCode;
 use clap::builder::PossibleValuesParser;
 use clap::{Args, Parser, Subcommand};
 use noberro_agents::hc::{HcClient, HcConfig};
-use noberro_agents::{Agents, Window};
+use noberro_agents::{Agents, ExternalTools, Window};
+use noberro_mcp_server::conversation::ask_host;
 use noberro_mcp_server::setup::{DEFAULT_ENDPOINT, Harness};
 use noberro_mcp_server::token::TokenFile;
 use noberro_mcp_server::{McpServer, server};
+use noberro_session::Config;
 use tracing_subscriber::EnvFilter;
 
-/// Talk to your coding agents running under herdr-core (`hc`), or let any MCP client start, message, and read them.
+/// Talk to your coding agents or connect an MCP client to Noberro's conversation and agent tools.
 #[derive(Debug, Parser)]
 #[command(name = "noberro", version, about)]
 struct Cli {
@@ -30,7 +32,7 @@ struct Cli {
 enum Command {
   /// Serve MCP over Streamable HTTP at /mcp, guarded by the bearer token.
   Serve {
-    /// Address and port to listen on. Use 0.0.0.0:3040 to accept other devices on the network.
+    /// Listen on this address. Use a different port from the running app to share its conversation.
     #[arg(long, default_value = "127.0.0.1:3040")]
     bind: SocketAddr,
     #[command(flatten)]
@@ -101,12 +103,19 @@ enum Command {
 
 #[derive(Debug, Args)]
 struct ToolArgs {
-  /// Offer only the tools that list and read; nothing that starts, messages, or stops an agent.
+  /// Override Settings > External apps: ask (shared chat), all (both), or agents (direct tools only).
+  #[arg(long, value_parser = parse_tools, conflicts_with = "read_only")]
+  tools: Option<ExternalTools>,
+  /// Offer only list and read tools, without access to Noberro's conversation.
   #[arg(long)]
   read_only: bool,
   /// The hc executable.
   #[arg(long = "hc", env = "NOBERRO_HC", default_value = "hc")]
   hc: OsString,
+}
+
+fn parse_tools(value: &str) -> Result<ExternalTools, &'static str> {
+  ExternalTools::from_id(value).ok_or("choose ask, all, or agents")
 }
 
 #[derive(Debug, Subcommand)]
@@ -163,11 +172,7 @@ fn run(command: Command) -> io::Result<()> {
     }
     Command::Stdio { tools } => {
       init_logs("warn");
-      runtime()?.block_on(server::serve_stdio(McpServer::new(Agents::new(
-        client(&tools),
-        Window::default(),
-        tools.read_only,
-      ))))
+      runtime()?.block_on(async { server::serve_stdio(standalone(tools, None).await?).await })
     }
     Command::Talk { key } => {
       init_logs(&voice_log_filter());
@@ -219,30 +224,52 @@ fn init_logs(default: &str) {
     .init();
 }
 
-fn client(args: &ToolArgs) -> HcClient {
-  HcClient::new(HcConfig::new(args.hc.clone()))
+/// Standalone transports inherit the app's selection unless given their own explicit access mode.
+async fn standalone(args: ToolArgs, listening: Option<SocketAddr>) -> io::Result<McpServer> {
+  let (tools, read_only) = match (args.read_only, args.tools) {
+    (true, _) => (ExternalTools::Agents, true),
+    (false, Some(tools)) => (tools, false),
+    (false, None) => {
+      let config = Config::load().map_err(io::Error::other)?;
+      (config.endpoint.tools, config.agents.read_only)
+    }
+  };
+  let hc = HcClient::new(HcConfig::new(args.hc));
+  if read_only {
+    tracing::info!("read-only: only the list and read tools are offered");
+  }
+  if listening.is_some() && (read_only || tools != ExternalTools::Ask) {
+    match hc.server_status().await {
+      Ok(status) => tracing::info!(version = %status.version, live = status.live, "herdr-core is reachable"),
+      Err(error) => tracing::warn!(%error, "herdr-core is not reachable yet; tool calls retry it"),
+    }
+  }
+  // Resolve the host for each turn so the person can start it or change its address after launching the client.
+  let agents = Agents::new(hc, Window::default(), read_only).with_conversation(tools, move |request| async move {
+    let config = Config::load().map_err(|_| "Couldn't read Noberro's settings.")?;
+    if !config.endpoint.enabled {
+      return Err(
+        "Turn on Enable MCP server in Noberro's Settings > External apps to share the conversation.".to_owned(),
+      );
+    }
+    if config.agents.read_only || config.endpoint.tools == ExternalTools::Agents {
+      return Err("Noberro isn't sharing its conversation. Check Settings > External apps.".to_owned());
+    }
+    let token = TokenFile::default_location().map_err(|_| "Couldn't locate Noberro's MCP token.")?;
+    ask_host(config.endpoint.bind, listening, &token, request).await
+  });
+  Ok(McpServer::new(agents))
 }
 
 async fn serve(bind: SocketAddr, args: ToolArgs) -> io::Result<()> {
   let token = TokenFile::default_location()?;
   token.load_or_create()?;
   tracing::info!(file = %token.path().display(), "bearer token ready");
-  let hc = client(&args);
-  if args.read_only {
-    tracing::info!("read-only: only the list and read tools are offered");
-  }
-  match hc.server_status().await {
-    Ok(status) => tracing::info!(version = %status.version, live = status.live, "herdr-core is reachable"),
-    Err(error) => tracing::warn!(%error, "herdr-core is not reachable yet; tool calls retry it"),
-  }
-  server::bind_and_serve(
-    bind,
-    server::router(
-      McpServer::new(Agents::new(hc, Window::default(), args.read_only)),
-      token,
-    ),
-  )
-  .await
+  let listener = tokio::net::TcpListener::bind(bind).await?;
+  let address = listener.local_addr()?;
+  tracing::info!("listening on http://{address}/mcp");
+  let tools = standalone(args, Some(address)).await?;
+  server::serve_http(listener, server::router(tools, token)).await
 }
 
 fn token(action: TokenAction) -> io::Result<()> {
@@ -299,6 +326,19 @@ mod tests {
     assert_eq!(bind, "127.0.0.1:3040".parse().unwrap());
     assert!(tools.read_only);
     assert_eq!(tools.hc, "/opt/hc");
+  }
+
+  #[test]
+  fn tool_access_is_explicit_and_cannot_conflict_with_read_only() {
+    for mode in ExternalTools::ALL {
+      let cli = Cli::try_parse_from(["noberro", "stdio", "--tools", mode.id()]).unwrap();
+      let Command::Stdio { tools } = cli.command else {
+        panic!("not stdio")
+      };
+      assert_eq!(tools.tools, Some(mode));
+    }
+    assert!(Cli::try_parse_from(["noberro", "serve", "--tools", "other"]).is_err());
+    assert!(Cli::try_parse_from(["noberro", "stdio", "--read-only", "--tools", "all"]).is_err());
   }
 
   #[test]

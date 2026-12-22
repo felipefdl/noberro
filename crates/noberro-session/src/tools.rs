@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use noberro_agents::{ASK_NOBERRO, SESSION_HEADER};
 use serde_json::{Map, Value};
 use tokio::task::JoinSet;
 
@@ -343,10 +344,14 @@ pub fn hosted_tools(config: &Config, secrets: &dyn Secrets) -> Vec<ProviderTool>
       if !matches!(parsed.scheme(), "http" | "https") || server.label.trim().is_empty() {
         return None;
       }
+      // The provider discovers and calls tools itself. Tell a Noberro endpoint not to offer this session back to it.
+      let mut headers = header_values(server, secrets);
+      headers.retain(|name, _| !name.trim().eq_ignore_ascii_case(SESSION_HEADER));
+      headers.insert(SESSION_HEADER.to_owned(), "1".to_owned());
       Some(ProviderTool::RemoteMcp {
         label: server.label.clone(),
         url: url.to_owned(),
-        headers: header_values(server, secrets),
+        headers,
       })
     })
     .collect();
@@ -446,7 +451,10 @@ impl Registry {
     for (index, source) in sources.iter().enumerate() {
       let source = source.clone();
       listings.spawn(async move {
-        let listing = source.list().await;
+        let mut listing = source.list().await;
+        if let Ok(listing) = &mut listing {
+          listing.tools.retain(|tool| !asks_noberro(&tool.name));
+        }
         let watches = listing.is_ok() && source.watches();
         (index, listing, watches)
       });
@@ -706,20 +714,23 @@ fn routes(sources: &[Connected]) -> BTreeMap<String, Route> {
   routes
 }
 
+/// Check the model-facing spelling before adding a connector prefix or a collision suffix.
+fn asks_noberro(tool: &str) -> bool {
+  tool.chars().map(name_char).eq(ASK_NOBERRO.chars())
+}
+
+const fn name_char(c: char) -> char {
+  if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+    c
+  } else {
+    '_'
+  }
+}
+
 /// `<prefix>__<tool>` (or `tool` alone) with every character outside `[a-zA-Z0-9_-]` replaced by `_`, cut to 64.
 pub fn function_name(prefix: Option<&str>, tool: &str) -> String {
   let raw = prefix.map_or_else(|| tool.to_owned(), |prefix| format!("{prefix}__{tool}"));
-  raw
-    .chars()
-    .map(|c| {
-      if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-        c
-      } else {
-        '_'
-      }
-    })
-    .take(MAX_NAME)
-    .collect()
+  raw.chars().map(name_char).take(MAX_NAME).collect()
 }
 
 /// `name`, or `name` cut to fit and suffixed `_2`, `_3`, … until `taken` says no.
@@ -892,6 +903,23 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn the_registry_excludes_conversation_calls_before_prefixing_and_resolving_collisions() {
+    let registry = Registry::new();
+    registry
+      .sync(vec![
+        Fake::shared("agents", false, vec![ASK_NOBERRO]),
+        Fake::shared("home", true, vec![ASK_NOBERRO, "ask.noberro", "ask.weather", "skill"]),
+      ])
+      .await;
+    assert_eq!(registry.names(), ["home__ask_weather", "home__skill"]);
+    assert!(registry.call("home__ask_noberro", "{}").await.is_error);
+    assert_eq!(
+      registry.call("home__ask_weather", "{}").await.text,
+      "home:ask.weather:{}"
+    );
+  }
+
+  #[tokio::test]
   async fn guidance_names_the_prefix_and_failed_sources_are_reported() {
     let registry = Registry::new();
     let broken = Arc::new(Fake {
@@ -964,7 +992,11 @@ mod tests {
     config.mcp_servers.push(McpServerConfig {
       label: "docs".to_owned(),
       url: Some("https://docs.example.com/mcp".to_owned()),
-      headers: vec!["Authorization".to_owned(), "X-Missing".to_owned()],
+      headers: vec![
+        "Authorization".to_owned(),
+        "X-Missing".to_owned(),
+        "X-Noberro-Session".to_owned(),
+      ],
       route: McpRoute::Provider,
       enabled: true,
       all_tools: true,
@@ -992,7 +1024,10 @@ mod tests {
       enabled_tools: vec!["read".to_owned()],
       ..McpServerConfig::default()
     });
-    let secrets = MemorySecrets::with([("mcp/docs/Authorization", "Bearer t")]);
+    let secrets = MemorySecrets::with([
+      ("mcp/docs/Authorization", "Bearer t"),
+      ("mcp/docs/X-Noberro-Session", "0"),
+    ]);
     let tools = hosted_tools(&config, &secrets);
     assert_eq!(
       tools,
@@ -1000,7 +1035,10 @@ mod tests {
         ProviderTool::RemoteMcp {
           label: "docs".to_owned(),
           url: "https://docs.example.com/mcp".to_owned(),
-          headers: BTreeMap::from([("Authorization".to_owned(), "Bearer t".to_owned())]),
+          headers: BTreeMap::from([
+            ("Authorization".to_owned(), "Bearer t".to_owned()),
+            (SESSION_HEADER.to_owned(), "1".to_owned()),
+          ]),
         },
         ProviderTool::WebSearch,
         ProviderTool::XSearch,

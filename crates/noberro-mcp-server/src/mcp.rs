@@ -28,6 +28,11 @@ impl McpServer {
     }
   }
 
+  /// A provider connecting on this session's behalf must not be able to ask the session itself.
+  pub(crate) fn direct_only(&self) -> Self {
+    Self::new((*self.agents).clone().without_conversation())
+  }
+
   fn tools(&self) -> Vec<Tool> {
     self.agents.tool_defs().into_iter().map(mcp_tool).collect()
   }
@@ -60,9 +65,14 @@ fn object(schema: Value) -> JsonObject {
 
 impl ServerHandler for McpServer {
   fn get_info(&self) -> ServerConfig {
-    ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-      .with_server_info(Implementation::new(IMPLEMENTATION_NAME, env!("CARGO_PKG_VERSION")))
-      .with_instructions(self.agents.intro())
+    let server = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+      .with_server_info(Implementation::new(IMPLEMENTATION_NAME, env!("CARGO_PKG_VERSION")));
+    let intro = self.agents.intro();
+    if intro.is_empty() {
+      server
+    } else {
+      server.with_instructions(intro)
+    }
   }
 
   fn list_tools(

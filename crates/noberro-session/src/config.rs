@@ -35,6 +35,7 @@
 //!
 //! [endpoint]
 //! enabled = false
+//! tools = "ask"               # ask: shared conversation, all: both, agents: direct tools only
 //! bind = "127.0.0.1:3040"
 //!
 //! [remote]
@@ -57,6 +58,7 @@ use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use noberro_agents::ExternalTools;
 use noberro_agents::hc::{HcClient, HcConfig};
 use serde::{Deserialize, Serialize};
 
@@ -111,7 +113,7 @@ pub struct Config {
   pub audio: AudioSettings,
   /// The built-in herdr-core agent tools.
   pub agents: AgentsSettings,
-  /// Serving the agent tools as an MCP endpoint for other clients.
+  /// The optional MCP server for external apps.
   pub endpoint: EndpointSettings,
   /// Paired devices (a phone, a watch, a car) that talk through this computer's session.
   pub remote: RemoteSettings,
@@ -518,12 +520,14 @@ impl Default for AgentsSettings {
   }
 }
 
-/// The optional MCP endpoint that serves the agent tools to other clients.
+/// The optional MCP endpoint for other apps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EndpointSettings {
   /// Serve the endpoint while Noberro runs.
   pub enabled: bool,
+  /// Which tools other apps can use. Read-only access always excludes the shared conversation.
+  pub tools: ExternalTools,
   /// Address and port to listen on.
   pub bind: SocketAddr,
 }
@@ -532,6 +536,7 @@ impl Default for EndpointSettings {
   fn default() -> Self {
     Self {
       enabled: false,
+      tools: ExternalTools::default(),
       bind: SocketAddr::from(([127, 0, 0, 1], 3040)),
     }
   }
@@ -862,6 +867,7 @@ mod tests {
     assert_eq!(config.agents.default_program, None);
     assert!(!config.endpoint.enabled);
     assert_eq!(config.endpoint.bind.to_string(), "127.0.0.1:3040");
+    assert_eq!(config.endpoint.tools, ExternalTools::Ask);
     assert!(!config.remote.enabled);
     assert_eq!(config.remote.bind.to_string(), "0.0.0.0:3440");
     assert_eq!(config.remote.hosts, Vec::<String>::new());
@@ -913,6 +919,17 @@ mod tests {
   }
 
   #[test]
+  fn an_existing_endpoint_needs_explicit_permission_to_offer_direct_tools() {
+    let saved = "[endpoint]\nenabled = true\n";
+    assert_eq!(Config::parse(saved).unwrap().endpoint.tools, ExternalTools::Ask);
+    for mode in ExternalTools::ALL {
+      let toml = format!("{saved}tools = \"{}\"", mode.id());
+      assert_eq!(Config::parse(&toml).unwrap().endpoint.tools, mode);
+    }
+    assert!(Config::parse("[endpoint]\ntools = 'unknown'").is_err());
+  }
+
+  #[test]
   fn local_tools_require_selection_and_never_include_the_watch_tool() {
     let mut server = McpServerConfig {
       enabled_tools: vec!["read".to_owned(), "watch".to_owned()],
@@ -944,6 +961,7 @@ mod tests {
     config.app.pause_media = true;
     config.agents.default_program = Some("codex --no-daemon".to_owned());
     config.agents.project_folders = vec!["~/Projects".to_owned(), "~/Projects/studio".to_owned()];
+    config.endpoint.tools = ExternalTools::Agents;
     config.mcp_servers.push(McpServerConfig {
       label: "files".to_owned(),
       kind: McpKind::Stdio,

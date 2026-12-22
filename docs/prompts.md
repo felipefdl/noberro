@@ -20,7 +20,7 @@ A rule has one home for each reader, chosen by when the model needs it:
 - An argument doc: that argument only, never the description again.
 - A tool result: what to do next, said at the moment it applies.
 - The guide (`Agents::instructions`): what spans tools, and how to tell the person about agents.
-- `Agents::intro`: what the server can do in this mode, that `skill` comes first, and `UNTRUSTED`.
+- `Agents::intro`: when direct tools are offered, what the server can do, that `skill` comes first, and `UNTRUSTED`. With `ask_noberro` alone, its description carries the guidance and `initialize` sends no instructions.
 - A session prompt in `prompts.rs`: what holds only for speech or for the session's own tools, and nothing the guide already gives the same model.
 
 A second statement of a rule for the same reader stays only when history shows it fixed a failure the first did not (`git log -S'<phrase>'`).
@@ -31,9 +31,9 @@ A = `crates/noberro-agents/src`, S = `crates/noberro-session/src`.
 
 | Reader | What it is given | From |
 | --- | --- | --- |
-| A model behind any MCP client, speaking or typing | `initialize` instructions | `Agents::intro` (A `tools.rs`) |
+| A model behind any MCP client, speaking or typing | `initialize` instructions when sharing direct tools | `Agents::intro` (A `tools.rs`) |
 | | tool descriptions and argument docs | A `tools/catalog.rs`; the `*Args` doc comments in A `tools.rs`, `tools/checks.rs`, `tools/watch.rs` |
-| | the guide, by calling `skill` | `Agents::skill`: the `summary` of each tool that has one (`skill` has none), then `Agents::instructions` |
+| | the guide when direct tools are shared, by calling `skill` | `Agents::skill`: the shared conversation first when offered, then the direct tools' summaries and `Agents::instructions` |
 | | tool results | A `tools.rs`, `tools/checks.rs`, `tools/watch.rs`, `overview.rs`, `shape.rs`, `hc/error.rs` (`describe`) |
 | The session model: the voice model, its backend, or the chat model | its prompt | `single_voice_instructions` for one voice model (`default_instructions`, then `requests_section`), `backend_context` followed by `backend_instructions` for the voice backend, `chat_instructions` for chat. All three share `requests_section`; the backend and chat also share `answer_instructions`. Only spoken replies get the speech recognition, speaking and farewell rules. The person's own text replaces the body, not request routing. S `session/actor.rs` adds tool guidance, agent digests, `updates_section`, language and memory as applicable. |
 | | the guide, under `## agents tools` | `Agents::instructions`, then `Agents::known_names` and `in_front_paragraph` |
@@ -53,6 +53,7 @@ A = `crates/noberro-agents/src`, S = `crates/noberro-session/src`.
 
 | Rule | Stated in | Where they differ today |
 | --- | --- | --- |
+| With both routes, call `skill`, then use `ask_noberro` unless the person explicitly asks to bypass Noberro's model | A: `Agents::intro`, `Agents::skill`, catalog `ask_noberro` | External clients only. Report failure without repeating the work or switching to direct tools. With only `ask_noberro`, the description stands alone. With only direct tools, neither the guide nor the descriptions mention `ask_noberro`. `Agents::instructions` also serves Noberro's own model and never includes this routing. |
 | Name an agent by project; use the session title to tell two apart, the program when two are alike | A: `NAMING`, `HAND_OVER`, `overview::HANDLE_NOTE`, `watch::sentence`. S: `default_instructions`, `AGENT_BRIEFING`, `update_follow_up`, `voice_instructions`, `APP_WORK_NOTE`, `APP_RESULT_NOTE`, `UPDATE_INSTRUCTIONS` | `default_instructions` names the recipient by project after sending. The Live voice prompt and app notes keep reports separate by project; the guide explains how to tell agents apart. An automatic chat summary covers one agent and opens with its project. |
 | Never give the person a handle or other identifier | A: `NAMING`, `in_front_paragraph`, `HANDLE_NOTE`, catalog `watch_agents`. S: `default_instructions`, `backend_instructions`, `AGENT_BRIEFING_RULES`, `updates_section`, `update_follow_up`, `in_front_note`, `voice_instructions`, `COMPACT_INSTRUCTIONS`, `DIGEST_INSTRUCTIONS`, `UPDATE_INSTRUCTIONS`, `VISION_INSTRUCTIONS` | `NAMING` says "unless the person asks"; the A notes say only that a handle is for tool calls; the S prompts name more kinds (commit hashes, ports, ids). Agent updates and `in_front_note` allow no exception. |
 | A name may be misspelled or misheard: pass it, the tools match it | A: `NAMING`, the `agent` argument docs, `StartAgentArgs::cwd`, the `agents` docs of `ignore_agents` and `unignore_agents`, `known_names`, the `target` and `folder` results. S: `default_instructions`, `backend_instructions`, `show_agent_tool` | For existing agents, the S prompts and `known_names` map the name to the nearest listed project first. A new agent can start in an unlisted project. `show_screen_to_agent`'s `agent` argument lists accepted forms only. |
@@ -86,11 +87,11 @@ A = `crates/noberro-agents/src`, S = `crates/noberro-session/src`.
 
 ## Splices
 
-- S `tools/agents.rs` removes `watch_agents`, `wait_agent` and `skill` from the built-in agent tools, and `wait_seconds` from `send_message`. `Agents::instructions` must work without any of them. Check the names, descriptions, schemas and prompt, not just the tool list.
+- `ask_noberro` belongs only to writable external endpoints in `ask` or `all` mode. S `tools/agents.rs` keeps it, `watch_agents`, `wait_agent` and `skill` out of the built-in tools and removes `wait_seconds` from `send_message`. Local connectors exclude the route back to Noberro and its external guidance. Provider-hosted connectors mark requests with `SESSION_HEADER` so the server removes `ask_noberro` without adding other tools. Check the names, descriptions, schemas and prompt, not just the tool list.
 - `send_message`'s description is cut at `WAIT_SENTENCE` (" With wait_seconds") for the session model: everything from there to the end is about waiting.
 - `Agents::instructions` sits under `## agents tools` in the session prompt (`Registry::guidance`), so its own headings are `###`. `Agents::skill` puts it under `## Guide`.
 - Read-only mode keeps `READ_ONLY_TOOLS` and drops the guide sections about handing over work. A retained summary, description, argument or guide section must not name a missing tool. Put directions for using a template on `start_agent`, not `list_templates`.
-- `Agents::intro` and the first tool's description both direct MCP clients to call `skill` before the other tools. Check `initialize`, `tools/list` and `tools/call` together in `noberro-mcp-server/tests/http.rs`.
+- When direct tools are available, `Agents::intro` and `skill`'s description both direct clients to call `skill` first. Check `initialize`, `tools/list` and `tools/call` together in `noberro-mcp-server/tests/http.rs` for all three choices.
 - `overview::render` and `Agents::latest` append `HANDLE_NOTE` and `TITLE_NOTE` to results, `shape::agent_list` only `HANDLE_NOTE`; `shape::speak_tools` rewrites `hc <command>` in errors to tool names.
 - An external MCP server's instructions are capped at `MAX_GUIDANCE` in the session prompt; the built-in guide is not.
 - The person's own prompt (`Config::own_instructions`) replaces the built-in body in voice and chat. On Live it also follows the built-in voice instructions. Keep the rule against doing an agent's task in `requests_section` even when the model cannot start agents.

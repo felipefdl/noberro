@@ -1,12 +1,12 @@
 //! The tokio side: the session, the key check, the optional MCP endpoint, and the listener paired devices talk to.
 //! Every call returns at once; results come back to the main thread as [`UiEvent`]s.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use global_hotkey::GlobalHotKeyEvent;
-use noberro_agents::Window;
 use noberro_mcp_server::token::TokenFile;
 use noberro_mcp_server::{McpServer, server};
 use noberro_remote::{
@@ -14,7 +14,7 @@ use noberro_remote::{
   Store, computer_name, offer_hosts,
 };
 use noberro_session::audio::{self, system_audio};
-use noberro_session::config::{AgentsSettings, EndpointSettings, RemoteSettings, Speed};
+use noberro_session::config::{RemoteSettings, Speed};
 use noberro_session::provider::{PROVIDERS, VoiceSamples};
 use noberro_session::secrets::keys;
 use noberro_session::{BoxFuture, ChatState, Config, Secrets, Session, SessionEvent};
@@ -66,6 +66,8 @@ pub enum UiEvent {
 /// Sends [`UiEvent`]s to the main thread.
 pub type UiSender = mpsc::UnboundedSender<UiEvent>;
 
+type Endpoint = Option<(SocketAddr, McpServer)>;
+
 /// The session and its helpers, driven from the main thread.
 #[derive(Clone)]
 pub struct Controller {
@@ -73,6 +75,7 @@ pub struct Controller {
   session: Session,
   secrets: Arc<dyn Secrets>,
   ui: UiSender,
+  endpoint: watch::Sender<Endpoint>,
   /// The session's audio: this Mac's, or a paired device's while one holds the conversation.
   switch: AudioSwitch,
   samples: Arc<VoiceSamples>,
@@ -108,11 +111,14 @@ impl Controller {
         }
       }
     });
+    let (endpoint, changes) = watch::channel(None);
+    runtime.spawn(serve_endpoints(changes, ui.clone()));
     Self {
       runtime,
       session,
       secrets,
       ui,
+      endpoint,
       switch,
       samples: Arc::default(),
       #[cfg(debug_assertions)]
@@ -287,24 +293,14 @@ impl Controller {
     self.runtime.spawn(async move { session.reload(config).await });
   }
 
-  /// Serves the agent tools over MCP as `config` says, in the background. Abort the handle to stop serving.
-  pub fn serve_endpoint(&self, config: &Config) -> AbortHandle {
-    let endpoint = config.endpoint.clone();
-    let agents = config.agents.clone();
-    let window = config.herdr_app.window();
-    let ui = self.ui.clone();
-    self
-      .runtime
-      .spawn(async move {
-        if let Err(error) = serve(&endpoint, &agents, window).await {
-          tracing::warn!(%error, "the MCP endpoint stopped");
-          let _ = ui.send(UiEvent::Notice(format!(
-            "The agent tools endpoint on {} stopped: {error}",
-            endpoint.bind
-          )));
-        }
-      })
-      .abort_handle()
+  /// The listener stays on the same socket when only the available tools change.
+  pub fn configure_endpoint(&self, config: &Config) {
+    let endpoint = config.endpoint.enabled.then(|| {
+      let agents = config.agents.tools(config.herdr_app.window());
+      let tools = self.session.external_tools(agents, config.endpoint.tools);
+      (config.endpoint.bind, McpServer::new(tools))
+    });
+    let _ = self.endpoint.send(endpoint);
   }
 
   /// Serves paired devices as `config`'s `[remote]` says, in the background, and reports with [`UiEvent::Remote`]
@@ -378,6 +374,7 @@ impl Controller {
 
   /// Ends the session and waits for it to close, at most a few seconds.
   pub async fn shutdown(&self) {
+    let _ = self.endpoint.send(None);
     let session = self.session.clone();
     let done = self
       .runtime
@@ -454,12 +451,23 @@ impl SpeedSetting for DeviceSpeed {
   }
 }
 
-/// The CLI's `talk` endpoint: the agent tools behind the bearer token file, until it fails or is aborted.
-async fn serve(endpoint: &EndpointSettings, agents: &AgentsSettings, window: Window) -> std::io::Result<()> {
+/// One task owns the listener so a new bind can never race the previous one closing.
+async fn serve_endpoints(mut changes: watch::Receiver<Endpoint>, ui: UiSender) {
+  while changes.changed().await.is_ok() {
+    let Some(bind) = changes.borrow_and_update().as_ref().map(|(bind, _)| *bind) else {
+      continue;
+    };
+    if let Err(error) = serve(bind, changes.clone()).await {
+      tracing::warn!(%error, "the MCP endpoint stopped");
+      let _ = ui.send(UiEvent::Notice(format!("The MCP server on {bind} stopped: {error}")));
+    }
+  }
+}
+
+async fn serve(bind: SocketAddr, changes: watch::Receiver<Endpoint>) -> std::io::Result<()> {
   let token = TokenFile::default_location()?;
   token.load_or_create()?;
-  let router = server::router(McpServer::new(agents.tools(window)), token);
-  let listener = tokio::net::TcpListener::bind(endpoint.bind).await?;
+  let listener = tokio::net::TcpListener::bind(bind).await?;
   tracing::info!("MCP endpoint at http://{}/mcp", listener.local_addr()?);
-  server::serve_http(listener, router).await
+  server::serve_live(listener, token, bind, changes).await
 }

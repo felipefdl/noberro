@@ -167,6 +167,8 @@ pub struct Usage {
   pub resting: bool,
 }
 
+type ChatReply = oneshot::Sender<Result<String, String>>;
+
 enum Command {
   Talk,
   Stop,
@@ -175,7 +177,7 @@ enum Command {
   Watch(bool),
   Muted(bool),
   Text(String),
-  Chat(String, oneshot::Sender<Result<(), String>>),
+  Chat(String, oneshot::Sender<Result<(), String>>, Option<ChatReply>),
   Context(oneshot::Sender<String>),
   ResetContext,
   Reload(Box<Config>),
@@ -273,6 +275,30 @@ impl Session {
   /// Submits a silent turn without opening a microphone. Success means the actor accepted the turn, not that
   /// its work is done. Watch [`Self::chat_state`] for the answer or an error.
   pub async fn chat(&self, text: String) -> Result<(), String> {
+    self.submit_chat(text, None).await
+  }
+
+  /// Submits a silent turn like [`Self::chat`], but waits for that turn's final answer or error.
+  pub async fn ask(&self, text: String) -> Result<String, String> {
+    let (reply, result) = oneshot::channel();
+    self.submit_chat(text, Some(reply)).await?;
+    result.await.map_err(|_| "Noberro stopped.".to_owned())?
+  }
+
+  /// Share the selected tools with other apps, never with this session's own model.
+  pub fn external_tools(
+    &self,
+    agents: noberro_agents::Agents,
+    tools: noberro_agents::ExternalTools,
+  ) -> noberro_agents::Agents {
+    let session = self.clone();
+    agents.with_conversation(tools, move |text| {
+      let session = session.clone();
+      async move { session.ask(text).await }
+    })
+  }
+
+  async fn submit_chat(&self, text: String, answer: Option<ChatReply>) -> Result<(), String> {
     if text.trim().is_empty() {
       return Err("Enter a message.".to_owned());
     }
@@ -280,7 +306,7 @@ impl Session {
       return Err(format!("Messages can contain up to {CHAT_TEXT_BYTES} bytes."));
     }
     let (reply, result) = oneshot::channel();
-    self.request(Command::Chat(text, reply)).await;
+    self.request(Command::Chat(text, reply, answer)).await;
     result.await.map_err(|_| "Noberro stopped.".to_owned())?
   }
 

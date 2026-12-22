@@ -14,13 +14,14 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
@@ -228,6 +229,50 @@ When start_agent fails, tell the person why: its result says what happened."
   )
 }
 
+/// The MCP tool that sends a request to the shared conversation.
+pub const ASK_NOBERRO: &str = "ask_noberro";
+
+/// Marks requests from Noberro's own session so its MCP server cannot route back to the same conversation.
+pub const SESSION_HEADER: &str = "x-noberro-session";
+
+/// Tools a writable endpoint offers to external apps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalTools {
+  /// Only the shared conversation.
+  #[default]
+  Ask,
+  /// The shared conversation and direct agent tools.
+  All,
+  /// Only direct agent tools.
+  Agents,
+}
+
+impl ExternalTools {
+  /// Choices in Settings order.
+  pub const ALL: [Self; 3] = [Self::Ask, Self::All, Self::Agents];
+
+  /// The identifier used in configuration and on the command line.
+  pub const fn id(self) -> &'static str {
+    match self {
+      Self::Ask => "ask",
+      Self::All => "all",
+      Self::Agents => "agents",
+    }
+  }
+
+  /// The choice with this identifier, if known.
+  pub fn from_id(id: &str) -> Option<Self> {
+    Self::ALL.into_iter().find(|choice| choice.id() == id)
+  }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct AskNoberroArgs {
+  /// The person's own words in their language, with only the context needed to understand the request.
+  request: String,
+}
+
 /// `list_agents` arguments.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct ListAgentsArgs {
@@ -326,6 +371,8 @@ pub struct AgentArgs {
 pub struct Agents {
   hc: HcClient,
   read_only: bool,
+  direct_tools: bool,
+  conversation: Option<Arc<Conversation>>,
   pace: Pace,
   /// The Herdr window, where every agent `start_agent` starts gets a tab and is shown.
   window: Window,
@@ -438,13 +485,9 @@ impl Mention {
   }
 }
 
-/// The tools available with `read_only` (only the tools that look, or change only this process's memory) or
-/// without it (every tool).
+/// The direct tools without a conversation. With `read_only`, only tools that look or change local memory.
 pub fn tool_defs(read_only: bool) -> Vec<ToolDef> {
-  catalog::all()
-    .into_iter()
-    .filter(|tool| !read_only || READ_ONLY_TOOLS.contains(&tool.name))
-    .collect()
+  catalog::all(read_only, false)
 }
 
 /// The JSON Schema of `T` as a tool's input: draft 2020-12, without the type's own title and description.
@@ -475,6 +518,7 @@ fn parse<T: DeserializeOwned>(arguments: Value) -> Result<T, String> {
 }
 
 type ToolResult = Result<String, String>;
+type Conversation = dyn Fn(String) -> Pin<Box<dyn Future<Output = ToolResult> + Send>> + Send + Sync;
 /// A tool's text and the agents it was about.
 type AboutResult = Result<(String, Vec<Mention>), String>;
 
@@ -497,6 +541,8 @@ impl Agents {
   pub fn new(hc: HcClient, window: Window, read_only: bool) -> Self {
     Self {
       hc,
+      direct_tools: true,
+      conversation: None,
       read_only,
       pace: Pace::default(),
       window,
@@ -522,13 +568,26 @@ impl Agents {
 
   /// The tools these offer.
   pub fn tool_defs(&self) -> Vec<ToolDef> {
-    tool_defs(self.read_only)
+    if !self.direct_tools {
+      return self.conversation.iter().map(|_| catalog::ask_noberro(true)).collect();
+    }
+    catalog::all(self.read_only, self.conversation.is_some())
   }
 
   /// What a client puts before a model that can call the tools but was never given [`Agents::instructions`]: what
   /// the tools work with, that `skill` comes first, and that screen text is untrusted. Short, because clients cut or
   /// drop long server instructions.
   pub fn intro(&self) -> String {
+    if !self.direct_tools {
+      return String::new();
+    }
+    if self.conversation.is_some() {
+      return format!(
+        "{HC} You must call skill before any other tool of this server. Then use ask_noberro for every request, \
+         even a simple one. Manage agents directly only if the person explicitly asks to bypass Noberro and their \
+         personal instructions. Never switch to direct tools on failure. {UNTRUSTED}"
+      );
+    }
     let tools = if self.read_only {
       "This server is read-only: its tools tell how those agents are doing and read their screens."
     } else {
@@ -545,6 +604,9 @@ impl Agents {
   /// model may speak or type. A transport that writes the model's prompt puts it there; any other client's model
   /// gets it by calling `skill`.
   pub fn instructions(&self) -> String {
+    if !self.direct_tools {
+      return String::new();
+    }
     if self.read_only {
       return format!("{HC} {READ_ONLY_NOTE} {UNTRUSTED} {IN_THEIR_LANGUAGE}\n\n{CATCH_UP}\n\n{NAMING}");
     }
@@ -560,6 +622,15 @@ impl Agents {
     for tool in self.tool_defs() {
       if let Some(summary) = tool.summary {
         let _ = writeln!(text, "- {}: {summary}", tool.name);
+        if tool.name == ASK_NOBERRO {
+          text.push_str(
+            "Pass the person's own words and any context Noberro needs. Return its answer without repeating the work. \
+             If it fails, report the failure. Do not retry or switch to direct tools.\n\n\
+             ## Direct tools\n\
+             Use the tools and guide below only when the person explicitly asks to manage agents directly, \
+             bypassing Noberro and their personal instructions.\n",
+          );
+        }
       }
     }
     text.push_str("\n## Guide\n");
@@ -606,12 +677,17 @@ impl Agents {
   }
 
   async fn dispatch(&self, name: &str, arguments: Value) -> Result<ToolOutcome, String> {
-    if self.read_only && !READ_ONLY_TOOLS.contains(&name) || !catalog::all().iter().any(|tool| tool.name == name) {
-      return Err(format!("There is no tool named {name}."));
+    let unknown = || format!("There is no tool named {name}.");
+    if (!self.direct_tools && name != ASK_NOBERRO) || (self.read_only && !READ_ONLY_TOOLS.contains(&name)) {
+      return Err(unknown());
     }
     let none = |text: String| (text, Vec::new());
     let (text, about) = match name {
       "skill" => none(self.skill()),
+      ASK_NOBERRO => {
+        let ask = self.conversation.as_ref().ok_or_else(unknown)?;
+        none(ask(parse::<AskNoberroArgs>(arguments)?.request).await?)
+      }
       "list_agents" => none(self.list_agents(parse(arguments)?).await?),
       "list_templates" => none(self.list_templates().await?),
       "start_agent" => self.start_agent(parse(arguments)?).await?,
@@ -624,7 +700,8 @@ impl Agents {
       "check_agents" => self.check_agents(parse(arguments)?).await?,
       "ignore_agents" => none(self.ignore_agents(parse(arguments)?).await?),
       "unignore_agents" => none(self.unignore_agents(parse(arguments)?).await?),
-      _ => return self.watch_agents(parse(arguments)?).await,
+      "watch_agents" => return self.watch_agents(parse(arguments)?).await,
+      _ => return Err(unknown()),
     };
     Ok(ToolOutcome {
       about,
@@ -726,6 +803,28 @@ impl Agents {
       text.push_str(&in_front_paragraph(&Mention::of(agent), said.as_deref()));
     }
     Some(text)
+  }
+
+  /// Select the external tools and attach the shared conversation only when offered. Read-only access wins.
+  #[must_use]
+  pub fn with_conversation<F>(mut self, tools: ExternalTools, ask: impl Fn(String) -> F + Send + Sync + 'static) -> Self
+  where
+    F: Future<Output = Result<String, String>> + Send + 'static,
+  {
+    self.direct_tools = self.read_only || tools != ExternalTools::Ask;
+    self.conversation = if self.read_only || tools == ExternalTools::Agents {
+      None
+    } else {
+      Some(Arc::new(move |request| Box::pin(ask(request))))
+    };
+    self
+  }
+
+  /// Remove the route back to Noberro's own conversation without granting access to any other tools.
+  #[must_use]
+  pub fn without_conversation(mut self) -> Self {
+    self.conversation = None;
+    self
   }
 
   /// The same tools with other wait timing.

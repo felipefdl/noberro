@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use noberro_agents::Agents;
+use noberro_agents::{ASK_NOBERRO, Agents};
 use serde_json::Value;
 
 use super::{CallResult, Listing, Mention, SourceTool, ToolSource, WatchReply};
@@ -21,7 +21,7 @@ const WATCH_TOOL: &str = "watch_agents";
 const WAIT_TOOL: &str = "wait_agent";
 /// The agent tool that returns [`Agents::instructions`] to a client that was never given them; never offered to the
 /// voice model, whose prompt already holds them.
-const SKILL_TOOL: &str = "skill";
+pub(super) const SKILL_TOOL: &str = "skill";
 /// The argument that makes `send_message` block until the agent's turn ends; left out for the voice model.
 const WAIT_ARGUMENT: &str = "wait_seconds";
 /// Where `send_message`'s description starts on [`WAIT_ARGUMENT`], which runs to its end.
@@ -161,7 +161,7 @@ impl ToolSource for AgentsSource {
       .agents
       .tool_defs()
       .into_iter()
-      .filter(|tool| ![WATCH_TOOL, WAIT_TOOL, SKILL_TOOL].contains(&tool.name))
+      .filter(|tool| ![WATCH_TOOL, WAIT_TOOL, SKILL_TOOL, ASK_NOBERRO].contains(&tool.name))
       .map(|tool| {
         let mut parameters = tool.input_schema;
         if let Some(properties) = parameters.get_mut("properties").and_then(Value::as_object_mut) {
@@ -192,6 +192,9 @@ impl ToolSource for AgentsSource {
     Box::pin(async move {
       if self.window.is_some() && tool == SHOW_AGENT {
         return self.show_agent(arguments).await;
+      }
+      if matches!(tool.as_str(), ASK_NOBERRO | SKILL_TOOL) {
+        return CallResult::error("This tool is only available to external clients.");
       }
       if tool == WAIT_TOOL {
         return CallResult::error("There is no such tool here: the app tells the person when an agent is ready.");

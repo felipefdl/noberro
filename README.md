@@ -14,7 +14,7 @@ Noberro lives in your Mac's menu bar. Ask it to check your coding agents, start 
 - **Talk or type.** Speak and hear the answer, or type and get a silent reply. Both appear in chat. Ending voice leaves the conversation intact.
 - **Keeps track of the agents.** Noberro tells you when an agent needs a decision, gets blocked, fails, or finishes work you requested. Routine turns stay out of chat. Ask for an update to get the details.
 - **Pick up on another device.** Talk on your Mac, follow up in writing on your iPhone, then continue by voice on Apple Watch or CarPlay.
-- **An MCP server too.** The `noberro` command serves the agent tools to any MCP client, so a chat app or another coding agent can start agents, send them tasks, wait for them, and read what they printed.
+- **Continue in another app.** An MCP client can join the same conversation. You can also let it manage agents directly, or give it only the direct tools.
 
 ## Features
 
@@ -72,8 +72,8 @@ The menu bar app saves the last 200 completed transcript lines, including spoken
 
 | Command | What it does |
 | --- | --- |
-| `noberro serve [--bind <addr:port>]` | Serves the MCP server over Streamable HTTP at `/mcp`, behind the bearer token, plus `GET /health`. Default `127.0.0.1:3040`. |
-| `noberro stdio` | Serves the same tools on stdin and stdout, without a token. |
+| `noberro serve [--bind <addr:port>] [--tools <mode>]` | Serves MCP over Streamable HTTP at `/mcp`, behind the bearer token, plus `GET /health`. Default `127.0.0.1:3040`. Use a different port from the app to forward chat to it. |
+| `noberro stdio [--tools <mode>]` | Serves the selected tools on stdin and stdout. The client does not need a token. |
 | `noberro setup [<harness>] [--endpoint <url>]` | Prints the command that adds the server to a harness: `claude-code`, `codex`, `grok`, `pi`, `omp`, `hermes`, `openclaw`, `antigravity`, or `json`. Without one, lists them all. |
 | `noberro token [show\|rotate]` | Prints the token, or replaces it. Running servers accept only the new one from the next request on. |
 | `noberro key set\|clear <provider>` | Stores a voice provider's API key, read from stdin, in the system keychain, or removes it. `<provider>` is `xai` or `openai`. |
@@ -84,7 +84,7 @@ The menu bar app saves the last 200 completed transcript lines, including spoken
 | `noberro devices [list]` | Lists the paired devices with their ids. |
 | `noberro devices remove <id-or-name>` | Unpairs a device. A conversation it holds ends within seconds. |
 
-- `serve` and `stdio` take `--read-only` (see [Tools](#tools)) and `--hc <path>` (or `NOBERRO_HC`) for the `hc` executable.
+- `serve` and `stdio` use the saved **External apps** choice at startup. Override it with `--tools ask`, `--tools all`, or `--tools agents` (see [Tools](#tools)), or use `--read-only` to limit access to listing and reading. Set `--hc <path>` or `NOBERRO_HC` for a different `hc` executable.
 - `talk`, `brief`, and `say` take `--key-file <path>` (or `NOBERRO_KEY_FILE`) to read the provider key from a file for one run instead of the keychain.
 - Logs go to stderr. `NOBERRO_LOG` sets the level, for example `NOBERRO_LOG=debug`.
 
@@ -92,11 +92,9 @@ The menu bar app saves the last 200 completed transcript lines, including spoken
 
 ### Set it up
 
-```sh
-noberro serve
-```
+In **Settings > External apps**, turn on **Enable MCP server** and choose which [tools](#tools) to share. Choose **Add to an app** and copy the setup command or JSON. The default address is `http://127.0.0.1:3040/mcp`. You can also run `noberro talk` with `[endpoint] enabled = true` to share its conversation.
 
-It listens on `http://127.0.0.1:3040/mcp`. The first run creates a bearer token in `noberro/token` under the per-user configuration folder (`~/Library/Application Support` on macOS, `~/.config` on Linux, `%APPDATA%` on Windows).
+The first run creates a bearer token in `noberro/token` under the per-user configuration folder (`~/Library/Application Support` on macOS, `~/.config` on Linux, `%APPDATA%` on Windows).
 
 Then add it to a client. `noberro setup` prints the command for each harness with the token filled in, and each one registers the server as `herdr`:
 
@@ -106,24 +104,32 @@ noberro setup codex         # Codex cannot send a header: the token goes in the 
 noberro setup json          # a standard {"mcpServers": ...} object for other clients
 ```
 
-A client that starts its MCP servers itself can use stdio, which needs no token:
+A client that starts its own MCP servers can use stdio:
 
 ```json
 { "mcpServers": { "herdr": { "command": "noberro", "args": ["stdio"] } } }
 ```
 
-To reach the server from another device, bind every interface and give `setup` the address that device uses. Read [Security](#security) first.
+`noberro stdio` and `noberro serve` forward `ask_noberro` to the running app or `noberro talk` using the configured address and local token. They never open a separate conversation. They run direct agent tools themselves, so `noberro stdio --tools agents` works without the app. Give `serve` a different port from the conversation host. Before exposing that second endpoint on the network, read [Security](#security):
 
 ```sh
-noberro serve --bind 0.0.0.0:3040
-noberro setup json --endpoint http://192.168.1.20:3040/mcp
+noberro serve --bind 0.0.0.0:3041
+noberro setup json --endpoint http://192.168.1.20:3041/mcp
 ```
-
-The menu bar app serves the same endpoint while **Share my agent tools** is on in **Settings > External apps** (`[endpoint] enabled`, off by default). Choose **Add to an app**, select one, and copy its setup command or JSON. You can also copy the token separately.
 
 ### Tools
 
-Work is asynchronous: start or send, then wait or read later. Agents started through Noberro live in the Herdr window and keep running after Noberro exits.
+Choose **Tools** in **Settings > External apps**. Reconnect clients that cache the tool list after a change.
+
+| Tools | `--tools` | When to choose it |
+| --- | --- | --- |
+| **Ask Noberro only** (default) | `ask` | Continue the same chat across apps. Clients get just `ask_noberro`, with no separate guide to load. |
+| **Ask Noberro + agent tools** | `all` | Use Noberro normally, but have the option to say "Bypass Noberro and list the agents directly." The `skill` guide tells clients to use `ask_noberro` unless you explicitly request direct control. |
+| **Agent tools only** | `agents` | Let the other app manage agents itself. It gets `skill` and the direct tools, without `ask_noberro` or access to your conversation through it. |
+
+`ask_noberro` sends a silent chat message using your model, instructions, and conversation history. Both the request and answer appear in Chat. You can ask a follow-up from another app or device. If the conversation is busy or unavailable, the client should report the error rather than repeat the work.
+
+Direct calls skip Noberro's model and personal instructions and stay out of Chat. Agent work is asynchronous: start or send, then wait or read later. Agents started through Noberro live in the Herdr window and keep running after Noberro exits.
 
 Noberro recognizes omp, Claude Code, and Codex from the program reporting status in each terminal. It leaves recognized input boxes and suggestions out of agent output, but keeps permission prompts and questions when the agent is blocked. If a layout is unfamiliar, the session's text model can check the bottom of the visible screen during a background summary. Standalone MCP uses only built-in recognition.
 
@@ -131,7 +137,8 @@ If you correct a prompt you already sent, Noberro sends the replacement to the o
 
 | Tool | What it does | `--read-only` |
 | --- | --- | --- |
-| `skill` | The guide to the tools below: what each one is for and how to work with agents through them. The server's instructions and the tool's own description tell a model to call it before any other tool. | yes |
+| `skill` | The guide to using direct agent tools. When available, call it once before using the other tools. | yes |
+| `ask_noberro` | Sends `request` to the shared conversation and returns Noberro's answer. | |
 | `check_agents` | An overview for "check my agents": a headline counting agents by state, then each recent agent with its project, state, and the end of its screen. By default only the agents that changed since the last check. | yes |
 | `read_agent` | The last lines of an agent's screen and history: 40 by default, up to 200. | yes |
 | `list_agents` | Live terminals, including shells: project, name, status (`working`, `blocked`, `done`, `idle`, `error`, `none`, `finished`), program, folder, session title, and a handle. `all` adds the ones that exited. | yes |
@@ -194,7 +201,8 @@ enabled = true                   # look_at_screen and show_screen_to_agent
 project_folders = ["~/Projects", "~/Projects/studio"]
 
 [endpoint]
-enabled = false                  # the MCP server, from the menu bar app
+enabled = false                  # the MCP server in the menu bar app or noberro talk
+tools = "ask"                    # ask, all, or agents
 bind = "127.0.0.1:3040"
 
 [remote]
@@ -220,14 +228,15 @@ all_tools = false                # share every tool, including new ones
 
 ## Security
 
-A client that holds the MCP token can do anything these tools allow, on this computer, as your user account:
+A client that holds the MCP token can use the tools you share on this computer, as your user account. Depending on your selection, it can:
 
+- ask Noberro about your conversation, add messages to it, and use the tools enabled for chat through your provider account;
 - start any program or shell command line in any folder, including coding agents that edit files and run commands;
 - type text into any live hc terminal, including shells and agents that Noberro did not start;
 - read the screen and history of any hc terminal, which can contain code, file contents, and secrets that were printed;
 - interrupt or stop any hc terminal.
 
-Treat the token like a password for your account. `--read-only` limits a client to listing and reading, and screens can still show secrets.
+Only connect apps you trust. **Ask Noberro only** hides the direct tools but still lets Noberro act on a request. With both routes enabled, the guide tells clients when to bypass the model, but it cannot enforce that choice. Treat the token like a password for your account. `--read-only` and the app's **Read only** setting exclude `ask_noberro` from their respective endpoints and limit clients to listing and reading. Screens can still show secrets.
 
 The HTTP server has no TLS: requests, the token, and screen text travel unencrypted. On `127.0.0.1` that traffic stays on this computer. With `--bind 0.0.0.0`, anyone who can see the network traffic can read the token and use it, so bind a LAN address only on a network you trust, or put the server behind a VPN or a TLS proxy. Clients that cannot send a header put the token in the URL path, where proxies and client logs may record it; prefer the header form where the client supports it. If the token leaks, run `noberro token rotate` and set up each client again.
 

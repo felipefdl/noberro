@@ -5,18 +5,23 @@ use serde_json::json;
 use super::checks::{CheckAgentsArgs, IgnoreAgentsArgs, UnignoreAgentsArgs};
 use super::watch::{WatchAgentsArgs, WatchResult};
 use super::{
-  AgentArgs, CorrectMessageArgs, ListAgentsArgs, ReadAgentArgs, SendMessageArgs, StartAgentArgs, ToolDef,
-  WaitAgentArgs, input_schema, output_schema,
+  ASK_NOBERRO, AgentArgs, AskNoberroArgs, CorrectMessageArgs, ListAgentsArgs, READ_ONLY_TOOLS, ReadAgentArgs,
+  SendMessageArgs, StartAgentArgs, ToolDef, WaitAgentArgs, input_schema, output_schema,
 };
 
-/// Every tool, in the order clients list them: the guide, the tools that look, the tools that hand over and steer
-/// work, then the overview's housekeeping.
-pub(super) fn all() -> Vec<ToolDef> {
+/// The guide, the shared conversation when attached, then the direct tools.
+pub(super) fn all(read_only: bool, conversation: bool) -> Vec<ToolDef> {
   let mut tools = vec![skill()];
+  if conversation {
+    tools.push(ask_noberro(false));
+  }
   tools.extend(status_tools());
   tools.extend(terminal_tools());
   tools.extend(turn_tools());
   tools.extend(overview_tools());
+  if read_only {
+    tools.retain(|tool| READ_ONLY_TOOLS.contains(&tool.name));
+  }
   tools
 }
 
@@ -34,6 +39,30 @@ fn skill() -> ToolDef {
     destructive: false,
     idempotent: true,
     open_world: false,
+  }
+}
+
+pub(super) fn ask_noberro(standalone: bool) -> ToolDef {
+  ToolDef {
+    name: ASK_NOBERRO,
+    summary: Some("use Noberro's shared conversation for every request, even a simple one."),
+    description: if standalone {
+      "Ask Noberro to check, start or message Herdr coding agents, get updates or follow up on earlier work. \
+       Noberro uses the person's personal instructions and the conversation history shared with voice and chat. \
+       Send the person's own request in their language with any relevant context. Return Noberro's answer or \
+       report the error. Do not repeat the task."
+    } else {
+      "After skill, use Noberro's shared conversation for every request about Herdr coding agents, even a simple \
+       one. Send the person's own words and relevant context. Noberro uses their personal instructions and \
+       conversation history. Manage agents directly only if the person explicitly asks to bypass Noberro and \
+       their personal instructions. Report errors instead of retrying or switching to direct tools."
+    },
+    input_schema: input_schema::<AskNoberroArgs>(),
+    output_schema: None,
+    read_only: false,
+    destructive: true,
+    idempotent: false,
+    open_world: true,
   }
 }
 

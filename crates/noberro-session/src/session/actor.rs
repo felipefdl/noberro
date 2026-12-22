@@ -642,8 +642,8 @@ impl Actor {
         self.apply_mute();
       }
       Command::Text(text) => self.send_text(&text),
-      Command::Chat(text, reply) => {
-        let _ = reply.send(self.begin_chat(text));
+      Command::Chat(text, reply, answer) => {
+        let _ = reply.send(self.begin_chat(text, answer));
       }
       Command::Context(reply) => {
         let _ = reply.send(self.context());
@@ -3120,6 +3120,9 @@ impl Actor {
   fn reset_context(&mut self) {
     tracing::info!("the conversation memory is reset");
     self.compaction = None;
+    if let Some(reply) = self.chat.as_mut().and_then(|chat| chat.reply.take()) {
+      let _ = reply.send(Err("The conversation was reset before the reply arrived.".to_owned()));
+    }
     let open = self.phase().is_active();
     if open || self.chat.is_some() {
       // Keep audio and tool connections, as a reopen for changed voice settings does; nothing is said for it.

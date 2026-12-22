@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use noberro_agents::hc::{HcClient, HcConfig};
 use noberro_agents::memory::MemoryFile;
-use noberro_agents::{Agents, Pace, Window};
+use noberro_agents::{Agents, ExternalTools, Pace, Window};
 use serde_json::{Value, json};
 
 const FAKE: &str = env!("CARGO_BIN_EXE_fake-hc");
@@ -585,6 +585,35 @@ async fn interleaved_cursors_are_independent_and_a_change_mid_wait_ends_the_wait
   let (_, updates, _) = client.watch(json!({"cursor": second, "wait_seconds": 20})).await;
   assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
   assert_eq!(updates.len(), 1, "{updates:?}");
+}
+
+#[tokio::test]
+async fn removing_the_conversation_never_grants_direct_access() {
+  let fixture = Fixture::new(&scenario(false));
+  let agents = fixture
+    .client(false)
+    .agents
+    .with_conversation(ExternalTools::Ask, |request| async move { Ok(request) });
+  let internal = agents.clone().without_conversation();
+  assert_eq!(internal.tool_defs(), []);
+  assert!(
+    internal
+      .call("ask_noberro", json!({"request": "What changed?"}))
+      .await
+      .is_error
+  );
+  for endpoint in [&agents, &internal] {
+    assert_eq!(endpoint.intro(), "");
+    assert_eq!(endpoint.instructions(), "");
+    for name in ["skill", "list_agents", "start_agent"] {
+      let outcome = endpoint.call(name, json!({})).await;
+      assert!(
+        outcome.is_error && outcome.text.contains("no tool"),
+        "{name}: {}",
+        outcome.text
+      );
+    }
+  }
 }
 
 #[tokio::test]

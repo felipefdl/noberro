@@ -300,14 +300,14 @@ pub async fn brief(no_audio: bool, key: &KeyArgs) -> io::Result<()> {
 /// served, and the one that holds the conversation has its audio.
 pub async fn talk(key: &KeyArgs) -> io::Result<()> {
   let config = load_config()?;
-  if config.endpoint.enabled {
-    serve_endpoint(&config).await?;
-  }
   let secrets = secrets(key, &config.provider)?;
   let switch = AudioSwitch::new(audio::opener(system_audio()));
   let session = Session::builder(config.clone(), secrets)
     .audio_opener(switch.opener())
     .spawn();
+  if config.endpoint.enabled {
+    serve_endpoint(&config, &session).await?;
+  }
   if config.remote.enabled {
     crate::remote::serve(&config, &session, switch).await?;
   }
@@ -328,12 +328,15 @@ pub async fn talk(key: &KeyArgs) -> io::Result<()> {
   result
 }
 
-/// Serves the agent tools over MCP on the configured address in the background.
-async fn serve_endpoint(config: &Config) -> io::Result<()> {
+/// Shares the selected tools at the configured MCP endpoint.
+async fn serve_endpoint(config: &Config, session: &Session) -> io::Result<()> {
   let token = TokenFile::default_location()?;
   token.load_or_create()?;
   let agents = config.agents.tools(config.herdr_app.window());
-  let router = server::router(McpServer::new(agents), token);
+  let router = server::router(
+    McpServer::new(session.external_tools(agents, config.endpoint.tools)),
+    token,
+  );
   let listener = tokio::net::TcpListener::bind(config.endpoint.bind).await?;
   tracing::info!("MCP endpoint at http://{}/mcp", listener.local_addr()?);
   tokio::spawn(async move {

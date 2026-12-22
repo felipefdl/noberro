@@ -1,5 +1,5 @@
-//! The Agents page (the agent tools, the screen, the catch-up) and the External apps page (the endpoint that
-//! shares the agent tools, its token, and the command that adds it to each app).
+//! The Agents page (the agent tools, the screen, the catch-up) and the External apps page (the MCP endpoint,
+//! the tools it shares, its token, and the command that adds it to each app).
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
@@ -10,11 +10,11 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
-  AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, Focusable as _, ParentElement as _,
-  SharedString, Styled as _, Subscription, Task, WeakEntity, Window, div, px,
+  AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, Focusable as _, IntoElement as _,
+  ParentElement as _, SharedString, Styled as _, Subscription, Task, WeakEntity, Window, div, px,
 };
 use noberro_agents::hc::{HcClient, HcConfig};
-use noberro_agents::{Agents, Programs};
+use noberro_agents::{Agents, ExternalTools, Programs};
 use noberro_mcp_server::setup::Harness;
 use noberro_mcp_server::token::TokenFile;
 use noberro_session::{Config, provider};
@@ -496,13 +496,14 @@ impl SettingsView {
         config_switch(
           model,
           "serve",
-          "Share my agent tools",
-          "Apps can connect while Noberro is running.",
+          "Enable MCP server",
+          "Apps need your token to connect.",
           config.endpoint.enabled,
           true,
           |config| &mut config.endpoint.enabled,
           cx,
         ),
+        self.external_tools_row(config, cx),
         self.bind_row(config, cx),
         self.token_row(this, cx),
       ],
@@ -514,7 +515,52 @@ impl SettingsView {
         window.open_dialog(cx, move |dialog, _, cx| Self::setup_dialog(dialog, &view, cx));
       }
     });
-    vec![serve, h_flex().flex_none().justify_end().child(add)]
+    let descriptions = ExternalTools::ALL
+      .iter()
+      .map(|&choice| {
+        let (label, detail) = external_tools_copy(choice);
+        h_flex()
+          .py_2()
+          .gap_4()
+          .child(div().flex_none().w(px(ui::MENU_WIDTH)).text_sm().child(label))
+          .child(ui::help(detail, cx).flex_1().min_w_0())
+          .into_any_element()
+      })
+      .collect();
+    vec![
+      serve,
+      h_flex().flex_none().justify_end().child(add),
+      ui::group("Which tools should I share?", None, descriptions, cx),
+    ]
+  }
+
+  fn external_tools_row(&self, config: &Config, cx: &App) -> AnyElement {
+    if config.agents.read_only {
+      return ui::row(
+        "Tools",
+        Some(ui::status(
+          "Apps can only list agents and read output.",
+          Tone::Muted,
+          cx,
+        )),
+        div().w(px(ui::MENU_WIDTH)).text_right().text_sm().child("Read only"),
+      );
+    }
+    let tools = config.endpoint.tools;
+    let options = ExternalTools::ALL
+      .iter()
+      .map(|&choice| (choice.id().into(), external_tools_copy(choice).0.into()))
+      .collect();
+    let model = self.model.clone();
+    ui::row(
+      "Tools",
+      Some(ui::status("Choose what connected apps can do.", Tone::Muted, cx)),
+      ui::menu("external-tools", "Tools", options, tools.id(), move |value, _, cx| {
+        if let Some(choice) = ExternalTools::from_id(&value) {
+          model.update(cx, |app, cx| app.edit(|config| config.endpoint.tools = choice, cx));
+        }
+      }),
+    )
   }
 
   fn bind_row(&self, config: &Config, cx: &App) -> AnyElement {
@@ -659,6 +705,23 @@ impl SettingsView {
       let setup = harness.setup(&self.client_endpoint(cx), token);
       self.copy(harness.id().into(), setup, cx);
     }
+  }
+}
+
+const fn external_tools_copy(tools: ExternalTools) -> (&'static str, &'static str) {
+  match tools {
+    ExternalTools::Ask => (
+      "Ask Noberro only",
+      "Continue the same chat across apps with your history and instructions.",
+    ),
+    ExternalTools::All => (
+      "Ask Noberro + agent tools",
+      "Use Noberro by default, or ask the app to manage agents directly.",
+    ),
+    ExternalTools::Agents => (
+      "Agent tools only",
+      "Let the app manage agents without Noberro's model, history, or instructions.",
+    ),
   }
 }
 

@@ -57,7 +57,6 @@ pub struct AppModel {
   hotkey_paused: bool,
   /// The built-in providers with an API key, as last read; the tray marks the others as not set up.
   keyed: Vec<&'static str>,
-  endpoint: Option<AbortHandle>,
   /// The listener paired devices talk to, while `[remote] enabled`.
   remote: Option<AbortHandle>,
   /// Which start of that listener the latest reports belong to.
@@ -97,7 +96,6 @@ impl AppModel {
       hotkey_errors: HashMap::new(),
       hotkey_paused: false,
       keyed: Vec::new(),
-      endpoint: None,
       remote: None,
       remote_generation: 0,
       remote_status: RemoteStatus::Off,
@@ -132,7 +130,7 @@ impl AppModel {
       Err(error) => self.notice(error.to_string(), cx),
     }
     self.register_hotkey(cx);
-    self.restart_endpoint();
+    self.controller.configure_endpoint(&self.applied);
     self.restart_remote(cx);
     self.tasks.push(cx.spawn(async move |this, cx| {
       while let Some(event) = events.recv().await {
@@ -509,15 +507,6 @@ impl AppModel {
     }
   }
 
-  fn restart_endpoint(&mut self) {
-    if let Some(endpoint) = self.endpoint.take() {
-      endpoint.abort();
-    }
-    if self.applied.endpoint.enabled {
-      self.endpoint = Some(self.controller.serve_endpoint(&self.applied));
-    }
-  }
-
   /// Serves paired devices while `[remote] enabled`, with the applied bind address and hosts; stops the running
   /// listener first.
   fn restart_remote(&mut self, cx: &mut Context<Self>) {
@@ -567,7 +556,7 @@ impl AppModel {
       || (self.applied.endpoint.enabled
         && (old.agents != self.applied.agents || old.herdr_app.window() != self.applied.herdr_app.window()))
     {
-      self.restart_endpoint();
+      self.controller.configure_endpoint(&self.applied);
     }
     if old.remote != self.applied.remote {
       self.restart_remote(cx);
@@ -632,9 +621,6 @@ impl AppModel {
 
   fn quit(&mut self, cx: &mut Context<Self>) {
     self.commit(true, cx);
-    if let Some(endpoint) = self.endpoint.take() {
-      endpoint.abort();
-    }
     if let Some(remote) = self.remote.take() {
       remote.abort();
     }

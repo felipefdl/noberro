@@ -1152,6 +1152,117 @@ async fn chat_waits_for_ready_and_never_opens_voice_or_audio() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn ask_returns_its_own_silent_reply_and_shares_history_both_ways() {
+  let mut config = base_config();
+  config.instructions = Some("Use project names in replies.".to_owned());
+  let (h, device, mic) = with_microphone(config);
+  h.session.chat("Check the login fix.".to_owned()).await.unwrap();
+  settle().await;
+  assistant_says(&h.providers.chat(), "Web is testing.");
+  settle().await;
+
+  let agents = h.session.external_tools(
+    noberro_agents::Agents::new(
+      noberro_agents::hc::HcClient::new(noberro_agents::hc::HcConfig::new(FAKE_HC)),
+      noberro_agents::Window::new("/nonexistent/herdr-app", None),
+      false,
+    ),
+    noberro_agents::ExternalTools::Ask,
+  );
+  let mut ask = std::pin::pin!(agents.call(noberro_agents::ASK_NOBERRO, json!({"request": "What failed?"})));
+  tokio::select! {
+    result = &mut ask => panic!("answered before the provider: {}", result.text),
+    () = settle() => {}
+  }
+  let chat = h.providers.chat();
+  assert!(chat.setup.instructions.contains("Use project names in replies."));
+  assert!(chat.setup.instructions.contains("Check the login fix."));
+  assert!(chat.setup.instructions.contains("Web is testing."));
+  assert_eq!(texts(&chat), ["What failed?"]);
+  chat.emit(ProviderEvent::AssistantDelta("The reset ".to_owned()));
+  settle().await;
+  assert!(h.session.ask("Another request".to_owned()).await.is_err());
+  assistant_says(&chat, "test.");
+  settle().await;
+
+  // Leave the caller unpolled until another answer has replaced the latest line.
+  h.session.chat("And now?".to_owned()).await.unwrap();
+  settle().await;
+  let next = h.providers.chat();
+  assert!(next.setup.instructions.contains("What failed?"));
+  assert!(next.setup.instructions.contains("The reset test."));
+  assistant_says(&next, "Web fixed it.");
+  settle().await;
+  let outcome = ask.await;
+  assert!(!outcome.is_error, "{}", outcome.text);
+  assert_eq!(outcome.text, "The reset test.");
+  let state = h.session.chat_state();
+  let state = state.borrow();
+  assert_eq!(state.lines[2].text, "What failed?");
+  assert_eq!(state.lines[3].text, "The reset test.");
+  assert!(state.lines[3].is_final);
+  assert_eq!(state.lines[5].text, "Web fixed it.");
+  assert!(h.providers.opened().is_empty());
+  assert!(mic.lock().unwrap().is_none());
+  assert_eq!(*device.played.lock().unwrap(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ask_rejects_invalid_messages_and_missing_keys_before_recording() {
+  let h = harness(Options {
+    key: false,
+    ..Options::default()
+  });
+  for text in ["  ".to_owned(), "x".repeat(noberro_session::CHAT_TEXT_BYTES + 1)] {
+    let error = h.session.chat(text.clone()).await.unwrap_err();
+    assert_eq!(h.session.ask(text).await.unwrap_err(), error);
+  }
+  let error = h.session.ask("What failed?".to_owned()).await.unwrap_err();
+  assert!(error.contains("API key"));
+  assert_eq!(*h.session.chat_state().borrow(), noberro_session::ChatState::default());
+}
+
+#[tokio::test(start_paused = true)]
+async fn ask_reports_failed_empty_and_timed_out_turns_without_returning_partial_text() {
+  let h = harness(Options::default());
+  for event in [
+    ProviderEvent::Error("Connection lost".to_owned()),
+    ProviderEvent::TurnDone,
+  ] {
+    let (result, ()) = tokio::join!(h.session.ask("What failed?".to_owned()), async {
+      h.providers.chat_opened.notified().await;
+      let chat = h.providers.chat();
+      if matches!(event, ProviderEvent::Error(_)) {
+        chat.emit(ProviderEvent::AssistantDelta("Partial".to_owned()));
+      }
+      chat.emit(event);
+    });
+    let error = result.unwrap_err();
+    assert_eq!(h.session.chat_state().borrow().error.as_ref(), Some(&error));
+  }
+  let error = h.session.ask("Who can help?".to_owned()).await.unwrap_err();
+  assert!(error.contains("too long"));
+  assert!(!h.session.chat_state().borrow().busy);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ask_stops_waiting_on_reset_or_shutdown() {
+  let h = harness(Options::default());
+  for reset in [true, false] {
+    let (result, ()) = tokio::join!(h.session.ask("What failed?".to_owned()), async {
+      h.providers.chat_opened.notified().await;
+      if reset {
+        h.session.reset_context().await;
+      } else {
+        h.session.shutdown().await;
+      }
+    });
+    let error = result.unwrap_err();
+    assert!(error.contains(if reset { "reset" } else { "stopped" }));
+  }
+}
+
+#[tokio::test(start_paused = true)]
 async fn chat_and_voice_share_the_conversation_across_a_hangup_and_a_provider_change() {
   let mut h = harness(Options::default());
   h.session.chat("Track the login fix.".to_owned()).await.unwrap();

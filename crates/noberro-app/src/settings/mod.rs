@@ -295,7 +295,7 @@ impl Render for SettingsView {
         "Turn on only the tools you need. Too many tools can make it harder for the voice assistant to choose \
          the right one.",
       ),
-      Section::ExternalApps => Some("Let apps like ChatGPT, Claude Code, and Codex use Noberro's agent tools."),
+      Section::ExternalApps => Some("Let other apps work with Noberro through MCP."),
       _ => None,
     };
     let header = if let Some(note) = note {
