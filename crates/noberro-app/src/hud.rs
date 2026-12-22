@@ -100,6 +100,8 @@ pub struct Hud {
   window: Option<WindowHandle<Root>>,
   chat: Option<Entity<Draft>>,
   minimized: bool,
+  /// Chat was open when the panel became the orb.
+  orb_from_chat: bool,
   orb_place: Option<Place>,
   /// Set once the panel has been dragged; until then it opens top center.
   panel_place: Option<Place>,
@@ -116,6 +118,7 @@ impl Hud {
       model,
       chat: None,
       minimized: false,
+      orb_from_chat: false,
       orb_place: None,
       panel_place: None,
       window: None,
@@ -167,18 +170,30 @@ impl Hud {
 
   pub fn minimize(&mut self, draft: Entity<Draft>, cx: &mut Context<Self>) {
     if !self.minimized {
+      self.orb_from_chat = self.chat.is_some();
       self.chat = Some(draft);
       self.close(cx);
       self.minimized = true;
+      cx.notify();
       if self.opening.is_none() {
         self.open(cx);
       }
     }
   }
 
+  /// Turns the orb back into the panel it came from.
+  pub fn unminimize(&mut self, draft: Entity<Draft>, cx: &mut Context<Self>) {
+    if self.minimized {
+      // Without voice or Watch the small panel would close at once, so Chat opens instead.
+      let chat = self.orb_from_chat || !self.wanted;
+      self.set_chat(chat.then_some(draft), cx);
+    }
+  }
+
   fn restore(&mut self, cx: &mut Context<Self>) {
     self.close(cx);
     self.minimized = false;
+    cx.notify();
     if self.opening.is_none() {
       self.open(cx);
     }
@@ -271,6 +286,7 @@ impl Hud {
           Err(error) => {
             if minimized {
               hud.minimized = false;
+              cx.notify();
               hud.open(cx);
             } else {
               hud.chat = None;

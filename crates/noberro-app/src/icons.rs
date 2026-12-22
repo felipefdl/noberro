@@ -38,6 +38,7 @@ icon_assets!(
     Minimize2,
     Minus,
     Network,
+    PanelTop,
     PhoneOff,
     Play,
     Plus,
@@ -110,9 +111,25 @@ impl Glyph {
     }
   }
 
-  /// RGBA pixels, `SIDE` by `SIDE`, black with coverage in alpha.
-  pub fn rgba(self) -> Vec<u8> {
-    render(&self.shapes())
+  /// RGBA pixels, `SIDE` by `SIDE`, black with coverage in alpha. An `update` that waits adds a dot at the bottom
+  /// right, except to [`Glyph::Error`], whose own mark is there.
+  pub fn rgba(self, update: bool) -> Vec<u8> {
+    let mut shapes = self.shapes();
+    if update && self != Self::Error {
+      let dot = (14.4, 14.4);
+      shapes.push(Shape::Erase {
+        a: dot,
+        b: dot,
+        radius: 3.6,
+      });
+      shapes.push(Shape::Stroke {
+        a: dot,
+        b: dot,
+        radius: 2.5,
+        opacity: 1.0,
+      });
+    }
+    render(&shapes)
   }
 
   fn shapes(self) -> Vec<Shape> {
@@ -287,7 +304,13 @@ mod tests {
 
   #[test]
   fn every_glyph_is_a_distinct_black_template_image() {
-    let images: Vec<Vec<u8>> = ALL.iter().map(|glyph| glyph.rgba()).collect();
+    let mut images: Vec<Vec<u8>> = ALL.iter().map(|glyph| glyph.rgba(false)).collect();
+    images.extend(
+      ALL
+        .iter()
+        .filter(|glyph| **glyph != Glyph::Error)
+        .map(|glyph| glyph.rgba(true)),
+    );
     for image in &images {
       assert_eq!(image.len(), usize::try_from(SIDE * SIDE * 4).unwrap());
       assert!(
@@ -303,20 +326,20 @@ mod tests {
       );
     }
     let unique: HashSet<&Vec<u8>> = images.iter().collect();
-    assert_eq!(unique.len(), ALL.len());
+    assert_eq!(unique.len(), images.len());
   }
 
   #[test]
   fn glyphs_keep_a_clear_margin_and_are_centered() {
-    for glyph in ALL {
-      let image = glyph.rgba();
+    for (glyph, update) in ALL.into_iter().flat_map(|glyph| [(glyph, false), (glyph, true)]) {
+      let image = glyph.rgba(update);
       for i in 0..SIDE {
         for edge in [(i, 0), (0, i), (i, SIDE - 1), (SIDE - 1, i)] {
           assert_eq!(alpha_at(&image, edge.0, edge.1), 0, "{glyph:?} touches the edge");
         }
       }
     }
-    let listening = Glyph::Listening.rgba();
+    let listening = Glyph::Listening.rgba(false);
     assert_eq!(
       alpha_at(&listening, SIDE / 2, 4),
       alpha_at(&listening, SIDE / 2 - 1, SIDE - 5)

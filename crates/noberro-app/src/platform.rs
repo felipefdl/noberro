@@ -341,6 +341,86 @@ pub fn label_status_item(icon: &tray_icon::TrayIcon, label: &str) {
 #[cfg(not(target_os = "macos"))]
 pub const fn label_status_item(_icon: &tray_icon::TrayIcon, _label: &str) {}
 
+/// Puts the SF Symbol `symbol` names for an item's id beside that item, in `menu` and its submenus.
+#[cfg(target_os = "macos")]
+#[allow(
+  unsafe_code,
+  reason = "muda exposes its menu only as a raw AppKit pointer, and the image visibility has no binding"
+)]
+pub fn set_menu_symbols(
+  menu: &tray_icon::menu::Menu,
+  symbol: &dyn Fn(&tray_icon::menu::MenuId) -> Option<&'static str>,
+) {
+  use objc2::runtime::NSObjectProtocol as _;
+  use objc2::{msg_send, sel};
+  use objc2_app_kit::{NSImage, NSMenu};
+  use objc2_foundation::NSString;
+  use tray_icon::menu::{ContextMenu as _, MenuId, MenuItemKind};
+
+  fn apply(native: &NSMenu, items: &[MenuItemKind], symbol: &dyn Fn(&MenuId) -> Option<&'static str>) {
+    for (native, item) in native.itemArray().iter().zip(items) {
+      if let Some(name) = symbol(item.id()) {
+        let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None);
+        native.setImage(image.as_deref());
+        // macOS 27 hides menu images unless the item asks for its own; the bindings do not have the property yet.
+        if native.respondsToSelector(sel!(setPreferredImageVisibility:)) {
+          // SAFETY: the item has this setter, which takes an `NSInteger` enum; 1 is `NSMenuItemImageVisibilityVisible`.
+          let () = unsafe { msg_send![&native, setPreferredImageVisibility: 1_isize] };
+        }
+      }
+      if let MenuItemKind::Submenu(submenu) = item
+        && let Some(native) = native.submenu()
+      {
+        apply(&native, &submenu.items(), symbol);
+      }
+    }
+  }
+
+  // SAFETY: the pointer is the live `NSMenu` that `menu` retains for the whole call.
+  if let Some(native) = unsafe { menu.ns_menu().cast::<NSMenu>().as_ref() } {
+    apply(native, &menu.items(), symbol);
+  }
+}
+
+/// Only macOS menus take SF Symbols.
+#[cfg(not(target_os = "macos"))]
+pub const fn set_menu_symbols(
+  _menu: &tray_icon::menu::Menu,
+  _symbol: &dyn Fn(&tray_icon::menu::MenuId) -> Option<&'static str>,
+) {
+}
+
+/// Titles `item` with `text` in the system's orange.
+#[cfg(target_os = "macos")]
+#[allow(
+  unsafe_code,
+  reason = "AppKit's attribute names are extern statics and their values are untyped"
+)]
+pub fn set_orange_title(item: &tray_icon::menu::MenuItem, text: &str) {
+  use objc2::runtime::AnyObject;
+  use objc2_app_kit::{NSColor, NSFont, NSFontAttributeName, NSForegroundColorAttributeName};
+  use objc2_foundation::{NSAttributedString, NSDictionary, NSString};
+
+  item.set_text(text);
+  let color = NSColor::systemOrangeColor();
+  let font = NSFont::menuFontOfSize(0.0);
+  // SAFETY: AppKit defines both names, and each is paired with the type it documents: a color and a font.
+  let title = unsafe {
+    let attributes = NSDictionary::<NSString, AnyObject>::from_slices(
+      &[NSForegroundColorAttributeName, NSFontAttributeName],
+      &[color.as_ref(), font.as_ref()],
+    );
+    NSAttributedString::new_with_attributes(&NSString::from_str(text), &attributes)
+  };
+  item.set_attributed_title(Some(&title));
+}
+
+/// Titles `item` with `text`. Only macOS menus color a title.
+#[cfg(not(target_os = "macos"))]
+pub fn set_orange_title(item: &tray_icon::menu::MenuItem, text: &str) {
+  item.set_text(text);
+}
+
 /// Whether the app opens at login, as the system has it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoginItem {

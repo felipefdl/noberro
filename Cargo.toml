@@ -92,11 +92,17 @@ gpui-kit = { version = "0.13", default-features = false, features = ["gpui-fast"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
   "std",
   "NSAccessibilityProtocols",
+  "NSAttributedString",
   "block2",
   "NSButton",
+  "NSColor",
   "NSControl",
   "NSEvent",
+  "NSFont",
   "NSGraphicsContext",
+  "NSImage",
+  "NSMenu",
+  "NSMenuItem",
   "NSResponder",
   "NSStatusBarButton",
   "NSStatusItem",
@@ -106,7 +112,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 ] }
 # Telling whether another app plays audio, to pause it during a conversation (noberro-app).
 objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSGeometry", "NSString", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSAttributedString", "NSDictionary", "NSError", "NSGeometry", "NSString", "objc2-core-foundation"] }
 objc2-service-management = { version = "0.3", default-features = false, features = ["std", "SMAppService", "objc2", "objc2-foundation"] }
 raw-window-handle = "0.6"
 # Self-update of release builds (noberro-app, macOS). Over the system's TLS: its default pulls `ring` into rustls

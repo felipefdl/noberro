@@ -11,7 +11,7 @@ use gpui_kit::component::{Icon, box_shadow, h_flex};
 use gpui_kit::{
   ClickEvent, Context, Entity, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
   ParentElement as _, Pixels, Point, Render, Role, StatefulInteractiveElement as _, Styled as _, Subscription,
-  WeakEntity, Window, div, hsla, prelude::FluentBuilder as _, px,
+  WeakEntity, Window, div, hsla, px,
 };
 
 use self::caption::FloatingCaption;
@@ -21,7 +21,7 @@ use crate::app::AppModel;
 use crate::platform;
 use crate::state::AppState;
 
-/// The transparent window includes five points around the button for the shadow and microphone badge.
+/// The transparent window includes five points around the button for the shadow and the return badge.
 pub(super) const SIDE: f32 = 56.0;
 
 pub(super) struct Orb {
@@ -68,9 +68,11 @@ impl Orb {
 impl Render for Orb {
   fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
     let state = self.state.read(cx);
+    let active = state.phase.is_active();
+    let muted = active && state.muted;
     let voice = voice(state);
     let level = match voice {
-      _ if self.accessibility.reduce_motion => 0.0,
+      _ if muted || self.accessibility.reduce_motion => 0.0,
       Voice::Person => state.input_level,
       Voice::Assistant => state.output_level,
       _ => 0.0,
@@ -86,9 +88,11 @@ impl Render for Orb {
       0.90
     });
     let ink = voice_color(state, voice, &palette);
-    // The mark stays centered: only the bar heights change with speech, and a resting connection swaps it for a
-    // pause mark.
-    let mark = if state.resting() {
+    // The mark stays centered: only the bar heights change with speech. A muted microphone replaces the bars, in the
+    // color they would have, and so does a pause mark while the connection rests.
+    let mark = if muted {
+      h_flex().child(Icon::new(IconName::MicOff).size(px(18.0)).text_color(ink))
+    } else if state.resting() {
       pause_mark(14.0, palette.dim)
     } else {
       h_flex().gap(px(54.0 * SCALE)).children(
@@ -100,7 +104,11 @@ impl Render for Orb {
     let button = h_flex()
       .id("orb-voice")
       .role(Role::Button)
-      .aria_label(if state.phase.is_active() { "End voice" } else { "Talk" })
+      .aria_label(match (active, muted) {
+        (true, true) => "End voice, microphone muted",
+        (true, false) => "End voice",
+        (false, _) => "Talk",
+      })
       .focusable()
       .tab_stop(true)
       .cursor_pointer()
@@ -147,14 +155,12 @@ impl Render for Orb {
           let _ = orb.model.update(cx, |model, cx| model.toggle(cx));
         }
       }));
-    // Siblings, not nested buttons: the mic must never drag the orb or toggle voice.
+    // Siblings, not nested buttons: the return badge must never drag the orb or toggle voice.
     h_flex()
       .size_full()
       .justify_center()
       .child(button)
-      .when(state.phase.is_active(), |orb| {
-        orb.child(Self::microphone(state.muted, &palette, cx))
-      })
+      .child(Self::return_button(&palette, cx))
   }
 }
 
@@ -164,15 +170,10 @@ impl Orb {
     let _ = self.model.update(cx, |model, cx| model.show_orb_menu(window, cx));
   }
 
-  fn microphone(muted: bool, palette: &Palette, cx: &Context<Self>) -> impl IntoElement {
+  fn return_button(palette: &Palette, cx: &Context<Self>) -> impl IntoElement {
     let ink = palette.text;
-    let (icon, label) = if muted {
-      (IconName::MicOff, "Unmute microphone")
-    } else {
-      (IconName::Mic, "Mute microphone")
-    };
     h_flex()
-      .id("orb-mute")
+      .id("orb-return")
       .absolute()
       .right_0()
       .bottom_0()
@@ -180,8 +181,7 @@ impl Orb {
       .justify_center()
       .occlude()
       .role(Role::Button)
-      .aria_label(label)
-      .aria_toggled(muted.into())
+      .aria_label("Expand to panel")
       .focusable()
       .tab_stop(true)
       .cursor_pointer()
@@ -195,12 +195,12 @@ impl Orb {
           .bg(palette.surface)
           .border_1()
           .border_color(palette.edge)
-          .child(Icon::new(icon).size(px(12.0)).text_color(palette.text)),
+          .child(Icon::new(IconName::PanelTop).size(px(11.0)).text_color(palette.text)),
       )
       .on_mouse_down(MouseButton::Right, cx.listener(Self::show_menu))
       .on_click(cx.listener(|orb, event: &ClickEvent, _, cx| {
-        if event.click_count() == 1 && orb.state.read(cx).phase.is_active() {
-          let _ = orb.model.update(cx, AppModel::toggle_mute);
+        if event.click_count() == 1 {
+          let _ = orb.model.update(cx, |model, cx| model.restore_panel(cx));
         }
       }))
   }

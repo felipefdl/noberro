@@ -1,6 +1,7 @@
 //! The app on the main thread: it folds session events into [`AppState`], keeps the tray, the shortcut, and the panel
 //! in step with it, turns clicks, menu choices, and shortcut presses into session commands, and owns the settings.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -50,16 +51,8 @@ pub struct AppModel {
   controller: Controller,
   tray: Option<Tray>,
   hotkeys: Option<Hotkeys>,
-  /// Why the shortcut in the applied settings is not active.
-  hotkey_error: Option<HotkeyError>,
-  /// Why the catch-up shortcut is not active.
-  brief_hotkey_error: Option<HotkeyError>,
-  /// Why the Watch shortcut is not active.
-  watch_hotkey_error: Option<HotkeyError>,
-  /// Why the Chat shortcut is not active.
-  chat_hotkey_error: Option<HotkeyError>,
-  /// Why the orb shortcut is not active.
-  orb_hotkey_error: Option<HotkeyError>,
+  /// Why a shortcut in the applied settings is not active.
+  hotkey_errors: HashMap<Shortcut, HotkeyError>,
   /// The shortcut is released while Settings records a new one.
   hotkey_paused: bool,
   /// The built-in providers with an API key, as last read; the tray marks the others as not set up.
@@ -101,11 +94,7 @@ impl AppModel {
       controller,
       tray: None,
       hotkeys: None,
-      hotkey_error: None,
-      brief_hotkey_error: None,
-      watch_hotkey_error: None,
-      chat_hotkey_error: None,
-      orb_hotkey_error: None,
+      hotkey_errors: HashMap::new(),
       hotkey_paused: false,
       keyed: Vec::new(),
       endpoint: None,
@@ -127,6 +116,12 @@ impl AppModel {
       Ok(tray) => self.tray = Some(tray),
       Err(error) => tracing::error!(%error, "could not add the menu bar item"),
     }
+    cx.observe(&self.hud, |model, hud, cx| {
+      if let Some(tray) = &mut model.tray {
+        tray.set_minimized(hud.read(cx).is_minimized());
+      }
+    })
+    .detach();
     self.controller.check_keys();
     match Hotkeys::new() {
       Ok(hotkeys) => self.hotkeys = Some(hotkeys),
@@ -184,14 +179,8 @@ impl AppModel {
   }
 
   /// Why the `which` shortcut is not active, if it is not.
-  pub const fn hotkey_error(&self, which: Shortcut) -> Option<&HotkeyError> {
-    match which {
-      Shortcut::Talk => self.hotkey_error.as_ref(),
-      Shortcut::Brief => self.brief_hotkey_error.as_ref(),
-      Shortcut::Watch => self.watch_hotkey_error.as_ref(),
-      Shortcut::Chat => self.chat_hotkey_error.as_ref(),
-      Shortcut::Orb => self.orb_hotkey_error.as_ref(),
-    }
+  pub fn hotkey_error(&self, which: Shortcut) -> Option<&HotkeyError> {
+    self.hotkey_errors.get(&which)
   }
 
   /// Releases the shortcuts while Settings records a new one, so pressing an old one reaches the window; `false`
@@ -248,7 +237,7 @@ impl AppModel {
         }
         Some(MenuAction::EndVoice) => self.end_voice(cx),
         Some(MenuAction::Chat) => self.show_chat(cx),
-        Some(MenuAction::MinimizeChat) => self.minimize_chat(cx),
+        Some(MenuAction::ToggleOrb) => self.toggle_orb(cx),
         Some(MenuAction::Brief) => self.brief(),
         Some(MenuAction::Watch) => self.toggle_watch(cx),
         Some(MenuAction::Mute) => self.toggle_mute(cx),
@@ -263,15 +252,13 @@ impl AppModel {
       UiEvent::Hotkey(event) => match self.hotkeys.as_ref().and_then(|hotkeys| hotkeys.pressed(event)) {
         Some(Shortcut::Talk) => self.toggle(cx),
         Some(Shortcut::Chat) => self.show_chat(cx),
-        Some(Shortcut::Orb) => {
-          if self.hud.read(cx).is_minimized() {
-            self.show_chat(cx);
-          } else {
-            self.minimize_chat(cx);
-          }
-        }
+        Some(Shortcut::Orb) => self.toggle_orb(cx),
         Some(Shortcut::Brief) => self.brief(),
         Some(Shortcut::Watch) => self.toggle_watch(cx),
+        Some(Shortcut::Mute) => self.toggle_mute(cx),
+        Some(Shortcut::NewConversation) => self.confirm_reset(cx),
+        Some(Shortcut::ShowContext) => context::open(cx.entity(), cx),
+        Some(Shortcut::Settings) => settings::open(cx.entity(), Focus::Start, cx),
         None => {}
       },
       UiEvent::NeedsKey => {
@@ -372,6 +359,22 @@ impl AppModel {
     let hud = self.hud.clone();
     let draft = self.draft.clone();
     cx.defer(move |cx| hud.update(cx, |hud, cx| hud.minimize(draft, cx)));
+  }
+
+  /// Turns the orb back into the floating panel.
+  pub fn restore_panel(&self, cx: &mut Context<Self>) {
+    let hud = self.hud.clone();
+    let draft = self.draft.clone();
+    cx.defer(move |cx| hud.update(cx, |hud, cx| hud.unminimize(draft, cx)));
+  }
+
+  /// The menus and the keyboard shortcut switch between the floating panel and the orb.
+  fn toggle_orb(&self, cx: &mut Context<Self>) {
+    if self.hud.read(cx).is_minimized() {
+      self.restore_panel(cx);
+    } else {
+      self.minimize_chat(cx);
+    }
   }
 
   pub fn collapse_chat(&self, cx: &mut Context<Self>) {
@@ -495,11 +498,10 @@ impl AppModel {
     for which in Shortcut::ALL {
       let _ = hotkeys.set(which, "");
     }
-    self.hotkey_error = hotkeys.set(Shortcut::Talk, &self.applied.hotkey).err();
-    self.brief_hotkey_error = hotkeys.set(Shortcut::Brief, &self.applied.app.brief_hotkey).err();
-    self.watch_hotkey_error = hotkeys.set(Shortcut::Watch, &self.applied.app.watch_hotkey).err();
-    self.chat_hotkey_error = hotkeys.set(Shortcut::Chat, &self.applied.app.chat_hotkey).err();
-    self.orb_hotkey_error = hotkeys.set(Shortcut::Orb, &self.applied.app.orb_hotkey).err();
+    self.hotkey_errors = Shortcut::ALL
+      .into_iter()
+      .filter_map(|which| Some((which, hotkeys.set(which, which.spec(&self.applied)).err()?)))
+      .collect();
     cx.notify();
     if let Some(error) = Shortcut::ALL.into_iter().find_map(|which| self.hotkey_error(which)) {
       self.notice(error.to_string(), cx);

@@ -1,7 +1,10 @@
-//! The global shortcuts for voice, spoken catch-up, Watch, Chat, and the orb.
+//! The global shortcuts, each for one action of the app.
+
+use std::collections::HashMap;
 
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use noberro_session::Config;
 
 /// Why a shortcut is not active.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -33,7 +36,7 @@ pub fn parse(spec: &str) -> Result<Option<HotKey>, HotkeyError> {
 }
 
 /// Which global shortcut.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Shortcut {
   /// Starts or stops a session.
   Talk,
@@ -43,13 +46,31 @@ pub enum Shortcut {
   Watch,
   /// Opens Chat and focuses the message field.
   Chat,
-  /// Switches between the floating orb and Chat.
+  /// Switches between the floating panel and the orb.
   Orb,
+  /// Mutes or unmutes the microphone.
+  Mute,
+  /// Starts the conversation's context over, once confirmed.
+  NewConversation,
+  /// Opens the Context window.
+  ShowContext,
+  /// Opens Settings.
+  Settings,
 }
 
 impl Shortcut {
   /// Every shortcut, in registration order.
-  pub const ALL: [Self; 5] = [Self::Talk, Self::Brief, Self::Watch, Self::Chat, Self::Orb];
+  pub const ALL: [Self; 9] = [
+    Self::Talk,
+    Self::Brief,
+    Self::Watch,
+    Self::Chat,
+    Self::Orb,
+    Self::Mute,
+    Self::NewConversation,
+    Self::ShowContext,
+    Self::Settings,
+  ];
 
   /// The action's name in Settings.
   pub const fn name(self) -> &'static str {
@@ -59,18 +80,50 @@ impl Shortcut {
       Self::Watch => "Tell me when an agent is ready",
       Self::Chat => "Chat",
       Self::Orb => "Toggle orb",
+      Self::Mute => "Mute microphone",
+      Self::NewConversation => "New conversation",
+      Self::ShowContext => "Show context",
+      Self::Settings => "Settings",
     }
+  }
+
+  /// Its keys in `config`; blank means none.
+  pub fn spec(self, config: &Config) -> &str {
+    match self {
+      Self::Talk => &config.hotkey,
+      Self::Brief => &config.app.brief_hotkey,
+      Self::Watch => &config.app.watch_hotkey,
+      Self::Chat => &config.app.chat_hotkey,
+      Self::Orb => &config.app.orb_hotkey,
+      Self::Mute => &config.app.mute_hotkey,
+      Self::NewConversation => &config.app.new_conversation_hotkey,
+      Self::ShowContext => &config.app.context_hotkey,
+      Self::Settings => &config.app.settings_hotkey,
+    }
+  }
+
+  /// Sets its keys in `config`.
+  pub fn set_spec(self, config: &mut Config, spec: String) {
+    let slot = match self {
+      Self::Talk => &mut config.hotkey,
+      Self::Brief => &mut config.app.brief_hotkey,
+      Self::Watch => &mut config.app.watch_hotkey,
+      Self::Chat => &mut config.app.chat_hotkey,
+      Self::Orb => &mut config.app.orb_hotkey,
+      Self::Mute => &mut config.app.mute_hotkey,
+      Self::NewConversation => &mut config.app.new_conversation_hotkey,
+      Self::ShowContext => &mut config.app.context_hotkey,
+      Self::Settings => &mut config.app.settings_hotkey,
+    };
+    *slot = spec;
   }
 }
 
 /// The registered shortcuts. Lives on the main thread.
 pub struct Hotkeys {
   manager: GlobalHotKeyManager,
-  talk: Option<HotKey>,
-  brief: Option<HotKey>,
-  watch: Option<HotKey>,
-  chat: Option<HotKey>,
-  orb: Option<HotKey>,
+  /// The keys registered for each shortcut that has some.
+  held: HashMap<Shortcut, HotKey>,
 }
 
 impl Hotkeys {
@@ -79,18 +132,14 @@ impl Hotkeys {
     let manager = GlobalHotKeyManager::new().map_err(|error| HotkeyError::Unavailable(error.to_string()))?;
     Ok(Self {
       manager,
-      talk: None,
-      brief: None,
-      watch: None,
-      chat: None,
-      orb: None,
+      held: HashMap::new(),
     })
   }
 
   /// Replaces the `which` shortcut with `spec`. On failure no shortcut stays registered for it, so the old one does
   /// not linger under a setting that names another.
   pub fn set(&mut self, which: Shortcut, spec: &str) -> Result<(), HotkeyError> {
-    if let Some(old) = self.slot(which).take()
+    if let Some(old) = self.held.remove(&which)
       && let Err(error) = self.manager.unregister(old)
     {
       tracing::warn!(%error, "could not release the old shortcut");
@@ -98,10 +147,7 @@ impl Hotkeys {
     let Some(hotkey) = parse(spec)? else {
       return Ok(());
     };
-    if let Some(other) = Shortcut::ALL
-      .into_iter()
-      .find(|other| *other != which && *self.slot(*other) == Some(hotkey))
-    {
+    if let Some((other, _)) = self.held.iter().find(|(_, held)| **held == hotkey) {
       return Err(HotkeyError::InUse(spec.trim().to_owned(), other.name()));
     }
     self.manager.register(hotkey).map_err(|error| {
@@ -109,18 +155,8 @@ impl Hotkeys {
       HotkeyError::Taken(spec.trim().to_owned())
     })?;
     tracing::info!(spec, ?which, "shortcut registered");
-    *self.slot(which) = Some(hotkey);
+    self.held.insert(which, hotkey);
     Ok(())
-  }
-
-  const fn slot(&mut self, which: Shortcut) -> &mut Option<HotKey> {
-    match which {
-      Shortcut::Talk => &mut self.talk,
-      Shortcut::Brief => &mut self.brief,
-      Shortcut::Watch => &mut self.watch,
-      Shortcut::Chat => &mut self.chat,
-      Shortcut::Orb => &mut self.orb,
-    }
   }
 
   /// The shortcut `event` presses, if it is a press of one.
@@ -128,16 +164,11 @@ impl Hotkeys {
     if event.state() != HotKeyState::Pressed {
       return None;
     }
-    [
-      (self.talk, Shortcut::Talk),
-      (self.brief, Shortcut::Brief),
-      (self.watch, Shortcut::Watch),
-      (self.chat, Shortcut::Chat),
-      (self.orb, Shortcut::Orb),
-    ]
-    .into_iter()
-    .find(|(hotkey, _)| hotkey.is_some_and(|hotkey| hotkey.id() == event.id()))
-    .map(|(_, which)| which)
+    self
+      .held
+      .iter()
+      .find(|(_, hotkey)| hotkey.id() == event.id())
+      .map(|(which, _)| *which)
   }
 }
 
@@ -146,6 +177,17 @@ mod tests {
   use global_hotkey::hotkey::{Code, Modifiers};
 
   use super::*;
+
+  #[test]
+  fn each_shortcut_keeps_its_own_keys() {
+    let mut config = Config::default();
+    for which in Shortcut::ALL {
+      which.set_spec(&mut config, which.name().to_owned());
+    }
+    for which in Shortcut::ALL {
+      assert_eq!(which.spec(&config), which.name());
+    }
+  }
 
   #[test]
   fn the_default_and_other_spellings_parse() {

@@ -187,7 +187,7 @@ pub struct AppSettings {
   pub hud: bool,
   /// Global shortcut for the shared chat window. An empty string disables it.
   pub chat_hotkey: String,
-  /// Global shortcut to switch between the orb and Chat. An empty string disables it.
+  /// Global shortcut to switch between the floating panel and the orb. An empty string disables it.
   #[serde(skip_serializing_if = "String::is_empty")]
   pub orb_hotkey: String,
   /// A global shortcut that asks for a spoken catch-up ([`crate::Session::brief`]); blank means none.
@@ -196,6 +196,18 @@ pub struct AppSettings {
   /// A global shortcut that turns Watch on and off ([`crate::Session::set_watch`]); blank means none.
   #[serde(skip_serializing_if = "String::is_empty")]
   pub watch_hotkey: String,
+  /// A global shortcut that mutes or unmutes the microphone; blank means none.
+  #[serde(skip_serializing_if = "String::is_empty")]
+  pub mute_hotkey: String,
+  /// A global shortcut that starts a new conversation, once confirmed; blank means none.
+  #[serde(skip_serializing_if = "String::is_empty")]
+  pub new_conversation_hotkey: String,
+  /// A global shortcut that opens the Context window; blank means none.
+  #[serde(skip_serializing_if = "String::is_empty")]
+  pub context_hotkey: String,
+  /// A global shortcut that opens Settings; blank means none.
+  #[serde(skip_serializing_if = "String::is_empty")]
+  pub settings_hotkey: String,
   /// Record conversations in full in the log, for troubleshooting: transcripts, tool and MCP calls with their
   /// arguments and results, the prompts, the provider's wire events, and what the session derives from them
   /// ([`crate::logging`]). Off by default. Credentials are never logged.
@@ -213,6 +225,10 @@ impl Default for AppSettings {
       orb_hotkey: String::new(),
       brief_hotkey: String::new(),
       watch_hotkey: String::new(),
+      mute_hotkey: String::new(),
+      new_conversation_hotkey: String::new(),
+      context_hotkey: String::new(),
+      settings_hotkey: String::new(),
       debug_logs: false,
       pause_media: false,
     }
@@ -901,6 +917,7 @@ mod tests {
     config.app.hud = false;
     config.app.chat_hotkey.clear();
     config.app.orb_hotkey = "Ctrl+Alt+O".to_owned();
+    config.app.mute_hotkey = "Ctrl+Alt+M".to_owned();
     config.app.debug_logs = true;
     config.app.pause_media = true;
     config.agents.default_program = Some("codex --no-daemon".to_owned());

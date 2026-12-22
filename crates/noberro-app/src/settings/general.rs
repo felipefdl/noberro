@@ -1,10 +1,12 @@
 //! The Voice, Shortcuts, and App pages: the provider, its API key and voice, the global shortcuts, the floating
 //! panel, pausing media while talking, and opening at login.
 
+use std::collections::HashMap;
+
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, h_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex};
 use gpui_kit::{
   AnyElement, App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable as _, InteractiveElement as _,
   KeyDownEvent, ModifiersChangedEvent, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
@@ -69,11 +71,8 @@ pub struct General {
   stored: Option<String>,
   check: KeyCheck,
   voices: Vec<VoiceOption>,
-  recorder: FocusHandle,
-  brief_recorder: FocusHandle,
-  watch_recorder: FocusHandle,
-  chat_recorder: FocusHandle,
-  orb_recorder: FocusHandle,
+  /// The recorder of every shortcut.
+  recorders: HashMap<Shortcut, FocusHandle>,
   /// While a recorder listens: which shortcut, and the modifiers held so far.
   recording: Option<(Shortcut, String)>,
   /// Why the last key pressed in the recorder was not taken.
@@ -108,11 +107,10 @@ impl General {
       stored: None,
       check: KeyCheck::Loading,
       voices: Vec::new(),
-      recorder: cx.focus_handle(),
-      brief_recorder: cx.focus_handle(),
-      watch_recorder: cx.focus_handle(),
-      chat_recorder: cx.focus_handle(),
-      orb_recorder: cx.focus_handle(),
+      recorders: Shortcut::ALL
+        .into_iter()
+        .map(|which| (which, cx.focus_handle()))
+        .collect(),
       recording: None,
       refusal: None,
       login: LoginItem::Off,
@@ -125,16 +123,6 @@ impl General {
       key_task: None,
       check_task: None,
       login_task: None,
-    }
-  }
-
-  const fn recorder_focus(&self, which: Shortcut) -> &FocusHandle {
-    match which {
-      Shortcut::Talk => &self.recorder,
-      Shortcut::Brief => &self.brief_recorder,
-      Shortcut::Watch => &self.watch_recorder,
-      Shortcut::Chat => &self.chat_recorder,
-      Shortcut::Orb => &self.orb_recorder,
     }
   }
 
@@ -163,8 +151,9 @@ pub fn subscribe(general: &General, window: &mut Window, cx: &mut Context<Settin
       }
     }),
   ]);
-  for which in Shortcut::ALL {
-    subscriptions.push(cx.on_blur(general.recorder_focus(which), window, move |view, _, cx| {
+  for (which, recorder) in &general.recorders {
+    let which = *which;
+    subscriptions.push(cx.on_blur(recorder, window, move |view, _, cx| {
       if view.general.held_modifiers(which).is_some() {
         view.stop_recording(cx);
       }
@@ -448,7 +437,9 @@ impl SettingsView {
   }
 
   fn start_recording(&mut self, which: Shortcut, window: &mut Window, cx: &mut Context<Self>) {
-    window.focus(self.general.recorder_focus(which), cx);
+    if let Some(recorder) = self.general.recorders.get(&which) {
+      window.focus(recorder, cx);
+    }
     self.general.recording = Some((which, String::new()));
     self.general.refusal = None;
     self.model.update(cx, |model, cx| model.pause_hotkey(true, cx));
@@ -484,19 +475,15 @@ impl SettingsView {
         return;
       }
     };
-    self.model.update(cx, |model, cx| {
-      model.edit(
-        |config| match which {
-          Shortcut::Talk => config.hotkey = spec,
-          Shortcut::Brief => config.app.brief_hotkey = spec,
-          Shortcut::Watch => config.app.watch_hotkey = spec,
-          Shortcut::Chat => config.app.chat_hotkey = spec,
-          Shortcut::Orb => config.app.orb_hotkey = spec,
-        },
-        cx,
-      );
-    });
+    self.set_shortcut(which, spec, cx);
     self.stop_recording(cx);
+  }
+
+  /// Saves `spec` as the keys of `which`; blank removes them.
+  fn set_shortcut(&self, which: Shortcut, spec: String, cx: &mut Context<Self>) {
+    self.model.update(cx, |model, cx| {
+      model.edit(|config| which.set_spec(config, spec), cx);
+    });
   }
 
   fn record_modifiers(&mut self, event: &ModifiersChangedEvent, cx: &mut Context<Self>) {
@@ -783,14 +770,26 @@ impl SettingsView {
     vec![
       ui::group(
         "Conversation",
-        None,
-        vec![row(Shortcut::Talk), row(Shortcut::Chat), row(Shortcut::Orb)],
+        Some("Shortcuts work in any app. Click one and press new keys, or click × to remove it.".into()),
+        vec![
+          row(Shortcut::Talk),
+          row(Shortcut::Mute),
+          row(Shortcut::Chat),
+          row(Shortcut::Orb),
+          row(Shortcut::NewConversation),
+        ],
         cx,
       ),
       ui::group(
         "Agent updates",
-        Some("Shortcuts work in any app. Click a shortcut and press new keys. Esc cancels, Delete clears.".into()),
+        None,
         vec![row(Shortcut::Brief), row(Shortcut::Watch)],
+        cx,
+      ),
+      ui::group(
+        "Windows",
+        None,
+        vec![row(Shortcut::ShowContext), row(Shortcut::Settings)],
         cx,
       ),
     ]
@@ -799,32 +798,17 @@ impl SettingsView {
   fn shortcut_row(&self, which: Shortcut, this: &WeakEntity<Self>, cx: &App) -> AnyElement {
     let model = self.model.read(cx);
     let title = which.name();
-    let (purpose, hotkey, id) = match which {
-      Shortcut::Talk => (
-        "Start or stop voice without clearing chat.",
-        &model.config().hotkey,
-        "shortcut-recorder",
-      ),
-      Shortcut::Brief => (
-        "Hear a summary without using the mic.",
-        &model.config().app.brief_hotkey,
-        "brief-shortcut-recorder",
-      ),
-      Shortcut::Watch => (
-        "Announce when agents finish or stall.",
-        &model.config().app.watch_hotkey,
-        "watch-shortcut-recorder",
-      ),
-      Shortcut::Chat => (
-        "Open Chat and focus the message field.",
-        &model.config().app.chat_hotkey,
-        "chat-shortcut-recorder",
-      ),
-      Shortcut::Orb => (
-        "Switch between the orb and Chat.",
-        &model.config().app.orb_hotkey,
-        "orb-shortcut-recorder",
-      ),
+    let hotkey = which.spec(model.config());
+    let purpose = match which {
+      Shortcut::Talk => "Start or stop voice without clearing chat.",
+      Shortcut::Brief => "Hear a summary without using the mic.",
+      Shortcut::Watch => "Announce when agents finish or stall.",
+      Shortcut::Chat => "Open Chat and focus the message field.",
+      Shortcut::Orb => "Switch between the orb and the floating panel.",
+      Shortcut::Mute => "Mute or unmute your microphone.",
+      Shortcut::NewConversation => "Clear the conversation after you confirm.",
+      Shortcut::ShowContext => "See what the assistant knows right now.",
+      Shortcut::Settings => "Open this window.",
     };
     let error = model.hotkey_error(which).map(hotkey_problem);
     let recording = self.general.held_modifiers(which);
@@ -838,20 +822,22 @@ impl SettingsView {
       Some("") => "Press keys".into(),
       Some(held) => held.to_owned().into(),
       None if hotkey.is_empty() => "Not set".into(),
-      None => hotkey.clone().into(),
+      None => hotkey.to_owned().into(),
     };
     let listening = recording.is_some();
     let theme = cx.theme();
     let field = div()
-      .id(id)
-      .track_focus(self.general.recorder_focus(which))
+      .id(SharedString::from(format!("shortcut-recorder-{title}")))
+      .when_some(self.general.recorders.get(&which), |field, recorder| {
+        field.track_focus(recorder)
+      })
       .tab_index(0)
       .focus_visible(|style| style.border_color(theme.ring))
       .role(gpui_kit::Role::Button)
       .aria_label(format!("{title}: {shown}"))
       .w(px(ui::MENU_WIDTH))
       .h_8()
-      .px_3()
+      .px_8()
       .flex()
       .items_center()
       .justify_center()
@@ -883,7 +869,29 @@ impl SettingsView {
           let _ = this.update(cx, |view, cx| view.record_modifiers(event, cx));
         }
       });
-    ui::row(title, Some(ui::status(text, tone, cx)), field)
+    // The slot beside the keys is always there, so setting or removing a shortcut moves nothing.
+    let remove = (!hotkey.is_empty()).then(|| {
+      let this = this.clone();
+      h_flex().absolute().right_1().top_0().bottom_0().child(
+        Button::new(SharedString::from(format!("shortcut-remove-{title}")))
+          .ghost()
+          .xsmall()
+          .icon(IconName::Close)
+          .accessibility_label(format!("Remove the {title} shortcut"))
+          .tooltip("Remove shortcut")
+          .on_click(move |_, _, cx| {
+            let _ = this.update(cx, |view, cx| {
+              view.set_shortcut(which, String::new(), cx);
+              view.stop_recording(cx);
+            });
+          }),
+      )
+    });
+    ui::row(
+      title,
+      Some(ui::status(text, tone, cx)),
+      div().relative().child(field).children(remove),
+    )
   }
 
   pub(super) fn app_page(&self, this: &WeakEntity<Self>, cx: &App) -> Vec<Div> {

@@ -20,7 +20,7 @@ Noberro lives in your Mac's menu bar. Ask it to check your coding agents, start 
 
 - **Menu bar app.** Talk with `Ctrl+Alt+Space`. The floating panel has microphone and end-call buttons. Drag its top row to move it, or point at the row and click the small mark at its left edge to minimize it to the orb. The menu also offers Brief me, Watch, the provider, and Settings.
 - **Chat.** Press `Ctrl+Alt+C` or click the chat bubble to open Chat. Click **Talk** at the top to start voice. You can close Chat or press Escape to collapse it without losing your draft or ending voice.
-- **Mini mode.** Choose **Minimize to orb** from Chat's **⋯** menu or the menu bar. Drag the orb anywhere. Click it to start or end voice, or click the microphone to mute or unmute. Its wave has the panel's colors, and a pause mark replaces it while the connection rests. Captions appear below the orb and disappear after a pause. Right-click the orb for **Open Chat** and the other menu bar actions. Set **Toggle orb** in **Settings → Shortcuts** to switch between Chat and the orb.
+- **Mini mode.** Choose **Minimize to orb** from Chat's **⋯** menu or the menu bar. Drag the orb anywhere. Click it to start or end voice, or click the small button at its edge to return to the floating panel. Its wave has the panel's colors. A crossed-out microphone replaces the wave while you are muted, and a pause mark while the connection rests. Captions appear below the orb and disappear after a pause. Right-click the orb for **Expand to panel**, **Open Chat**, **Mute microphone**, and the other menu bar actions. The menu bar also offers **Expand to panel** while the orb is showing. Set **Toggle orb** in **Settings → Shortcuts** to switch between the floating panel and the orb.
 - **Sees the screen.** On request, Noberro looks at the window in front (`look_at_screen`) or hands a screenshot to an agent (`show_screen_to_agent`).
 - **Starts and steers agents.** Starts a template or a command line in a tab of the [Herdr desktop app](https://github.com/herdrdev/herdr-app), types tasks into running agents, interrupts or stops them.
 - **Catch-ups.** Brief me speaks where your agents stand. With Watch on ("Tell me when an agent is ready" in the menu, or ask out loud), Noberro opens a conversation on its own to tell you about any agent.
@@ -178,7 +178,8 @@ hotkey = "Ctrl+Alt+Space"
 
 [app]
 chat_hotkey = "Ctrl+Alt+C"       # empty string disables the shortcut
-orb_hotkey = ""                  # optional, for example "Ctrl+Alt+O"
+orb_hotkey = ""                  # optional, for example "Ctrl+Alt+O"; so are brief_hotkey, watch_hotkey,
+                                 # mute_hotkey, new_conversation_hotkey, context_hotkey, and settings_hotkey
 
 [providers.xai]                  # each provider keeps its own block
 voice = "eve"

@@ -38,8 +38,8 @@ pub enum MenuAction {
   EndVoice,
   /// Open Chat.
   Chat,
-  /// Show Chat as a floating orb.
-  MinimizeChat,
+  /// Turn the floating panel into the orb, or the orb back into the panel.
+  ToggleOrb,
   /// Ask for a spoken catch-up.
   Brief,
   /// Turn Watch on or off ("Tell me when an agent is ready").
@@ -101,7 +101,7 @@ const ITEMS: [(&str, MenuAction); 13] = [
   ("start-voice", MenuAction::StartVoice),
   ("end-voice", MenuAction::EndVoice),
   ("chat", MenuAction::Chat),
-  ("chat-minimize", MenuAction::MinimizeChat),
+  ("orb-toggle", MenuAction::ToggleOrb),
   ("brief", MenuAction::Brief),
   ("context-reset", MenuAction::ResetContext),
   ("context-show", MenuAction::ShowContext),
@@ -126,6 +126,55 @@ fn item_id(action: MenuAction) -> &'static str {
   ITEMS.iter().find(|(_, item)| *item == action).map_or("", |(id, _)| *id)
 }
 
+/// The orb item's label: what it does while the panel is, or is not, `minimized` to the orb.
+const fn orb_label(minimized: bool) -> &'static str {
+  if minimized {
+    "Expand to panel"
+  } else {
+    "Minimize to orb"
+  }
+}
+
+/// The ids of the submenus, which ask for nothing themselves.
+const CONTEXT_ID: &str = "context";
+const PROVIDERS_ID: &str = "providers";
+
+/// What the menu's symbols follow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Shown {
+  /// A conversation is open.
+  active: bool,
+  /// The panel is minimized to the orb.
+  minimized: bool,
+}
+
+/// The SF Symbol beside the item `id`.
+fn symbol(id: &MenuId, shown: Shown) -> Option<&'static str> {
+  if id == CONTEXT_ID {
+    return Some("text.quote");
+  }
+  if id == PROVIDERS_ID {
+    return Some("cpu");
+  }
+  Some(match Tray::action(id)? {
+    MenuAction::Talk if shown.active => "phone.down",
+    MenuAction::EndVoice => "phone.down",
+    MenuAction::Talk | MenuAction::StartVoice => "waveform",
+    MenuAction::Chat => "bubble.left",
+    MenuAction::ToggleOrb if shown.minimized => "macwindow",
+    MenuAction::ToggleOrb => "arrow.down.right.and.arrow.up.left",
+    MenuAction::Brief => "list.bullet",
+    MenuAction::Watch => "bell",
+    MenuAction::Mute => "mic.slash",
+    MenuAction::ResetContext => "square.and.pencil",
+    MenuAction::ShowContext => "doc.text",
+    MenuAction::Settings => "gearshape",
+    MenuAction::Update => "arrow.clockwise",
+    MenuAction::Quit => "power",
+    MenuAction::Provider(_) => return None,
+  })
+}
+
 /// The tray item and its menu.
 pub struct Tray {
   icon: TrayIcon,
@@ -135,10 +184,13 @@ pub struct Tray {
   /// The two items the orb replaces. The native menu exposes no shortcut getter.
   #[cfg(any(target_os = "macos", target_os = "windows"))]
   orb_shortcuts: std::cell::Cell<(Option<Accelerator>, Option<Accelerator>)>,
-  minimize: MenuItem,
+  orb: MenuItem,
   brief: MenuItem,
   watch: CheckMenuItem,
   mute: CheckMenuItem,
+  reset: MenuItem,
+  show_context: MenuItem,
+  settings: MenuItem,
   providers: Submenu,
   /// One item per entry of [`PROVIDERS`], in its order.
   provider_items: Vec<CheckMenuItem>,
@@ -147,8 +199,10 @@ pub struct Tray {
   /// Restart to update, shown above Quit only while an update waits.
   update: MenuItem,
   update_shown: bool,
-  glyph: Glyph,
-  images: HashMap<Glyph, Icon>,
+  shown: Shown,
+  /// The picture shown, and whether it has the dot of an update that waits.
+  glyph: (Glyph, bool),
+  images: HashMap<(Glyph, bool), Icon>,
 }
 
 impl Tray {
@@ -157,14 +211,13 @@ impl Tray {
     let id = item_id;
     let talk = MenuItem::with_id(id(MenuAction::Talk), "Talk", true, None);
     let chat = MenuItem::with_id(id(MenuAction::Chat), "Chat", true, None);
-    let minimize = MenuItem::with_id(id(MenuAction::MinimizeChat), "Minimize to orb", true, None);
+    let orb = MenuItem::with_id(id(MenuAction::ToggleOrb), orb_label(false), true, None);
     let brief = MenuItem::with_id(id(MenuAction::Brief), "Brief me", true, None);
-    let context = Submenu::new(CONTEXT_TITLE, true);
-    for (action, label) in CONTEXT_ITEMS {
-      context
-        .append(&MenuItem::with_id(id(action), label, true, None))
-        .map_err(|error| error.to_string())?;
-    }
+    let context = Submenu::with_id(CONTEXT_ID, CONTEXT_TITLE, true);
+    let [reset, show_context] = CONTEXT_ITEMS.map(|(action, label)| MenuItem::with_id(id(action), label, true, None));
+    context
+      .append_items(&[&reset, &show_context])
+      .map_err(|error| error.to_string())?;
     let watch = CheckMenuItem::with_id(
       id(MenuAction::Watch),
       "Tell me when an agent is ready",
@@ -177,7 +230,7 @@ impl Tray {
     let notice = MenuItem::new("", false, None);
     let quit = MenuItem::with_id(id(MenuAction::Quit), format!("Quit {APP_NAME}"), true, None);
     let update = MenuItem::with_id(id(MenuAction::Update), "", true, None);
-    let providers = Submenu::new(providers_title(current), true);
+    let providers = Submenu::with_id(PROVIDERS_ID, providers_title(current), true);
     let provider_items: Vec<CheckMenuItem> = provider_entries(current, &[])
       .into_iter()
       .map(|entry| {
@@ -198,7 +251,7 @@ impl Tray {
       .append_items(&[
         &talk,
         &chat,
-        &minimize,
+        &orb,
         &brief,
         &context,
         &PredefinedMenuItem::separator(),
@@ -211,7 +264,7 @@ impl Tray {
         &quit,
       ])
       .map_err(|error| error.to_string())?;
-    let glyph = Glyph::for_phase(&state.phase, state.muted);
+    let glyph = glyph(state);
     let mut images = HashMap::new();
     let image = image(&mut images, glyph)?;
     let builder = TrayIconBuilder::new().with_id(APP_NAME);
@@ -233,20 +286,28 @@ impl Tray {
       chat,
       #[cfg(any(target_os = "macos", target_os = "windows"))]
       orb_shortcuts: std::cell::Cell::default(),
-      minimize,
+      orb,
       brief,
       watch,
       mute,
+      reset,
+      show_context,
+      settings,
       providers,
       provider_items,
       notice,
       notice_shown: false,
       update,
       update_shown: false,
+      shown: Shown {
+        active: state.phase.is_active(),
+        minimized: false,
+      },
       glyph,
       images,
     };
     tray.update(state);
+    tray.show_symbols();
     Ok(tray)
   }
 
@@ -271,9 +332,11 @@ impl Tray {
     let voice = MenuItem::with_id(item_id(action), label, self.talk.is_enabled(), talk_key);
     let chat = MenuItem::with_id(self.chat.id().clone(), "Open Chat", self.chat.is_enabled(), chat_key);
     let menu = Menu::new();
+    // The way back to the panel comes first here; the tray keeps it below Chat.
+    menu.append(&self.orb)?;
     for item in &self.menu.items() {
       menu.append(match item {
-        MenuItemKind::MenuItem(i) if i.id() == self.minimize.id() => continue,
+        MenuItemKind::MenuItem(i) if i.id() == self.orb.id() => continue,
         MenuItemKind::MenuItem(i) if i.id() == self.talk.id() => &voice,
         MenuItemKind::MenuItem(i) if i.id() == self.chat.id() => &chat,
         MenuItemKind::MenuItem(i) => i,
@@ -283,32 +346,35 @@ impl Tray {
         MenuItemKind::Icon(i) => i,
       })?;
     }
+    let shown = Shown {
+      active,
+      minimized: true,
+    };
+    platform::set_menu_symbols(&menu, &|id| symbol(id, shown));
     Ok(menu)
   }
 
   /// Shows the global shortcuts next to their menu items.
   pub fn set_hotkeys(&self, config: &Config, registered: impl Fn(Shortcut) -> bool) {
-    let accelerator = |which, hotkey: &str| {
+    let accelerator = |which: Shortcut| {
       registered(which)
-        .then(|| hotkey.trim().parse::<Accelerator>().ok())
+        .then(|| which.spec(config).trim().parse::<Accelerator>().ok())
         .flatten()
     };
-    let talk = accelerator(Shortcut::Talk, &config.hotkey);
-    let chat = accelerator(Shortcut::Chat, &config.app.chat_hotkey);
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    self.orb_shortcuts.set((talk, chat));
+    self
+      .orb_shortcuts
+      .set((accelerator(Shortcut::Talk), accelerator(Shortcut::Chat)));
     let results = [
-      self.talk.set_accelerator(talk),
-      self.chat.set_accelerator(chat),
-      self
-        .minimize
-        .set_accelerator(accelerator(Shortcut::Orb, &config.app.orb_hotkey)),
-      self
-        .brief
-        .set_accelerator(accelerator(Shortcut::Brief, &config.app.brief_hotkey)),
-      self
-        .watch
-        .set_accelerator(accelerator(Shortcut::Watch, &config.app.watch_hotkey)),
+      self.talk.set_accelerator(accelerator(Shortcut::Talk)),
+      self.chat.set_accelerator(accelerator(Shortcut::Chat)),
+      self.orb.set_accelerator(accelerator(Shortcut::Orb)),
+      self.brief.set_accelerator(accelerator(Shortcut::Brief)),
+      self.watch.set_accelerator(accelerator(Shortcut::Watch)),
+      self.mute.set_accelerator(accelerator(Shortcut::Mute)),
+      self.reset.set_accelerator(accelerator(Shortcut::NewConversation)),
+      self.show_context.set_accelerator(accelerator(Shortcut::ShowContext)),
+      self.settings.set_accelerator(accelerator(Shortcut::Settings)),
     ];
     for error in results.into_iter().filter_map(Result::err) {
       tracing::debug!(%error, "the menu cannot show the shortcut");
@@ -325,9 +391,22 @@ impl Tray {
     }
   }
 
+  /// Keeps the orb item's label in line with whether the panel is `minimized`.
+  pub fn set_minimized(&mut self, minimized: bool) {
+    if self.shown.minimized != minimized {
+      self.shown.minimized = minimized;
+      self.orb.set_text(orb_label(minimized));
+      self.show_symbols();
+    }
+  }
+
+  fn show_symbols(&self) {
+    platform::set_menu_symbols(&self.menu, &|id| symbol(id, self.shown));
+  }
+
   /// Brings the icon, the tooltip, and the menu in line with `state`.
   pub fn update(&mut self, state: &AppState) {
-    let glyph = Glyph::for_phase(&state.phase, state.muted);
+    let glyph = glyph(state);
     if glyph != self.glyph {
       match image(&mut self.images, glyph) {
         Ok(image) => {
@@ -354,7 +433,13 @@ impl Tray {
     self.watch.set_checked(state.watching());
     self.mute.set_checked(state.muted);
     self.show_notice(state.notice.as_deref());
+    let update_shown = self.update_shown;
     self.show_update(state.update.as_deref().map(update_label));
+    let active = state.phase.is_active();
+    if self.shown.active != active || self.update_shown != update_shown {
+      self.shown.active = active;
+      self.show_symbols();
+    }
   }
 
   /// The disabled line under the toggles: the last notice or error, or nothing.
@@ -379,7 +464,7 @@ impl Tray {
   fn show_update(&mut self, label: Option<String>) {
     match label {
       Some(text) => {
-        self.update.set_text(text);
+        platform::set_orange_title(&self.update, &text);
         if !self.update_shown {
           // Quit is always the last item.
           let at = self.menu.items().len().saturating_sub(1);
@@ -405,15 +490,20 @@ impl Tray {
 }
 
 fn tooltip(state: &AppState) -> String {
-  format!("{APP_NAME}: {}", phase_label(&state.phase, state.muted))
+  let update = if state.update.is_some() { ", update ready" } else { "" };
+  format!("{APP_NAME}: {}{update}", phase_label(&state.phase, state.muted))
+}
+
+const fn glyph(state: &AppState) -> (Glyph, bool) {
+  (Glyph::for_phase(&state.phase, state.muted), state.update.is_some())
 }
 
 /// The icon for `glyph`, drawn once and kept.
-fn image(images: &mut HashMap<Glyph, Icon>, glyph: Glyph) -> Result<Icon, String> {
+fn image(images: &mut HashMap<(Glyph, bool), Icon>, glyph: (Glyph, bool)) -> Result<Icon, String> {
   if let Some(image) = images.get(&glyph) {
     return Ok(image.clone());
   }
-  let image = Icon::from_rgba_with_scale(glyph.rgba(), icons::SIDE, icons::SIDE, f64::from(icons::SCALE))
+  let image = Icon::from_rgba_with_scale(glyph.0.rgba(glyph.1), icons::SIDE, icons::SIDE, f64::from(icons::SCALE))
     .map_err(|error| error.to_string())?;
   images.insert(glyph, image.clone());
   Ok(image)
@@ -471,5 +561,24 @@ mod tests {
       assert_eq!(Tray::action(&MenuId::new(id)), Some(action), "{id}");
     }
     assert_eq!(Tray::action(&MenuId::new("context")), None);
+  }
+
+  #[cfg(target_os = "macos")]
+  #[test]
+  fn every_menu_symbol_exists() {
+    use objc2_app_kit::NSImage;
+    use objc2_foundation::NSString;
+
+    for id in ITEMS.map(|(id, _)| id).into_iter().chain([CONTEXT_ID, PROVIDERS_ID]) {
+      for on in [false, true] {
+        let shown = Shown {
+          active: on,
+          minimized: on,
+        };
+        let name = symbol(&MenuId::new(id), shown).unwrap();
+        let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None);
+        assert!(image.is_some(), "{id}: {name}");
+      }
+    }
   }
 }
