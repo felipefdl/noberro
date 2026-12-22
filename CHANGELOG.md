@@ -2,6 +2,14 @@
 
 What changed in each release of Noberro, newest first, written for the people who use it. Each release has a `## <version> - <YYYY-MM-DD>` heading, then one `- ` line for each change. A change may start with a short `**title.**` in bold; the rest is plain text. A release's section opens its notes on GitHub.
 
+## 0.5.0 - 2026-12-21
+
+- **Go back from the orb to the floating panel.** Click the small button on the orb, or choose **Expand to panel** from the orb's right-click menu or the menu bar. **Toggle orb** does the same. You return to the small panel or to Chat, whichever you minimized. If voice ended in the meantime, Chat opens.
+- **See on the orb that you're muted.** A crossed-out microphone replaces the wave. The orb's microphone button is gone: right-click the orb and choose **Mute microphone**, or set a shortcut for it.
+- **More shortcuts.** **Settings > Shortcuts** adds **Mute microphone**, **New conversation**, **Show context**, and **Settings**, all off by default. Click × next to any shortcut to remove it.
+- **See when an update is ready.** The menu bar icon gets a small dot, and **Restart to update** is orange in the menu.
+- The menu bar menu and the orb's right-click menu have icons.
+
 ## 0.4.0 - 2026-12-21
 
 - **Choose which tools each connector shares.** MCP servers are now **Settings > Connectors**. After you update, your existing servers share no tools until you select them: open each connector, click **Test connection**, and turn on the tools you need. A connector that uses **Voice provider** needs **All tools**. New and imported connectors start off.
