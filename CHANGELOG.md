@@ -2,6 +2,22 @@
 
 What changed in each release of Noberro, newest first, written for the people who use it. Each release has a `## <version> - <YYYY-MM-DD>` heading, then one `- ` line for each change. A change may start with a short `**title.**` in bold; the rest is plain text. A release's section opens its notes on GitHub.
 
+## 0.7.0 - 2026-12-22
+
+- **MCP now shares your conversation by default.** Apps with write access get just `ask_noberro`. They use your history and instructions, and both the question and the answer appear in Chat. Read-only clients can't join the conversation.
+- **Choose how apps manage agents.** In **Settings > External apps > Tools**, choose **Agent tools only** to keep the previous behavior, or **Ask Noberro + agent tools** to let an app bypass Noberro when you ask. Reconnect apps that remember the old tool list.
+- `noberro stdio` and `noberro serve` use the running Mac app or `noberro talk` for chat. To manage agents without either one, pass `--tools agents`.
+- **Customize your catch-ups.** In **Settings > Instructions > Catch-up**, choose what to cover and in what order. Noberro still checks your agents first.
+- Voice keeps up with Chat when it reconnects, wakes after a pause, or switches voices. Say "go on" after interrupting an answer to pick up where you left off.
+- After 12 hours of quiet, Noberro starts from what your agents are doing now. Earlier messages stay in Chat.
+- A dropped connection no longer leaves Noberro busy or loses what you say while it reconnects.
+- Long messages now reach the next turn in full.
+- If an agent's result arrives while you're speaking, Noberro answers it separately.
+- GPT-Live now gets your whole correction, so it can tell when you canceled a message.
+- Chat no longer reports an agent switch you didn't make.
+- xAI sticks more closely to your words when passing work to an agent and confirms the handoff once.
+- Announcements follow the language you last spoke.
+
 ## 0.6.0 - 2026-12-21
 
 - **Check for updates yourself.** **Settings > About** shows your version, and **Check for updates** looks for a newer one right away. When it's installed, **Restart** opens it. Noberro still checks on its own.
