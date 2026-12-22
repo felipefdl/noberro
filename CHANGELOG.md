@@ -2,6 +2,14 @@
 
 What changed in each release of Noberro, newest first, written for the people who use it. Each release has a `## <version> - <YYYY-MM-DD>` heading, then one `- ` line for each change. A change may start with a short `**title.**` in bold; the rest is plain text. A release's section opens its notes on GitHub.
 
+## 0.6.0 - 2026-12-21
+
+- **Check for updates yourself.** **Settings > About** shows your version, and **Check for updates** looks for a newer one right away. When it's installed, **Restart** opens it. Noberro still checks on its own.
+- **Each provider keeps its own vision model.** Before, a model you set for one provider was still used after you switched to the other, which could stop Noberro from seeing your screen. If you had set a vision model, enter it again in **Settings > Agents**.
+- **Settings > Other clients** is now **External apps**.
+- Noberro asks before it replaces your instructions with the built-in ones, and before it replaces the token that external apps use.
+- Point at an error in Settings to read all of it.
+
 ## 0.5.0 - 2026-12-21
 
 - **Go back from the orb to the floating panel.** Click the small button on the orb, or choose **Expand to panel** from the orb's right-click menu or the menu bar. **Toggle orb** does the same. You return to the small panel or to Chat, whichever you minimized. If voice ended in the meantime, Chat opens.
