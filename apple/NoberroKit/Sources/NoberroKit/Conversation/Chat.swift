@@ -8,6 +8,8 @@ public final class Chat {
   public private(set) var lines: [TranscriptLine] = []
   /// The computer has sent a complete snapshot and can accept requests.
   public private(set) var isReady = false
+  /// The current stream's route, from the computer's ready message until the stream closes.
+  public private(set) var activeRoute: ConnectionRoute?
   public private(set) var isBusy = false
   public private(set) var error: String?
   /// The pairing the computer revoked, for the app to forget.
@@ -17,7 +19,9 @@ public final class Chat {
   @ObservationIgnored private let ticker: Ticker
   @ObservationIgnored private var computer: PairedLink?
   @ObservationIgnored private var task: Task<Void, Never>?
-  @ObservationIgnored private var channel: (any TalkChannel)?
+  @ObservationIgnored private var channel: (any TalkChannel)? {
+    didSet { activeRoute = channel?.route }
+  }
   @ObservationIgnored private var watchdog: StreamWatchdog?
   @ObservationIgnored private var snapshot: [TranscriptLine]?
   @ObservationIgnored private var pending: CheckedContinuation<Void, any Error>?
@@ -47,6 +51,7 @@ public final class Chat {
   /// Closes this observer only. Nothing is deleted on the computer.
   public func disconnect() {
     task?.cancel()
+    channel?.close()
     closeStream()
     computer = nil
     lines = []

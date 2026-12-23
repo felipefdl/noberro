@@ -34,6 +34,7 @@ final class SpeedUITests: XCTestCase {
 
     // The computer's speed, while the rows around it stay put.
     openSettings()
+    wait(for: app.buttons["connectionPicker"], toContain: "Direct only", timeout: 5)
     let name = app.staticTexts["Studio"].firstMatch
     let addAddress = app.buttons["Add address"]
     let nameFrame = name.frame
@@ -89,7 +90,64 @@ final class SpeedUITests: XCTestCase {
     unpairEverything()
   }
 
+  /// A fresh Studio offer from `loopback --tailcat`. The same speed must be readable on both routes.
+  func testSpeedFollowsConnectionAcrossRelaunch() throws {
+    guard let offer = environment["NOBERRO_UI_TAILCAT_URI"].flatMap(URL.init(string:)) else {
+      throw XCTSkip("Set TEST_RUNNER_NOBERRO_UI_TAILCAT_URI to an unused offer from loopback --tailcat.")
+    }
+    app.launch()
+    unpairEverything()
+    open(offer)
+    wait(for: header, label: "Talking with Studio", timeout: 20)
+    openSettings()
+    let connection = app.buttons["connectionPicker"]
+    wait(for: connection, toContain: "Automatic", timeout: 5)
+    waitForRoute("Direct")
+    wait(for: picker, toContain: "1x", timeout: 15)
+    let addFrame = app.buttons["Add address"].frame
+    connection.tap()
+    app.buttons["Tailcat only"].firstMatch.tap()
+    wait(for: connection, toContain: "Tailcat only", timeout: 15)
+    waitForRoute("Tailcat")
+    wait(for: picker, toContain: "1x", timeout: 30)
+    XCTAssertEqual(app.buttons["Add address"].frame, addFrame)
+    choose("1.25x")
+    snap("tailcat-saved")
+    closeSettings()
+    app.terminate()
+    app.launch()
+    openSettings()
+    wait(for: connection, toContain: "Tailcat only", timeout: 5)
+    waitForRoute("Tailcat")
+    wait(for: picker, toContain: "1.25x", timeout: 30)
+    connection.tap()
+    app.buttons["Direct only"].firstMatch.tap()
+    wait(for: connection, toContain: "Direct only", timeout: 5)
+    waitForRoute("Direct")
+    wait(for: picker, toContain: "1.25x", timeout: 15)
+    choose("1x")
+    closeSettings()
+    app.terminate()
+    app.launch()
+    openSettings()
+    wait(for: connection, toContain: "Direct only", timeout: 5)
+    waitForRoute("Direct")
+    connection.tap()
+    app.buttons["Automatic"].firstMatch.tap()
+    wait(for: connection, toContain: "Automatic", timeout: 5)
+    waitForRoute("Direct")
+    closeSettings()
+    unpairEverything()
+  }
+
   // MARK: Helpers
+
+  private func waitForRoute(_ route: String) {
+    let active = app.descendants(matching: .any).matching(
+      NSPredicate(format: "identifier == 'activeRoute' AND value == %@", route)
+    ).firstMatch
+    XCTAssertTrue(active.waitForExistence(timeout: 30), "expected the active route to be \(route)")
+  }
 
   private func openSettings() {
     let settings = app.buttons["settings"]

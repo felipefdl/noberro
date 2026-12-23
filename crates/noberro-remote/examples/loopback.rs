@@ -3,7 +3,7 @@
 //!
 //! ```sh
 //! cargo run -p noberro-remote --example loopback -- [--bind 127.0.0.1:0] [--dir <path>] [--host <h>]...
-//!   [--name Studio] [--answer-seconds N] [--answer-voice tone|speech]
+//!   [--name Studio] [--tailcat] [--answer-seconds N] [--answer-voice tone|speech]
 //! ```
 //!
 //! Chat replies "Two agents are working." without audio. Voice uses Opus both ways. Each spoken answer lasts
@@ -30,8 +30,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
-use noberro_remote::{AudioSwitch, Listener, ListenerOptions, Offer, Store};
+use noberro_remote::{AudioSwitch, Listener, ListenerOptions, Offer, Store, TailcatStatus};
 use noberro_session::audio::AudioOpener;
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 
@@ -40,6 +41,7 @@ struct Args {
   dir: Option<PathBuf>,
   hosts: Vec<String>,
   name: String,
+  tailcat: bool,
   answer: scripted::Answer,
 }
 
@@ -49,6 +51,7 @@ fn args() -> Result<Args, String> {
     dir: None,
     hosts: Vec::new(),
     name: "Studio".to_owned(),
+    tailcat: false,
     answer: scripted::Answer::default(),
   };
   let mut given = std::env::args().skip(1);
@@ -59,6 +62,7 @@ fn args() -> Result<Args, String> {
       "--dir" => args.dir = Some(PathBuf::from(value()?)),
       "--host" => args.hosts.push(value()?),
       "--name" => args.name = value()?,
+      "--tailcat" => args.tailcat = true,
       "--answer-seconds" => {
         args.answer.seconds = value()?
           .parse()
@@ -75,7 +79,7 @@ fn args() -> Result<Args, String> {
       }
       other => {
         return Err(format!(
-          "unknown argument {other}; use --bind, --dir, --host, --name, --answer-seconds, or --answer-voice"
+          "unknown argument {other}; use --bind, --dir, --host, --name, --tailcat, --answer-seconds, or --answer-voice"
         ));
       }
     }
@@ -112,19 +116,38 @@ async fn run() -> Result<(), String> {
   let mut options = ListenerOptions::new(args.bind);
   options.name = args.name;
   options.hosts = args.hosts;
+  options.tailcat = args.tailcat;
   let speed = Arc::new(speed::MemorySpeed::default());
   let listener = Listener::bind(store, options, conversation.clone(), speed, switch)
     .await
     .map_err(|error| error.to_string())?;
+  if args.tailcat {
+    let mut status = listener.tailcat_status();
+    // A live test needs a bounded startup even though the production listener retries indefinitely.
+    let ready = tokio::time::timeout(
+      Duration::from_secs(45),
+      status.wait_for(|state| *state != TailcatStatus::Starting),
+    )
+    .await
+    .is_ok_and(|result| result.is_ok_and(|state| *state == TailcatStatus::Ready));
+    if !ready {
+      return Err(
+        "Tailcat did not start. Check the relay connection and build the helper with `just tailcat`.".to_owned(),
+      );
+    }
+  }
   let port = listener.local_addr().map_err(|error| error.to_string())?.port();
-  let offer = |listener: &Listener| listener.offer(&[]).map_err(|error| error.to_string());
-  print_offer(&offer(&listener)?, port).map_err(|error| error.to_string())?;
+  let mut code = listener.pairing_code().await.map_err(|error| error.to_string())?;
+  print_offer(&code.offer, port).map_err(|error| error.to_string())?;
   tokio::spawn(listener.clone().serve());
   let mut lines = BufReader::new(tokio::io::stdin()).lines();
   loop {
     match lines.next_line().await {
       Ok(Some(line)) => match line.trim() {
-        "pair" => print_offer(&offer(&listener)?, port).map_err(|error| error.to_string())?,
+        "pair" => {
+          code = listener.pairing_code().await.map_err(|error| error.to_string())?;
+          print_offer(&code.offer, port).map_err(|error| error.to_string())?;
+        }
         "end" => conversation.goodbye().await,
         "" => {}
         other => {

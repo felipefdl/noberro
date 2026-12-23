@@ -110,11 +110,9 @@ public struct SpeedService: Sendable {
   private func send(_ method: String, body: Data?, to computer: PairedLink.ID) async throws(SpeedError) -> Data {
     do throws(PairingError) {
       guard let pairing = try store.pairing(computer) else { throw .notPaired }
-      let credentials = try store.credentials(for: pairing)
-      let (data, _) = try await HTTPExchange.send(
-        method: method, path: "/v1/speed", body: body, hosts: pairing.link.orderedHosts, port: pairing.link.port,
-        trust: .anchored(credentials), requester: requester, localNetwork: localNetwork)
-      return data
+      return try await pairing.send(
+        method: method, path: "/v1/speed", body: body, store: store,
+        requester: requester, localNetwork: localNetwork)
     } catch .rejected(status: 404, message: _) {
       throw .olderComputer
     } catch .rejected(status: 409, message: _) {

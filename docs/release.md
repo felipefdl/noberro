@@ -39,7 +39,7 @@ Runs on `macos-26` with the workspace's pinned Rust, cargo-packager 0.11.8, and 
 - Wraps the app with `bundle.sh`, which copies the notices to `Noberro.app/Contents/Resources/THIRD-PARTY-LICENSES.txt` and signs it with the Developer ID identity, the hardened runtime, a secure timestamp, and `crates/noberro-app/bundle/Noberro.entitlements`.
 - Puts the app in a dmg, signs the dmg, and notarizes it once. The ticket covers the app inside, so both the dmg and the app are stapled.
 - Tars the stapled app with no AppleDouble (`._*`) entries or extended attributes, checks that `Noberro.app/` is the archive's first entry, and signs the tarball with minisign (`cargo packager signer sign`).
-- Signs the `noberro` binary the same way and notarizes it on its own, as a zip, since it ships outside the dmg. A bare binary cannot be stapled, so Gatekeeper fetches its ticket online the first time it runs. Its tarball holds `noberro` and `THIRD-PARTY-LICENSES.txt`.
+- Signs `noberro` and notarizes it in a zip with the signed `noberro-tailcat` helper. Bare binaries cannot be stapled, so Gatekeeper fetches their tickets online the first time they run. The command archive keeps the two executables together and includes `THIRD-PARTY-LICENSES.txt` and the `Tailcat/` notices.
 
 ### The publish job
 
@@ -56,7 +56,7 @@ Runs on Linux after the package job. It:
 | `Noberro_<v>_aarch64.dmg` | the menu bar app, signed, notarized, and stapled, with its notices inside; what people install |
 | `Noberro_<v>_aarch64.app.tar.gz` | `Noberro.app` at the archive root; what the updater downloads |
 | `Noberro_<v>_aarch64.app.tar.gz.sig` | its minisign signature |
-| `noberro_<v>_aarch64-apple-darwin.tar.gz` | the `noberro` command, signed and notarized, next to `THIRD-PARTY-LICENSES.txt` |
+| `noberro_<v>_aarch64-apple-darwin.tar.gz` | the signed and notarized `noberro` command and adjacent `noberro-tailcat` helper, with third-party notices |
 | `latest.json` | the update manifest |
 
 `latest.json` follows cargo-packager-updater's format: `version`, empty `notes`, `pub_date`, and one platform, `macos-aarch64`, with the tarball's `signature`, `url`, and `format: "app"`.
@@ -71,6 +71,7 @@ The binaries redistribute third-party code, and its licenses (BSD-3-Clause for l
 - AWS-LC, bundled by `aws-lc-sys`, keeps its BoringSSL and OpenSSL copyright notices in a combined `LICENSE` that cargo-about cannot classify. `licenses.sh` appends that file from the crate Cargo.lock resolves, and stops if `aws-lc-sys` is no longer a dependency.
 - The file is generated for each release into `target/THIRD-PARTY-LICENSES.txt` and never committed, so it follows `Cargo.lock`. Local bundles from `just app` ship without it; set `NOBERRO_LICENSES` to a file `licenses.sh` wrote to include it.
 - The iPhone and Apple Watch apps link libopus vendored in `apple/NoberroKit/Sources/COpus`. `apple/project.yml` copies its `COPYING` into both app bundles as a resource; `apple/scripts/vendor-opus.sh` replaces that file with each new libopus release.
+- Swift Package Manager bundles the Tailcat client's notices with the iPhone app. The Mac bundle and command archive include the separately signed `noberro-tailcat` helper beside the executable and the locked crate's notices in `Tailcat/`. Review export compliance before an iPhone upload: the app includes encryption outside the system TLS stack.
 
 ### Entitlements
 
@@ -114,5 +115,6 @@ The updater lives in `crates/noberro-app/src/updater/`.
 ## Apple apps
 
 - The iPhone and Apple Watch apps ship through TestFlight. Xcode Cloud archives every push to `main` with the workflow `TestFlight` of the product `Noberro`, after `apple/ci_scripts/ci_post_clone.sh` generates the Xcode project with XcodeGen.
+- Commit `apple/NoberroKit/Package.resolved` with Swift dependency updates. `just apple-check` uses the checked-in versions with automatic resolution disabled, as in Xcode Cloud.
 - Their version is `MARKETING_VERSION` in `apple/project.yml`, apart from the Rust workspace's version. The build number comes from Xcode Cloud.
 - Details: [apple/AGENTS.md](../apple/AGENTS.md).

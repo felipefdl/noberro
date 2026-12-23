@@ -3,6 +3,7 @@
 //! the token). Every file is private to its owner where the system has file modes, written atomically, and read on
 //! every use, so other processes (`noberro pair`, the menu bar app) work against a running listener.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -30,6 +31,7 @@ const LISTENER_KEY: &str = "listener.key";
 const LISTENER_META: &str = "listener.json";
 const DEVICES: &str = "devices.json";
 const OFFERS: &str = "offers.json";
+const TAILCAT: &str = "tailcat.json";
 const LOCK: &str = "lock";
 
 /// A device's platform.
@@ -88,6 +90,44 @@ pub struct Identity {
 #[derive(Default, Serialize, Deserialize)]
 struct Devices {
   devices: Vec<Device>,
+  // Keep admission and unpairing in the same atomic write, outside the public Device record.
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  tailcat: BTreeMap<String, [u8; 32]>,
+}
+
+impl Devices {
+  fn can_admit(&self, device: &Device, key: &[u8; 32]) -> bool {
+    device.platform == Platform::Ios
+      && *key != [0; 32]
+      && !self
+        .tailcat
+        .iter()
+        .any(|(other, value)| other != &device.id && value == key)
+  }
+}
+
+/// A direct connection may redeem any eligible offer. A bootstrap connection is bound to its own offer.
+pub struct TailcatGrant<'a> {
+  pub key: [u8; 32],
+  pub offer_id: Option<&'a str>,
+}
+
+struct Removed {
+  device: Device,
+  peer: Option<[u8; 32]>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct TailcatIdentity {
+  pub key: [u8; 32],
+  pub psk: [u8; 32],
+  pub region: i64,
+}
+
+pub enum Admission {
+  Accepted(Vec<[u8; 32]>),
+  Unpaired,
+  Conflict,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -101,6 +141,8 @@ struct StoredOffer {
   /// SHA-256 of the token, base64url.
   token_sha256: String,
   expires_at: Timestamp,
+  #[serde(default)]
+  tailcat: bool,
   #[serde(skip_serializing_if = "Option::is_none")]
   paired: Option<PairedWith>,
 }
@@ -165,10 +207,21 @@ impl Store {
   /// Removes the device with id `id_or_name`, or else the one named so (ignoring case); `None` when there is none.
   /// A name that several devices share removes none and says so.
   pub fn remove_device(&self, id_or_name: &str) -> Result<Option<Device>, RemoteError> {
+    Ok(self.remove(id_or_name, true)?.map(|removed| removed.device))
+  }
+
+  /// A request from a device may only remove its own id, never a matching name after concurrent removal.
+  pub(crate) fn unpair(&self, id: &str) -> Result<Option<[u8; 32]>, RemoteError> {
+    Ok(self.remove(id, false)?.and_then(|removed| removed.peer))
+  }
+
+  fn remove(&self, id_or_name: &str, by_name: bool) -> Result<Option<Removed>, RemoteError> {
     self.locked(|| {
       let mut devices = self.read::<Devices>(DEVICES)?;
       let index = if let Some(index) = devices.devices.iter().position(|device| device.id == id_or_name) {
         index
+      } else if !by_name {
+        return Ok(None);
       } else {
         let named: Vec<usize> = devices
           .devices
@@ -189,9 +242,63 @@ impl Store {
         }
       };
       let removed = devices.devices.remove(index);
+      let peer = devices.tailcat.remove(&removed.id);
       self.write(DEVICES, &devices)?;
       tracing::info!(device = %removed.id, "device removed");
-      Ok(Some(removed))
+      Ok(Some(Removed { device: removed, peer }))
+    })
+  }
+
+  pub(crate) fn tailcat_identity(&self) -> Result<TailcatIdentity, RemoteError> {
+    self.locked(|| {
+      if let Some(identity) = self.read_optional(TAILCAT)? {
+        return Ok(identity);
+      }
+      let identity = TailcatIdentity {
+        key: random_bytes()?,
+        psk: random_bytes()?,
+        region: 0,
+      };
+      self.write(TAILCAT, &identity)?;
+      Ok(identity)
+    })
+  }
+
+  pub(crate) fn save_tailcat_region(&self, identity: &TailcatIdentity, region: i64) -> Result<(), RemoteError> {
+    self.locked(|| {
+      let Some(mut current) = self.read_optional::<TailcatIdentity>(TAILCAT)? else {
+        return Err(RemoteError::Data("Tailcat identity missing".to_owned()));
+      };
+      if current.key != identity.key || current.psk != identity.psk || (current.region != 0 && current.region != region)
+      {
+        return Err(RemoteError::Data("Tailcat identity or region changed".to_owned()));
+      }
+      if current.region == 0 {
+        current.region = region;
+        self.write(TAILCAT, &current)?;
+      }
+      Ok(())
+    })
+  }
+
+  pub(crate) fn tailcat_peers(&self) -> Result<Vec<[u8; 32]>, RemoteError> {
+    Ok(self.read::<Devices>(DEVICES)?.tailcat.into_values().collect())
+  }
+
+  pub(crate) fn admit_tailcat(&self, id: &str, key: [u8; 32]) -> Result<Admission, RemoteError> {
+    self.locked(|| {
+      let mut devices = self.read::<Devices>(DEVICES)?;
+      let Some(device) = devices.devices.iter().find(|device| device.id == id) else {
+        return Ok(Admission::Unpaired);
+      };
+      if !devices.can_admit(device, &key) {
+        return Ok(Admission::Conflict);
+      }
+      if devices.tailcat.get(id) != Some(&key) {
+        devices.tailcat.insert(id.to_owned(), key);
+        self.write(DEVICES, &devices)?;
+      }
+      Ok(Admission::Accepted(devices.tailcat.into_values().collect()))
     })
   }
 
@@ -205,11 +312,17 @@ impl Store {
 
   /// Makes a pairing offer for `target`, good for [`OFFER_LIFETIME`].
   pub fn create_offer(&self, target: &OfferTarget) -> Result<Offer, RemoteError> {
+    self.issue_offer(target, false)
+  }
+
+  pub(crate) fn create_tailcat_offer(&self, target: &OfferTarget) -> Result<Offer, RemoteError> {
+    self.issue_offer(target, true)
+  }
+
+  fn issue_offer(&self, target: &OfferTarget, tailcat: bool) -> Result<Offer, RemoteError> {
     self.locked(|| {
       let (ca, _) = self.ca()?;
-      let mut bytes = [0_u8; TOKEN_BYTES];
-      getrandom::fill(&mut bytes).map_err(|error| RemoteError::Crypto(error.to_string()))?;
-      let token = URL_SAFE_NO_PAD.encode(bytes);
+      let token = URL_SAFE_NO_PAD.encode(random_bytes::<TOKEN_BYTES>()?);
       let expires_at = Timestamp::now()
         .checked_add(OFFER_LIFETIME)
         .map_err(|error| RemoteError::Crypto(error.to_string()))?;
@@ -219,6 +332,7 @@ impl Store {
         id: id.clone(),
         token_sha256: token_hash(&token),
         expires_at,
+        tailcat,
         paired: None,
       });
       self.write(OFFERS, &offers)?;
@@ -227,6 +341,22 @@ impl Store {
         uri: uri(target, &URL_SAFE_NO_PAD.encode(pki::fingerprint(&ca)), &token),
         expires_at,
       })
+    })
+  }
+
+  /// Closing a bootstrap early invalidates its token on both paths, but never removes a completed pairing.
+  pub(crate) fn revoke_offer(&self, id: &str) -> Result<(), RemoteError> {
+    self.locked(|| {
+      let mut offers = self.read::<Offers>(OFFERS)?;
+      if let Some(index) = offers
+        .offers
+        .iter()
+        .position(|offer| offer.id == id && offer.paired.is_none())
+      {
+        offers.offers.swap_remove(index);
+        self.write(OFFERS, &offers)?;
+      }
+      Ok(())
     })
   }
 
@@ -250,6 +380,17 @@ impl Store {
   /// uncompressed P-256 point. A wrong, spent, or expired token is [`RemoteError::Forbidden`]; a malformed key or
   /// name is [`RemoteError::Malformed`] and spends nothing.
   pub fn pair(&self, token: &str, name: &str, platform: Platform, point: &[u8]) -> Result<Pairing, RemoteError> {
+    self.register(token, name, platform, point, None)
+  }
+
+  pub(crate) fn register(
+    &self,
+    token: &str,
+    name: &str,
+    platform: Platform,
+    point: &[u8],
+    tailcat: Option<TailcatGrant<'_>>,
+  ) -> Result<Pairing, RemoteError> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 100 {
       return Err(RemoteError::Malformed("name must be 1 to 100 characters".to_owned()));
@@ -258,11 +399,14 @@ impl Store {
       let mut offers = self.offers()?;
       let hash = token_hash(token);
       let now = Timestamp::now();
-      let Some(offer) = offers
-        .offers
-        .iter_mut()
-        .find(|offer| offer.token_sha256 == hash && offer.paired.is_none() && offer.expires_at > now)
-      else {
+      let Some(offer) = offers.offers.iter_mut().find(|offer| {
+        offer.token_sha256 == hash
+          && offer.paired.is_none()
+          && offer.expires_at > now
+          && tailcat
+            .as_ref()
+            .is_none_or(|grant| offer.tailcat && grant.offer_id.is_none_or(|expected| expected == offer.id))
+      }) else {
         return Err(RemoteError::Forbidden(
           "This pairing code is wrong, already used, or expired. Make a new one on the computer.".to_owned(),
         ));
@@ -277,14 +421,21 @@ impl Store {
         certificate_sha256: URL_SAFE_NO_PAD.encode(pki::fingerprint(&certificate)),
         paired_at: now,
       };
+      let mut devices = self.read::<Devices>(DEVICES)?;
+      if let Some(grant) = tailcat {
+        if !devices.can_admit(&device, &grant.key) {
+          return Err(RemoteError::TailcatConflict);
+        }
+        devices.tailcat.insert(id.clone(), grant.key);
+      }
       offer.paired = Some(PairedWith {
         device_id: id,
         name: device.name.clone(),
       });
-      let mut devices = self.read::<Devices>(DEVICES)?;
       devices.devices.push(device.clone());
-      self.write(DEVICES, &devices)?;
+      // Fail closed: a write failure must not admit a peer while its offer is still redeemable.
       self.write(OFFERS, &offers)?;
+      self.write(DEVICES, &devices)?;
       tracing::info!(device = %device.id, platform = ?platform, "device paired");
       Ok(Pairing {
         device,
@@ -413,6 +564,12 @@ fn io_error(path: &Path, source: io::Error) -> RemoteError {
   }
 }
 
+fn random_bytes<const N: usize>() -> Result<[u8; N], RemoteError> {
+  let mut bytes = [0; N];
+  getrandom::fill(&mut bytes).map_err(|error| RemoteError::Crypto(error.to_string()))?;
+  Ok(bytes)
+}
+
 fn token_hash(token: &str) -> String {
   URL_SAFE_NO_PAD.encode(Sha256::digest(token.trim().as_bytes()))
 }
@@ -444,6 +601,148 @@ mod tests {
 
   fn token(offer: &Offer) -> String {
     offer.uri.rsplit_once("&t=").unwrap().1.to_owned()
+  }
+
+  #[test]
+  fn a_direct_client_can_pair_from_a_tailcat_offer_without_enrolling() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path());
+    let offer = store.create_tailcat_offer(&target()).unwrap();
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let phone = store
+      .pair(&token(&offer), "Jordan's iPhone", Platform::Ios, key.public_key_raw())
+      .unwrap();
+    assert_eq!(store.devices().unwrap(), [phone.device]);
+    assert_eq!(store.tailcat_peers().unwrap(), Vec::<[u8; 32]>::new());
+  }
+
+  #[test]
+  fn only_the_scoped_offer_can_admit_a_phone_and_a_key_belongs_to_one_phone() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path());
+    let first = store.create_tailcat_offer(&target()).unwrap();
+    let second = store.create_tailcat_offer(&target()).unwrap();
+    let direct = store.create_offer(&target()).unwrap();
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let register = |offer: &Offer, offer_id: Option<&str>, platform, peer| {
+      store.register(
+        &token(offer),
+        "Jordan's iPhone",
+        platform,
+        key.public_key_raw(),
+        Some(TailcatGrant { key: peer, offer_id }),
+      )
+    };
+    for offer in [&direct, &second] {
+      assert!(matches!(
+        register(offer, Some(&first.id), Platform::Ios, [1; 32]),
+        Err(RemoteError::Forbidden(_))
+      ));
+    }
+    assert!(matches!(
+      register(&direct, None, Platform::Ios, [1; 32]),
+      Err(RemoteError::Forbidden(_))
+    ));
+    assert!(matches!(
+      register(&first, Some(&first.id), Platform::Watchos, [1; 32]),
+      Err(RemoteError::TailcatConflict)
+    ));
+    assert_eq!(store.devices().unwrap(), Vec::<Device>::new());
+    assert_eq!(store.tailcat_peers().unwrap(), Vec::<[u8; 32]>::new());
+
+    let phone = register(&first, Some(&first.id), Platform::Ios, [1; 32]).unwrap();
+    store.revoke_offer(&first.id).unwrap();
+    assert!(matches!(store.offer_state(&first.id), Ok(OfferState::Paired { .. })));
+    assert!(matches!(
+      register(&first, None, Platform::Ios, [2; 32]),
+      Err(RemoteError::Forbidden(_))
+    ));
+    assert!(matches!(
+      register(&second, None, Platform::Ios, [1; 32]),
+      Err(RemoteError::TailcatConflict)
+    ));
+    let reopened = Store::new(dir.path());
+    assert_eq!(reopened.devices().unwrap(), [phone.device]);
+    assert_eq!(reopened.tailcat_peers().unwrap(), [[1; 32]]);
+    register(&second, None, Platform::Ios, [2; 32]).unwrap();
+    assert_eq!(reopened.tailcat_peers().unwrap().len(), 2);
+  }
+
+  #[test]
+  fn revoked_and_expired_tailcat_offers_do_not_admit_a_device_on_either_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path());
+    let revoked = store.create_tailcat_offer(&target()).unwrap();
+    let expired = store.create_tailcat_offer(&target()).unwrap();
+    store.revoke_offer(&revoked.id).unwrap();
+    let mut offers = store.read::<Offers>(OFFERS).unwrap();
+    offers
+      .offers
+      .iter_mut()
+      .find(|offer| offer.id == expired.id)
+      .unwrap()
+      .expires_at = Timestamp::now();
+    store.write(OFFERS, &offers).unwrap();
+
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    for offer in [&revoked, &expired] {
+      let grant = TailcatGrant {
+        key: [1; 32],
+        offer_id: Some(&offer.id),
+      };
+      for attempt in [Some(grant), None] {
+        assert!(matches!(
+          store.register(
+            &token(offer),
+            "Jordan's iPhone",
+            Platform::Ios,
+            key.public_key_raw(),
+            attempt
+          ),
+          Err(RemoteError::Forbidden(_))
+        ));
+      }
+    }
+    assert_eq!(store.devices().unwrap(), Vec::<Device>::new());
+    assert_eq!(store.tailcat_peers().unwrap(), Vec::<[u8; 32]>::new());
+  }
+
+  #[test]
+  fn tailcat_admission_follows_the_pairing_across_restarts_and_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path());
+    let pair = |name, platform| {
+      let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+      let offer = store.create_offer(&target()).unwrap();
+      store
+        .pair(&token(&offer), name, platform, key.public_key_raw())
+        .unwrap()
+        .device
+        .id
+    };
+    let phone = pair("Jordan's iPhone", Platform::Ios);
+    let other = pair("Jordan's iPad", Platform::Ios);
+    let watch = pair("Jordan's Watch", Platform::Watchos);
+    let identity = store.tailcat_identity().unwrap();
+    store.save_tailcat_region(&identity, 3).unwrap();
+    assert!(matches!(
+      store.admit_tailcat(&phone, [1; 32]),
+      Ok(Admission::Accepted(_))
+    ));
+    assert!(matches!(store.admit_tailcat(&other, [1; 32]), Ok(Admission::Conflict)));
+    assert!(matches!(store.admit_tailcat(&watch, [2; 32]), Ok(Admission::Conflict)));
+    let reopened = Store::new(dir.path());
+    let saved = reopened.tailcat_identity().unwrap();
+    assert!(identity.key == saved.key && identity.psk == saved.psk && saved.region == 3);
+    assert_eq!(reopened.tailcat_peers().unwrap(), [[1; 32]]);
+    reopened.admit_tailcat(&phone, [2; 32]).unwrap();
+    assert_eq!(store.tailcat_peers().unwrap(), [[2; 32]]);
+    store.remove_device("Jordan's iPhone").unwrap();
+    assert_eq!(reopened.tailcat_peers().unwrap(), Vec::<[u8; 32]>::new());
+    assert!(matches!(store.admit_tailcat(&phone, [1; 32]), Ok(Admission::Unpaired)));
+    reopened.admit_tailcat(&other, [2; 32]).unwrap();
+    store.unpair(&other).unwrap();
+    assert_eq!(reopened.tailcat_peers().unwrap(), Vec::<[u8; 32]>::new());
   }
 
   #[test]

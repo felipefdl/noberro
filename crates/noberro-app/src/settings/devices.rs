@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::Link;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, h_flex, v_flex};
 use gpui_kit::{
@@ -13,7 +14,7 @@ use gpui_kit::{
   SharedString, Styled as _, Subscription, Task, WeakEntity, Window, canvas, div, fill, point, px, rgb, size,
 };
 use jiff::tz::TimeZone;
-use noberro_remote::{Device, OfferState, QrMatrix};
+use noberro_remote::{Device, OfferState, QrMatrix, TailcatStatus};
 
 use super::ui::{self, Tone};
 use super::{Section, SettingsView};
@@ -176,25 +177,33 @@ impl SettingsView {
     });
   }
 
+  /// A code made before a listener restart can name the wrong addresses or lack the new Tailcat invitation.
+  pub(super) fn sync_pairing(&mut self, cx: &Context<Self>) {
+    if !matches!(self.model.read(cx).remote_status(), RemoteStatus::Listening(_)) {
+      self.devices.pair_task = None;
+      self.devices.pairing = Pairing::Idle;
+    }
+  }
+
   /// Makes a pairing code and watches it until a device pairs or it expires.
   fn pair(&mut self, cx: &mut Context<Self>) {
     let controller = self.model.read(cx).controller().clone();
-    let making = controller.make_offer(self.model.read(cx).config());
+    let making = controller.make_offer();
     self.devices.pairing = Pairing::Making;
     self.devices.pair_task = Some(cx.spawn(async move |this, cx| {
       let made = making
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|_| "The listener stopped. Try again.".to_owned())
         .and_then(|made| made)
-        .and_then(|offer| offer.qr().map(|qr| (offer, qr)).map_err(|error| error.to_string()));
-      let id = match made {
-        Ok((offer, qr)) => {
-          let until = offer
+        .and_then(|code| code.offer.qr().map(|qr| (code, qr)).map_err(|error| error.to_string()));
+      let code = match made {
+        Ok((code, qr)) => {
+          let until = code
+            .offer
             .expires_at
             .to_zoned_datetime(TimeZone::system())
             .strftime("%H:%M")
             .to_string();
-          let id = offer.id;
           let shown = this.update(cx, |view, cx| {
             view.devices.pairing = Pairing::Showing { qr, until };
             cx.notify();
@@ -202,7 +211,7 @@ impl SettingsView {
           if shown.is_err() {
             return;
           }
-          id
+          code
         }
         Err(error) => {
           let _ = this.update(cx, |view, cx| {
@@ -214,7 +223,7 @@ impl SettingsView {
       };
       loop {
         cx.background_executor().timer(OFFER_POLL).await;
-        let Ok(state) = controller.offer_state(id.clone()).await else {
+        let Ok(state) = controller.offer_state(code.offer.id.clone()).await else {
           return;
         };
         let pairing = match state {
@@ -275,10 +284,65 @@ impl SettingsView {
         switch_model.update(cx, |model, cx| model.edit(|config| config.remote.enabled = on, cx));
       }),
     );
+    let (status, tone) = match (enabled, config.remote.tailcat, model.remote_status()) {
+      (false, _, _) => ("Turn on paired devices first.", Tone::Muted),
+      (_, false, _) => ("Off", Tone::Muted),
+      (_, _, RemoteStatus::Failed(_)) => ("Unavailable until this Mac can listen.", Tone::Bad),
+      _ => match model.tailcat_status() {
+        TailcatStatus::Off => ("Starting", Tone::Muted),
+        TailcatStatus::Starting => ("Connecting", Tone::Muted),
+        TailcatStatus::Ready => ("Ready", Tone::Good),
+        TailcatStatus::Failed => (
+          "Unavailable. Check the Tailcat helper, then turn Tailcat off and on.",
+          Tone::Bad,
+        ),
+      },
+    };
+    let tailcat_model = self.model.clone();
+    let learn_more = Link::new("tailcat-learn-more")
+      .href("https://tailscale.com/tailcat")
+      .open_with(|url, _, _, cx| cx.open_url(url))
+      .accessibility_label("Learn more about Tailcat")
+      .text_xs()
+      .text_color(cx.theme().link)
+      .text_decoration_1()
+      .cursor_pointer()
+      .child("Learn more");
+    let tailcat = ui::row(
+      "Tailcat (experimental)",
+      Some(
+        v_flex()
+          .child(ui::help(
+            "Use Noberro on your iPhone from anywhere, without opening ports or setting up a VPN.",
+            cx,
+          ))
+          .child(
+            h_flex()
+              .gap_1()
+              .child(ui::help(
+                "Tailcat uses Tailscale's public relays to connect your devices securely.",
+                cx,
+              ))
+              .child(learn_more),
+          )
+          .child(ui::status(status, tone, cx)),
+      ),
+      ui::switch(
+        "tailcat",
+        "Enable Tailcat",
+        config.remote.tailcat,
+        enabled,
+        move |on, cx| {
+          tailcat_model.update(cx, |model, cx| model.edit(|config| config.remote.tailcat = on, cx));
+        },
+      ),
+    );
+    let listening = matches!(model.remote_status(), RemoteStatus::Listening(_));
+    let ready = listening && (!config.remote.tailcat || model.tailcat_status() == TailcatStatus::Ready);
     let connection = ui::group(
       "Remote access",
-      Some("Connect your iPhone or Apple Watch over your local network or VPN.".into()),
-      vec![connect, self.pair_block(this, enabled, cx)],
+      Some("With Tailcat off, pair over your local network or VPN. Apple Watch always connects directly.".into()),
+      vec![connect, tailcat, self.pair_block(this, enabled, ready, cx)],
       cx,
     );
     let addresses = ui::group("Network", None, vec![self.hosts_block(this, cx)], cx);
@@ -341,7 +405,7 @@ impl SettingsView {
     ui::block("Extra addresses", Some(ui::status(text, tone, cx)), None, list)
   }
 
-  fn pair_block(&self, this: &WeakEntity<Self>, enabled: bool, cx: &App) -> AnyElement {
+  fn pair_block(&self, this: &WeakEntity<Self>, enabled: bool, ready: bool, cx: &App) -> AnyElement {
     let (text, tone): (SharedString, Tone) = match (&self.devices.pairing, enabled) {
       (Pairing::Showing { until, .. }, _) => (
         format!("Scan once with Noberro on iPhone before {until}.").into(),
@@ -352,6 +416,7 @@ impl SettingsView {
       (Pairing::Expired, _) => ("The code expired. Make a new one.".into(), Tone::Bad),
       (Pairing::Failed(error), _) => (format!("Could not make a code: {error}").into(), Tone::Bad),
       (Pairing::Idle, false) => ("Allow connections above to pair a device.".into(), Tone::Muted),
+      (Pairing::Idle, true) if !ready => ("Waiting for remote access to be ready.".into(), Tone::Muted),
       (Pairing::Idle, true) => ("Scan a QR code with Noberro on iPhone.".into(), Tone::Muted),
     };
     let label = match self.devices.pairing {
@@ -361,7 +426,7 @@ impl SettingsView {
     let busy = matches!(self.devices.pairing, Pairing::Making);
     let button = ui::button("pair", label)
       .w(px(BUTTON_WIDTH + 16.0))
-      .disabled(!enabled || busy)
+      .disabled(!ready || busy)
       .on_click({
         let this = this.clone();
         move |_, _, cx| {

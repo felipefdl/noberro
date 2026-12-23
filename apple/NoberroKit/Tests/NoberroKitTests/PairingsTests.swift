@@ -4,6 +4,10 @@ import Testing
 
 @testable import NoberroKit
 
+#if !os(watchOS)
+  import Tailcat
+#endif
+
 /// Several paired computers against a scripted computer at studio.local and office.local, with no network: what
 /// each pairing keeps, which computer is selected, and that changing one computer leaves the others alone.
 @MainActor
@@ -36,6 +40,74 @@ struct PairingsTests {
       link: PairedLink(id: id, computerName: name, hosts: ["\(id).local"], port: 3440, deviceID: "device-\(id)"),
       keyTag: "key-\(id)", certificate: Data(), caCertificate: Data())
   }
+
+  #if !os(watchOS)
+    @Test func `a pairing saved before route selection still uses Direct`() throws {
+      let json = """
+        {"link":{"id":"s","computerName":"Studio","hosts":["studio.local","office.local"],
+        "port":3440,"deviceID":"phone","lastHost":"office.local"},"keyTag":"s","certificate":"","caCertificate":""}
+        """
+      let pairing = try JSONDecoder().decode(StoredPairing.self, from: Data(json.utf8))
+      #expect(pairing.link.connectionMode == .direct)
+      #expect(pairing.link.orderedHosts == ["office.local", "studio.local"])
+    }
+
+    @Test func `an invalid Tailcat answer leaves the direct pairing unchanged`() async throws {
+      let scripted = computer(then: .json(status: 200, body: #"{"address":"invalid"}"#))
+      let studio = try await pair(.studio, with: scripted)
+      await #expect(throws: PairingError.invalidResponse) {
+        try await service(scripted).setConnectionMode(.tailcat, for: studio.id)
+      }
+      let request = scripted.requests.last
+      let method = request?.method
+      let path = request?.path
+      #expect(method == "PUT")
+      #expect(path == "/v1/tailcat")
+      #expect(try store.sortedLinks() == [studio])
+    }
+
+    @Test func `a failed Tailcat open lets talk retry without losing the pairing`() async throws {
+      let studio = try await pair(.studio, with: computer())
+      var pairing = try #require(try store.pairing(studio.id))
+      pairing.link.connectionMode = .tailcat
+      // An unreadable invitation makes the tunnel fail before contacting a relay.
+      pairing.tailcat = .init(privateKey: try TailcatClient.makeIdentity().privateKey, address: "invalid")
+      try store.save(pairing)
+
+      let transport = URLSessionTalkTransport(store: store)
+      let error = await #expect(throws: TalkError.self) { try await transport.connect(.resume, to: studio.id) }
+      guard case .unreachable(let message) = error else {
+        Issue.record("Expected a retryable connection failure.")
+        return
+      }
+      await #expect(throws: PairingError.unreachable(message)) { _ = try await PairedRoute(pairing, store: store) }
+
+      let opening = Task { @MainActor in try await transport.connect(.chat, to: studio.id) }
+      opening.cancel()
+      await #expect(throws: CancellationError.self) { try await opening.value }
+    }
+
+    @Test func `a missing Tailcat identity never falls back and Direct can be restored offline`() async throws {
+      let scripted = computer()
+      let studio = try await pair(.studio, with: scripted)
+      let phone = service(scripted)
+      var pairing = try #require(try store.pairing(studio.id))
+      pairing.link.connectionMode = .tailcat
+      try store.save(pairing)
+
+      await #expect(throws: PairingError.damagedPairing) {
+        _ = try await URLSessionTalkTransport(store: store).connect(.chat, to: studio.id)
+      }
+      await #expect(throws: PairingError.damagedPairing) { try await phone.unpair(studio.id) }
+      await #expect(throws: PairingError.damagedPairing) { _ = try await phone.companionOfferURI(for: studio.id) }
+      await #expect(throws: SpeedError.failed(.damagedPairing)) {
+        _ = try await SpeedService(store: store, requester: scripted).speed(of: studio.id)
+      }
+      try await phone.setConnectionMode(.direct, for: studio.id)
+      #expect(scripted.attempts == ["studio.local"])
+      #expect(try store.pairing(studio.id)?.link.connectionMode == .direct)
+    }
+  #endif
 
   @Test func `two computers are listed by name, the newest selected, each with its own key and CA`() async throws {
     let scripted = computer()

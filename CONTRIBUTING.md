@@ -8,9 +8,9 @@ American English in code, commits, docs, comments, and PR text.
 
 ## Toolchain
 
-Rust 1.100 or later (`rust-version` in [Cargo.toml](Cargo.toml)), CMake with a C compiler for libopus, and [just](https://github.com/casey/just). The gate also runs `cargo deny`, `cargo audit`, `cargo machete`, and `cargo nextest`; install them with `cargo install`. Format and Clippy settings are in [rustfmt.toml](rustfmt.toml) and [clippy.toml](clippy.toml).
+Rust 1.100.1 or later (`rust-version` in [Cargo.toml](Cargo.toml)), CMake with a C compiler for libopus, and [just](https://github.com/casey/just). The gate also runs `cargo deny`, `cargo audit`, `cargo machete`, and `cargo nextest`; install them with `cargo install`. Format and Clippy settings are in [rustfmt.toml](rustfmt.toml) and [clippy.toml](clippy.toml).
 
-The Apple apps need macOS with Xcode and [XcodeGen](https://github.com/yonaskolb/XcodeGen).
+The Apple apps need macOS with Xcode and [XcodeGen](https://github.com/yonaskolb/XcodeGen). Install `jq` for `just apple-loopback`.
 
 ## Quality gate
 

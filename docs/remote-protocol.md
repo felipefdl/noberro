@@ -33,12 +33,17 @@ noberro://pair?v=3&n=Studio&p=3440&h=192.168.1.20&h=studio.local&ca=<fingerprint
 | `h` | An address or host name the listener answers on; one or more, in the order to try. |
 | `ca` | SHA-256 of the CA certificate (DER), base64url without padding. |
 | `t` | One-time pairing token, 32 random bytes, base64url without padding. It expires 5 minutes after it is made and is spent by the first successful pairing. |
+| `tc` | Optional, once only. A percent-encoded compact Tailcat invitation to a temporary server for this code. |
 
-The offer carries no long-lived secret.
+The offer carries no long-lived secret. When Tailcat is enabled, the Mac's Pair button starts a separate server with a fresh identity and preshared key. Its only destination is a loopback listener that accepts `POST /v1/pair` for this offer alone, on virtual port `p`. Spending the token by either route closes enrollment. Replacing or closing the code, losing the server, or turning off Tailcat retires the pending offer. CLI and companion offers omit `tc`.
 
 ## HTTP API
 
 Base URL `https://<host>:<port>`. JSON bodies are UTF-8. An error is a 4xx or 5xx status with `{"error":"<readable message>"}`: 400 malformed request, 401 no certificate or an unknown one, 403 a pairing token that is wrong, spent, or expired, 404 a path the computer does not serve, 405 a method the path does not take, 409 a change the computer's settings do not allow, 500 a failure on the computer.
+
+### `HEAD /v1/pair` (no client certificate)
+
+The ordinary listener answers `204` without reading or spending a token. For a code with `tc`, the iPhone checks the direct addresses in parallel against the pinned CA. It sends one pairing request to a trusted direct address, or through `tc` if none is reachable. It never sends the token with a probe or races two pairing requests.
 
 ### `POST /v1/pair` (no client certificate)
 
@@ -52,6 +57,8 @@ Request:
 
 `platform` is `ios` or `watchos`. `public_key` is the device's P-256 public key as the 65-byte uncompressed point (`04 || X || Y`), standard base64.
 
+An iPhone using an offer with `tc` also sends `tailcat_public_key`, a separate nonzero 32-byte node public key in standard base64, even when pairing directly. The temporary server requires this field. A direct client can omit it and pair without Tailcat.
+
 Response `200`:
 
 ```json
@@ -60,6 +67,10 @@ Response `200`:
 
 The device checks that `ca` hashes to the offer's fingerprint, stores it as its trust anchor, and stores `certificate` with its private key as its identity.
 
+With `tailcat_public_key`, the computer registers the device and its node key together. The response also includes `tailcat_address`, the permanent server invitation, **only inside the pinned TLS connection**. The iPhone saves it with the node private key in its device-only keychain and discards `tc`. The saved addresses and port come from `h` and `p`, never the temporary port.
+
+`400` means an invalid key or a missing key on the temporary server. `403` includes a code that doesn't authorize the requested enrollment. `409` means Tailcat is off, the platform isn't iOS or another device owns the key. `503` means the helper isn't ready.
+
 ### `POST /v1/pairings` (client certificate)
 
 Makes a new pairing offer, for a companion device with no camera. Response `200`: `{ "uri": "noberro://pair?..." }`.
@@ -67,6 +78,22 @@ Makes a new pairing offer, for a companion device with no camera. Response `200`
 ### `DELETE /v1/device` (client certificate)
 
 The device unpairs itself. Response `204`.
+
+### `PUT /v1/tailcat` (client certificate)
+
+For a phone that paired without Tailcat, the first switch to Automatic or Tailcat uses the existing direct connection. The iPhone generates a separate Tailcat node key for this computer and sends `{ "public_key": "<base64>" }`, the nonzero 32-byte public key in standard base64. The computer admits one key per paired iPhone. A new key replaces that phone's old one. Unpairing removes the key.
+
+Response `200`: `{ "address": "<Tailcat invitation>" }`. This compact address carries a preshared key and a public relay region ID, not a custom relay list. It is a secret. It travels only inside the paired connection, never in the pairing offer. The iPhone keeps it and the node private key in the pairing's device-only keychain record.
+
+`400` means a malformed key, `401` an unknown device, `409` Tailcat is off, the device isn't an iPhone or the key belongs to another device, and `503` the helper isn't ready. An older computer answers `404`. A failed enrollment leaves Direct selected.
+
+### Connection choice
+
+The Mac leaves Tailcat off by default. A phone enrolled during pairing starts in Automatic. Other phones and Apple Watch start in Direct. The iPhone saves the mode per computer, separately from the active chat and voice routes.
+
+- **Automatic** checks the direct addresses with a trusted `HEAD /v1/pair` before opening a stream, including reconnects. If none answers within 1.5 seconds, it can use the paired Tailcat server. HTTP requests can reuse that decision for up to 10 seconds on the same network and live tunnel. A trust failure or HTTP rejection isn't a reason to try another route. A request already sent is never replayed on the other route.
+- **Direct** uses only the saved addresses. Switching to Direct works offline and keeps the pairing.
+- **Tailcat** uses only the tunnel. The phone opens TCP to the paired port. The computer forwards only that port to the ordinary listener. The pairing CA, client identity, TLS name, ALPN, messages and audio are unchanged.
 
 ### `GET /v1/speed` (client certificate)
 

@@ -169,7 +169,7 @@ pub fn uri(target: &OfferTarget, ca: &str, token: &str) -> String {
 }
 
 /// Percent-encodes a query value: unreserved characters stay, every other byte is `%XX`.
-fn encode(value: &str) -> String {
+pub fn encode(value: &str) -> String {
   const HEX: &[u8; 16] = b"0123456789ABCDEF";
   let mut out = String::with_capacity(value.len());
   for byte in value.bytes() {

@@ -1,0 +1,63 @@
+# Keep Tailcat's transitive ring provider out of the desktop workspace.
+[workspace]
+resolver = "3"
+members = ["helper"]
+
+[workspace.dependencies]
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
+rustversion = "1"
+# Match the Swift package pin in apple/NoberroKit/Package.swift.
+tailcat-rust = "=0.2.1"
+tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt", "time"] }
+zeroize = "1"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "MIT"
+repository = "https://github.com/felipefdl/noberro"
+publish = false
+keywords = ["voice", "pairing", "tailcat"]
+categories = ["network-programming"]
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+overflow-checks = true
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "deny"
+
+[workspace.lints.cargo]
+unused_dependencies = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+must_use_candidate = "allow"
+multiple_crate_versions = "allow"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+as_conversions = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+dbg_macro = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+allow_attributes_without_reason = "deny"

@@ -127,7 +127,7 @@ public final class SpeedSetting {
     } catch {
       read = .unavailable(Unavailable(error))
     }
-    guard self.computer?.id == computer.id else { return }
+    guard !Task.isCancelled, self.computer == computer else { return }
     state = read
   }
 

@@ -11,14 +11,21 @@ import Security
 /// the computers never sees it.
 public struct DeviceKeychain: PairingStore {
   private let service: String
+  private static let standard = DeviceKeychain(service: "git.felipefdl.noberro.pairing")
+  #if !os(watchOS)
+    let tailcatRoutes: TailcatRoutes
+  #endif
 
   /// The keychain of this app's pairings.
   public init() {
-    self.init(service: "git.felipefdl.noberro.pairing")
+    self = Self.standard
   }
 
   init(service: String) {
     self.service = service
+    #if !os(watchOS)
+      tailcatRoutes = TailcatRoutes()
+    #endif
   }
 
   /// Every paired computer, by name, then id. Empty when not paired.

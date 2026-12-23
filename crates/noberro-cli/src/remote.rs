@@ -128,6 +128,7 @@ pub fn remove_device(device: &str) -> io::Result<()> {
 /// `switch`. A device's change of the speaking speed is saved in the config file and applied to `session`.
 pub async fn serve(config: &Config, session: &Session, switch: AudioSwitch) -> io::Result<()> {
   let mut options = ListenerOptions::new(config.remote.bind);
+  options.tailcat = config.remote.tailcat;
   options.hosts.clone_from(&config.remote.hosts);
   let speed = TalkSpeed {
     session: session.clone(),

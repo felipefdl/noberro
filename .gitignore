@@ -1,4 +1,5 @@
 /target
+/tailcat/target
 **/*.rs.bk
 .DS_Store
 /site/.art/

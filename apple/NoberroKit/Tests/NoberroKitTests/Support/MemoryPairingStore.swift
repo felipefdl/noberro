@@ -8,6 +8,7 @@ import Synchronization
 final class MemoryPairingStore: PairingStore {
   private let state = Mutex(State())
   private let fixedKey: Data?
+  let tailcatRoutes: TailcatRoutes
 
   private struct State {
     var pairings: [PairedLink.ID: StoredPairing] = [:]
@@ -18,7 +19,8 @@ final class MemoryPairingStore: PairingStore {
 
   /// - Parameter fixedKey: The key every new tag gets (an X9.63 P-256 private key), such as `PairingFixture.key`;
   ///   nil makes a fresh key each time.
-  init(fixedKey: Data? = nil) {
+  init(fixedKey: Data? = nil, tailcatRoutes: TailcatRoutes = TailcatRoutes()) {
+    self.tailcatRoutes = tailcatRoutes
     self.fixedKey = fixedKey
   }
 

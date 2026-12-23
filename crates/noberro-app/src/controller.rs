@@ -10,8 +10,8 @@ use global_hotkey::GlobalHotKeyEvent;
 use noberro_mcp_server::token::TokenFile;
 use noberro_mcp_server::{McpServer, server};
 use noberro_remote::{
-  AudioSwitch, Device, Listener, ListenerOptions, Offer, OfferState, OfferTarget, SpeedError, SpeedSetting, SpeedState,
-  Store, computer_name, offer_hosts,
+  AudioSwitch, Device, Listener, ListenerOptions, OfferState, PairingCode, SpeedError, SpeedSetting, SpeedState, Store,
+  TailcatStatus, offer_hosts,
 };
 use noberro_session::audio::{self, system_audio};
 use noberro_session::config::{RemoteSettings, Speed};
@@ -20,7 +20,7 @@ use noberro_session::secrets::keys;
 use noberro_session::{BoxFuture, ChatState, Config, Secrets, Session, SessionEvent};
 use tokio::runtime::Handle;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
-use tokio::task::{AbortHandle, JoinHandle};
+use tokio::task::JoinHandle;
 use tray_icon::TrayIconEvent;
 use tray_icon::menu::MenuEvent;
 
@@ -55,6 +55,8 @@ pub enum UiEvent {
     generation: u64,
     listening: Result<String, String>,
   },
+  /// The optional Tailcat route for this start of the listener.
+  Tailcat { generation: u64, status: TailcatStatus },
   /// A paired device reads the speaking speed (`change` is `None`) or sets it, as the Settings menu's speed row
   /// does. `reply` gets the speed in effect once the change has been applied, or why it was not.
   Speed {
@@ -67,6 +69,8 @@ pub enum UiEvent {
 pub type UiSender = mpsc::UnboundedSender<UiEvent>;
 
 type Endpoint = Option<(SocketAddr, McpServer)>;
+type Remote = Option<(u64, RemoteSettings)>;
+type CodeReply = oneshot::Sender<Result<PairingCode, String>>;
 
 /// The session and its helpers, driven from the main thread.
 #[derive(Clone)]
@@ -76,8 +80,8 @@ pub struct Controller {
   secrets: Arc<dyn Secrets>,
   ui: UiSender,
   endpoint: watch::Sender<Endpoint>,
-  /// The session's audio: this Mac's, or a paired device's while one holds the conversation.
-  switch: AudioSwitch,
+  remote: watch::Sender<Remote>,
+  codes: mpsc::Sender<CodeReply>,
   samples: Arc<VoiceSamples>,
   /// The text Show context shows instead of the session's, while a panel demo plays.
   #[cfg(debug_assertions)]
@@ -113,13 +117,17 @@ impl Controller {
     });
     let (endpoint, changes) = watch::channel(None);
     runtime.spawn(serve_endpoints(changes, ui.clone()));
+    let (remote, changes) = watch::channel(None);
+    let (codes, requests) = mpsc::channel(1);
+    runtime.spawn(serve_devices(changes, session.clone(), switch, ui.clone(), requests));
     Self {
       runtime,
       session,
       secrets,
       ui,
       endpoint,
-      switch,
+      remote,
+      codes,
       samples: Arc::default(),
       #[cfg(debug_assertions)]
       demo_context: None,
@@ -303,52 +311,18 @@ impl Controller {
     let _ = self.endpoint.send(endpoint);
   }
 
-  /// Serves paired devices as `config`'s `[remote]` says, in the background, and reports with [`UiEvent::Remote`]
-  /// tagged `generation`; a listener that cannot listen is also a [`UiEvent::Notice`]. Abort the handle to stop
-  /// serving.
-  pub fn serve_remote(&self, config: &Config, generation: u64) -> AbortHandle {
-    let remote = config.remote.clone();
-    let session = self.session.clone();
-    let switch = self.switch.clone();
-    let ui = self.ui.clone();
-    self
-      .runtime
-      .spawn(async move {
-        match listen(&remote, session, switch, ui.clone()).await {
-          Ok((listener, address)) => {
-            let _ = ui.send(UiEvent::Remote {
-              generation,
-              listening: Ok(address),
-            });
-            listener.serve().await;
-          }
-          Err(error) => {
-            tracing::warn!(%error, "the listener for paired devices stopped");
-            let _ = ui.send(UiEvent::Notice(format!(
-              "Paired devices cannot connect on {}: {error}",
-              remote.bind
-            )));
-            let _ = ui.send(UiEvent::Remote {
-              generation,
-              listening: Err(error),
-            });
-          }
-        }
-      })
-      .abort_handle()
+  /// Replaces the paired-device listener, tagging its reports with `generation`.
+  pub fn serve_remote(&self, config: &Config, generation: u64) {
+    let _ = self
+      .remote
+      .send(config.remote.enabled.then(|| (generation, config.remote.clone())));
   }
 
-  /// Makes a pairing offer for the listener `config` describes.
-  pub fn make_offer(&self, config: &Config) -> JoinHandle<Result<Offer, String>> {
-    let remote = config.remote.clone();
-    self.runtime.spawn_blocking(move || {
-      let target = OfferTarget {
-        name: computer_name(),
-        port: remote.bind.port(),
-        hosts: offer_hosts(remote.bind.ip(), &remote.hosts),
-      };
-      store()?.create_offer(&target).map_err(|error| error.to_string())
-    })
+  /// Only the running listener can issue a code for its current transport and bound port.
+  pub fn make_offer(&self) -> oneshot::Receiver<Result<PairingCode, String>> {
+    let (reply, result) = oneshot::channel();
+    let _ = self.codes.try_send(reply);
+    result
   }
 
   /// Whether a device paired with the offer `id`.
@@ -375,6 +349,7 @@ impl Controller {
   /// Ends the session and waits for it to close, at most a few seconds.
   pub async fn shutdown(&self) {
     let _ = self.endpoint.send(None);
+    let _ = self.remote.send(None);
     let session = self.session.clone();
     let done = self
       .runtime
@@ -397,6 +372,71 @@ fn store() -> Result<Store, String> {
   Store::default_location().map_err(|error| error.to_string())
 }
 
+/// Drop the previous listener before binding the next, even when several edits arrive together.
+async fn serve_devices(
+  mut changes: watch::Receiver<Remote>,
+  session: Session,
+  switch: AudioSwitch,
+  ui: UiSender,
+  mut codes: mpsc::Receiver<CodeReply>,
+) {
+  while changes.changed().await.is_ok() {
+    let Some((generation, remote)) = changes.borrow_and_update().clone() else {
+      continue;
+    };
+    // Observe cancellation without marking the replacement seen by the outer loop.
+    let mut stop = changes.clone();
+    let result = tokio::select! {
+      _ = stop.changed() => continue,
+      result = listen(&remote, session.clone(), switch.clone(), ui.clone()) => result,
+    };
+    match result {
+      Ok((listener, address)) => {
+        let _ = ui.send(UiEvent::Remote {
+          generation,
+          listening: Ok(address),
+        });
+        tokio::select! {
+          _ = stop.changed() => {}
+          () = serve_listener(listener, generation, &ui, &mut codes) => {}
+        }
+      }
+      Err(error) => {
+        tracing::warn!(%error, "the listener for paired devices stopped");
+        let _ = ui.send(UiEvent::Remote {
+          generation,
+          listening: Err(error),
+        });
+      }
+    }
+  }
+}
+
+/// A stopped helper must not interrupt direct connections.
+async fn serve_listener(listener: Listener, generation: u64, ui: &UiSender, codes: &mut mpsc::Receiver<CodeReply>) {
+  let mut statuses = listener.tailcat_status();
+  let publish = async {
+    loop {
+      let status = *statuses.borrow_and_update();
+      let _ = ui.send(UiEvent::Tailcat { generation, status });
+      if statuses.changed().await.is_err() {
+        break;
+      }
+    }
+  };
+  let issue = async {
+    while let Some(mut reply) = codes.recv().await {
+      tokio::select! {
+        () = reply.closed() => {}
+        result = listener.pairing_code() => {
+          let _ = reply.send(result.map_err(|error| error.to_string()));
+        }
+      }
+    }
+  };
+  tokio::join!(listener.clone().serve(), publish, issue);
+}
+
 /// Binds the listener of paired devices; returns it with the address a device reaches it on: the first address a
 /// pairing code names. Devices read and set the speaking speed through the main thread, over `ui`.
 async fn listen(
@@ -406,6 +446,7 @@ async fn listen(
   ui: UiSender,
 ) -> Result<(Listener, String), String> {
   let mut options = ListenerOptions::new(remote.bind);
+  options.tailcat = remote.tailcat;
   options.hosts.clone_from(&remote.hosts);
   let store = store()?;
   let listener = Listener::bind(store, options, Arc::new(session), Arc::new(DeviceSpeed { ui }), switch)

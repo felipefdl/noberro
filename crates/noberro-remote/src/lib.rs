@@ -1,5 +1,5 @@
 //! Paired devices for Noberro: chat and voice on a phone (with its `CarPlay` scene), watch, or car through the
-//! session on this computer, over the LAN or a VPN. The wire contract is `docs/remote-protocol.md`.
+//! session on this computer, over the LAN, a VPN, or Tailcat. The wire contract is `docs/remote-protocol.md`.
 //!
 //! - [`Store`]: the private CA, the listener's certificate, the paired devices, and pending pairing offers, in a
 //!   folder other processes share.
@@ -21,6 +21,7 @@ mod pki;
 mod speed;
 mod store;
 mod switch;
+mod tailcat;
 mod talk;
 
 use std::io;
@@ -33,6 +34,7 @@ pub use offer::{Offer, OfferState, OfferTarget, PROTOCOL, QrMatrix, computer_nam
 pub use speed::{SpeedError, SpeedSetting, SpeedState};
 pub use store::{Device, OFFER_LIFETIME, Pairing, Platform, Store};
 pub use switch::AudioSwitch;
+pub use tailcat::{PairingCode, TailcatStatus};
 
 /// What can go wrong with pairing data, certificates, or the listener.
 #[derive(Debug, thiserror::Error)]
@@ -54,6 +56,12 @@ pub enum RemoteError {
   /// A pairing token is wrong, spent, or expired.
   #[error("{0}")]
   Forbidden(String),
+  /// This phone cannot register the supplied Tailcat identity.
+  #[error("This device cannot use that Tailcat key.")]
+  TailcatConflict,
+  /// A code that works over cellular could not be issued.
+  #[error("Tailcat isn't ready. Try again or turn it off to pair on your local network.")]
+  TailcatUnavailable,
   /// A name matches several devices.
   #[error("{0}")]
   Ambiguous(String),

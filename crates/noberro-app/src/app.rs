@@ -6,11 +6,10 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::{AppContext as _, Context, Entity, Task};
-use noberro_remote::{SpeedError, SpeedState};
+use noberro_remote::{SpeedError, SpeedState, TailcatStatus};
 use noberro_session::config::Speed;
 use noberro_session::{Config, Phase, provider};
 use tokio::sync::mpsc;
-use tokio::task::AbortHandle;
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
 use crate::chat;
@@ -57,11 +56,10 @@ pub struct AppModel {
   hotkey_paused: bool,
   /// The built-in providers with an API key, as last read; the tray marks the others as not set up.
   keyed: Vec<&'static str>,
-  /// The listener paired devices talk to, while `[remote] enabled`.
-  remote: Option<AbortHandle>,
-  /// Which start of that listener the latest reports belong to.
+  /// Which start of the paired-device listener the latest reports belong to.
   remote_generation: u64,
   remote_status: RemoteStatus,
+  tailcat_status: TailcatStatus,
   /// Pauses other apps' media while a conversation is open (`[app] pause_media`).
   media: Media,
   tasks: Vec<Task<()>>,
@@ -96,9 +94,9 @@ impl AppModel {
       hotkey_errors: HashMap::new(),
       hotkey_paused: false,
       keyed: Vec::new(),
-      remote: None,
       remote_generation: 0,
       remote_status: RemoteStatus::Off,
+      tailcat_status: TailcatStatus::Off,
       media,
       tasks: Vec::new(),
     };
@@ -173,6 +171,11 @@ impl AppModel {
   /// Whether paired devices can connect, and where.
   pub const fn remote_status(&self) -> &RemoteStatus {
     &self.remote_status
+  }
+
+  /// The optional iPhone route, independent of direct access.
+  pub const fn tailcat_status(&self) -> TailcatStatus {
+    self.tailcat_status
   }
 
   /// What the session is doing.
@@ -280,11 +283,21 @@ impl AppModel {
       #[cfg(target_os = "macos")]
       UiEvent::Update(update) => self.set_update(update, cx),
       UiEvent::Remote { generation, listening } => {
-        if generation == self.remote_generation && self.remote.is_some() {
+        if generation == self.remote_generation {
           self.remote_status = match listening {
             Ok(address) => RemoteStatus::Listening(address),
-            Err(error) => RemoteStatus::Failed(error),
+            Err(error) => {
+              let bind = self.applied.remote.bind;
+              self.notice(format!("Paired devices cannot connect on {bind}: {error}"), cx);
+              RemoteStatus::Failed(error)
+            }
           };
+          cx.notify();
+        }
+      }
+      UiEvent::Tailcat { generation, status } => {
+        if generation == self.remote_generation {
+          self.tailcat_status = status;
           cx.notify();
         }
       }
@@ -510,12 +523,10 @@ impl AppModel {
   /// Serves paired devices while `[remote] enabled`, with the applied bind address and hosts; stops the running
   /// listener first.
   fn restart_remote(&mut self, cx: &mut Context<Self>) {
-    if let Some(remote) = self.remote.take() {
-      remote.abort();
-    }
     self.remote_generation += 1;
+    self.controller.serve_remote(&self.applied, self.remote_generation);
+    self.tailcat_status = TailcatStatus::Off;
     self.remote_status = if self.applied.remote.enabled {
-      self.remote = Some(self.controller.serve_remote(&self.applied, self.remote_generation));
       RemoteStatus::Starting
     } else {
       RemoteStatus::Off
@@ -621,9 +632,7 @@ impl AppModel {
 
   fn quit(&mut self, cx: &mut Context<Self>) {
     self.commit(true, cx);
-    if let Some(remote) = self.remote.take() {
-      remote.abort();
-    }
+    self.remote_generation += 1;
     let controller = self.controller.clone();
     let media = self.media.finish();
     cx.spawn(async move |_, cx| {

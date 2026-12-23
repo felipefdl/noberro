@@ -11,6 +11,8 @@ import Observation
 public final class Conversation {
   /// Where the conversation is.
   public private(set) var state: ConversationState = .idle
+  /// The ready voice stream's network route. A resume may take a different route.
+  public private(set) var activeRoute: ConnectionRoute?
   /// The microphone's state: the device's last request, until the computer changes it from its side. A conversation
   /// starts unmuted.
   public private(set) var isMuted = false
@@ -47,7 +49,9 @@ public final class Conversation {
   @ObservationIgnored private let ticker: Ticker
   @ObservationIgnored private let wallClock: @Sendable () -> Date
   @ObservationIgnored private var task: Task<Void, Never>?
-  @ObservationIgnored private var channel: (any TalkChannel)?
+  @ObservationIgnored private var channel: (any TalkChannel)? {
+    didSet { activeRoute = channel?.route }
+  }
   @ObservationIgnored private var phase = SessionPhase.connecting
   @ObservationIgnored private var lastPlayedSent: UInt64 = 0
   @ObservationIgnored private var lastPlayedAt = Duration.zero

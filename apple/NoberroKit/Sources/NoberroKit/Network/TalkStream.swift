@@ -5,6 +5,7 @@ import Synchronization
 /// response for the computer's. URLSession negotiates HTTP/2 (the listener offers only `h2`), which carries both
 /// directions at once. Each voice stream, including a resume, starts a fresh Opus encoder and decoder.
 final class TalkStream: NSObject, TalkChannel, URLSessionDataDelegate, Sendable {
+  let route: ConnectionRoute?
   let events: AsyncThrowingStream<TalkEvent, any Error>
   private let continuation: AsyncThrowingStream<TalkEvent, any Error>.Continuation
   private let challenges: TLSChallengeHandler
@@ -19,8 +20,13 @@ final class TalkStream: NSObject, TalkChannel, URLSessionDataDelegate, Sendable 
     var phase = Phase.starting
     var frames = FrameDecoder()
     let audio: OpusDecoder?
-    var task: URLSessionUploadTask?
-    var session: URLSession?
+    var connection: Connection?
+  }
+
+  private struct Connection {
+    let task: URLSessionUploadTask
+    let directSession: URLSession?
+    let route: PairedRoute
   }
 
   private enum Phase {
@@ -32,9 +38,10 @@ final class TalkStream: NSObject, TalkChannel, URLSessionDataDelegate, Sendable 
     case closed(any Error)
   }
 
-  private init(credentials: Credentials, hello: HelloStart) throws(OpusError) {
+  private init(route: PairedRoute, hello: HelloStart) throws(OpusError) {
+    self.route = route.kind
     (events, continuation) = AsyncThrowingStream.makeStream(of: TalkEvent.self, throwing: (any Error).self)
-    challenges = TLSChallengeHandler(trust: .anchored(credentials))
+    challenges = TLSChallengeHandler(trust: .anchored(route.credentials))
     var input: InputStream?
     var output: OutputStream?
     // A small buffer, so little microphone audio waits where the writer cannot drop it.
@@ -51,29 +58,35 @@ final class TalkStream: NSObject, TalkChannel, URLSessionDataDelegate, Sendable 
   /// Opens the stream with `hello` as its first frame and returns once the computer answered `200`. The hello
   /// goes with the request, so neither side waits on the other before the response headers.
   static func open(
-    url: URL, hello: HelloStart, credentials: Credentials, timeout: Duration
+    url: URL, hello: HelloStart, timeout: Duration, route: PairedRoute
   ) async throws -> TalkStream {
-    let stream = try TalkStream(credentials: credentials, hello: hello)
+    let stream = try TalkStream(route: route, hello: hello)
     stream.send(.hello(hello))
-    try await stream.start(url: url, timeout: timeout)
+    try await stream.start(url: url, timeout: timeout, route: route)
     return stream
   }
 
-  private func start(url: URL, timeout: Duration) async throws {
+  private func start(url: URL, timeout: Duration, route: PairedRoute) async throws {
     // The server pings every 5 s, so a stream idle this long is gone; the conversation's own watchdog acts sooner.
-    let session = URLSession(configuration: .noberro(requestTimeout: 30), delegate: self, delegateQueue: nil)
-    var request = URLRequest(url: url)
+    var request = URLRequest(url: url, timeoutInterval: 30)
     request.httpMethod = "POST"
     request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-    let task = session.uploadTask(withStreamedRequest: request)
-    state.withLock {
-      $0.task = task
-      $0.session = session
+    let connection: Connection
+    if let session = route.session {
+      let task = session.uploadTask(withStreamedRequest: request)
+      task.delegate = self
+      connection = Connection(task: task, directSession: nil, route: route)
+    } else {
+      let session = URLSession(
+        configuration: .noberro(requestTimeout: request.timeoutInterval), delegate: self, delegateQueue: nil)
+      let task = session.uploadTask(withStreamedRequest: request)
+      connection = Connection(task: task, directSession: session, route: route)
     }
+    state.withLock { $0.connection = connection }
 
     let timer = Task { [weak self] in
       try await Task.sleep(for: timeout)
-      self?.shutdown(TalkError.timedOut)
+      self?.shutdown(TalkError.timedOut, invalidateRoute: true)
     }
     defer { timer.cancel() }
 
@@ -87,7 +100,7 @@ final class TalkStream: NSObject, TalkChannel, URLSessionDataDelegate, Sendable 
         if let failure {
           waiter.resume(throwing: failure)
         } else {
-          task.resume()
+          connection.task.resume()
         }
       }
     } onCancel: {
@@ -113,32 +126,41 @@ final class TalkStream: NSObject, TalkChannel, URLSessionDataDelegate, Sendable 
   }
 
   /// Ends everything once: the waiting opener, the event stream, the body writer, and the URLSession task.
-  private func shutdown(_ error: (any Error)?) {
-    let closing = state.withLock { state -> (waiter: CheckedContinuation<Void, any Error>?, task: URLSessionTask?)? in
-      if case .closed = state.phase { return nil }
-      var waiter: CheckedContinuation<Void, any Error>?
-      switch state.phase {
-      case .waiting(let pending), .rejected(_, _, let pending): waiter = pending
-      default: break
-      }
-      state.phase = .closed(error ?? TalkError.unreachable("The stream closed."))
-      let task = state.task
-      state.task = nil
-      return (waiter, task)
+  private func shutdown(_ error: (any Error)?, invalidateRoute: Bool = false) {
+    let failure = error ?? TalkError.unreachable("The stream closed.")
+    let closing = state.withLock { state -> (Phase, Connection)? in
+      guard let connection = state.connection else { return nil }
+      // The opening timer can race the response that resumed the opener.
+      if case .open = state.phase, error as? TalkError == .timedOut { return nil }
+      let phase = state.phase
+      state.phase = .closed(failure)
+      state.connection = nil
+      return (phase, connection)
     }
-    guard let closing else { return }
-    closing.waiter?.resume(throwing: error ?? TalkError.unreachable("The stream closed."))
+    guard let (phase, connection) = closing else { return }
+    if case .rejected(_, _, let waiter) = phase {
+      connection.route.clearMiss()
+      waiter.resume(throwing: failure)
+    } else {
+      if invalidateRoute { connection.route.invalidate() }
+      if case .waiting(let waiter) = phase { waiter.resume(throwing: failure) }
+    }
     continuation.finish(throwing: error)
     writer.finish()
-    closing.task?.cancel()
-    let session = state.withLock { state in
-      defer { state.session = nil }
-      return state.session
+    withExtendedLifetime(connection.route) {
+      connection.task.cancel()
+      connection.directSession?.invalidateAndCancel()
     }
-    session?.invalidateAndCancel()
   }
 
   // MARK: URLSession delegate
+
+  func urlSession(
+    _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+    newRequest request: URLRequest
+  ) async -> URLRequest? {
+    nil
+  }
 
   func urlSession(
     _ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge
@@ -146,7 +168,7 @@ final class TalkStream: NSObject, TalkChannel, URLSessionDataDelegate, Sendable 
     let answer = challenges.respond(to: challenge)
     if answer.0 == .cancelAuthenticationChallenge {
       // Cancelling the challenge alone leaves the stream waiting for its timeout.
-      shutdown(TalkError.untrustedComputer)
+      shutdown(TalkError.untrustedComputer, invalidateRoute: true)
     }
     return answer
   }
@@ -232,7 +254,8 @@ final class TalkStream: NSObject, TalkChannel, URLSessionDataDelegate, Sendable 
       shutdown(nil)
     default:
       // URLSession's own error, so the transport can tell a request local network privacy held back.
-      shutdown(error ?? TalkError.unreachable("The computer closed the stream."))
+      let cancelled = error is CancellationError || (error as? URLError)?.code == .cancelled
+      shutdown(error ?? TalkError.unreachable("The computer closed the stream."), invalidateRoute: !cancelled)
     }
   }
 }

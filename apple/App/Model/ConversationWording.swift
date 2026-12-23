@@ -1,7 +1,19 @@
+import Foundation
 import NoberroKit
 
 /// What the app says about a conversation: its phase, why it ended, and what VoiceOver announces.
 enum ConversationWording {
+  /// Chat and voice connect independently, so one may still be on the previous route after a network change.
+  static func activeRoute(chat: ConnectionRoute?, voice: ConnectionRoute?) -> LocalizedStringResource {
+    switch (chat, voice) {
+    case (nil, nil): "Not connected"
+    case (.direct, .tailcat): "Chat: Direct\nVoice: Tailcat"
+    case (.tailcat, .direct): "Chat: Tailcat\nVoice: Direct"
+    case (.direct, _), (nil, .direct): "Direct"
+    case (.tailcat, _), (nil, .tailcat): "Tailcat"
+    }
+  }
+
   /// The Live Activity's status for a conversation state.
   static func status(_ state: ConversationState) -> ConversationActivityAttributes.Status {
     switch state {
@@ -33,14 +45,13 @@ enum ConversationWording {
     case .error:
       end.message ?? "\(computerName) ended the conversation because of an error."
     case .unreachable:
-      "Couldn't reach \(computerName). Check that it's awake and on the same network as this iPhone, or on your VPN."
+      "Couldn't reach \(computerName). Check that it's awake and online, then check Connection in Settings."
     case .connectionLost:
       "The connection to \(computerName) was lost."
     case .microphoneDenied:
       "Noberro isn't allowed to use the microphone. Turn it on in Settings."
     case .localNetworkDenied:
-      "Noberro doesn't have local network access, so it can't reach \(computerName). Turn it on in Settings, "
-        + "Privacy & Security, Local Network."
+      "To connect directly to \(computerName) over Wi-Fi, allow Noberro in Settings, Privacy & Security, Local Network."
     case .audioFailed:
       "Audio couldn't start." + (end.message.map { " \($0)" } ?? "")
     case .notPaired:

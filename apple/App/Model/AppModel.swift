@@ -21,6 +21,7 @@ final class AppModel {
   let conversation: Conversation
   let chat: Chat
   private(set) var draft = ChatDraft()
+  private(set) var savingConnection = false
   /// The selected computer's speaking speed, read when Settings opens; shared with the watch app.
   let speed: SpeedSetting
 
@@ -123,7 +124,7 @@ final class AppModel {
   }
 
   private func syncChat() {
-    guard !chatWindows.isEmpty, let selected,
+    guard !savingConnection, !chatWindows.isEmpty, let selected,
       !conversation.state.isLive || conversation.computerID == selected.id
     else {
       chat.disconnect()
@@ -148,7 +149,7 @@ final class AppModel {
 
   /// Selects a computer and starts a conversation with it. Ignored while a conversation is live.
   func start(_ mode: ConversationStart, with computer: PairedLink) {
-    guard !conversation.state.isLive else { return }
+    guard !conversation.state.isLive, !savingConnection else { return }
     select(computer.id)
     guard selected?.id == computer.id else { return }
     conversation.start(mode, with: computer)
@@ -263,6 +264,21 @@ final class AppModel {
         PairingMessage.text(for: error), canRetry: PairingMessage.canRetry(error),
         needsSettings: PairingMessage.needsSettings(error))
     }
+  }
+
+  /// Don't change the mode mid-call, including calls started by CarPlay or a shortcut.
+  func setConnectionMode(_ mode: ConnectionMode, for id: PairedLink.ID) async throws(PairingError) {
+    guard let selected, selected.id == id, selected.connectionMode != mode,
+      !conversation.state.isLive, !savingConnection, speed.saving == nil
+    else { return }
+    savingConnection = true
+    // Stop sends and retries before storing the new preference. Reopen on the saved route even if setup fails.
+    chat.disconnect()
+    defer {
+      savingConnection = false
+      refresh()
+    }
+    try await service.setConnectionMode(mode, for: id)
   }
 
   /// Saves edited addresses for a computer.

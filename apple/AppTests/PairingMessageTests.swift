@@ -19,6 +19,16 @@ struct PairingMessageTests {
     #expect(!PairingMessage.needsSettings(PairingError.unreachable("timed out")))
   }
 
+  @Test func `connection setup never displays raw server or transport details`() {
+    let errors: [PairingError] = [
+      .rejected(status: 409, message: "private detail"), .rejected(status: 503, message: "private detail"),
+      .unreachable("private detail"), .keyCreation("private detail"),
+    ]
+    for error in errors {
+      #expect(!PairingMessage.connectionFailure(error).contains("private detail"))
+    }
+  }
+
   @Test func `failures read as plain words`() {
     #expect(
       PairingMessage.text(for: PairingError.unreachable("NSURLErrorDomain -1004")).hasPrefix(

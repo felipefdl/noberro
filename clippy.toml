@@ -1,6 +1,5 @@
 # Clippy settings for the workspace quality bar, paired with [workspace.lints] in Cargo.toml.
 
-msrv = "1.100.0"
 cognitive-complexity-threshold = 15
 too-many-arguments-threshold = 6
 too-many-lines-threshold = 100

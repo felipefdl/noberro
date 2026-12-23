@@ -11,9 +11,9 @@
 mod support;
 
 use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use http::{Method, StatusCode};
-use noberro_remote::{OfferState, Platform};
+use noberro_remote::{OfferState, Platform, TailcatStatus};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use support::device::{self, Talk, call, connect, token, try_pair};
@@ -22,7 +22,13 @@ use support::rig::rig;
 #[tokio::test(flavor = "multi_thread")]
 async fn a_device_pairs_with_an_offer_then_makes_offers_and_unpairs_with_its_certificate() {
   let rig = rig().await;
+  let mut anonymous = connect(rig.port, &rig.ca, None).await.unwrap();
   let offer = rig.offer();
+  let (status, body) = call(&mut anonymous, Method::HEAD, "/v1/pair", None).await;
+  assert_eq!(status, StatusCode::NO_CONTENT);
+  assert!(body.is_null());
+  assert_eq!(rig.store.offer_state(&offer.id).unwrap(), OfferState::Pending);
+  assert_eq!(rig.store.devices().unwrap(), Vec::<noberro_remote::Device>::new());
   let ca_in_offer = offer.uri.split("&ca=").nth(1).unwrap().split('&').next().unwrap();
   assert_eq!(URL_SAFE_NO_PAD.encode(Sha256::digest(&rig.ca)), ca_in_offer);
 
@@ -30,6 +36,7 @@ async fn a_device_pairs_with_an_offer_then_makes_offers_and_unpairs_with_its_cer
   assert_eq!(status, StatusCode::OK);
   let paired = paired.unwrap();
   assert_eq!(answer["server"], "Studio");
+  assert!(answer.get("tailcat_address").is_none());
   let ca = base64::engine::general_purpose::STANDARD
     .decode(answer["ca"].as_str().unwrap())
     .unwrap();
@@ -50,6 +57,7 @@ async fn a_device_pairs_with_an_offer_then_makes_offers_and_unpairs_with_its_cer
   assert_eq!(status, StatusCode::OK);
   let companion = answer["uri"].as_str().unwrap();
   assert!(companion.starts_with("noberro://pair?v=3&n=Studio&p="));
+  assert!(!companion.contains("&tc="));
   device::pair(rig.port, &rig.ca, &token(companion), "Jordan's Watch").await;
 
   let (status, _) = call(&mut send, Method::DELETE, "/v1/device", None).await;
@@ -101,10 +109,44 @@ async fn malformed_pairing_requests_are_bad_requests_and_spend_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_invalid_tailcat_key_or_disabled_worker_does_not_consume_the_offer() {
+  let rig = rig().await;
+  let offer = rig.offer();
+  let mut send = connect(rig.port, &rig.ca, None).await.unwrap();
+  let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+  let mut request = json!({
+    "token": token(&offer.uri),
+    "name": "Jordan's iPhone",
+    "platform": "ios",
+    "public_key": STANDARD.encode(key.public_key_raw()),
+  });
+  for invalid in [
+    json!(null),
+    json!("%%"),
+    json!(STANDARD.encode([1; 31])),
+    json!(STANDARD.encode([0; 32])),
+    json!(STANDARD.encode([1; 33])),
+  ] {
+    request["tailcat_public_key"] = invalid;
+    let (status, answer) = call(&mut send, Method::POST, "/v1/pair", Some(request.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(answer.get("tailcat_address").is_none());
+  }
+  request["tailcat_public_key"] = json!(STANDARD.encode([1; 32]));
+  let (status, answer) = call(&mut send, Method::POST, "/v1/pair", Some(request)).await;
+  assert_eq!(status, StatusCode::CONFLICT);
+  assert!(answer.get("tailcat_address").is_none());
+  assert_eq!(rig.store.devices().unwrap(), Vec::<noberro_remote::Device>::new());
+  device::pair(rig.port, &rig.ca, &token(&offer.uri), "Jordan's iPhone").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn routes_past_pairing_need_a_paired_certificate() {
   let rig = rig().await;
   let mut anonymous = connect(rig.port, &rig.ca, None).await.unwrap();
   let (status, _) = call(&mut anonymous, Method::POST, "/v1/pairings", None).await;
+  assert_eq!(status, StatusCode::UNAUTHORIZED);
+  let (status, _) = call(&mut anonymous, Method::PUT, "/v1/tailcat", None).await;
   assert_eq!(status, StatusCode::UNAUTHORIZED);
   assert_eq!(Talk::open(&mut anonymous).await.err(), Some(StatusCode::UNAUTHORIZED));
   let (status, _) = call(&mut anonymous, Method::GET, "/v1/pair", None).await;
@@ -118,7 +160,33 @@ async fn routes_past_pairing_need_a_paired_certificate() {
   let mut send = rig.connect(&removed).await;
   let (status, _) = call(&mut send, Method::DELETE, "/v1/device", None).await;
   assert_eq!(status, StatusCode::UNAUTHORIZED);
+  let (status, _) = call(&mut send, Method::PUT, "/v1/tailcat", None).await;
+  assert_eq!(status, StatusCode::UNAUTHORIZED);
   assert_eq!(Talk::open(&mut send).await.err(), Some(StatusCode::UNAUTHORIZED));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tailcat_requires_a_valid_node_key_and_an_opted_in_listener() {
+  let rig = rig().await;
+  assert_eq!(*rig.listener.tailcat_status().borrow(), TailcatStatus::Off);
+  let paired = rig.device("Jordan's iPhone").await;
+  let mut send = rig.connect(&paired).await;
+  for request in [
+    json!({}),
+    json!({"public_key": "%%"}),
+    json!({"public_key": STANDARD.encode([1; 31])}),
+    json!({"public_key": STANDARD.encode([0; 32])}),
+    json!({"public_key": STANDARD.encode([1; 33])}),
+    json!({"public_key": STANDARD.encode([1; 32]), "device_id": "someone else"}),
+  ] {
+    let (status, _) = call(&mut send, Method::PUT, "/v1/tailcat", Some(request)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+  }
+  let request = json!({"public_key": STANDARD.encode([1; 32])});
+  let (status, answer) = call(&mut send, Method::PUT, "/v1/tailcat", Some(request)).await;
+  assert_eq!(status, StatusCode::CONFLICT);
+  assert!(answer.get("address").is_none());
+  assert!(!rig.store.dir().join("tailcat.json").exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]

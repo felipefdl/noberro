@@ -4,6 +4,15 @@ import Testing
 @testable import Noberro
 
 struct ConversationWordingTests {
+  @Test func `the active route reflects connected streams and identifies both when they differ`() {
+    #expect(ConversationWording.activeRoute(chat: nil, voice: nil) == "Not connected")
+    #expect(ConversationWording.activeRoute(chat: nil, voice: .tailcat) == "Tailcat")
+    #expect(ConversationWording.activeRoute(chat: .direct, voice: nil) == "Direct")
+    #expect(ConversationWording.activeRoute(chat: .tailcat, voice: .tailcat) == "Tailcat")
+    #expect(ConversationWording.activeRoute(chat: .direct, voice: .tailcat) == "Chat: Direct\nVoice: Tailcat")
+    #expect(ConversationWording.activeRoute(chat: .tailcat, voice: .direct) == "Chat: Tailcat\nVoice: Direct")
+  }
+
   @Test func `the phase names the tool while thinking and the mute while listening`() {
     #expect(ConversationWording.phase(.active(.thinking), isMuted: false, tool: "Checking agents") == "Checking agents")
     #expect(ConversationWording.phase(.active(.thinking), isMuted: false, tool: nil) == "Thinking")
