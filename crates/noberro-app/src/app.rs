@@ -454,7 +454,10 @@ impl AppModel {
   /// End is never a toggle: a late click after a remote hangup must not reopen the microphone.
   pub fn end_voice(&self, cx: &mut Context<Self>) {
     let watching = self.state.read(cx).watching();
-    self.hud.update(cx, |hud, cx| hud.sync(watching, Duration::ZERO, cx));
+    // GPUI lends the panel to its End button during the click. Wait until the window is back
+    // before checking whether Watch needs to open it.
+    let hud = self.hud.clone();
+    cx.defer(move |cx| hud.update(cx, |hud, cx| hud.sync(watching, Duration::ZERO, cx)));
     self.controller.stop();
   }
 
