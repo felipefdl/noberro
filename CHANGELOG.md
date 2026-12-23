@@ -2,6 +2,13 @@
 
 What changed in each release of Noberro, newest first, written for the people who use it. Each release has a `## <version> - <YYYY-MM-DD>` heading, then one `- ` line for each change. A change may start with a short `**title.**` in bold; the rest is plain text. A release's section opens its notes on GitHub.
 
+## 0.9.0 - 2026-12-23
+
+- **Schedule agent checks.** Ask "Check the build in five minutes" or "Check every ten minutes until it passes." Each terminal can have one timer. Hanging up leaves it running. Ask Noberro to cancel it or close the agent to stop it.
+- **Get Mac notifications without starting a call.** Turn on **Agent notifications** for updates when any agent needs input, hits an error, or finishes a turn. Choose notifications, speech, or both in **Settings > Agents > When voice is off**. During a call, Noberro still waits for six seconds of quiet.
+- **Catch up in Chat.** The menu shows the unread count next to **Chat**. Open Chat to jump to the first unread update, or click a notification to open that update.
+- **Terminal reads include visible input.** Unsent drafts and autocomplete suggestions can reach the model along with agent output. Noberro asks the model to ignore them in summaries.
+
 ## 0.8.1 - 2026-12-23
 
 - On Mac, turning off **Tell me when an agent is ready** after a voice session closes the floating bar instead of leaving it on **Off**.
