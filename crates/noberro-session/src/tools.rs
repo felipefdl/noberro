@@ -25,7 +25,7 @@ use tokio::task::JoinSet;
 use self::clipboard::{Clipboard, ClipboardSource, SystemClipboard};
 use self::screen::ScreenSource;
 use crate::config::{Config, McpKind, McpRoute, McpServerConfig};
-use crate::provider::{FunctionSpec, ProviderFactory, ProviderTool, TextProvider};
+use crate::provider::{FunctionSpec, ProviderFactory, ProviderTool};
 use crate::screen::{Capturer, SystemCapturer};
 use crate::secrets::{Secrets, keys};
 use crate::util::BoxFuture;
@@ -200,13 +200,9 @@ pub trait ToolSource: Send + Sync {
     None
   }
 
-  /// What the agent at `address` shows, cleaned for a summary of its work (`Ok(None)` when nothing is on it).
-  /// `text` can identify an ambiguous footer before the summary. `None`: this source has no agents.
-  fn digest_material<'a>(
-    &'a self,
-    _address: &'a str,
-    _text: &'a dyn TextProvider,
-  ) -> Option<BoxFuture<'a, Result<Option<String>, String>>> {
+  /// Visible terminal text for the agent at `address` (`Ok(None)` when the screen is empty).
+  /// `None`: this source has no agents.
+  fn digest_material<'a>(&'a self, _address: &'a str) -> Option<BoxFuture<'a, Result<Option<String>, String>>> {
     None
   }
 }
@@ -605,9 +601,9 @@ impl Registry {
 
   /// Digest material for the agent at `address`, from the first connected source that has agents
   /// ([`ToolSource::digest_material`]).
-  pub async fn digest_material(&self, address: &str, text: &dyn TextProvider) -> Result<Option<String>, String> {
+  pub async fn digest_material(&self, address: &str) -> Result<Option<String>, String> {
     for source in self.connected() {
-      if let Some(reading) = source.digest_material(address, text) {
+      if let Some(reading) = source.digest_material(address) {
         return reading.await;
       }
     }

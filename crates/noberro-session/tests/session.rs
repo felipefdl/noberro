@@ -15,9 +15,8 @@ use std::time::Duration;
 use noberro_session::audio::{AudioDevice, AudioOpener, Levels, Pcm};
 use noberro_session::config::{AgentDelivery, Config, McpRoute, McpServerConfig};
 use noberro_session::prompts::{
-  CALIBRATION_INSTRUCTIONS, DEFERRED_OUTPUT, DIGEST_INSTRUCTIONS, NOTIFICATION_INSTRUCTIONS, Offered,
-  TIMER_INSTRUCTIONS, UPDATE_INSTRUCTIONS, backend_context, backend_instructions, default_instructions,
-  updates_section,
+  DEFERRED_OUTPUT, DIGEST_INSTRUCTIONS, NOTIFICATION_INSTRUCTIONS, Offered, TIMER_INSTRUCTIONS, UPDATE_INSTRUCTIONS,
+  backend_context, backend_instructions, default_instructions, updates_section,
 };
 use noberro_session::provider::{
   ProviderEvent, ProviderFactory, ProviderTool, Record, SessionSetup, TextProvider, ToolUpdate, VoiceProvider,
@@ -215,8 +214,6 @@ struct FakeText {
   inputs: Arc<Mutex<Vec<String>>>,
   digests: Arc<Mutex<Vec<String>>>,
   digest_answer: Option<String>,
-  calibration: TextMode,
-  calibrations: Arc<Mutex<Vec<String>>>,
   update: TextMode,
   timers: Arc<Mutex<TimerReviews>>,
 }
@@ -240,9 +237,6 @@ impl TextProvider for FakeText {
       let mut timers = self.timers.lock().unwrap();
       timers.inputs.push(serde_json::from_str(input).unwrap());
       timers.answers.pop_front().unwrap_or(TextMode::Fail)
-    } else if instructions == CALIBRATION_INSTRUCTIONS {
-      self.calibrations.lock().unwrap().push(input.to_owned());
-      self.calibration.clone()
     } else {
       self.inputs.lock().unwrap().push(input.to_owned());
       self.mode.clone()
@@ -274,8 +268,6 @@ struct FakeProviders {
   digests: Arc<Mutex<Vec<String>>>,
   /// What every digest answers, instead of "Digest <n>.".
   digest_answer: Mutex<Option<String>>,
-  calibration: TextMode,
-  calibrations: Arc<Mutex<Vec<String>>>,
   /// There is no text model.
   no_text: AtomicBool,
 }
@@ -293,8 +285,6 @@ impl Default for FakeProviders {
       compactions: Arc::default(),
       digests: Arc::default(),
       digest_answer: Mutex::default(),
-      calibration: TextMode::Fail,
-      calibrations: Arc::default(),
       no_text: AtomicBool::new(false),
     }
   }
@@ -372,8 +362,6 @@ impl ProviderFactory for FakeProviders {
       inputs: self.compactions.clone(),
       digests: self.digests.clone(),
       digest_answer: self.digest_answer.lock().unwrap().clone(),
-      calibration: self.calibration.clone(),
-      calibrations: self.calibrations.clone(),
     }))
   }
 }
@@ -498,11 +486,7 @@ impl ToolSource for FakeSource {
   }
 
   /// An agent's screen is one line naming it.
-  fn digest_material<'a>(
-    &'a self,
-    address: &'a str,
-    _text: &'a dyn TextProvider,
-  ) -> Option<BoxFuture<'a, Result<Option<String>, String>>> {
+  fn digest_material<'a>(&'a self, address: &'a str) -> Option<BoxFuture<'a, Result<Option<String>, String>>> {
     (self.key == "agents").then(|| -> BoxFuture<'a, Result<Option<String>, String>> {
       Box::pin(std::future::ready(Ok(Some(format!("Screen of {address}.")))))
     })
@@ -1496,7 +1480,7 @@ async fn chat_never_interrupts_speech_and_a_reload_does_not_replay_the_request()
 }
 
 const LOGIN_REPORT: &str =
-  "web: Ada finished its latest turn. Last said: \"Fixed login. 12 tests passed.\" [handle t-web]";
+  "web: Ada finished its latest turn. Visible terminal text: \"Fixed login. 12 tests passed.\" [handle t-web]";
 const LOGIN_SUMMARY: &str = "web fixed login and all 12 tests passed.";
 
 #[tokio::test(start_paused = true)]
@@ -2384,7 +2368,7 @@ async fn routine_turns_stay_quiet_in_voice_and_chat_but_are_available_on_request
   send_to_web(&provider).await;
   h.providers
     .answer_updates(TextMode::Answer(update_answer("routine", "")));
-  let report = "web: Ada finished its latest turn. Last said: \"Reading the tests.\" [handle t-web]";
+  let report = "web: Ada finished its latest turn. Visible terminal text: \"Reading the tests.\" [handle t-web]";
   h.updates.send(vec![report.to_owned()]).unwrap();
   tokio::time::sleep(Duration::from_secs(10)).await;
   assert_eq!(follow_ups(&provider), Vec::<String>::new());
@@ -2410,6 +2394,7 @@ async fn checking_web_does_not_request_work_but_a_done_turn_can_still_need_a_dec
     update_answer("routine", ""),
     update_answer("completed", LOGIN_SUMMARY),
     update_answer("decision", LOGIN_REPORT),
+    update_answer("decision", "Visible terminal text: \"Fixed login.\""),
   ] {
     h.providers.answer_updates(TextMode::Answer(answer));
     h.updates.send(vec![LOGIN_REPORT.to_owned()]).unwrap();
@@ -2444,21 +2429,21 @@ async fn a_failed_summary_holds_completions_and_reports_blockers_without_termina
   assert_eq!(state.borrow().lines.len(), 2);
   h.updates
     .send(vec![
-      "web: Ada is blocked. Last said: \"checkout failed\" [handle t-web]".to_owned(),
+      "web: Ada is blocked. Visible terminal text: \"checkout failed\" [handle t-web]".to_owned(),
     ])
     .unwrap();
   settle().await;
   h.providers.answer_updates(TextMode::Answer("not JSON".to_owned()));
   h.updates
     .send(vec![
-      "web: Ada stopped on an error. Last said: \"exit 1\" [handle t-web]".to_owned(),
+      "web: Ada stopped on an error. Visible terminal text: \"exit 1\" [handle t-web]".to_owned(),
     ])
     .unwrap();
   settle().await;
   assert_eq!(state.borrow().lines.len(), 4);
   for line in &state.borrow().lines[2..] {
     assert!(line.text.starts_with("web"), "{line:?}");
-    for raw in ["Ada", "Last said", "t-web", "checkout failed", "exit 1"] {
+    for raw in ["Ada", "Visible terminal text", "t-web", "checkout failed", "exit 1"] {
       assert!(!line.text.contains(raw), "{line:?}");
     }
   }
@@ -2996,10 +2981,10 @@ async fn read_only_changes_the_tools_and_both_prompts_in_the_open_conversation()
 }
 
 #[tokio::test]
-async fn ambiguous_footers_are_calibrated_once_even_when_the_answer_is_unusable() {
+async fn digest_material_keeps_an_unsent_draft_below_the_answer() {
   let dir = tempfile::tempdir().unwrap();
   let path = dir.path().join("scenario.json");
-  let tail = "Saved the report.\n❯ Write a message\nmode: standard · 34% context";
+  let tail = "Saved the report.\n❯ Send it to Jordan\nmode: standard · 34% context";
   let scenario = json!({
     "terminals": [{
       "address": "t1", "state": "live", "argv": ["omp"], "cwd": "/work", "created_ms": 1000,
@@ -3008,38 +2993,22 @@ async fn ambiguous_footers_are_calibrated_once_even_when_the_answer_is_unusable(
     "screens": {"t1": tail}
   });
   std::fs::write(&path, scenario.to_string()).unwrap();
-  for (calibration, expected) in [
-    (TextMode::Answer("2".to_owned()), "Saved the report."),
-    (TextMode::Answer("null".to_owned()), tail),
-    (TextMode::Answer("2\n/new".to_owned()), tail),
-    (TextMode::Answer("99".to_owned()), tail),
-    (TextMode::Fail, tail),
-  ] {
-    let providers = FakeProviders {
-      calibration,
-      ..FakeProviders::default()
-    };
-    let text = providers.text("xai", "test-key".to_owned()).unwrap();
-    let mut config = noberro_agents::hc::HcConfig::new(FAKE_HC);
-    config.args = vec!["connect".into(), "--scenario".into(), path.clone().into()];
-    let agents = noberro_agents::Agents::new(
-      noberro_agents::hc::HcClient::new(config),
-      noberro_agents::Window::new("/nonexistent/herdr-app", None),
-      false,
-    );
-    let registry = noberro_session::tools::Registry::new();
-    registry
-      .sync(vec![Arc::new(noberro_session::tools::agents::AgentsSource::new(
-        agents,
-      ))])
-      .await;
-    for _ in 0..2 {
-      let material = registry.digest_material("t1", text.as_ref()).await.unwrap();
-      assert_eq!(material.as_deref(), Some(expected));
-    }
-    assert_eq!(*providers.calibrations.lock().unwrap(), [tail]);
-    registry.close_all().await;
-  }
+  let mut config = noberro_agents::hc::HcConfig::new(FAKE_HC);
+  config.args = vec!["connect".into(), "--scenario".into(), path.into()];
+  let agents = noberro_agents::Agents::new(
+    noberro_agents::hc::HcClient::new(config),
+    noberro_agents::Window::new("/nonexistent/herdr-app", None),
+    false,
+  );
+  let registry = noberro_session::tools::Registry::new();
+  registry
+    .sync(vec![Arc::new(noberro_session::tools::agents::AgentsSource::new(
+      agents,
+    ))])
+    .await;
+  let material = registry.digest_material("t1").await.unwrap();
+  assert_eq!(material.as_deref(), Some(tail));
+  registry.close_all().await;
 }
 
 #[tokio::test]
@@ -3534,7 +3503,8 @@ async fn watching_with_audio() -> (Harness, Arc<FakeAudio>, MicSlot) {
   (h, device, mic)
 }
 
-const DECISION_REPORT: &str = "web: Ada is blocked. Last said: \"Keep passwords or use passkeys?\" [handle t-web]";
+const DECISION_REPORT: &str =
+  "web: Ada is blocked. Visible terminal text: \"Keep passwords or use passkeys?\" [handle t-web]";
 const DECISION_SUMMARY: &str = "web needs a choice between passwords and passkeys.";
 
 async fn watch_decision(h: &Harness) {

@@ -135,7 +135,7 @@ Direct calls skip Noberro's model and personal instructions and stay out of Chat
 
 Timed checks belong to the shared conversation. You can request them through `ask_noberro`, by voice, or in Chat. The assistant uses `set_timer(agent, minutes, reason)` and `cancel_timer(agent)`. The reason includes any condition for checking again. These aren't direct MCP tools.
 
-Noberro recognizes omp, Claude Code, and Codex from the program reporting status in each terminal. It leaves recognized input boxes and suggestions out of agent output, but keeps permission prompts and questions when the agent is blocked. If a layout is unfamiliar, the session's text model can check the bottom of the visible screen during a background summary. Standalone MCP uses only built-in recognition.
+Agent reads and background summaries send visible terminal text to the model, including the input area. Autocomplete suggestions, placeholders, and unsent drafts look like ordinary text. Noberro asks the model to ignore them in summaries. You can still ask it to read what's in the input area.
 
 If you correct a prompt you already sent, Noberro sends the replacement to the original agent, even if you switched windows. If the agent is still working, Noberro presses its stop key and sends the correction only if the turn stops. If the agent is waiting for an answer or permission, answer it first. A correction does not rewind the conversation or undo changes.
 
@@ -144,7 +144,7 @@ If you correct a prompt you already sent, Noberro sends the replacement to the o
 | `skill` | The guide to using direct agent tools. When available, call it once before using the other tools. | yes |
 | `ask_noberro` | Sends `request` to the shared conversation and returns Noberro's answer. | |
 | `check_agents` | An overview for "check my agents": a headline counting agents by state, then each recent agent with its project, state, and the end of its screen. By default only the agents that changed since the last check. | yes |
-| `read_agent` | The last lines of an agent's screen and history: 40 by default, up to 200. | yes |
+| `read_agent` | The last lines of an agent's screen and history, including visible input: 40 by default, up to 200. | yes |
 | `list_agents` | Live terminals, including shells: project, name, status (`working`, `blocked`, `done`, `idle`, `error`, `none`, `finished`), program, folder, session title, and a handle. `all` adds the ones that exited. | yes |
 | `list_templates` | hc templates: ready-made agent roles by name and description. | yes |
 | `start_agent` | Starts a template or command line in a Herdr tab, with an optional first task, project name or folder (`cwd`), and tab name. | |

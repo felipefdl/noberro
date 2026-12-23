@@ -7,12 +7,8 @@ use serde_json::Value;
 
 use super::{CallResult, Listing, Mention, SourceTool, ToolSource, WatchReply};
 use crate::config::{AgentsSettings, HerdrAppSettings};
-use crate::provider::TextProvider;
+use crate::herdr_app;
 use crate::util::BoxFuture;
-use crate::{herdr_app, prompts};
-
-/// An uncertain footer must not hold up the agent's update.
-const CALIBRATION_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The agent tool the session polls itself for updates; never offered to the model.
 const WATCH_TOOL: &str = "watch_agents";
@@ -120,18 +116,6 @@ impl AgentsSource {
   pub const fn agents(&self) -> &Agents {
     &self.agents
   }
-}
-
-/// Only a line count can reach the screen cleaner, never text supplied by the model.
-async fn calibrate(text: &dyn TextProvider, tail: &str) -> Option<usize> {
-  let answer = tokio::time::timeout(
-    CALIBRATION_TIMEOUT,
-    text.complete(prompts::CALIBRATION_INSTRUCTIONS, tail),
-  )
-  .await
-  .ok()?
-  .ok()?;
-  serde_json::from_str::<usize>(&answer).ok().filter(|&lines| lines <= 8)
 }
 
 impl ToolSource for AgentsSource {
@@ -242,19 +226,8 @@ impl ToolSource for AgentsSource {
     Some(Box::pin(self.agents.agents_now()))
   }
 
-  fn digest_material<'a>(
-    &'a self,
-    address: &'a str,
-    text: &'a dyn TextProvider,
-  ) -> Option<BoxFuture<'a, Result<Option<String>, String>>> {
-    Some(Box::pin(async move {
-      let screen = self.agents.digest_screen(address).await?;
-      let trailing_lines = match screen.calibration() {
-        Some(tail) => calibrate(text, tail).await,
-        None => None,
-      };
-      Ok(screen.material(trailing_lines))
-    }))
+  fn digest_material<'a>(&'a self, address: &'a str) -> Option<BoxFuture<'a, Result<Option<String>, String>>> {
+    Some(Box::pin(self.agents.digest_screen(address)))
   }
 
   fn close(&self) -> BoxFuture<'_, ()> {

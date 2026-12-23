@@ -10,7 +10,7 @@
 //! [`hc`] talks to herdr-core through `hc connect`, its line-delimited JSON-RPC 2.0 transport. [`window`] drives the
 //! Herdr app window through `herdr-app`: every agent `start_agent` starts gets a tab in a space there and is shown.
 
-pub mod harness;
+mod harness;
 pub mod hc;
 pub mod memory;
 pub mod names;
@@ -21,7 +21,7 @@ pub mod voice;
 pub mod window;
 
 pub use tools::{
-  ASK_NOBERRO, Agents, DigestScreen, ExternalTools, KNOWN_AGENT_COMMANDS, Mention, Pace, Programs, SESSION_HEADER,
-  ToolDef, ToolOutcome, WatchResult, tool_defs,
+  ASK_NOBERRO, Agents, ExternalTools, KNOWN_AGENT_COMMANDS, Mention, Pace, Programs, SESSION_HEADER, ToolDef,
+  ToolOutcome, WatchResult, tool_defs,
 };
 pub use window::Window;

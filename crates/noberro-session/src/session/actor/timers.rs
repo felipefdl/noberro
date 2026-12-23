@@ -386,7 +386,7 @@ impl Timer {
     self.agent = agent;
     let model = model.ok_or("text model unavailable")?;
     let screen = source
-      .digest_material(&self.agent.address, model)
+      .digest_material(&self.agent.address)
       .ok_or("screen unavailable")?
       .await
       .map_err(|_| "screen read failed")?

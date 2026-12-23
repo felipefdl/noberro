@@ -7,7 +7,7 @@
   reason = "test helpers outside #[test] functions may unwrap, panic, and index too"
 )]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use noberro_agents::hc::{HcClient, HcConfig};
@@ -77,8 +77,15 @@ impl Fixture {
   }
 
   fn client(&self, read_only: bool) -> Client {
+    self.client_with_log(read_only, None)
+  }
+
+  fn client_with_log(&self, read_only: bool, log: Option<&Path>) -> Client {
     let mut config = HcConfig::new(FAKE);
     config.args = vec!["connect".into(), "--scenario".into(), self.scenario.clone().into()];
+    if let Some(log) = log {
+      config.args.extend(["--call-log".into(), log.into()]);
+    }
     let pace = Pace {
       watch_poll: Duration::from_millis(100),
       ..Pace::default()
@@ -115,8 +122,8 @@ fn agent(address: &str, state: Option<&str>, age_minutes: u64, cwd: &str) -> Val
   })
 }
 
-fn screen_with_input_box(said: &str) -> String {
-  format!("{said}\n2026-12-09 23:50  \u{f017} 1.0s\n╭── \u{f115} project ──────╮\n╰─ a draft the person typed\n\n\n")
+fn screen_with_input_box(text: &str) -> String {
+  format!("{text}\n2026-12-09 23:50  \u{f017} 1.0s\n╭── \u{f115} project ──────╮\n╰─ a draft the person typed\n\n\n")
 }
 
 /// Indexes into the scenario's terminals.
@@ -161,13 +168,19 @@ fn position(text: &str, address: &str) -> usize {
     .unwrap_or_else(|| panic!("{address} is not listed: {text}"))
 }
 
-#[tokio::test]
-async fn the_default_check_lists_recent_agents_by_what_needs_the_person_and_counts_the_older_ones() {
-  let fixture = Fixture::new(&scenario(true));
-  let client = fixture.client(false);
+fn visible_text<'a>(report: &'a str, address: &str) -> &'a str {
+  let handle = format!("[handle {address}]");
+  let entry = report
+    .lines()
+    .find(|line| line.ends_with(&handle))
+    .unwrap_or_else(|| panic!("{address} is not listed: {report}"));
+  entry
+    .split_once("Visible terminal text: \"")
+    .and_then(|(_, rest)| rest.rsplit_once('"'))
+    .map_or_else(|| panic!("missing terminal text: {entry}"), |(text, _)| text)
+}
 
-  let (error, first) = client.call("check_agents", json!({})).await;
-  assert!(!error, "{first}");
+fn assert_initial_overview(first: &str) {
   assert!(
     first
       .starts_with("5 agents changed since the last check: 1 needs the person, 2 finished, 1 still working, 1 idle.\n"),
@@ -175,7 +188,7 @@ async fn the_default_check_lists_recent_agents_by_what_needs_the_person_and_coun
   );
   let order: Vec<usize> = ["t3", "t2", "homeserver/t10", "t1", "t7"]
     .iter()
-    .map(|address| position(&first, address))
+    .map(|address| position(first, address))
     .collect();
   assert!(
     order.windows(2).all(|pair| pair[0] < pair[1]),
@@ -184,18 +197,31 @@ async fn the_default_check_lists_recent_agents_by_what_needs_the_person_and_coun
   assert!(
     first.contains(
       "- project working: the omp agent of the session titled \"Task of t3\" is blocked and needs the person (3 \
-       days). Last said: \"Allow writing"
+       days)."
     ),
     "{first}"
   );
-  assert!(first.contains("- project lakeside: the omp agent of the session titled \"Task of t2\" finished its latest turn 20 min ago. 1 helper. Last said: \"Updated hello.py and ran it. Output: [2, 3, 5]\" [handle t2]"), "{first}");
+  assert_eq!(visible_text(first, "t3"), "Allow writing to /etc/hosts? (y/n)");
   assert!(
     first.contains(
-      "- project working: the omp agent of the session titled \"Task of t1\" is still working (5 min so far). On its \
-       screen now: \"Running the test suite now.\" [handle t1]"
+      "- project lakeside: the omp agent of the session titled \"Task of t2\" finished its latest turn 20 min ago. \
+       1 helper."
     ),
     "{first}"
   );
+  let screen = visible_text(first, "t2");
+  assert!(
+    screen.contains("Updated hello.py and ran it. Output: [2, 3, 5]"),
+    "{screen}"
+  );
+  assert!(screen.contains("a draft the person typed"), "{screen}");
+  assert!(
+    first.contains(
+      "- project working: the omp agent of the session titled \"Task of t1\" is still working (5 min so far)."
+    ),
+    "{first}"
+  );
+  assert_eq!(visible_text(first, "t1"), "Running the test suite now.");
   assert!(
     first.contains(
       "- project homeserver: infra: the omp agent of the session titled \"Task of homeserver/t10\" finished its latest \
@@ -204,7 +230,7 @@ async fn the_default_check_lists_recent_agents_by_what_needs_the_person_and_coun
     "{first}"
   );
   assert!(
-    !first.contains("a draft the person typed") && !first.contains("[handle t5]") && !first.contains("[handle t6]"),
+    !first.contains("[handle t5]") && !first.contains("[handle t6]"),
     "{first}"
   );
   assert!(
@@ -213,6 +239,16 @@ async fn the_default_check_lists_recent_agents_by_what_needs_the_person_and_coun
   );
   assert!(first.contains("1 other terminal without agent status."), "{first}");
   assert!(first.contains("The machine hostinger is unreachable"), "{first}");
+}
+
+#[tokio::test]
+async fn the_default_check_lists_recent_agents_by_what_needs_the_person_and_counts_the_older_ones() {
+  let fixture = Fixture::new(&scenario(true));
+  let client = fixture.client(false);
+
+  let (error, first) = client.call("check_agents", json!({})).await;
+  assert!(!error, "{first}");
+  assert_initial_overview(&first);
 
   let (_, second) = client.call("check_agents", json!({})).await;
   assert!(
@@ -279,17 +315,14 @@ async fn every_finished_agent_gets_its_outcome_and_the_three_most_recent_the_lon
     .collect();
   let fixture = Fixture::new(&json!({"terminals": terminals, "screens": screens, "machines": []}));
   let (_, text) = fixture.client(false).call("check_agents", json!({})).await;
-  let said = |n: usize| {
-    let line = text
-      .lines()
-      .find(|line| line.ends_with(&format!("[handle t{n}]")))
-      .unwrap();
-    line.split("Last said: \"").nth(1).unwrap().chars().count()
-  };
+  let length = |n: usize| visible_text(&text, &format!("t{n}")).chars().count();
   for n in 1..=5 {
-    assert!(text.contains(&format!("Finished step {n}.\" [handle t{n}]")), "{text}");
+    assert!(
+      visible_text(&text, &format!("t{n}")).ends_with(&format!("Finished step {n}.")),
+      "{text}"
+    );
   }
-  assert!(said(3) > 300 && said(4) < 200 && said(5) < 200, "{text}");
+  assert!(length(3) > 300 && length(4) < 200 && length(5) < 200, "{text}");
 }
 
 #[tokio::test]
@@ -297,11 +330,8 @@ async fn every_entry_carries_its_screen_text_and_never_calls_the_title_the_task(
   let fixture = Fixture::new(&scenario(false));
   let (error, first) = fixture.client(false).call("check_agents", json!({})).await;
   assert!(!error, "{first}");
-  assert!(
-    first
-      .contains("is idle, waiting for a message (60 min). Last said: \"All set; tell me what is next.\" [handle t7]"),
-    "{first}"
-  );
+  assert!(first.contains("is idle, waiting for a message (60 min)."), "{first}");
+  assert_eq!(visible_text(&first, "t7"), "All set; tell me what is next.");
   assert!(
     !first.contains("task") && !first.contains("finished \"") && !first.contains("on \"Task"),
     "a session title is never the task or what finished: {first}"
@@ -331,15 +361,13 @@ async fn latest_returns_the_most_recent_agent_with_more_of_its_words_and_marks_n
     ),
     "{latest}"
   );
-  assert!(latest.contains("the end.\" [handle t2]\n"), "{latest}");
-  let said = latest
-    .split("Last said: \"")
-    .nth(1)
-    .unwrap()
-    .split("\" [handle")
-    .next()
-    .unwrap();
-  assert!((650..=720).contains(&said.chars().count()), "{}", said.chars().count());
+  let screen = visible_text(&latest, "t2");
+  assert!(screen.ends_with("the end."), "{latest}");
+  assert!(
+    (650..=720).contains(&screen.chars().count()),
+    "{}",
+    screen.chars().count()
+  );
   assert_eq!(latest.lines().count(), 3, "{latest}");
 
   let (_, new) = client.call("check_agents", json!({})).await;
@@ -443,7 +471,9 @@ async fn one_project_with_scope_all_ignores_the_window_and_gives_every_agent_a_f
     all.starts_with("8 agents in projects matching \"working\": 8 finished."),
     "{all}"
   );
-  assert_eq!(all.matches("Last said").count(), 8, "{all}");
+  for n in 1..=8 {
+    assert_eq!(visible_text(&all, &format!("t{n}")), format!("Finished step {n}."));
+  }
   assert!(
     !all.contains("older agent") && !all.contains("call check_agents with project"),
     "{all}"
@@ -493,15 +523,19 @@ async fn watch_starts_with_a_cursor_and_reports_a_finish_at_once() {
   assert_eq!((text.as_str(), updates.len()), ("No updates.", 0));
   assert_ne!(cursor, "");
 
-  fixture.change(|scenario| set_state(scenario, T1, "done"));
+  fixture.change(|scenario| {
+    set_state(scenario, T1, "done");
+    scenario["screens"]["t1"] = json!(screen_with_input_box("All tests passed."));
+  });
   let started = Instant::now();
   let (text, updates, next) = client.watch(json!({"cursor": cursor, "wait_seconds": 10})).await;
   assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
-  assert_eq!(
-    updates,
-    [
-      "working: the omp agent of the session titled \"Task of t1\" finished its latest turn. Last said: \"Running the test suite now.\" [handle t1]"
-    ]
+  assert_eq!(updates.len(), 1, "{updates:?}");
+  assert!(text.contains("working: the omp agent of the session titled \"Task of t1\" finished its latest turn."));
+  let screen = visible_text(&text, "t1");
+  assert!(
+    screen.contains("All tests passed.") && screen.contains("a draft the person typed"),
+    "{screen}"
   );
   assert_eq!(text, updates[0]);
   assert!(!text.contains(&next), "the cursor stays out of the text");
@@ -521,21 +555,29 @@ async fn blocked_and_error_qualify_and_starting_work_does_not() {
   let fixture = Fixture::new(&scenario(false));
   let client = fixture.client(false);
   let (_, _, cursor) = client.watch(json!({})).await;
+  let decision = "Waiting.\n❯ Allow the change?\nmode: standard · 34% context";
   fixture.change(|scenario| {
     set_state(scenario, T7, "blocked");
+    scenario["screens"]["t7"] = json!(decision);
     set_state(scenario, T1, "error");
     set_state(scenario, T2, "working");
     scenario["terminals"][T2]["turn"] = json!(2);
   });
   let (_, mut updates, cursor) = client.watch(json!({"cursor": cursor, "wait_seconds": 0})).await;
   updates.sort();
-  assert_eq!(
-    updates,
-    [
-      "idleproj: the omp agent of the session titled \"Task of t7\" is blocked and waiting on you. Last said: \"All set; tell me what is next.\" [handle t7]",
-      "working: the omp agent of the session titled \"Task of t1\" stopped on an error in its latest turn. Last said: \"Running the test suite now.\" [handle t1]"
-    ]
+  assert_eq!(updates.len(), 2, "{updates:?}");
+  assert!(updates[0].contains("idleproj: the omp agent of the session titled \"Task of t7\" is blocked"));
+  assert!(
+    visible_text(&updates[0], "t7").contains("❯ Allow the change?"),
+    "{updates:?}"
   );
+  assert!(updates[1].contains("working: the omp agent of the session titled \"Task of t1\" stopped on an error"));
+  assert_eq!(visible_text(&updates[1], "t1"), "Running the test suite now.");
+  let screen = client.agents.digest_screen("t7").await.unwrap();
+  assert_eq!(screen.as_deref(), Some(decision));
+  let (error, read) = client.call("read_agent", json!({"agent": "t7"})).await;
+  assert!(!error, "{read}");
+  assert_eq!(read, decision);
   let (_, updates, _) = client.watch(json!({"cursor": cursor, "wait_seconds": 0})).await;
   assert!(updates.is_empty(), "{updates:?}");
 }
@@ -690,12 +732,9 @@ async fn watch_runs_in_process_without_a_tool_call() {
     .watch(Some(&first.cursor), Duration::from_secs(5))
     .await
     .unwrap();
-  assert_eq!(
-    next.updates,
-    [
-      "working: the omp agent of the session titled \"Task of t1\" finished its latest turn. Last said: \"Running the test suite now.\" [handle t1]"
-    ]
-  );
+  assert_eq!(next.updates.len(), 1, "{:?}", next.updates);
+  assert!(next.updates[0].contains("finished its latest turn"));
+  assert_eq!(visible_text(&next.updates[0], "t1"), "Running the test suite now.");
 }
 
 #[tokio::test]
@@ -751,6 +790,7 @@ async fn the_known_names_list_projects_with_agents_most_recent_first_and_never_s
 #[tokio::test]
 async fn the_known_names_add_the_agent_in_front_in_the_herdr_window() {
   let fixture = Fixture::new(&scenario(false));
+  fixture.change(|scenario| scenario["screens"]["t1"] = json!(screen_with_input_box("Running tests.")));
   let agents = fixture.client(false).agents;
   let known = agents
     .known_names(std::future::ready(Some("t1".to_owned())))
@@ -760,12 +800,17 @@ async fn the_known_names_add_the_agent_in_front_in_the_herdr_window() {
   assert!(
     paragraph.starts_with(
       "The agent in front in the person's Herdr window is the omp agent in working (session \"Task of t1\") \
-       [handle t1]. On its screen now: \"Running the test suite now.\" A request that names"
+       [handle t1]."
     ),
     "{paragraph}"
   );
   assert!(
-    paragraph.contains("what this agent is doing (from what it last said, never from its session title)")
+    paragraph.contains("Visible terminal text: \"Running tests."),
+    "{paragraph}"
+  );
+  assert!(paragraph.contains("a draft the person typed"), "{paragraph}");
+  assert!(
+    paragraph.contains("never from its session title")
       && paragraph.contains("read_agent")
       && paragraph.contains("Its handle is for tool calls only."),
     "{paragraph}"
@@ -779,7 +824,7 @@ async fn the_known_names_add_the_agent_in_front_in_the_herdr_window() {
     .unwrap();
   let (_, paragraph) = known.split_once("\n\n").expect("the paragraph without the screen");
   assert!(
-    paragraph.contains("(session \"Task of t1\") [handle t1]. A request that names"),
+    paragraph.contains("(session \"Task of t1\") [handle t1]") && !paragraph.contains("Visible terminal text:"),
     "{paragraph}"
   );
 
@@ -796,7 +841,7 @@ async fn the_known_names_add_the_agent_in_front_in_the_herdr_window() {
 }
 
 #[tokio::test]
-async fn read_agent_leaves_out_an_agents_input_box_and_says_so_but_never_a_shells() {
+async fn read_agent_keeps_the_suggestion_in_an_input_box_and_the_rows_in_a_shell_table() {
   let fixture = Fixture::new(&scenario(false));
   fixture.change(|scenario| {
     scenario["screens"]["t1"] = json!(include_str!("fixtures/screens/omp_idle_suggestion.txt"));
@@ -805,115 +850,59 @@ async fn read_agent_leaves_out_an_agents_input_box_and_says_so_but_never_a_shell
   let client = fixture.client(false);
   let (error, agent) = client.call("read_agent", json!({"agent": "t1"})).await;
   assert!(!error, "{agent}");
+  assert!(agent.contains("that blocks on the main thread."), "{agent}");
   assert!(
-    agent.ends_with("that blocks on the main thread.\n[The agent's input box is left out.]"),
+    agent.ends_with("fix the slow save path issue, the main-thread one first"),
     "{agent}"
   );
-  assert!(!agent.contains("fix the slow save path"), "{agent}");
   let (error, shell) = client.call("read_agent", json!({"agent": "t4"})).await;
   assert!(!error, "{shell}");
-  assert!(
-    shell.ends_with(" beta  │  5") && !shell.contains("input box"),
-    "{shell}"
-  );
+  let last_row = shell.lines().next_back().unwrap();
+  assert!(last_row.contains("beta") && last_row.ends_with('5'), "{shell}");
 }
 
 #[tokio::test]
-async fn suggestions_can_change_but_a_different_footer_must_be_calibrated_again() {
-  let fixture = Fixture::new(&scenario(true));
-  let client = fixture.client(false);
-  let agents = &client.agents;
-  let set_screen = |text: &str| fixture.change(|s| s["screens"]["t2"] = json!(text));
-  let original = "Saved the report.\n❯ Write a message\nmode: standard · 34% context";
-  set_screen(original);
-  let first = agents.digest_screen("t2").await.unwrap();
-  assert_eq!(first.calibration(), Some(original));
-  let simultaneous = agents.digest_screen("t2").await.unwrap();
-  assert!(simultaneous.calibration().is_none());
-  assert_eq!(simultaneous.material(None).as_deref(), Some(original));
-  assert_eq!(first.material(Some(2)).as_deref(), Some("Saved the report."));
-
-  for suggestion in ["", " Ask about the result", " Continue"] {
-    set_screen(&format!("New answer.\n❯{suggestion}\nmode: standard · 34% context"));
-    let screen = agents.digest_screen("t2").await.unwrap();
-    assert!(screen.calibration().is_none());
-    assert_eq!(screen.material(None).as_deref(), Some("New answer."));
-    let (_, read) = client.call("read_agent", json!({"agent":"t2"})).await;
-    assert_eq!(read, "New answer.\n[The agent's input box is left out.]");
-  }
-
-  set_screen("New answer.\n❯ A long suggestion\n  wrapped here\nmode: standard · 34% context");
-  let (_, wrapped) = client.call("read_agent", json!({"agent":"t2"})).await;
-  assert!(
-    wrapped.contains("wrapped here") && !wrapped.contains("input box"),
-    "{wrapped}"
-  );
-  set_screen(original);
-  let delayed = agents.digest_screen("t2").await.unwrap();
-  assert_eq!(delayed.calibration(), Some(original));
-  set_screen("New answer.\n❯ Continue\nImportant: one test failed.");
-  let (_, changed) = client.call("read_agent", json!({"agent":"t2"})).await;
-  assert!(changed.contains("one test failed"), "{changed}");
-  assert_eq!(delayed.material(Some(2)).as_deref(), Some(original));
-  set_screen(original);
-  let (_, restored) = client.call("read_agent", json!({"agent":"t2"})).await;
-  assert_eq!(restored, original);
-}
-
-#[tokio::test]
-async fn a_cached_footer_is_local_to_one_live_terminal_and_never_hides_a_decision() {
+async fn automatic_reads_keep_an_unfamiliar_prompt_and_footer_without_scrolling_the_terminal() {
   let fixture = Fixture::new(&scenario(false));
-  let client = fixture.client(false);
-  let text = "Waiting.\n❯ Allow the change?\nmode: standard · 34% context";
-  fixture.change(|s| {
-    s["screens"]["t2"] = json!("Waiting.\n❯ Write a message\nmode: standard · 34% context");
-    s["screens"]["t7"] = json!(text);
-  });
-  let screen = client.agents.digest_screen("t2").await.unwrap();
-  assert_eq!(screen.material(Some(2)).as_deref(), Some("Waiting."));
-  let (_, other) = client.call("read_agent", json!({"agent":"t7"})).await;
-  assert_eq!(other, text);
+  let log = fixture.dir.path().join("calls.jsonl");
+  let client = fixture.client_with_log(false, Some(&log));
   let (_, _, cursor) = client.watch(json!({})).await;
-  fixture.change(|s| {
-    s["terminals"][T2]["status"] = json!({"app":"omp","state":"blocked","kind":"permission"});
-    s["screens"]["t2"] = json!(text);
+  let screen = "Saved the report.\n❯ 32 45 31\nmodel: atlas · 34% context";
+  fixture.change(|scenario| {
+    set_state(scenario, T1, "done");
+    scenario["screens"]["t1"] = json!(screen);
   });
-  let (_, updates, _) = client.watch(json!({"cursor":cursor,"wait_seconds":0})).await;
-  assert!(
-    updates.iter().any(|update| update.contains("Allow the change?")),
-    "{updates:?}"
-  );
-  let screen = client.agents.digest_screen("t2").await.unwrap();
-  assert!(screen.calibration().is_none());
-  assert_eq!(screen.material(Some(2)).as_deref(), Some(text));
-  let (_, read) = client.call("read_agent", json!({"agent":"t2"})).await;
-  assert_eq!(read, text);
-}
 
-#[tokio::test]
-async fn resizing_swapping_programs_or_removing_the_prompt_revokes_calibration() {
-  let fixture = Fixture::new(&scenario(false));
-  let client = fixture.client(false);
-  let text = "Ready.\n❯ Write a message\nmode: standard · 34% context";
-  fixture.change(|s| s["screens"]["t2"] = json!(text));
-  for change in ["cols", "rows", "created_ms", "app", "shell", "missing"] {
-    let screen = client.agents.digest_screen("t2").await.unwrap();
-    assert_eq!(screen.calibration(), Some(text), "{change}");
-    assert_eq!(screen.material(Some(2)).as_deref(), Some("Ready."));
-    fixture.change(|s| match change {
-      "app" => s["terminals"][T2]["status"]["app"] = json!("codex"),
-      "shell" => s["terminals"][T2]["status"] = Value::Null,
-      "missing" => s["screens"]["t2"] = json!("Ready.\nOne more result."),
-      field => s["terminals"][T2][field] = json!(120),
-    });
-    let (_, read) = client.call("read_agent", json!({"agent":"t2"})).await;
-    assert!(
-      !read.contains("input box") && read.lines().count() >= 2,
-      "{change}: {read}"
-    );
-    fixture.change(|s| {
-      s["terminals"][T2]["status"] = json!({"app":"omp","state":"done"});
-      s["screens"]["t2"] = json!(text);
-    });
+  let known = client
+    .agents
+    .known_names(std::future::ready(Some("t1".to_owned())))
+    .await
+    .unwrap();
+  let (error, check) = client.call("check_agents", json!({})).await;
+  assert!(!error, "{check}");
+  let (watch, _, _) = client.watch(json!({"cursor": cursor, "wait_seconds": 0})).await;
+  let digest = client.agents.digest_screen("t1").await.unwrap().unwrap();
+  for text in [
+    known.as_str(),
+    visible_text(&check, "t1"),
+    visible_text(&watch, "t1"),
+    &digest,
+  ] {
+    assert!(text.contains("Saved the report."), "{text}");
+    assert!(text.contains("❯ 32 45 31"), "{text}");
+    assert!(text.contains("model: atlas · 34% context"), "{text}");
   }
+  for line in std::fs::read_to_string(log).unwrap().lines() {
+    let call: Value = serde_json::from_str(line).unwrap();
+    if call["method"] == "terminal.read" {
+      assert_eq!(
+        call["params"]["lines"], 0,
+        "history reads can scroll the window: {call}"
+      );
+    }
+  }
+
+  let (error, read) = client.call("read_agent", json!({"agent": "t1", "lines": 2})).await;
+  assert!(!error, "{read}");
+  assert_eq!(read, "❯ 32 45 31\nmodel: atlas · 34% context");
 }

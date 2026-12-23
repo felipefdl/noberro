@@ -1,5 +1,5 @@
-//! `check_agents` output, worded for any model: a headline of counts, then each agent with its project, its session
-//! title, its state, and what it last said, ordered by what needs the person.
+//! `check_agents` counts agents by state, then lists each project, session title, state and terminal excerpt
+//! in order of what needs the person's attention.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -8,12 +8,14 @@ use crate::hc::Terminal;
 
 /// Most characters `check_agents` returns.
 pub const MAX_CHARS: usize = 6_000;
-/// Most characters of what one agent last said in a full entry.
-pub const LAST_SAID_CHARS: usize = 350;
-/// Most characters of an agent's screen text in a short entry: enough for its outcome or what it is on.
-pub const OUTCOME_CHARS: usize = 160;
-/// Most characters of what the latest agent last said, for `latest`.
-pub const LATEST_SAID_CHARS: usize = 700;
+/// Most characters of visible terminal text in a full entry.
+pub const SCREEN_CHARS: usize = 350;
+/// Most characters of visible terminal text in a short entry.
+pub const SHORT_SCREEN_CHARS: usize = 160;
+/// Most characters of visible terminal text for `latest`.
+pub const LATEST_SCREEN_CHARS: usize = 700;
+/// Terminal text can include unsent input, whatever the agent's state.
+pub const SCREEN_LABEL: &str = "Visible terminal text";
 /// How many stopped agents (in report order) get full entries; the rest get shorter screen text.
 pub const FULL_ENTRIES: usize = 3;
 /// Room kept for the closing lines: the handle and title notes and the footer.
@@ -37,10 +39,9 @@ pub struct Entry {
   pub title: String,
   /// Terminals it started.
   pub helpers: usize,
-  /// The end of its visible screen, whatever its state: what it last said, or for an agent still working what is on
-  /// its screen now. What it did last comes from here, never from its title.
-  pub last_said: Option<String>,
-  /// A full entry: the longer end of what it last said ([`LAST_SAID_CHARS`] rather than [`OUTCOME_CHARS`]).
+  /// The end of the visible terminal text, when available.
+  pub screen_excerpt: Option<String>,
+  /// Whether to show a longer excerpt ([`SCREEN_CHARS`] rather than [`SHORT_SCREEN_CHARS`]).
   pub full: bool,
 }
 
@@ -65,7 +66,7 @@ its session title only when the project has several agents, and by its program w
 
 /// What every output with session titles says about them.
 pub const TITLE_NOTE: &str = "A session title only names the session, from its first request: it is not what the agent \
-did, is doing, or finished. What an agent did last is in what it last said.";
+did, is doing, or finished.";
 
 /// An agent's address as a handle for tool calls, last on its line.
 pub fn handle(address: &str) -> String {
@@ -89,7 +90,7 @@ fn rank(state: &str) -> u8 {
   }
 }
 
-/// Whether an agent in `state` has stopped and has something it last said worth reading: its outcome.
+/// Whether an agent in `state` has finished, become blocked, or stopped on an error.
 pub fn stopped(state: &str) -> bool {
   matches!(state, "done" | "blocked" | "error")
 }
@@ -191,7 +192,7 @@ pub fn tidy_title(title: &str) -> String {
 
 /// Puts agents in report order: blocked, failed, finished, still working, idle, each from the most recently active.
 ///
-/// Full entries go to the first `full_top` agents that stopped; the other stopped agents get a shorter outcome.
+/// Full entries go to the first `full_top` agents that stopped; the rest get a shorter excerpt.
 pub fn arrange(entries: &mut [Entry], full_top: usize) {
   entries.sort_by_key(|entry| (rank(&entry.state), entry.since_secs));
   let mut shown = 0;
@@ -214,16 +215,6 @@ fn state_phrase(state: &str, since: &str) -> String {
   }
 }
 
-/// How an entry labels an agent's screen text: what it last said once it stopped or is idle, what is on its screen
-/// for one still working.
-pub fn said_label(state: &str) -> &'static str {
-  if stopped(state) || state == "idle" {
-    "Last said"
-  } else {
-    "On its screen now"
-  }
-}
-
 /// `a` or `an` before `word`, by its first letter: `an omp agent`, `a claude agent`.
 fn article(word: &str) -> &'static str {
   if word.starts_with(|c: char| "aeiouAEIOU".contains(c)) {
@@ -234,7 +225,7 @@ fn article(word: &str) -> &'static str {
 }
 
 /// One entry: the project, the program with its session title, its state and for how long, its helpers, and its
-/// screen text labelled by state; it ends with the address.
+/// visible terminal text. It ends with the address.
 pub fn entry_line(entry: &Entry) -> String {
   let since = plain_duration(entry.since_secs);
   let who = if entry.title.is_empty() {
@@ -258,8 +249,8 @@ pub fn entry_line(entry: &Entry) -> String {
       let _ = write!(line, " {count} helpers.");
     }
   }
-  if let Some(said) = entry.last_said.as_deref().filter(|said| !said.is_empty()) {
-    let _ = write!(line, " {}: \"{said}\"", said_label(&entry.state));
+  if let Some(excerpt) = entry.screen_excerpt.as_deref().filter(|text| !text.is_empty()) {
+    let _ = write!(line, " {SCREEN_LABEL}: \"{excerpt}\"");
   }
   let _ = write!(line, " {}", handle(&entry.address));
   line
@@ -338,8 +329,7 @@ pub fn render(entries: &[Entry], heading: &str, footer: &Footer, stay_new: bool)
     .take(listed.len())
     .any(|entry| stopped(&entry.state) && !entry.full)
   {
-    text
-      .push_str("\nFor more of what the agents in one project did, call check_agents with project and scope \"all\".");
+    text.push_str("\nFor longer terminal excerpts from one project, call check_agents with project and scope \"all\".");
   }
   if !listed.is_empty() {
     text.push('\n');
@@ -399,7 +389,7 @@ mod tests {
       since_secs,
       title: String::new(),
       helpers: 0,
-      last_said: None,
+      screen_excerpt: None,
       full: false,
     }
   }
@@ -407,8 +397,6 @@ mod tests {
   fn terminal(address: &str) -> Terminal {
     Terminal {
       address: address.into(),
-      cols: 80,
-      rows: 24,
       name: None,
       argv: vec![],
       cwd: "/home/x/Projects/working".into(),
@@ -530,27 +518,28 @@ mod tests {
     let mut done = entry("t1", "working", "done", 720);
     done.title = "Fix the parser".into();
     done.helpers = 2;
-    done.last_said = Some("Tests pass.".into());
+    done.screen_excerpt = Some("Tests pass.".into());
     assert_eq!(
       entry_line(&done),
       "- project working: the omp agent of the session titled \"Fix the parser\" finished its latest turn 12 min ago. \
-       2 helpers. Last said: \"Tests pass.\" [handle t1]"
+       2 helpers. Visible terminal text: \"Tests pass.\" [handle t1]"
     );
     assert_eq!(
       entry_line(&entry("t2", "api", "working", 90)),
       "- project api: an omp agent with no session title is still working (1 min so far). [handle t2]"
     );
     let mut working = entry("t3", "api", "working", 90);
-    working.last_said = Some("Running the tests.".into());
+    working.screen_excerpt = Some("Running the tests.".into());
     assert!(
-      entry_line(&working).ends_with("so far). On its screen now: \"Running the tests.\" [handle t3]"),
+      entry_line(&working).ends_with("so far). Visible terminal text: \"Running the tests.\" [handle t3]"),
       "{}",
       entry_line(&working)
     );
     let mut idle = entry("t4", "api", "idle", 90);
-    idle.last_said = Some("Done; anything else?".into());
+    idle.screen_excerpt = Some("> Push the changes".into());
     assert!(
-      entry_line(&idle).contains("is idle, waiting for a message (1 min). Last said: \"Done; anything else?\""),
+      entry_line(&idle)
+        .contains("is idle, waiting for a message (1 min). Visible terminal text: \"> Push the changes\""),
       "{}",
       entry_line(&idle)
     );
@@ -581,11 +570,10 @@ mod tests {
       "2 agents active in the last 12 hours: 1 needs the person, 1 finished.\n\
        - project lakeside: an omp agent with no session title is blocked and needs the person (2 min). [handle t3]\n\
        - project working: an omp agent with no session title finished its latest turn 3 hours ago. [handle t1]\n\
-       For more of what the agents in one project did, call check_agents with project and scope \"all\".\n\
+       For longer terminal excerpts from one project, call check_agents with project and scope \"all\".\n\
        A [handle …] is for tool calls only: to the person, name an agent by its project, by its session title only \
        when the project has several agents, and by its program when two are alike. A session title only names the \
-       session, from its first request: it is not what the agent did, is doing, or finished. What an agent did last \
-       is in what it last said.\n\n\
+       session, from its first request: it is not what the agent did, is doing, or finished.\n\n\
        14 older agents, last active more than 12 hours ago, not listed.\n\
        3 unchanged since the last check: 2 finished, 1 still working.\n\
        3 ignored.\n\
@@ -600,7 +588,7 @@ mod tests {
     let mut entries: Vec<Entry> = (0..100)
       .map(|n| {
         let mut entry = entry(&format!("t{n}"), &format!("project {n}"), "done", 60 + n);
-        entry.last_said = Some("x".repeat(LAST_SAID_CHARS));
+        entry.screen_excerpt = Some("x".repeat(SCREEN_CHARS));
         entry
       })
       .collect();

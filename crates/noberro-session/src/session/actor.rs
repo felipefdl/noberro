@@ -2490,7 +2490,7 @@ impl Actor {
         return;
       };
       let started = std::time::Instant::now();
-      let material = registry.digest_material(&agent.address, text.as_ref()).await;
+      let material = registry.digest_material(&agent.address).await;
       let reviewed = review.is_some();
       let result = if let Some((report, request, language)) = review {
         // A disappearing terminal need not cost us the watcher's original report.

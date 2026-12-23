@@ -2,6 +2,7 @@
 //! needs them.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -10,17 +11,19 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
-use super::checks::{Snapshot, last_words, mark_of};
+use super::checks::{Snapshot, mark_of, screen_excerpts};
 use super::{Agents, Mention, ToolOutcome, failed};
+use crate::hc::Terminal;
 use crate::memory::{Mark, Memory};
+use crate::overview::SCREEN_LABEL;
 use crate::{overview, shape};
 
 /// Default hold of one `watch_agents` request, in seconds.
 const DEFAULT_WAIT_SECONDS: u32 = 25;
 /// Longest hold of one `watch_agents` request, in seconds.
 const MAX_WAIT_SECONDS: u32 = 50;
-/// Most characters of what an agent last said in an update.
-const GIST_CHARS: usize = 200;
+/// Most characters of visible terminal text in an update.
+const WATCH_SCREEN_CHARS: usize = 200;
 
 /// `watch_agents` arguments.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -39,8 +42,7 @@ pub struct WatchAgentsArgs {
 pub struct WatchResult {
   /// Pass this to the next call.
   pub cursor: String,
-  /// One sentence per agent that finished, became blocked, or hit an error since the previous cursor, to pass on to
-  /// the person.
+  /// One update per agent that finished, became blocked, or hit an error since the previous cursor.
   pub updates: Vec<String>,
   /// The agents of `updates`, in the same order.
   #[serde(skip)]
@@ -97,18 +99,17 @@ fn qualifies(before: Option<&(u64, String)>, now: &Mark) -> bool {
   moved && matches!(now.state.as_str(), "done" | "blocked" | "error")
 }
 
-/// The addresses of agents in `snapshot` that moved since `cursor` in a way that deserves an interruption, leaving
-/// out ignored ones.
-fn moved_agents(snapshot: &Snapshot, cursor: &Cursor, memory: &Memory) -> Vec<String> {
+/// Agents whose state or turn changed enough to interrupt the person, excluding ignored agents.
+fn moved_agents<'a>(snapshot: &'a Snapshot, cursor: &Cursor, memory: &Memory) -> Vec<(&'a Terminal, Mark)> {
   snapshot
     .agents
     .iter()
-    .filter(|agent| {
+    .filter_map(|agent| {
       let mark = mark_of(agent);
-      qualifies(cursor.agents.get(&agent.address), &mark)
-        && !memory.hides(&Memory::key(&snapshot.core, &agent.address), &mark)
+      (qualifies(cursor.agents.get(&agent.address), &mark)
+        && !memory.hides(&Memory::key(&snapshot.core, &agent.address), &mark))
+      .then_some((agent, mark))
     })
-    .map(|agent| agent.address.clone())
     .collect()
 }
 
@@ -116,9 +117,8 @@ fn moved_agents(snapshot: &Snapshot, cursor: &Cursor, memory: &Memory) -> Vec<St
 /// or plainly (`None`).
 type Who<'a> = Option<(&'a str, &'a str)>;
 
-/// One sentence about an agent, to pass on to the person: project, `who` it is, what happened to its latest turn, its
-/// gist (the news), and its handle. The title only names the session.
-fn sentence(project: &str, who: Who<'_>, state: &str, gist: Option<&str>, address: &str) -> String {
+/// An update names the project and agent, reports its status, then quotes visible terminal text if available.
+fn sentence(project: &str, who: Who<'_>, state: &str, excerpt: Option<&str>, address: &str) -> String {
   let who = match who {
     None => "the agent".to_owned(),
     Some((program, "")) => format!("the {program} agent"),
@@ -129,10 +129,12 @@ fn sentence(project: &str, who: Who<'_>, state: &str, gist: Option<&str>, addres
     "error" => "stopped on an error in its latest turn",
     _ => "finished its latest turn",
   };
-  let gist = gist
-    .filter(|gist| !gist.is_empty())
-    .map_or_else(String::new, |gist| format!(" Last said: \"{gist}\""));
-  format!("{project}: {who} {what}.{gist} {}", overview::handle(address))
+  let mut line = format!("{project}: {who} {what}.");
+  if let Some(excerpt) = excerpt.filter(|text| !text.is_empty()) {
+    let _ = write!(line, " {SCREEN_LABEL}: \"{excerpt}\"");
+  }
+  let _ = write!(line, " {}", overview::handle(address));
+  line
 }
 
 impl Agents {
@@ -150,13 +152,8 @@ impl Agents {
     loop {
       let moved = moved_agents(&snapshot, &previous, &self.memory().load());
       if !moved.is_empty() {
-        let (updates, plain) = self.updates(&snapshot, &moved).await;
-        let about = snapshot
-          .agents
-          .iter()
-          .filter(|agent| moved.contains(&agent.address))
-          .map(Mention::of)
-          .collect();
+        let (updates, plain) = self.updates(&moved).await;
+        let about = moved.into_iter().map(|(agent, _)| Mention::of(agent)).collect();
         return Ok(WatchResult {
           cursor: Cursor::of(&snapshot).encode(),
           updates,
@@ -186,30 +183,25 @@ impl Agents {
     Ok(ToolOutcome {
       text,
       is_error: false,
-      about: result.about.clone(),
-      structured: serde_json::to_value(result).ok(),
+      structured: serde_json::to_value(&result).ok(),
+      about: result.about,
     })
   }
 
-  /// The sentences for the agents at `addresses`, with a gist of each one's visible screen: in full, and plain.
-  async fn updates(&self, snapshot: &Snapshot, addresses: &[String]) -> (Vec<String>, Vec<String>) {
-    let moved = snapshot
-      .agents
+  /// The same updates with and without the program and session title, in snapshot order.
+  async fn updates(&self, moved: &[(&Terminal, Mark)]) -> (Vec<String>, Vec<String>) {
+    let requests = moved
       .iter()
-      .filter(|agent| addresses.contains(&agent.address))
-      .collect();
-    let mut gists = last_words(self, moved, GIST_CHARS).await;
-    snapshot
-      .agents
+      .map(|(agent, _)| (agent.address.clone(), WATCH_SCREEN_CHARS));
+    let excerpts = screen_excerpts(&self.hc, requests).await;
+    moved
       .iter()
-      .filter(|agent| addresses.contains(&agent.address))
-      .map(|agent| {
-        let mark = mark_of(agent);
+      .zip(excerpts)
+      .map(|((agent, mark), excerpt)| {
         let program = shape::program_name(agent).unwrap_or("coding");
         let project = overview::project_of(agent);
         let title = overview::tidy_title(&agent.title);
-        let gist = gists.remove(&agent.address);
-        let say = |who| sentence(&project, who, &mark.state, gist.as_deref(), &agent.address);
+        let say = |who| sentence(&project, who, &mark.state, excerpt.as_deref(), &agent.address);
         (say(Some((program, title.as_str()))), say(None))
       })
       .unzip()
@@ -272,7 +264,7 @@ mod tests {
   }
 
   #[test]
-  fn sentences_name_the_project_the_session_the_news_and_the_handle() {
+  fn sentences_distinguish_status_from_visible_terminal_text() {
     assert_eq!(
       sentence(
         "lakeside",
@@ -281,16 +273,16 @@ mod tests {
         Some("It works."),
         "t17k"
       ),
-      "lakeside: the omp agent of the session titled \"Compare caching options\" finished its latest turn. Last \
-       said: \"It works.\" [handle t17k]"
+      "lakeside: the omp agent of the session titled \"Compare caching options\" finished its latest turn. \
+       Visible terminal text: \"It works.\" [handle t17k]"
     );
     assert_eq!(
       sentence("working", Some(("claude", "")), "blocked", None, "t3"),
       "working: the claude agent is blocked and waiting on you. [handle t3]"
     );
     assert_eq!(
-      sentence("lakeside", None, "done", Some("It works."), "t17k"),
-      "lakeside: the agent finished its latest turn. Last said: \"It works.\" [handle t17k]",
+      sentence("lakeside", None, "done", Some("> Deploy it"), "t17k"),
+      "lakeside: the agent finished its latest turn. Visible terminal text: \"> Deploy it\" [handle t17k]",
       "plain: no program and no session title"
     );
   }

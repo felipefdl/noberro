@@ -11,7 +11,7 @@ use super::{AboutResult, Agents, Mention, ToolResult, failed, now_ms};
 use crate::hc::{HcClient, HcError, Terminal};
 use crate::memory::{Ignore, Mark, Memory};
 use crate::names::{self, NameMatch};
-use crate::overview::{self, Entry, Footer, LAST_SAID_CHARS, LATEST_SAID_CHARS, OUTCOME_CHARS, stopped};
+use crate::overview::{self, Entry, Footer, LATEST_SCREEN_CHARS, SCREEN_CHARS, SHORT_SCREEN_CHARS};
 use crate::shape;
 
 /// Longest wait for one terminal's details or screen; a terminal that takes longer is shown without them.
@@ -53,7 +53,7 @@ pub struct CheckAgentsArgs {
   #[serde(default)]
   #[schemars(range(min = 0.1, max = 720.0))]
   pub within_hours: Option<f64>,
-  /// Only the single most recently active agent, with a longer end of what it last said.
+  /// Only the single most recently active agent, with a longer excerpt of visible terminal text.
   #[serde(default)]
   pub latest: bool,
 }
@@ -122,7 +122,7 @@ impl Agents {
     let mut memory = self.memory().load();
     let mut footer = Footer {
       plain: snapshot.plain,
-      unreachable: snapshot.unreachable.clone(),
+      unreachable: snapshot.unreachable,
       ..Footer::default()
     };
     let mut candidates: Vec<(Terminal, String, Mark)> = Vec::new();
@@ -164,7 +164,14 @@ impl Agents {
       .map(|(agent, _, mark)| entry_for(agent, mark, &snapshot.helpers, now))
       .collect();
     overview::arrange(&mut entries, if explicit { usize::MAX } else { overview::FULL_ENTRIES });
-    self.fill_last_words(&mut entries, &shown).await;
+    let requests = entries.iter().map(|entry| {
+      let limit = if entry.full { SCREEN_CHARS } else { SHORT_SCREEN_CHARS };
+      (entry.address.clone(), limit)
+    });
+    let excerpts = screen_excerpts(&self.hc, requests).await;
+    for (entry, excerpt) in entries.iter_mut().zip(excerpts) {
+      entry.screen_excerpt = excerpt;
+    }
     let heading = match (entries.is_empty(), project) {
       (true, Some(project)) if explicit => format!("No agent in a project matching \"{project}\"."),
       (true, _) if changed_only && !footer.unchanged.is_empty() => "No agent has changed since the last check.".into(),
@@ -188,26 +195,6 @@ impl Agents {
       tracing::warn!(file = %self.memory().path().display(), %error, "cannot save what check_agents reported");
     }
     Ok((prefixed(matched, text), about))
-  }
-
-  async fn fill_last_words(&self, entries: &mut [Entry], shown: &[(Terminal, String, Mark)]) {
-    let full_addresses: HashSet<&str> = entries
-      .iter()
-      .filter(|entry| entry.full && stopped(&entry.state))
-      .map(|entry| entry.address.as_str())
-      .collect();
-    let (full, short) = shown
-      .iter()
-      .map(|(agent, ..)| agent)
-      .partition(|agent| full_addresses.contains(agent.address.as_str()));
-    let (mut said, outcomes) = tokio::join!(
-      last_words(self, full, LAST_SAID_CHARS),
-      last_words(self, short, OUTCOME_CHARS),
-    );
-    said.extend(outcomes);
-    for entry in entries {
-      entry.last_said = said.remove(&entry.address);
-    }
   }
 
   pub(super) async fn ignore_agents(&self, args: IgnoreAgentsArgs) -> ToolResult {
@@ -328,7 +315,7 @@ fn entry_for(agent: &Terminal, mark: &Mark, helpers: &HashMap<String, usize>, no
     since_secs: now_ms.saturating_sub(overview::activity_ms(agent)) / 1_000,
     title: overview::tidy_title(&agent.title),
     helpers: helpers.get(&agent.address).copied().unwrap_or(0),
-    last_said: None,
+    screen_excerpt: None,
     full: true,
   }
 }
@@ -349,8 +336,7 @@ impl Agents {
       return ("No agents are running.".to_owned(), Vec::new());
     };
     let mut entry = entry_for(&agent, &mark, helpers, now);
-    let mut said = last_words(self, vec![&agent], LATEST_SAID_CHARS).await;
-    entry.last_said = said.remove(&entry.address);
+    entry.screen_excerpt = read_excerpt(&self.hc, &entry.address, LATEST_SCREEN_CHARS).await;
     let text = format!(
       "The most recently active agent:\n{}\n{} {}",
       overview::entry_line(&entry),
@@ -392,7 +378,6 @@ impl Agents {
       .map(|machine| machine.name)
       .collect();
     let agents = enrich(&self.hc, agents).await;
-    self.footers.retain(&agents);
     Ok(Snapshot {
       core,
       agents,
@@ -431,32 +416,34 @@ async fn enrich(hc: &HcClient, agents: Vec<Terminal>) -> Vec<Terminal> {
   done.into_iter().map(|(_, agent)| agent).collect()
 }
 
-/// The end of what each agent last said, from its visible screen only (reading history scrolls a full-screen
-/// program in the person's window), all at once and each bounded. Use the status from this snapshot.
-pub(super) async fn last_words(
-  agents: &Agents,
-  terminals: Vec<&Terminal>,
-  max_chars: usize,
-) -> HashMap<String, String> {
+/// Read only the visible screen: reading history scrolls a full-screen program in the person's window.
+async fn read_excerpt(hc: &HcClient, address: &str, max_chars: usize) -> Option<String> {
+  let screen = tokio::time::timeout(FETCH_BOUND, hc.read(address, 0))
+    .await
+    .ok()?
+    .ok()?;
+  Some(shape::screen_excerpt(&screen.text, max_chars))
+}
+
+/// Read the requested addresses concurrently, keeping each excerpt in request order even when a read fails.
+pub(super) async fn screen_excerpts(
+  hc: &HcClient,
+  requests: impl Iterator<Item = (String, usize)>,
+) -> Vec<Option<String>> {
   let mut tasks = JoinSet::new();
-  for (index, terminal) in terminals.iter().enumerate() {
-    let address = terminal.address.clone();
-    let hc = agents.hc.clone();
-    tasks.spawn(async move {
-      let screen = tokio::time::timeout(FETCH_BOUND, hc.read(&address, 0)).await;
-      (index, address, screen.ok().and_then(Result::ok))
-    });
+  for (index, (address, limit)) in requests.enumerate() {
+    let hc = hc.clone();
+    tasks.spawn(async move { (index, read_excerpt(&hc, &address, limit).await) });
   }
-  let mut said = HashMap::new();
+  let mut excerpts = vec![None; tasks.len()];
   while let Some(joined) = tasks.join_next().await {
-    if let Ok((index, address, Some(screen))) = joined
-      && let Some(terminal) = terminals.get(index)
+    if let Ok((index, excerpt)) = joined
+      && let Some(slot) = excerpts.get_mut(index)
     {
-      let text = agents.footers.view(terminal, &screen.text).last_said(max_chars);
-      said.insert(address, text);
+      *slot = excerpt;
     }
   }
-  said
+  excerpts
 }
 
 /// The agents each query names: a handle or name, else every agent whose project contains it, else the agents of the

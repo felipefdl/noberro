@@ -91,7 +91,7 @@ pub(super) fn valid_summary(agent: &Mention, text: &str) -> bool {
     return false;
   }
   let lower = text.to_ascii_lowercase();
-  !["[handle ", "last said:", "finished its latest turn", "```"]
+  !["[handle ", "visible terminal text:", "finished its latest turn", "```"]
     .iter()
     .any(|marker| lower.contains(marker))
     && !text
