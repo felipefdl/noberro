@@ -64,7 +64,8 @@ app:
 tailcat:
   cargo build --locked --manifest-path tailcat/Cargo.toml --target-dir target
   mkdir -p target/debug/examples
-  cp target/debug/noberro-tailcat{{if os() == "windows" { ".exe" } else { "" }}} target/debug/examples/
+  # Replace the executable instead of overwriting a signed image macOS may still have mapped.
+  install -m 755 target/debug/noberro-tailcat{{if os() == "windows" { ".exe" } else { "" }}} target/debug/examples/
 
 # Offline checks for the helper, isolated from the app's TLS dependencies.
 [working-directory: 'tailcat']
@@ -75,7 +76,7 @@ tailcat-check:
   cargo deny --workspace --locked check
   cargo audit --ignore RUSTSEC-2026-0620
   cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
-  TZ=UTC cargo nextest run --workspace --locked
+  TZ=UTC cargo nextest run --workspace --locked --config-file ../.config/nextest.toml
 
 # Live Tailcat interop: public relays, disposable pairings, scripted voice and chat (macOS).
 tailcat-test: tailcat
