@@ -2,6 +2,11 @@
 
 What changed in each release of Noberro, newest first, written for the people who use it. Each release has a `## <version> - <YYYY-MM-DD>` heading, then one `- ` line for each change. A change may start with a short `**title.**` in bold; the rest is plain text. A release's section opens its notes on GitHub.
 
+## 0.8.1 - 2026-12-23
+
+- On Mac, turning off **Tell me when an agent is ready** after a voice session closes the floating bar instead of leaving it on **Off**.
+- On iPhone, captions and the waveform follow long replies until Noberro finishes speaking.
+
 ## 0.8.0 - 2026-12-23
 
 - **Use Noberro over cellular.** In **Settings > Devices** on your Mac, turn on **Tailcat (experimental)** to pair and connect your iPhone without a VPN or an open port. The same code works on Wi-Fi and cellular. Tailcat is off by default.
