@@ -121,27 +121,6 @@ Request:
 
 The computer clamps `speed` to its range, 0.70 to 1.50, to the hundredth. Response `200`: the same object as `GET`, with the speed now in effect. `400` when the body is not an object with a numeric `speed`, `409` when the voice provider in use cannot change its speed, `500` when the computer could not save the setting.
 
-### `GET /v1/notifications` (client certificate)
-
-Response `200`: `{ "available": true, "enabled": false }`. `available` means this device is a paired iPhone and the computer loaded its Apple Push Notification service (APNs) credentials. `enabled` means the computer has a registration for the requesting device, even if the credentials are unavailable. Neither field reports iOS notification permission. An older computer answers `404`.
-
-### `POST /v1/notifications` (client certificate)
-
-An iPhone that opted in sends `{ "token": "<hex>" }` to register or replace its APNs device token. Send the token from iOS on each registration, including after a token change. Use two hexadecimal digits per byte, with no separators, at most 1,024 digits. The request must contain only `token` and fit in 2,048 bytes. An explicit `{ "token": null }` removes the registration even when the computer has no APNs credentials.
-
-Response `200`: the same fields as `GET`. `400` means a malformed request. `409` means a device other than an iPhone, or an attempt to register without credentials. No request can name another device. The computer keeps tokens in its private `devices.json`, checks the pairing before each send and removes the registration on unpairing. A `410` from Apple retires that token, not a replacement that arrived during the request.
-
-### iPhone alert delivery
-
-The computer sends agent alerts directly to APNs, independently of chat and voice streams. Apple receives the alert title and body, the device token and the pairing's `device_id`. The alert has `aps.alert.title`, `aps.alert.body`, `aps.sound: "default"` and two top-level fields: `"noberro": "agent"` and `"device_id": "<uuid>"` from `/v1/pair`. Opening it selects that pairing's Chat. The collapse identifier groups updates by pairing and agent without exposing the terminal address. Alerts use `apns-expiration: 0`, so Apple doesn't store them for later delivery. Chat remains available even if a push fails.
-
-The listener reads the following files from `<config>/noberro/remote/` at startup. Without them, notifications are off. Only an operator with an APNs signing key authorized for the iPhone app's topic `git.felipefdl.noberro` can enable delivery. Keep both files private to the computer's user. Never distribute the key with the app.
-
-- `apns.json`: `{ "team_id": "<10-character Team ID>", "key_id": "<10-character Key ID>", "sandbox": false }`. Use `false` for TestFlight or App Store builds and `true` for development builds.
-- `apns.p8`: Apple's matching private signing key in PKCS#8 PEM format.
-
-Restart the listener after changing or removing these files. The computer uses [token-based authentication](https://developer.apple.com/documentation/usernotifications/establishing-a-token-based-connection-to-apns) and [HTTP/2 requests to APNs](https://developer.apple.com/documentation/usernotifications/sending-notification-requests-to-apns). It doesn't send signing credentials to paired devices.
-
 ### `POST /v1/talk` (client certificate)
 
 One bidirectional HTTP/2 stream per `hello`. The response headers (`200`, `content-type: application/octet-stream`) come at once; the request body carries frames from the device and the response body carries frames to it, both until the stream ends. A device can open separate chat and voice streams at the same time.

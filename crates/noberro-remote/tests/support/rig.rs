@@ -26,14 +26,8 @@ pub struct Rig {
 }
 
 pub async fn rig() -> Rig {
-  rig_with(|_| {}).await
-}
-
-/// Configure a temporary store before the listener reads its local settings.
-pub async fn rig_with(configure: impl FnOnce(&Store)) -> Rig {
   let dir = tempfile::tempdir().unwrap();
   let store = Store::new(dir.path().join("remote"));
-  configure(&store);
   let local: AudioOpener = Arc::new(|_config| Err("no audio on this computer".to_owned()));
   let switch = AudioSwitch::new(local);
   let conversation = Scripted::spawn(switch.opener());

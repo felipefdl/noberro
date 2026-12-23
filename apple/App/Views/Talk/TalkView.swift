@@ -145,12 +145,5 @@ private struct TalkHeader: View {
     .sheet(isPresented: $showsSettings) {
       SettingsSheet()
     }
-    .onChange(of: model.notificationChatID, initial: true) {
-      guard let id = model.notificationChatID, id == model.selected?.deviceID else { return }
-      model.notificationChatID = nil
-      showsSettings = false
-      resetting = nil
-      showsChat = true
-    }
   }
 }

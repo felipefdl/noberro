@@ -24,9 +24,6 @@ final class AppModel {
   private(set) var savingConnection = false
   /// The selected computer's speaking speed, read when Settings opens; shared with the watch app.
   let speed: SpeedSetting
-  private var alerts: [PairedLink.ID: AgentAlertSetting] = [:]
-  var selectedAlerts: AgentAlertSetting? { selected.flatMap { alerts[$0.id] } }
-  var notificationChatID: String?
 
   @ObservationIgnored private let keychain: DeviceKeychain
   @ObservationIgnored private let service: PairingService
@@ -47,7 +44,6 @@ final class AppModel {
     chat = Chat(keychain: keychain)
     speed = SpeedSetting(client: SpeedService(keychain: keychain))
     computers = Self.read(keychain)
-    syncAlertSettings()
     NoberroShortcuts.updateAppShortcutParameters()
     companion.activate()
     // Ending a phone process drops its connections and activity, never the computer's history.
@@ -103,7 +99,6 @@ final class AppModel {
     }
     if listChanged { otherDrafts = otherDrafts.filter { read.link($0.key) != nil } }
     computers = read
-    syncAlertSettings()
     syncChat()
     if listChanged { NoberroShortcuts.updateAppShortcutParameters() }
   }
@@ -117,51 +112,10 @@ final class AppModel {
     }
   }
 
-  // MARK: Agent notifications
-
-  private func syncAlertSettings() {
-    alerts = alerts.filter { id, setting in
-      computers.link(id)?.deviceID == setting.computer.deviceID
-    }
-    for link in computers.links where alerts[link.id] == nil {
-      // Remember only the choice for this pairing. Apple supplies the token afresh at launch.
-      let key = "agentNotifications.\(link.id).\(link.deviceID)"
-      alerts[link.id] = AgentAlertSetting(
-        computer: link, client: NotificationService(keychain: keychain),
-        optedIn: UserDefaults.standard.bool(forKey: key),
-        remember: { UserDefaults.standard.set($0, forKey: key) },
-        authorize: PhoneNotifications.authorize,
-        register: { UIApplication.shared.registerForRemoteNotifications() })
-    }
-  }
-
-  func receiveNotificationToken(_ token: Data?) {
-    for setting in alerts.values {
-      Task { await setting.received(token) }
-    }
-  }
-
-  func openAgentChat(deviceID: String) {
-    guard !pairing.isWorking,
-      let link = PhoneNotifications.destination(for: deviceID, in: computers, live: liveComputer?.id)
-    else { return }
-    select(link.id)
-    guard selected?.deviceID == deviceID else { return }
-    stopAddingComputer()
-    notificationChatID = deviceID
-  }
-
   // MARK: Chat
 
   func setChatVisible(_ visible: Bool, in window: UUID) {
     if visible {
-      if chatWindows.isEmpty, alerts.values.contains(where: \.optedIn) {
-        Task {
-          if (try? await PhoneNotifications.authorize(prompt: false)) == true {
-            UIApplication.shared.registerForRemoteNotifications()
-          }
-        }
-      }
       chatWindows.insert(window)
     } else {
       chatWindows.remove(window)
@@ -315,7 +269,7 @@ final class AppModel {
   /// Don't change the mode mid-call, including calls started by CarPlay or a shortcut.
   func setConnectionMode(_ mode: ConnectionMode, for id: PairedLink.ID) async throws(PairingError) {
     guard let selected, selected.id == id, selected.connectionMode != mode,
-      !conversation.state.isLive, !savingConnection, speed.saving == nil, selectedAlerts?.saving != true
+      !conversation.state.isLive, !savingConnection, speed.saving == nil
     else { return }
     savingConnection = true
     // Stop sends and retries before storing the new preference. Reopen on the saved route even if setup fails.
@@ -336,11 +290,8 @@ final class AppModel {
   /// Unpairs a computer at the computer and here. Throws when the computer cannot be reached; `forget` then removes
   /// the pairing on this iPhone only. The next computer is then the selected one.
   func unpair(_ id: PairedLink.ID) async throws {
-    let setting = alerts[id]
     if conversation.state.isLive, conversation.computerID == id { await endConversation() }
     defer { refresh() }
-    await setting?.unregister()
-    guard alerts[id] === setting else { return }
     try await service.unpair(id)
   }
 

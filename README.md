@@ -179,16 +179,6 @@ noberro pair --host studio.tail1234.ts.net   # name a VPN address first
 
 The apps run on iOS 27 and watchOS 27 and are built from `apple/` with Xcode: see [apple/AGENTS.md](apple/AGENTS.md). The CarPlay scene needs Apple's entitlement for voice-based conversational apps on a real car or phone; the simulator runs without it. The wire contract is [docs/remote-protocol.md](docs/remote-protocol.md).
 
-### Agent notifications on iPhone
-
-Chat syncs without push notifications. To get the same alerts on the Lock Screen:
-
-1. Enable Push Notifications on the iPhone app's App ID and use a matching provisioning profile.
-2. On the paired computer, [configure APNs](docs/remote-protocol.md#iphone-alert-delivery) with a key for that app and restart Noberro. Use the sandbox for development builds and production for TestFlight.
-3. Open Settings in Noberro on your iPhone, turn on **Agent notifications** for that computer and allow notifications when iOS asks.
-
-The computer sends notification titles and summaries through Apple, without a Noberro relay. They can include project names and details about your work. Adjust notification previews in iOS Settings if those should stay off the Lock Screen. Never distribute the push key with the app.
-
 ### Try Tailcat on iPhone
 
 Tailcat is experimental and off by default. It lets an iPhone reach your Mac from another network without a VPN. Tailcat uses public relays to connect and can switch to a peer-to-peer path. Relays can see IP addresses and traffic timing, but they can't read your messages or listen to your audio.

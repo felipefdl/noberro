@@ -5737,7 +5737,6 @@ dependencies = [
 name = "noberro-remote"
 version = "0.8.1"
 dependencies = [
- "aws-lc-rs",
  "base64 0.23.1",
  "bytes",
  "dirs 7.0.0",
@@ -5754,9 +5753,7 @@ dependencies = [
  "opus",
  "qrcode",
  "rcgen",
- "reqwest 0.13.5",
  "rustls",
- "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -7643,7 +7640,6 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-util",
- "h2",
  "http",
  "http-body",
  "http-body-util",

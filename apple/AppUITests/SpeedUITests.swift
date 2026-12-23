@@ -90,29 +90,6 @@ final class SpeedUITests: XCTestCase {
     unpairEverything()
   }
 
-  /// A fresh Studio offer from `loopback` without APNs credentials. Settings still works without a permission alert.
-  func testNotificationsWithoutPushProvider() throws {
-    guard let offer = environment["NOBERRO_UI_NOTIFICATIONS_URI"].flatMap(URL.init(string:)) else {
-      throw XCTSkip("Set TEST_RUNNER_NOBERRO_UI_NOTIFICATIONS_URI to an unused offer from loopback.")
-    }
-    app.launch()
-    unpairEverything()
-    open(offer)
-    wait(for: header, label: "Talking with Studio", timeout: 20)
-    openSettings()
-    let notifications = app.switches["agentNotifications"].firstMatch
-    XCTAssertTrue(notifications.waitForExistence(timeout: 5))
-    wait(
-      for: app.staticTexts["agentNotificationsDetail"].firstMatch,
-      label: "Set up push notifications on the computer to receive alerts.", timeout: 15)
-    XCTAssertFalse(notifications.isEnabled)
-    XCTAssertFalse(springboard.alerts.firstMatch.exists)
-    wait(for: picker, toContain: "1x", timeout: 15)
-    snap("notifications-unavailable")
-    closeSettings()
-    unpairEverything()
-  }
-
   /// A fresh Studio offer from `loopback --tailcat`. The same speed must be readable on both routes.
   func testSpeedFollowsConnectionAcrossRelaunch() throws {
     guard let offer = environment["NOBERRO_UI_TAILCAT_URI"].flatMap(URL.init(string:)) else {

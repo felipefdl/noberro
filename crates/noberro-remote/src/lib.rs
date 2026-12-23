@@ -16,7 +16,6 @@
 #[cfg(all(test, unix))]
 extern crate self as noberro_remote;
 
-mod apns;
 mod codec;
 mod conversation;
 mod frame;

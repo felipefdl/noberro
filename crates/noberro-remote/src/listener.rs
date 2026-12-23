@@ -26,11 +26,10 @@ use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
-use crate::apns::{Apns, Registration};
 use crate::conversation::Conversation;
 use crate::offer::{Offer, OfferTarget, computer_name, offer_hosts};
 use crate::speed::{SpeedError, SpeedSetting};
-use crate::store::{Device, Platform, Store, TailcatGrant};
+use crate::store::{Platform, Store, TailcatGrant};
 use crate::switch::AudioSwitch;
 use crate::tailcat::{Rejection, Tailcat, TailcatStatus};
 use crate::talk::{self, Hub};
@@ -53,7 +52,6 @@ const HEAD_POST: &[Method] = &[Method::HEAD, Method::POST];
 const PUT: &[Method] = &[Method::PUT];
 const DELETE: &[Method] = &[Method::DELETE];
 const GET_PUT: &[Method] = &[Method::GET, Method::PUT];
-const GET_POST: &[Method] = &[Method::GET, Method::POST];
 
 /// A response body.
 pub type Body = BoxBody<Bytes, Infallible>;
@@ -100,7 +98,6 @@ pub struct Shared {
   pub switch: AudioSwitch,
   pub hub: Mutex<Hub>,
   pub(crate) tailcat: Option<Weak<Tailcat>>,
-  apns: Option<Apns>,
   streams: AtomicU64,
 }
 
@@ -153,7 +150,6 @@ impl Listener {
       tcp: Arc::new(tcp),
       acceptor,
       shared: Arc::new(Shared {
-        apns: Apns::load(store.dir()),
         store,
         name: options.name,
         port,
@@ -193,16 +189,6 @@ impl Listener {
   /// Serves until the task is dropped; it never returns.
   pub async fn serve(self) {
     tracing::info!(port = self.shared.port, "listening for paired devices");
-    let notifications = async {
-      if let Some(apns) = &self.shared.apns {
-        apns.run(&self.shared.store, self.shared.conversation.events()).await;
-      }
-    };
-    // Dropping serve cancels the subscription and any requests still in flight.
-    tokio::join!(self.accept(), notifications);
-  }
-
-  async fn accept(&self) {
     loop {
       match self.tcp.accept().await {
         Ok((stream, peer)) => {
@@ -301,7 +287,6 @@ fn methods(path: &str, pairing_only: bool) -> Option<&'static [Method]> {
     "/v1/device" => Some(DELETE),
     "/v1/tailcat" => Some(PUT),
     "/v1/speed" => Some(GET_PUT),
-    "/v1/notifications" => Some(GET_POST),
     _ => None,
   }
 }
@@ -346,7 +331,6 @@ async fn route(
       Err(failure) => store_failure(&failure),
     },
     "/v1/tailcat" => enroll_tailcat(&shared, device.id, request.into_body()).await,
-    "/v1/notifications" => notifications(&shared, &device, request).await,
     "/v1/device" => match shared.store.unpair(&device.id) {
       Ok(()) => empty(StatusCode::NO_CONTENT),
       Err(failure) => store_failure(&failure),
@@ -354,43 +338,6 @@ async fn route(
     "/v1/speed" if method == Method::GET => speed_answer(shared.speed.speed().await, "read"),
     "/v1/speed" => set_speed(&shared, request.into_body()).await,
     _ => talk::open(shared, device, request.into_body()),
-  }
-}
-
-#[derive(Serialize)]
-struct NotificationState {
-  available: bool,
-  enabled: bool,
-}
-
-async fn notifications(shared: &Shared, device: &Device, request: Request<Incoming>) -> Response<Body> {
-  let available = device.platform == Platform::Ios && shared.apns.is_some();
-  let answer = |enabled| json(StatusCode::OK, &NotificationState { available, enabled });
-  if request.method() == Method::GET {
-    return match shared.store.notification_token(&device.id) {
-      Ok(token) => answer(token.is_some()),
-      Err(failure) => store_failure(&failure),
-    };
-  }
-  let registration = Limited::new(request.into_body(), 2048)
-    .collect()
-    .await
-    .ok()
-    .and_then(|body| serde_json::from_slice::<Registration>(&body.to_bytes()).ok());
-  let Some(Registration::Token(token)) = registration else {
-    return error(StatusCode::BAD_REQUEST, "Send a hexadecimal device token or null.");
-  };
-  let enabled = token.is_some();
-  if device.platform != Platform::Ios || (enabled && !available) {
-    return error(StatusCode::CONFLICT, "Notifications are not available for this device.");
-  }
-  match shared.store.set_notification_token(&device.id, token) {
-    Ok(true) => answer(enabled),
-    Ok(false) => error(
-      StatusCode::UNAUTHORIZED,
-      "This device is not paired with this computer.",
-    ),
-    Err(failure) => store_failure(&failure),
   }
 }
 
@@ -634,14 +581,7 @@ mod tests {
   #[test]
   fn bootstrap_allows_only_the_pairing_post_even_with_a_client_certificate() {
     assert_eq!(methods("/v1/pair", true), Some(POST));
-    for path in [
-      "/v1/pairings",
-      "/v1/talk",
-      "/v1/speed",
-      "/v1/device",
-      "/v1/tailcat",
-      "/v1/notifications",
-    ] {
+    for path in ["/v1/pairings", "/v1/talk", "/v1/speed", "/v1/device", "/v1/tailcat"] {
       assert!(methods(path, true).is_none());
     }
   }

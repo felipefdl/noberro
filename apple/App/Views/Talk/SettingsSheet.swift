@@ -1,7 +1,7 @@
 import NoberroKit
 import SwiftUI
 
-/// Connection, notification, and speaking speed choices save immediately. Save applies only to edited addresses.
+/// Connection and speaking speed save immediately. Save applies only to edited addresses.
 struct SettingsSheet: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
@@ -26,11 +26,6 @@ struct SettingsSheet: View {
           Text(model.speed.saveFailure ?? SpeedSetting.footer)
             .lineLimit(2, reservesSpace: true)
             .accessibilityIdentifier("speedFooter")
-        }
-
-        if let setting = model.selectedAlerts {
-          AgentAlertSection(setting: setting)
-            .disabled(isUnpairing || model.savingConnection)
         }
 
         if let computer = model.selected {
@@ -67,7 +62,7 @@ struct SettingsSheet: View {
               Text("Unpair")
             }
           }
-          .disabled(isUnpairing || model.savingConnection || model.selectedAlerts?.saving == true)
+          .disabled(isUnpairing || model.savingConnection)
           .accessibilityIdentifier("unpair")
         } footer: {
           Text("To talk again after unpairing, pair with a new code.")
