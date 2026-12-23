@@ -7,7 +7,8 @@
 set -euo pipefail
 
 version=${1:?usage: vendor-opus.sh <version>}
-target="$(cd "$(dirname "$0")/.." && pwd)/NoberroKit/Sources/COpus"
+apple=$(cd "$(dirname "$0")/.." && pwd)
+target="$apple/NoberroKit/Sources/COpus"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -18,6 +19,10 @@ actual=$(shasum -a 256 "opus-$version.tar.gz" | awk '{ print $1 }')
 [ -n "$expected" ] && [ "$expected" = "$actual" ] || { echo "checksum mismatch for opus-$version.tar.gz" >&2; exit 1; }
 tar xzf "opus-$version.tar.gz"
 cd "opus-$version"
+
+# Packet lengths fit the iterator's 32-bit input length. The capped channel rate fits only after division.
+# Apply before replacing COpus so a changed upstream calculation stops the import for review.
+patch -f -F 0 -p1 < "$apple/scripts/opus-int32.patch"
 
 # The source lists of the floating-point build, read from the release's own make fragments.
 sources() {

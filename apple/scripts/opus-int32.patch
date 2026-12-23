@@ -1,0 +1,33 @@
+--- a/src/extensions.c
++++ b/src/extensions.c
+@@ -196,5 +196,5 @@
+             ext->frame = iter->repeat_frame;
+             ext->data = curr_data0 + header_size;
+-            ext->len = iter->curr_data - curr_data0 - header_size;
++            ext->len = (opus_int32)(iter->curr_data - curr_data0 - header_size);
+          }
+          return 1;
+@@ -280,5 +280,5 @@
+          iter->repeat_l = L;
+          iter->repeat_frame = iter->curr_frame + 1;
+-         iter->repeat_len = curr_data0 - iter->repeat_data;
++         iter->repeat_len = (opus_int32)(curr_data0 - iter->repeat_data);
+          iter->src_data = iter->repeat_data;
+          iter->src_len = iter->repeat_len;
+@@ -301,5 +301,5 @@
+             ext->frame = iter->curr_frame;
+             ext->data = curr_data0 + header_size;
+-            ext->len = iter->curr_data - curr_data0 - header_size;
++            ext->len = (opus_int32)(iter->curr_data - curr_data0 - header_size);
+          }
+          return 1;
+--- a/src/opus_multistream_encoder.c
++++ b/src/opus_multistream_encoder.c
+@@ -756,5 +756,6 @@
+          + coupled_ratio*nb_coupled /* stereo */
+          + nb_lfe*lfe_ratio;
+-   channel_rate = 256*(opus_int64)(bitrate - lfe_offset*nb_lfe - stream_offset*(nb_coupled+nb_uncoupled) - channel_offset*nb_normal)/total;
++   channel_rate = (opus_int32)(256*(opus_int64)(bitrate - lfe_offset*nb_lfe
++      - stream_offset*(nb_coupled+nb_uncoupled) - channel_offset*nb_normal)/total);
+ 
+    for (i=0;i<st->layout.nb_streams;i++)
