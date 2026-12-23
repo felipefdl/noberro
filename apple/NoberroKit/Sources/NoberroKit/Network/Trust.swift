@@ -80,6 +80,14 @@ final class TLSTaskDelegate: NSObject, URLSessionTaskDelegate, Sendable {
   /// The listener failed trust evaluation and the request was cancelled for it.
   var rejectedServer: Bool { rejected.withLock { $0 } }
 
+  // An HTTP redirect must never move a pinned request off its selected route.
+  func urlSession(
+    _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+    newRequest request: URLRequest
+  ) async -> URLRequest? {
+    nil
+  }
+
   func urlSession(
     _ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge
   ) async -> (URLSession.AuthChallengeDisposition, URLCredential?) {

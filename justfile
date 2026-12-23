@@ -8,6 +8,7 @@ default:
 # Format the workspace.
 fmt:
   cargo fmt --all
+  cargo fmt --manifest-path tailcat/Cargo.toml --all
 
 # Check formatting without writing.
 fmt-check:
@@ -23,7 +24,7 @@ lints-inherit:
       echo "missing [lints] workspace = true: $f" >&2
       fail=1
     fi
-  done < <(find crates -name Cargo.toml -print0)
+  done < <(find crates tailcat/helper -name Cargo.toml -print0)
   exit "$fail"
 
 # Advisories, licenses, bans, and sources.
@@ -58,6 +59,29 @@ t pkg filter:
 # Build the menu bar app as "target/release/bundle/Noberro.app" (macOS).
 app:
   crates/noberro-app/bundle/bundle.sh
+
+# Build the isolated debug helper beside the command, menu bar app and loopback example.
+tailcat:
+  cargo build --locked --manifest-path tailcat/Cargo.toml --target-dir target
+  mkdir -p target/debug/examples
+  # Replace the executable instead of overwriting a signed image macOS may still have mapped.
+  install -m 755 target/debug/noberro-tailcat{{if os() == "windows" { ".exe" } else { "" }}} target/debug/examples/
+
+# Offline checks for the helper, isolated from the app's TLS dependencies.
+[working-directory: 'tailcat']
+tailcat-check:
+  cargo fmt --all --check
+  # RUSTSEC-2026-0620: see deny.toml. The helper enforces stable Rust at compile time.
+  test "$(cargo tree --workspace --locked -i curve25519-dalek --depth 0 --prefix none)" = "curve25519-dalek v4.1.3"
+  cargo deny --workspace --locked check
+  cargo audit --ignore RUSTSEC-2026-0620
+  cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+  TZ=UTC cargo nextest run --workspace --locked --config-file ../.config/nextest.toml
+
+# Live Tailcat interop: public relays, disposable pairings, scripted voice and chat (macOS).
+tailcat-test: tailcat
+  cargo build -q -p noberro-remote --example loopback
+  cd apple/NoberroKit && TZ=UTC NOBERRO_TEST_TAILCAT=1 swift test --force-resolved-versions --filter TailcatLoopbackTests
 
 # Build the menu bar app and open it.
 run-app: app
@@ -106,7 +130,7 @@ release version:
   git push --atomic origin HEAD "v$version"
 
 # The quality gate, cheapest step first.
-check: fmt-check lints-inherit deny audit machete clippy test
+check: fmt-check lints-inherit deny audit machete clippy test tailcat-check
   @echo "quality gate passed"
 
 [working-directory: 'site']
@@ -146,7 +170,7 @@ apple-gen:
 # NoberroKit's tests on this Mac, with the integration tests against noberro-remote's loopback listener.
 apple-test:
   cargo build -q -p noberro-remote --example loopback
-  cd apple/NoberroKit && TZ=UTC swift test
+  cd apple/NoberroKit && TZ=UTC swift test --force-resolved-versions
 
 # Build every scheme for the simulators, warnings as errors.
 apple-build: apple-gen
@@ -155,7 +179,7 @@ apple-build: apple-gen
   cd apple
   for target in "Noberro:iOS Simulator" "NoberroActivity:iOS Simulator" "NoberroWatch:watchOS Simulator"; do
     xcodebuild -project Noberro.xcodeproj -scheme "${target%%:*}" -destination "generic/platform=${target#*:}" \
-      -derivedDataPath .derived -quiet build
+      -derivedDataPath .derived -onlyUsePackageVersionsFromResolvedFile -quiet build
   done
 
 # Format lint, tests, and simulator builds of the Apple side.

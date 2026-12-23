@@ -36,7 +36,7 @@ struct PairingPage: View {
           Text(backTitle == nil ? "Pair with your computer" : "Pair another computer")
             .font(.title.bold())
           Text(
-            "On your computer, run `noberro pair` in Terminal, or open Noberro's Settings and choose Devices. Then scan the code it shows."
+            "Scan the QR code on your Mac to pair your iPhone. With Tailcat enabled, you can pair from anywhere."
           )
           .font(.body)
           .foregroundStyle(.secondary)

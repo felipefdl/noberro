@@ -40,6 +40,7 @@
 //!
 //! [remote]
 //! enabled = false             # serve paired phones, watches, and cars (`noberro pair`)
+//! tailcat = false             # also accept paired iPhones over Tailcat, which can use public relays
 //! bind = "0.0.0.0:3440"
 //! hosts = ["studio.tail1234.ts.net"] # more addresses a pairing offer names first, such as a VPN's
 //!
@@ -548,6 +549,8 @@ impl Default for EndpointSettings {
 pub struct RemoteSettings {
   /// Serve paired devices while Noberro runs.
   pub enabled: bool,
+  /// Also accept paired iPhones over Tailcat while the listener is enabled.
+  pub tailcat: bool,
   /// Address and port to listen on.
   pub bind: SocketAddr,
   /// Addresses or host names a pairing offer names before the ones found on this computer, such as a VPN address.
@@ -558,6 +561,7 @@ impl Default for RemoteSettings {
   fn default() -> Self {
     Self {
       enabled: false,
+      tailcat: false,
       bind: SocketAddr::from(([0, 0, 0, 0], 3440)),
       hosts: Vec::new(),
     }
@@ -889,6 +893,8 @@ mod tests {
         keep_ready = true
         [providers.xai]
         voice = "ara"
+        [remote]
+        enabled = true
         [[mcp_servers]]
         label = "home"
         url = "http://10.0.0.2:8123/mcp"
@@ -904,6 +910,8 @@ mod tests {
       config.audio.io.noise_suppression,
       "unmentioned audio settings take the defaults"
     );
+    assert!(config.remote.enabled);
+    assert!(!config.remote.tailcat, "existing listeners stay direct-only");
     let xai = config.provider_settings();
     assert_eq!(xai.voice, "ara");
     assert_eq!(xai.model, "grok-voice-latest");
@@ -962,6 +970,8 @@ mod tests {
     config.agents.default_program = Some("codex --no-daemon".to_owned());
     config.agents.project_folders = vec!["~/Projects".to_owned(), "~/Projects/studio".to_owned()];
     config.endpoint.tools = ExternalTools::Agents;
+    config.remote.enabled = true;
+    config.remote.tailcat = true;
     config.mcp_servers.push(McpServerConfig {
       label: "files".to_owned(),
       kind: McpKind::Stdio,

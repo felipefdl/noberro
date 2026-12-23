@@ -207,6 +207,7 @@ impl SettingsView {
     self.sync_general(&config, window, cx);
     self.sync_agents(&config, window, cx);
     self.sync_instructions(&config, window, cx);
+    self.sync_pairing(cx);
     self.sync_audio(cx);
     cx.notify();
   }

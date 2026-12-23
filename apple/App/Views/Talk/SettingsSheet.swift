@@ -1,7 +1,7 @@
 import NoberroKit
 import SwiftUI
 
-/// The selected computer's name and speaking speed, its addresses, and Unpair.
+/// Connection and speaking speed save immediately. Save applies only to edited addresses.
 struct SettingsSheet: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
@@ -13,6 +13,7 @@ struct SettingsSheet: View {
   @State private var isUnpairing = false
 
   var body: some View {
+    let speedComputer = model.savingConnection ? nil : model.selected
     NavigationStack {
       Form {
         Section {
@@ -25,6 +26,11 @@ struct SettingsSheet: View {
           Text(model.speed.saveFailure ?? SpeedSetting.footer)
             .lineLimit(2, reservesSpace: true)
             .accessibilityIdentifier("speedFooter")
+        }
+
+        if let computer = model.selected {
+          ConnectionSection(
+            computerID: computer.id, mode: computer.connectionMode, isUnpairing: isUnpairing)
         }
 
         Section {
@@ -56,7 +62,7 @@ struct SettingsSheet: View {
               Text("Unpair")
             }
           }
-          .disabled(isUnpairing)
+          .disabled(isUnpairing || model.savingConnection)
           .accessibilityIdentifier("unpair")
         } footer: {
           Text("To talk again after unpairing, pair with a new code.")
@@ -67,10 +73,11 @@ struct SettingsSheet: View {
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
           Button("Cancel", role: .cancel) { dismiss() }
+            .disabled(model.savingConnection)
         }
         ToolbarItem(placement: .confirmationAction) {
           Button("Save", role: .confirm) { save() }
-            .disabled(!canSave)
+            .disabled(!canSave || model.savingConnection)
         }
       }
       .confirmationDialog(
@@ -97,12 +104,13 @@ struct SettingsSheet: View {
         Text(unpairError ?? "")
       }
     }
-    .onAppear {
+    .interactiveDismissDisabled(model.savingConnection)
+    .onChange(of: model.selected?.id, initial: true) {
+      saveError = nil
       saved = model.selected?.hosts ?? []
       rows = saved.map { HostRow(text: $0) }
     }
-    // Each time Settings opens, and again if the selected computer changes while it is open.
-    .task(id: model.selected?.id) { await model.speed.load(model.selected) }
+    .task(id: speedComputer) { await model.speed.load(speedComputer) }
   }
 
   /// The speed as a menu of the computer's choices, or why there is none, in a row of one size in every state.
@@ -117,7 +125,10 @@ struct SettingsSheet: View {
             selection: Binding {
               speed.currentChoice ?? 1
             } set: { value in
-              Task { await speed.save(value) }
+              Task {
+                guard !model.savingConnection else { return }
+                await speed.save(value)
+              }
             }
           ) {
             ForEach(speed.choices, id: \.self) { value in
@@ -126,7 +137,7 @@ struct SettingsSheet: View {
           }
           .pickerStyle(.menu)
           .labelsHidden()
-          .disabled(speed.saving != nil)
+          .disabled(speed.saving != nil || model.savingConnection)
           .opacity(speed.saving == nil ? 1 : 0)
           .accessibilityIdentifier("speedPicker")
         } else {
@@ -152,8 +163,7 @@ struct SettingsSheet: View {
     if let problem = HostList.problem(in: rows.map(\.text)), rows.map(\.text) != saved {
       return problem.message
     }
-    return
-      "Noberro tries these in order, starting with the last one that worked. Add a VPN address to talk away from home."
+    return String(localized: "Add a hostname or IP address to reach your Mac over Wi-Fi or VPN.")
   }
 
   private var canSave: Bool {

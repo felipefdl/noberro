@@ -1,6 +1,10 @@
 import Foundation
 import Security
 
+#if !os(watchOS)
+  import Tailcat
+#endif
+
 /// Which platform a device pairs as.
 public enum DevicePlatform: String, Sendable, Codable {
   case ios
@@ -115,34 +119,139 @@ public struct PairingService: Sendable {
     waiting: @escaping @Sendable () async -> Void
   ) async throws(PairingError) -> PairedLink {
     guard let publicKey = key.uncompressedPublicKey else { throw .keyCreation("the public key cannot be exported") }
+    let trust = TrustRequirement.pinned(caFingerprint: offer.caFingerprint)
+    let destination = try await PairingDestination(
+      offer: offer, platform: platform, trust: trust, store: store, requester: requester)
+    defer { withExtendedLifetime(destination) {} }
     let body = PairRequest(
-      token: offer.token, name: deviceName, platform: platform.rawValue, publicKey: publicKey.base64EncodedString())
+      token: offer.token, name: deviceName, platform: platform.rawValue, publicKey: publicKey.base64EncodedString(),
+      tailcatPublicKey: destination.tailcatPublicKey)
+    guard !Task.isCancelled else { throw .cancelled }
     let (data, host) = try await HTTPExchange.send(
       method: "POST", path: "/v1/pair", body: try PairRequest.encode(body),
-      hosts: PairedLink.normalized(offer.hosts), port: offer.port,
-      trust: .pinned(caFingerprint: offer.caFingerprint), requester: requester, localNetwork: localNetwork,
-      waiting: waiting)
+      hosts: destination.hosts, port: destination.port, trust: trust, requester: requester,
+      session: destination.session,
+      localNetwork: localNetwork, waiting: destination.tailcatPublicKey == nil ? waiting : nil)
     let response = try PairResponse.validate(data, fingerprint: offer.caFingerprint)
 
     let link = PairedLink(
       id: PairedLink.id(caFingerprint: offer.caFingerprint),
       computerName: response.server.isEmpty ? offer.computerName : response.server,
-      hosts: PairedLink.normalized(offer.hosts), port: offer.port, deviceID: response.deviceID, lastHost: host)
-    let pairing = StoredPairing(
+      hosts: offer.hosts, port: offer.port, deviceID: response.deviceID)
+    var pairing = StoredPairing(
       link: link, keyTag: tag, certificate: response.certificate, caCertificate: response.ca)
+    if destination.session == nil { pairing.link.lastHost = host }
+    #if !os(watchOS)
+      pairing.tailcat = try destination.permanentAccess(from: response)
+    #endif
     // The certificate must belong to the key this device just made.
     _ = try store.credentials(for: pairing)
 
-    let previous = try? store.pairing(link.id)
-    try store.save(pairing)
-    // Past this point the pairing is stored and its key must stay, so nothing below throws. A failed selection only
-    // leaves the selection where it was.
-    if let previous, previous.keyTag != tag {
-      try? store.deleteKey(tag: previous.keyTag)
+    try StoredPairing.mutations.withLock { _ throws(PairingError) in
+      let previous = try? store.pairing(link.id)
+      #if !os(watchOS)
+        if pairing.tailcat != nil {
+          // Keep an explicit choice, including Direct selected while this registration was in flight.
+          pairing.link.connectionMode = previous?.link.mode ?? .automatic
+        }
+      #endif
+      try store.save(pairing)
+      #if !os(watchOS)
+        store.tailcatRoutes.remove(link.id)
+      #endif
+      // Past this point the pairing is stored and its key must stay, so nothing below throws. A failed selection only
+      // leaves the selection where it was.
+      if let previous, previous.keyTag != tag {
+        try? store.deleteKey(tag: previous.keyTag)
+      }
+      try? store.setSelectedID(link.id)
     }
-    try? store.setSelectedID(link.id)
-    return link
+    return pairing.link
   }
+
+  #if !os(watchOS)
+    /// Only the first switch away from Direct on a direct-only pairing needs a connection.
+    public func setConnectionMode(_ mode: ConnectionMode, for id: PairedLink.ID) async throws(PairingError) {
+      var cancelled: StoredPairing.Enrollment?
+      defer { cancelled?.cancel() }
+      let pending = try StoredPairing.mutations.withLock {
+        state throws(PairingError) -> (String, StoredPairing.Enrollment)? in
+        guard var pairing = try store.pairing(id) else { throw .notPaired }
+        if mode == .direct {
+          cancelled = state.enrolling.removeValue(forKey: pairing.keyTag)
+        } else {
+          guard !Task.isCancelled else { throw .cancelled }
+          if let access = pairing.tailcat {
+            guard access.privateKey.count == 32, (try? TailcatClient.validate(access.address)) != nil else {
+              throw .damagedPairing
+            }
+          } else {
+            guard pairing.link.connectionMode == .direct else { throw .damagedPairing }
+            guard state.enrolling[pairing.keyTag] == nil else { throw .cancelled }
+            let task = StoredPairing.Enrollment { [pairing] in
+              do throws(PairingError) {
+                return .success(try await enroll(pairing))
+              } catch {
+                return .failure(error)
+              }
+            }
+            state.enrolling[pairing.keyTag] = task
+            return (pairing.keyTag, task)
+          }
+        }
+        if pairing.link.mode != mode {
+          pairing.link.connectionMode = mode
+          try store.save(pairing)
+          store.tailcatRoutes.remove(id)
+        }
+        return nil
+      }
+      guard let (keyTag, task) = pending else { return }
+      let result = await withTaskCancellationHandler {
+        await task.value
+      } onCancel: {
+        task.cancel()
+      }
+      try StoredPairing.mutations.withLock { state throws(PairingError) in
+        guard state.enrolling[keyTag] == task else { throw .cancelled }
+        state.enrolling[keyTag] = nil
+        guard !Task.isCancelled else { throw .cancelled }
+        guard var current = try store.pairing(id) else { throw .notPaired }
+        guard current.keyTag == keyTag else { throw .cancelled }
+        current.tailcat = try result.get()
+        current.link.connectionMode = mode
+        try store.save(current)
+        store.tailcatRoutes.remove(id)
+      }
+    }
+
+    private func enroll(_ pairing: StoredPairing) async throws(PairingError) -> StoredPairing.TailcatAccess {
+      guard let identity = try? TailcatClient.makeIdentity() else { throw .keyCreation("Tailcat") }
+      guard let body = try? JSONEncoder().encode(["public_key": identity.publicKey]) else { throw .invalidResponse }
+      let data: Data
+      do {
+        data = try await pairing.send(
+          method: "PUT", path: "/v1/tailcat", body: body, store: store,
+          requester: requester, localNetwork: localNetwork)
+      } catch .rejected(let status, _) {
+        let message =
+          switch status {
+          case 404: "Update Noberro on the computer to use Tailcat."
+          case 409: "Check that Tailcat is on at the computer and try again."
+          case 503: "Tailcat is unavailable on the computer. Try again later."
+          default: "The computer refused Tailcat setup."
+          }
+        throw .rejected(status: status, message: message)
+      } catch .unreachable {
+        throw .unreachable("Connect to the computer over the local network or VPN to set up Tailcat.")
+      }
+      struct Reply: Decodable { let address: String }
+      guard let reply = try? JSONDecoder().decode(Reply.self, from: data),
+        (try? TailcatClient.validate(reply.address)) != nil
+      else { throw .invalidResponse }
+      return .init(privateKey: identity.privateKey, address: reply.address)
+    }
+  #endif
 
   /// Every paired computer by name, for a companion device choosing one.
   func pairedComputers() throws(PairingError) -> [PairedLink] {
@@ -152,10 +261,9 @@ public struct PairingService: Sendable {
   /// Asks one paired computer for a new pairing offer for a companion device with no camera.
   public func companionOfferURI(for id: PairedLink.ID) async throws(PairingError) -> String {
     guard let pairing = try store.pairing(id) else { throw .notPaired }
-    let (link, credentials) = (pairing.link, try store.credentials(for: pairing))
-    let (data, _) = try await HTTPExchange.send(
-      method: "POST", path: "/v1/pairings", body: nil, hosts: link.orderedHosts, port: link.port,
-      trust: .anchored(credentials), requester: requester, localNetwork: localNetwork)
+    let data = try await pairing.send(
+      method: "POST", path: "/v1/pairings", body: nil, store: store,
+      requester: requester, localNetwork: localNetwork)
     guard
       let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
       let uri = object["uri"] as? String
@@ -167,15 +275,14 @@ public struct PairingService: Sendable {
   /// device counts as unpaired.
   public func unpair(_ id: PairedLink.ID) async throws(PairingError) {
     guard let pairing = try store.pairing(id) else { throw .notPaired }
-    let (link, credentials) = (pairing.link, try store.credentials(for: pairing))
     do {
-      _ = try await HTTPExchange.send(
-        method: "DELETE", path: "/v1/device", body: nil, hosts: link.orderedHosts, port: link.port,
-        trust: .anchored(credentials), requester: requester, localNetwork: localNetwork)
+      _ = try await pairing.send(
+        method: "DELETE", path: "/v1/device", body: nil, store: store,
+        requester: requester, localNetwork: localNetwork)
     } catch .rejected(status: 401, message: _) {
       // Already removed at the computer.
     }
-    try store.forgetPairing(id)
+    try store.forgetPairing(id, matching: pairing.keyTag)
   }
 }
 
@@ -184,10 +291,12 @@ struct PairRequest: Encodable {
   let name: String
   let platform: String
   let publicKey: String
+  var tailcatPublicKey: Data?
 
   enum CodingKeys: String, CodingKey {
     case token, name, platform
     case publicKey = "public_key"
+    case tailcatPublicKey = "tailcat_public_key"
   }
 
   static func encode(_ request: PairRequest) throws(PairingError) -> Data {
@@ -204,6 +313,7 @@ struct PairResponse: Equatable {
   let certificate: Data
   let ca: Data
   let server: String
+  let tailcatAddress: String?
 
   /// Decodes the `/v1/pair` answer and checks that its CA is the one the offer named.
   static func validate(_ data: Data, fingerprint: Data) throws(PairingError) -> PairResponse {
@@ -216,13 +326,17 @@ struct PairResponse: Equatable {
     else { throw .invalidResponse }
     guard sha256(ca) == fingerprint else { throw .untrustedComputer }
     guard SecCertificateCreateWithData(nil, certificate as CFData) != nil else { throw .invalidResponse }
-    return PairResponse(deviceID: deviceID, certificate: certificate, ca: ca, server: server)
+    return PairResponse(
+      deviceID: deviceID, certificate: certificate, ca: ca, server: server,
+      tailcatAddress: object["tailcat_address"] as? String)
   }
 }
 
 /// One request to one host: URLSession in the apps, a script in tests.
 protocol HostRequester: Sendable {
-  func send(_ request: URLRequest, trust: TrustRequirement) async throws(HostRequestError) -> (Data, URLResponse)
+  func send(
+    _ request: URLRequest, trust: TrustRequirement, session: URLSession?
+  ) async throws(HostRequestError) -> (Data, URLResponse)
 }
 
 enum HostRequestError: Error {
@@ -232,11 +346,15 @@ enum HostRequestError: Error {
   case failed(any Error)
 }
 
-/// Each request on a session of its own: TLS 1.3, no cache, no waiting for connectivity, and the request timeout.
+/// The Tailcat route owns its session. Each direct host attempt gets a session of its own.
 struct URLSessionHostRequester: HostRequester {
-  func send(_ request: URLRequest, trust: TrustRequirement) async throws(HostRequestError) -> (Data, URLResponse) {
-    let session = URLSession(configuration: .noberro(requestTimeout: HTTPExchange.requestTimeout))
-    defer { session.finishTasksAndInvalidate() }
+  func send(
+    _ request: URLRequest, trust: TrustRequirement, session sharedSession: URLSession?
+  ) async throws(HostRequestError) -> (Data, URLResponse) {
+    let session = sharedSession ?? URLSession(configuration: .noberro(requestTimeout: HTTPExchange.requestTimeout))
+    defer {
+      if sharedSession == nil { session.finishTasksAndInvalidate() }
+    }
     let delegate = TLSTaskDelegate(trust)
     do {
       return try await session.data(for: request, delegate: delegate)
@@ -257,17 +375,17 @@ enum HTTPExchange {
   /// the system's alert, and `waiting` is called as that wait begins.
   static func send(
     method: String, path: String, body: Data?, hosts: [String], port: UInt16, trust: TrustRequirement,
-    requester: any HostRequester = URLSessionHostRequester(), localNetwork: LocalNetworkAccess,
-    waiting: (@Sendable () async -> Void)? = nil
+    requester: any HostRequester = URLSessionHostRequester(), session: URLSession? = nil,
+    localNetwork: LocalNetworkAccess, waiting: (@Sendable () async -> Void)? = nil
   ) async throws(PairingError) -> (Data, String) {
     let exchange = Exchange(
       requester: requester, method: method, path: path, body: body, port: port, trust: trust,
-      localNetwork: localNetwork)
+      session: session, localNetwork: localNetwork)
     switch try await exchange.attempt(hosts) {
     case .answered(let data, let host):
       return (data, host)
     case .failed(let failure, let heldBack):
-      guard let waiting, failure == .localNetworkDenied else { throw failure }
+      guard session == nil, let waiting, failure == .localNetworkDenied else { throw failure }
       return try await localNetwork.waitForAccess(waiting: waiting) {
         () async throws(PairingError) -> (Data, String)? in
         switch try await exchange.attempt(heldBack) {
@@ -292,6 +410,7 @@ enum HTTPExchange {
     let body: Data?
     let port: UInt16
     let trust: TrustRequirement
+    let session: URLSession?
     let localNetwork: LocalNetworkAccess
 
     func attempt(_ hosts: [String]) async throws(PairingError) -> Outcome {
@@ -308,7 +427,7 @@ enum HTTPExchange {
         let data: Data
         let response: URLResponse
         do {
-          (data, response) = try await requester.send(request, trust: trust)
+          (data, response) = try await requester.send(request, trust: trust, session: session)
         } catch {
           if Task.isCancelled { throw .cancelled }
           // Another host may still be the computer. A host that failed trust is the failure to report otherwise,
@@ -330,6 +449,9 @@ enum HTTPExchange {
         guard (200..<300).contains(http.statusCode) else {
           throw .rejected(status: http.statusCode, message: HTTPExchange.errorMessage(data))
         }
+        #if !os(watchOS)
+          if path == "/v1/tailcat", http.statusCode != 200 { throw .invalidResponse }
+        #endif
         return .answered(data, host: host)
       }
       return .failed(failure, heldBack: heldBack)

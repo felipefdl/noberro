@@ -11,6 +11,7 @@ Product intent: [`VISION.md`](VISION.md). Read it before changing product behavi
 - `crates/noberro-session`: the `Session` actor, shared conversation history, voice and chat providers, tool sources, prompts, config, and secrets. See `crates/noberro-session/AGENTS.md` before changing conversation behavior, a provider, a prompt, or session tests.
 - `crates/noberro-mcp-server`: `Agents` over MCP (Streamable HTTP behind a bearer token, or stdio) and harness setup. See `crates/noberro-mcp-server/AGENTS.md`.
 - `crates/noberro-remote`: paired devices: the private CA, pairing, and the TLS HTTP/2 listener the Apple apps talk to. See `crates/noberro-remote/AGENTS.md` before changing pairing, the listener, a wire message, or the wire audio.
+- `tailcat/`: a separate Cargo workspace for the optional paired-device tunnel. See `tailcat/AGENTS.md` before changing the Mac helper or its pipes.
 - `crates/noberro-cli`: the `noberro` binary. See `crates/noberro-cli/AGENTS.md`.
 - `crates/noberro-app`: the macOS menu bar app (GPUI) and its packaging and self-update. See `crates/noberro-app/AGENTS.md` before touching the app, its `bundle/` scripts, or the updater.
 - `apple/`: the iPhone app (with CarPlay and a Live Activity) and the Apple Watch app over the Swift package `apple/NoberroKit`. See `apple/AGENTS.md` before any Swift or Xcode change.

@@ -1,5 +1,12 @@
 import Foundation
 
+#if !os(watchOS)
+  /// The route policy saved for one computer, independent of the route a stream is using.
+  public enum ConnectionMode: String, Codable, Sendable {
+    case automatic, direct, tailcat
+  }
+#endif
+
 /// A computer this device is paired with, readable without unlocking the device's identity.
 public struct PairedLink: Codable, Equatable, Sendable, Identifiable {
   /// The computer's identity: the SHA-256 fingerprint of its CA as lowercase hex. Pairing again with the same
@@ -15,6 +22,15 @@ public struct PairedLink: Codable, Equatable, Sendable, Identifiable {
   public let deviceID: String
   /// The host the last stream opened on; it is tried first.
   public internal(set) var lastHost: String?
+
+  #if !os(watchOS)
+    // No preference on a direct-only pairing or a record saved before route selection.
+    private(set) var mode: ConnectionMode?
+    public internal(set) var connectionMode: ConnectionMode {
+      get { mode ?? .direct }
+      set { mode = newValue }
+    }
+  #endif
 
   public init(
     id: String, computerName: String, hosts: [String], port: UInt16, deviceID: String, lastHost: String? = nil
@@ -36,11 +52,6 @@ public struct PairedLink: Codable, Equatable, Sendable, Identifiable {
   public var orderedHosts: [String] {
     guard let lastHost, hosts.contains(lastHost) else { return hosts }
     return [lastHost] + hosts.filter { $0 != lastHost }
-  }
-
-  /// The URL of an API path on one of the hosts, or nil when the host cannot form a URL.
-  func url(host: String, path: String) -> URL? {
-    Self.url(host: host, port: port, path: path)
   }
 
   static func url(host: String, port: UInt16, path: String) -> URL? {

@@ -45,7 +45,7 @@ brew install --cask felipefdl/tap/noberro
 Or download from [Releases](https://github.com/felipefdl/noberro/releases):
 
 - `Noberro_<version>_aarch64.dmg`: the menu bar app, signed and notarized. Open it and drag Noberro to Applications.
-- `noberro_<version>_aarch64-apple-darwin.tar.gz`: the `noberro` command, signed and notarized, with the third-party license notices. Put `noberro` somewhere on your `PATH`.
+- `noberro_<version>_aarch64-apple-darwin.tar.gz`: the signed and notarized `noberro` command and its Tailcat helper, with third-party notices. Put `noberro` on your `PATH`. To use Tailcat, keep `noberro-tailcat` in the same directory.
 
 To build either one yourself, see [Build from source](#build-from-source).
 
@@ -157,7 +157,7 @@ If you correct a prompt you already sent, Noberro sends the replacement to the o
 
 ## Paired devices
 
-The iPhone and Apple Watch apps connect to the computer on the local network or over a VPN. The providers, tools and agents stay on the computer. Voice travels as Opus so a watch connected through its phone over Bluetooth can keep up. Update the computer and Apple apps together: they must speak the same protocol.
+The iPhone and Apple Watch apps connect to the computer over the local network or a VPN. On iPhone, you can also [use Tailcat](#try-tailcat-on-iphone) to pair and connect over cellular. The providers, tools and agents stay on the computer. Voice travels as Opus so a watch connected through its phone over Bluetooth can keep up. Update the computer and Apple apps together: they must speak the same protocol.
 
 Pair a device once, from **Settings, Devices** in the menu bar app or from a terminal:
 
@@ -174,6 +174,24 @@ noberro pair --host studio.tail1234.ts.net   # name a VPN address first
 - Multiple devices can follow chat at once. Only one holds voice. While a paired device holds voice, the computer's microphone and speakers stay closed. A dropped voice stream has 20 seconds to reconnect. Chat loads the latest messages when it reconnects.
 
 The apps run on iOS 27 and watchOS 27 and are built from `apple/` with Xcode: see [apple/AGENTS.md](apple/AGENTS.md). The CarPlay scene needs Apple's entitlement for voice-based conversational apps on a real car or phone; the simulator runs without it. The wire contract is [docs/remote-protocol.md](docs/remote-protocol.md).
+
+### Try Tailcat on iPhone
+
+Tailcat is experimental and off by default. It lets an iPhone reach your Mac from another network without a VPN. Tailcat uses public relays to connect and can switch to a peer-to-peer path. Relays can see IP addresses and traffic timing, but they can't read your messages or listen to your audio.
+
+1. Build the Mac app with `just app` (stable Rust 1.100.1 or newer, CMake and `jq`). For iPhone, install Xcode and XcodeGen, run `just apple-gen`, then open `apple/Noberro.xcodeproj` in Xcode. Swift Package Manager downloads the Tailcat client. For a debug build of `noberro talk`, run `just tailcat` to put the helper next to the command.
+2. On the Mac, open **Settings > Devices**, turn on **Let paired devices connect** and **Tailcat (experimental)**, then wait for **Ready**.
+3. Click **Pair** and scan the code on your iPhone. Keep it private. It works once and expires after five minutes.
+
+A code marked **Wi-Fi or cellular** works on either network. If Tailcat is unavailable, you can still pair over your local network or VPN. Choose **New code** when Tailcat is ready if you need to pair over cellular.
+
+An iPhone paired with Tailcat starts in **Automatic**. It tries your Mac directly over Wi-Fi or VPN first and uses Tailcat if it can't reach the Mac. In **Settings > Connection**, **Connected via** shows which route chat and voice are using.
+
+Under **Mode**, choose **Direct only** to stop using Tailcat or **Tailcat only** to use only the tunnel. You can switch back to **Automatic** without pairing again. The iPhone remembers your choice for each computer, even after a restart.
+
+Already paired, or scanned a code from `noberro pair`? Choose **Automatic** while your iPhone can reach the Mac over Wi-Fi or VPN. That one-time setup doesn't require a new code. Apple Watch always connects directly. Turning off Tailcat on the Mac stops it for every phone. Unpair a phone to revoke its access.
+
+Both apps use the same [tailcat-rust](https://crates.io/crates/tailcat-rust) release. Run `just tailcat-test` on a Mac to test pairing and connecting through Tailcat with the direct route blocked. It uses public relays, temporary keys, scripted replies and synthetic audio. The regular tests don't contact Tailcat relays.
 
 ## Configuration
 
@@ -207,6 +225,7 @@ bind = "127.0.0.1:3040"
 
 [remote]
 enabled = false                  # serve paired devices
+tailcat = false                  # also accept Tailcat connections from enrolled phones
 bind = "0.0.0.0:3440"
 hosts = ["studio.tail1234.ts.net"] # addresses pairing codes name first
 
@@ -246,7 +265,7 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## Build from source
 
-You need Rust 1.100 or later, CMake with a C compiler (libopus, the audio codec of paired devices, is built from source), Xcode's command line tools, and [just](https://github.com/casey/just).
+You need stable Rust 1.100.1 or later, CMake with a C compiler (libopus, the audio codec of paired devices, is built from source), Xcode's command line tools, `jq`, and [just](https://github.com/casey/just).
 
 On Linux, where the `noberro` command and the libraries build, install the development packages they link first (Debian and Ubuntu names):
 
@@ -261,6 +280,7 @@ sudo apt-get install pkg-config clang libclang-dev libasound2-dev libgtk-3-dev l
 git clone https://github.com/felipefdl/noberro.git
 cd noberro
 cargo install --path crates/noberro-cli   # the noberro command
+cargo install --locked --path tailcat/helper  # optional helper for noberro talk
 just run-app                              # the menu bar app, as target/release/bundle/Noberro.app, then opens it
 ```
 

@@ -127,7 +127,11 @@ pub async fn try_pair(port: u16, ca: &[u8], token: &str, name: &str) -> (StatusC
 
 /// The token of an offer URI.
 pub fn token(uri: &str) -> String {
-  uri.rsplit_once("&t=").unwrap().1.to_owned()
+  uri
+    .split('&')
+    .find_map(|field| field.strip_prefix("t="))
+    .unwrap()
+    .to_owned()
 }
 
 /// A frame from the computer.

@@ -27,7 +27,7 @@ At the desk, the person says, "Ask the billing agent to fix the failed test." On
 - **The person's voice to the agents.** Text Noberro types into an agent reads as if the person typed it: a direct request in the language of that agent's conversation, carrying only what the agent does not already have, with numbers, names, and paths as the person said them. A report about the person ("The user wants...") is refused and nothing is sent. After sending, Noberro names the agent that got it, so a wrong recipient is heard at once.
 - **Agents live where the person can see them.** Every agent Noberro starts gets a tab in the Herdr window, in a space for the project it works on, and the window shows it. When the window cannot be opened, nothing starts and Noberro says why. Agents keep running after Noberro exits.
 - **Unclear means the agents; the screen only when named.** A request that is unclear is about the coding agents. Noberro looks at the screen only when the person's words name the screen, a window, or looking.
-- **The computer hosts the conversation.** It runs the tools and connects to the providers. Chat can be open on the Mac and iPhone at once. Only one device holds the microphone and speaker at a time. Apple Watch and CarPlay join by voice. Paired devices connect directly over the local network or a VPN, with mutual TLS.
+- **The computer hosts the conversation.** It runs the tools and connects to the providers. Chat can be open on the Mac and iPhone at once. Only one device holds the microphone and speaker at a time. Apple Watch and CarPlay join by voice. Paired devices use mutual TLS. Direct connections work over the local network or a VPN. With Tailcat enabled on the Mac, the same QR code also works over cellular. The iPhone prefers a direct connection and can fall back to Tailcat. Choosing Direct opts out without unpairing.
 - **Costs and data in plain view.** The desktop app keeps recent messages on the computer across restarts. Starting over clears that history and the model's context. API keys stay in the system keychain. Audio stays out of logs and history. During voice, Noberro shows duration, estimated cost when known, and how much context the model holds.
 - **Platform-agnostic, macOS first.** macOS is the first target, and no part of the design may assume it.
 
@@ -40,7 +40,7 @@ At the desk, the person says, "Ask the billing agent to fix the failed test." On
 | A screen watcher | It looks at the screen when the person asks, and only then |
 | A general-purpose chatbot | Chat is a way to direct agents, ask about the work and act on the answer |
 | A phone or watch assistant with its own logic | Paired devices are thin clients of the session on the computer |
-| A hosted service | No Noberro account or relay: the computer talks to providers with the person's own key, and paired devices reach the computer directly |
+| A hosted service | No Noberro account or Noberro relay. The computer talks to providers with the person's own key. Optional Tailcat connections can use public relays. |
 
 ## What success looks like
 

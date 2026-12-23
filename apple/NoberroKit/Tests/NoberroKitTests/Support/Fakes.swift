@@ -5,6 +5,7 @@ import Synchronization
 
 /// A talk stream the test drives: it emits the computer's events and records what the device sent.
 final class FakeChannel: TalkChannel {
+  let route: ConnectionRoute?
   let events: AsyncThrowingStream<TalkEvent, any Error>
   private let continuation: AsyncThrowingStream<TalkEvent, any Error>.Continuation
   private let record = Mutex(Record())
@@ -15,7 +16,8 @@ final class FakeChannel: TalkChannel {
     var isClosed = false
   }
 
-  init() {
+  init(route: ConnectionRoute? = nil) {
+    self.route = route
     (events, continuation) = AsyncThrowingStream.makeStream(of: TalkEvent.self, throwing: (any Error).self)
   }
 
@@ -45,8 +47,8 @@ final class FakeTransport: TalkTransport {
 
   /// Queues a channel for the next connect and returns it.
   @discardableResult
-  func willOpen() -> FakeChannel {
-    let channel = FakeChannel()
+  func willOpen(route: ConnectionRoute? = nil) -> FakeChannel {
+    let channel = FakeChannel(route: route)
     queue.withLock { $0.append(.success(channel)) }
     return channel
   }

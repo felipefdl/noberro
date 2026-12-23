@@ -81,10 +81,13 @@ cp "target/$target/release/noberro" "$cli/noberro"
 codesign --force --options runtime --timestamp --entitlements "$entitlements" \
   --sign "$NOBERRO_SIGNING_IDENTITY" --identifier git.felipefdl.noberro.cli "$cli/noberro"
 codesign --verify --strict --verbose=2 "$cli/noberro"
-ditto -c -k "$cli/noberro" "$cli/noberro.zip"
-notarize "$cli/noberro.zip"
+cp "$app/Contents/MacOS/noberro-tailcat" "$cli/"
+cp -R "$app/Contents/Resources/Tailcat" "$cli/"
+ditto -c -k "$cli" "$dist/cli.zip"
+notarize "$dist/cli.zip"
+rm "$dist/cli.zip"
 cp "$licenses" "$cli/THIRD-PARTY-LICENSES.txt"
-tar -C "$cli" -czf "$dist/noberro_${version}_${target}.tar.gz" noberro THIRD-PARTY-LICENSES.txt
+tar -C "$cli" -czf "$dist/noberro_${version}_${target}.tar.gz" noberro noberro-tailcat Tailcat THIRD-PARTY-LICENSES.txt
 rm -rf "$cli"
 
 ls -l "$dist"

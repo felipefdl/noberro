@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import Synchronization
 
 /// A pairing as stored: the link, the private key's tag, the device certificate, and the CA (both DER).
 struct StoredPairing: Codable, Equatable {
@@ -7,11 +8,31 @@ struct StoredPairing: Codable, Equatable {
   var keyTag: String
   var certificate: Data
   var caCertificate: Data
+  #if !os(watchOS)
+    struct TailcatAccess: Codable, Equatable {
+      let privateKey: Data
+      let address: String
+    }
+    var tailcat: TailcatAccess?
+    typealias Enrollment = Task<Result<TailcatAccess, PairingError>, Never>
+  #endif
+
+  // Serialize read-modify-write across the services sharing the keychain. Never held over a network request.
+  static let mutations = Mutex(Mutations())
+  struct Mutations {
+    #if !os(watchOS)
+      // One enrollment per device key. A removed task can no longer commit its result.
+      var enrolling: [String: Enrollment] = [:]
+    #endif
+  }
 }
 
 /// Where a device keeps its pairings, their keys, and which computer is selected: `DeviceKeychain` in the apps,
 /// memory in tests that cannot reach a keychain. One pairing per computer, keyed by `link.id`.
 protocol PairingStore: Sendable {
+  #if !os(watchOS)
+    var tailcatRoutes: TailcatRoutes { get }
+  #endif
   /// Every pairing, in no particular order. A record that cannot be read is left out.
   func pairings() throws(PairingError) -> [StoredPairing]
   func pairing(_ id: PairedLink.ID) throws(PairingError) -> StoredPairing?
@@ -61,20 +82,28 @@ extension PairingStore {
   func replaceHosts(_ hosts: [String], for id: PairedLink.ID) throws(PairingError) {
     let hosts = PairedLink.normalized(hosts)
     guard !hosts.isEmpty else { throw .noHosts }
-    guard var pairing = try self.pairing(id) else { throw .notPaired }
-    pairing.link.hosts = hosts
-    try save(pairing)
+    try StoredPairing.mutations.withLock { _ throws(PairingError) in
+      guard var pairing = try self.pairing(id) else { throw .notPaired }
+      pairing.link.hosts = hosts
+      try save(pairing)
+    }
   }
 
   /// Removes one computer's pairing and its key, and the selection when it named that computer. A record that
   /// cannot be read is removed all the same.
-  func forgetPairing(_ id: PairedLink.ID) throws(PairingError) {
-    if let pairing = try? self.pairing(id) {
-      try deleteKey(tag: pairing.keyTag)
-    }
-    try removeRecord(id)
-    if try selectedID() == id {
-      try setSelectedID(nil)
+  func forgetPairing(_ id: PairedLink.ID, matching keyTag: String? = nil) throws(PairingError) {
+    try StoredPairing.mutations.withLock { _ throws(PairingError) in
+      if let keyTag, try self.pairing(id)?.keyTag != keyTag { return }
+      #if !os(watchOS)
+        tailcatRoutes.remove(id)
+      #endif
+      if let pairing = try? self.pairing(id) {
+        try deleteKey(tag: pairing.keyTag)
+      }
+      try removeRecord(id)
+      if try selectedID() == id {
+        try setSelectedID(nil)
+      }
     }
   }
 
@@ -91,9 +120,15 @@ extension PairingStore {
 
   /// Remembers the host a stream to one computer last opened on. A failure only loses the ordering hint.
   func recordWorkingHost(_ host: String, for id: PairedLink.ID) {
-    guard var pairing = try? self.pairing(id), pairing.link.lastHost != host else { return }
-    pairing.link.lastHost = host
-    try? save(pairing)
+    StoredPairing.mutations.withLock { _ in
+      guard var pairing = try? self.pairing(id), pairing.link.lastHost != host, pairing.link.hosts.contains(host)
+      else { return }
+      #if !os(watchOS)
+        guard pairing.link.connectionMode != .tailcat else { return }
+      #endif
+      pairing.link.lastHost = host
+      try? save(pairing)
+    }
   }
 }
 

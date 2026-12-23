@@ -164,6 +164,7 @@ final class RecordingTransport: TalkTransport {
 
 final class RecordingChannel: TalkChannel {
   let events: AsyncThrowingStream<TalkEvent, any Error>
+  var route: ConnectionRoute? { inner.route }
   private let inner: any TalkChannel
   private let transport: RecordingTransport
 

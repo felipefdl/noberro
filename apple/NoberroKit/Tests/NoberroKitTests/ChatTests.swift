@@ -14,7 +14,7 @@ struct ChatTests {
   }
 
   private func connected() async throws -> (Chat, FakeChannel) {
-    let channel = transport.willOpen()
+    let channel = transport.willOpen(route: .direct)
     let chat = Chat(transport: transport, clock: clock)
     chat.connect(to: .studio)
     beginSnapshot(channel)
@@ -80,8 +80,8 @@ struct ChatTests {
 
   @Test func `a lost acknowledgement fails the send despite pings and reconnect never replays it`() async throws {
     let (chat, channel) = try await connected()
-    defer { chat.disconnect() }
-    let next = transport.willOpen()
+    #expect(chat.activeRoute == .direct)
+    let next = transport.willOpen(route: .tailcat)
     let send = Task { try await chat.send("Start a build") }
     try await eventually("the unacknowledged request") { channel.sent.last == .text("Start a build") }
     clock.advance(by: .seconds(10))
@@ -89,6 +89,7 @@ struct ChatTests {
     await settle()
     clock.advance(by: .seconds(5))
     try await eventually("the timeout") { channel.isClosed && !chat.isReady }
+    #expect(chat.activeRoute == nil)
     await #expect(throws: (any Error).self) { try await send.value }
     clock.advance(by: Conversation.retryDelay)
     beginSnapshot(next)
@@ -98,6 +99,9 @@ struct ChatTests {
     try await eventually("the recovered turn") { chat.isReady && chat.lines == [accepted] }
     #expect(chat.error == nil)
     #expect(next.sent == [.hello(.chat)])
+    #expect(chat.activeRoute == .tailcat)
+    chat.disconnect()
+    #expect(next.isClosed && chat.activeRoute == nil)
   }
 
   @Test func `switching computers cancels a pending send and ignores old events`() async throws {

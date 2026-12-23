@@ -5,7 +5,7 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -29,8 +29,9 @@ use tokio_rustls::TlsAcceptor;
 use crate::conversation::Conversation;
 use crate::offer::{Offer, OfferTarget, computer_name, offer_hosts};
 use crate::speed::{SpeedError, SpeedSetting};
-use crate::store::{Platform, Store};
+use crate::store::{Platform, Store, TailcatGrant};
 use crate::switch::AudioSwitch;
+use crate::tailcat::{Rejection, Tailcat, TailcatStatus};
 use crate::talk::{self, Hub};
 use crate::{RemoteError, pki};
 
@@ -47,6 +48,8 @@ const PAIR_BODY: usize = 16 * 1024;
 const SPEED_BODY: usize = 1024;
 
 const POST: &[Method] = &[Method::POST];
+const HEAD_POST: &[Method] = &[Method::HEAD, Method::POST];
+const PUT: &[Method] = &[Method::PUT];
 const DELETE: &[Method] = &[Method::DELETE];
 const GET_PUT: &[Method] = &[Method::GET, Method::PUT];
 
@@ -62,6 +65,8 @@ pub struct ListenerOptions {
   pub name: String,
   /// Addresses or names offers list before the ones found on this computer (`[remote] hosts`).
   pub hosts: Vec<String>,
+  /// Also accept paired phones through the adjacent Tailcat helper. Off by default.
+  pub tailcat: bool,
   /// How long a dropped stream's conversation waits for `resume`: [`RESUME_WINDOW`], by the contract.
   pub resume_window: Duration,
 }
@@ -73,6 +78,7 @@ impl ListenerOptions {
       bind,
       name: computer_name(),
       hosts: Vec::new(),
+      tailcat: false,
       resume_window: RESUME_WINDOW,
     }
   }
@@ -91,6 +97,7 @@ pub struct Shared {
   pub speed: Arc<dyn SpeedSetting>,
   pub switch: AudioSwitch,
   pub hub: Mutex<Hub>,
+  pub(crate) tailcat: Option<Weak<Tailcat>>,
   streams: AtomicU64,
 }
 
@@ -114,8 +121,9 @@ impl Shared {
 #[derive(Clone)]
 pub struct Listener {
   tcp: Arc<TcpListener>,
-  acceptor: TlsAcceptor,
-  shared: Arc<Shared>,
+  pub(crate) acceptor: TlsAcceptor,
+  pub(crate) shared: Arc<Shared>,
+  tailcat: Option<Arc<Tailcat>>,
 }
 
 impl Listener {
@@ -137,6 +145,7 @@ impl Listener {
     let tcp = TcpListener::bind(options.bind).await.map_err(listen)?;
     let local = tcp.local_addr().map_err(listen)?;
     let port = local.port();
+    let tailcat = options.tailcat.then(|| Tailcat::start(store.clone(), local));
     Ok(Self {
       tcp: Arc::new(tcp),
       acceptor,
@@ -151,9 +160,19 @@ impl Listener {
         speed,
         switch,
         hub: Mutex::new(Hub::default()),
+        tailcat: tailcat.as_ref().map(Arc::downgrade),
         streams: AtomicU64::new(0),
       }),
+      tailcat,
     })
+  }
+
+  /// Watches the optional connection separately from the direct listener.
+  pub fn tailcat_status(&self) -> tokio::sync::watch::Receiver<TailcatStatus> {
+    self.tailcat.as_ref().map_or_else(
+      || tokio::sync::watch::channel(TailcatStatus::Off).1,
+      |worker| worker.status.clone(),
+    )
   }
 
   /// Where it listens.
@@ -176,7 +195,7 @@ impl Listener {
           let shared = self.shared.clone();
           let acceptor = self.acceptor.clone();
           tokio::spawn(async move {
-            connection(shared, acceptor, stream, peer).await;
+            connection(shared, acceptor, stream, peer, None).await;
           });
         }
         Err(error) => {
@@ -212,7 +231,20 @@ fn tls(store: &Store) -> Result<TlsAcceptor, RemoteError> {
   Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
-async fn connection(shared: Arc<Shared>, acceptor: TlsAcceptor, stream: TcpStream, peer: SocketAddr) {
+/// Each connection through the temporary gateway may redeem only the offer that started it.
+pub async fn pairing_connection(shared: Arc<Shared>, acceptor: TlsAcceptor, stream: TcpStream, offer_id: Arc<str>) {
+  if let Ok(peer) = stream.peer_addr() {
+    connection(shared, acceptor, stream, peer, Some(offer_id)).await;
+  }
+}
+
+async fn connection(
+  shared: Arc<Shared>,
+  acceptor: TlsAcceptor,
+  stream: TcpStream,
+  peer: SocketAddr,
+  offer_id: Option<Arc<str>>,
+) {
   let tls = match tokio::time::timeout(HANDSHAKE_WAIT, acceptor.accept(stream)).await {
     Ok(Ok(tls)) => tls,
     Ok(Err(error)) => {
@@ -232,7 +264,8 @@ async fn connection(shared: Arc<Shared>, acceptor: TlsAcceptor, stream: TcpStrea
     .map(|cert| pki::fingerprint(cert));
   let service = service_fn(move |request| {
     let shared = shared.clone();
-    async move { Ok::<_, Infallible>(route(shared, fingerprint, request).await) }
+    let offer_id = offer_id.clone();
+    async move { Ok::<_, Infallible>(route(shared, fingerprint, request, offer_id.as_deref()).await) }
   });
   let mut builder = http2::Builder::new(TokioExecutor::new());
   builder
@@ -244,16 +277,32 @@ async fn connection(shared: Arc<Shared>, acceptor: TlsAcceptor, stream: TcpStrea
   }
 }
 
-async fn route(shared: Arc<Shared>, fingerprint: Option<[u8; 32]>, request: Request<Incoming>) -> Response<Body> {
-  let method = request.method().clone();
-  let path = request.uri().path().to_owned();
-  let allowed = match path.as_str() {
-    "/v1/pair" | "/v1/pairings" | "/v1/talk" => POST,
-    "/v1/device" => DELETE,
-    "/v1/speed" => GET_PUT,
-    _ => return error(StatusCode::NOT_FOUND, "There is nothing here."),
+fn methods(path: &str, pairing_only: bool) -> Option<&'static [Method]> {
+  if pairing_only {
+    return (path == "/v1/pair").then_some(POST);
+  }
+  match path {
+    "/v1/pair" => Some(HEAD_POST),
+    "/v1/pairings" | "/v1/talk" => Some(POST),
+    "/v1/device" => Some(DELETE),
+    "/v1/tailcat" => Some(PUT),
+    "/v1/speed" => Some(GET_PUT),
+    _ => None,
+  }
+}
+
+async fn route(
+  shared: Arc<Shared>,
+  fingerprint: Option<[u8; 32]>,
+  request: Request<Incoming>,
+  offer_id: Option<&str>,
+) -> Response<Body> {
+  let method = request.method();
+  let path = request.uri().path();
+  let Some(allowed) = methods(path, offer_id.is_some()) else {
+    return error(StatusCode::NOT_FOUND, "There is nothing here.");
   };
-  if !allowed.contains(&method) {
+  if !allowed.contains(method) {
     let methods: Vec<&str> = allowed.iter().map(Method::as_str).collect();
     return error(
       StatusCode::METHOD_NOT_ALLOWED,
@@ -261,7 +310,10 @@ async fn route(shared: Arc<Shared>, fingerprint: Option<[u8; 32]>, request: Requ
     );
   }
   if path == "/v1/pair" {
-    return pair(&shared, request.into_body()).await;
+    if method == Method::HEAD {
+      return empty(StatusCode::NO_CONTENT);
+    }
+    return pair(&shared, request.into_body(), offer_id).await;
   }
   let device = match fingerprint.map(|fingerprint| shared.store.device_by_fingerprint(&fingerprint)) {
     Some(Ok(Some(device))) => device,
@@ -273,18 +325,66 @@ async fn route(shared: Arc<Shared>, fingerprint: Option<[u8; 32]>, request: Requ
       );
     }
   };
-  match path.as_str() {
+  match path {
     "/v1/pairings" => match shared.offer(&[]) {
       Ok(offer) => json(StatusCode::OK, &OfferResponse { uri: offer.uri }),
       Err(failure) => store_failure(&failure),
     },
-    "/v1/device" => match shared.store.remove_device(&device.id) {
-      Ok(_) => empty(StatusCode::NO_CONTENT),
+    "/v1/tailcat" => enroll_tailcat(&shared, device.id, request.into_body()).await,
+    "/v1/device" => match shared.store.unpair(&device.id) {
+      Ok(()) => empty(StatusCode::NO_CONTENT),
       Err(failure) => store_failure(&failure),
     },
     "/v1/speed" if method == Method::GET => speed_answer(shared.speed.speed().await, "read"),
     "/v1/speed" => set_speed(&shared, request.into_body()).await,
     _ => talk::open(shared, device, request.into_body()),
+  }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TailcatRequest {
+  public_key: String,
+}
+
+#[derive(Serialize)]
+struct TailcatResponse {
+  address: String,
+}
+
+fn tailcat_key(encoded: &str) -> Option<[u8; 32]> {
+  let mut key = [0; 32];
+  let length = STANDARD.decode_slice(encoded, &mut key).ok()?;
+  (length == key.len() && key != [0; 32]).then_some(key)
+}
+
+async fn enroll_tailcat(shared: &Shared, id: String, body: Incoming) -> Response<Body> {
+  let key = Limited::new(body, 1024)
+    .collect()
+    .await
+    .ok()
+    .and_then(|body| serde_json::from_slice::<TailcatRequest>(&body.to_bytes()).ok())
+    .and_then(|request| tailcat_key(&request.public_key));
+  let Some(key) = key else {
+    return error(
+      StatusCode::BAD_REQUEST,
+      "public_key must be a nonzero 32-byte key in standard base64.",
+    );
+  };
+  let Some(worker) = &shared.tailcat else {
+    return error(StatusCode::CONFLICT, "Tailcat is off on this computer.");
+  };
+  match Tailcat::enroll(worker, id, key).await {
+    Ok(address) => json(StatusCode::OK, &TailcatResponse { address }),
+    Err(Rejection::Conflict) => error(StatusCode::CONFLICT, "This device cannot use that Tailcat key."),
+    Err(Rejection::Unpaired) => error(
+      StatusCode::UNAUTHORIZED,
+      "This device is not paired with this computer.",
+    ),
+    Err(Rejection::Unavailable) => error(
+      StatusCode::SERVICE_UNAVAILABLE,
+      "Tailcat is unavailable on this computer.",
+    ),
   }
 }
 
@@ -343,6 +443,13 @@ struct PairRequest {
   name: String,
   platform: Platform,
   public_key: String,
+  #[serde(default, deserialize_with = "provided_key")]
+  tailcat_public_key: Option<String>,
+}
+
+// Only an absent key requests direct pairing. An explicit null must not silently spend an offer.
+fn provided_key<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<String>, D::Error> {
+  String::deserialize(value).map(Some)
 }
 
 #[derive(Serialize)]
@@ -351,6 +458,8 @@ struct PairResponse {
   certificate: String,
   ca: String,
   server: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  tailcat_address: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -363,7 +472,7 @@ struct ErrorResponse<'a> {
   error: &'a str,
 }
 
-async fn pair(shared: &Shared, body: Incoming) -> Response<Body> {
+async fn pair(shared: &Shared, body: Incoming, offer_id: Option<&str>) -> Response<Body> {
   let Ok(body) = Limited::new(body, PAIR_BODY).collect().await else {
     return error(
       StatusCode::BAD_REQUEST,
@@ -382,19 +491,54 @@ async fn pair(shared: &Shared, body: Incoming) -> Response<Body> {
   let Ok(point) = STANDARD.decode(request.public_key.trim()) else {
     return error(StatusCode::BAD_REQUEST, "public_key must be standard base64.");
   };
+  let (grant, enrollment) = if let Some(encoded) = request.tailcat_public_key {
+    let Some(key) = tailcat_key(&encoded) else {
+      return error(
+        StatusCode::BAD_REQUEST,
+        "tailcat_public_key must be a nonzero 32-byte key in standard base64.",
+      );
+    };
+    let Some(worker) = &shared.tailcat else {
+      return error(StatusCode::CONFLICT, "Tailcat is off on this computer.");
+    };
+    let Some(address) = Tailcat::invitation(worker) else {
+      return error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Tailcat is unavailable on this computer.",
+      );
+    };
+    (Some(TailcatGrant { key, offer_id }), Some((worker, address)))
+  } else if offer_id.is_some() {
+    return error(
+      StatusCode::BAD_REQUEST,
+      "Pairing through Tailcat requires tailcat_public_key.",
+    );
+  } else {
+    (None, None)
+  };
   match shared
     .store
-    .pair(&request.token, &request.name, request.platform, &point)
+    .register(&request.token, &request.name, request.platform, &point, grant)
   {
-    Ok(pairing) => json(
-      StatusCode::OK,
-      &PairResponse {
-        device_id: pairing.device.id.clone(),
-        certificate: STANDARD.encode(&pairing.certificate),
-        ca: STANDARD.encode(&pairing.ca),
-        server: shared.name.clone(),
-      },
-    ),
+    Ok(pairing) => {
+      let tailcat_address = if let Some((worker, address)) = enrollment {
+        Tailcat::refresh(worker).await;
+        Some(address)
+      } else {
+        None
+      };
+      json(
+        StatusCode::OK,
+        &PairResponse {
+          device_id: pairing.device.id,
+          certificate: STANDARD.encode(&pairing.certificate),
+          ca: STANDARD.encode(&pairing.ca),
+          server: shared.name.clone(),
+          tailcat_address,
+        },
+      )
+    }
+    Err(RemoteError::TailcatConflict) => error(StatusCode::CONFLICT, "This device cannot use that Tailcat key."),
     Err(RemoteError::Forbidden(message)) => error(StatusCode::FORBIDDEN, &message),
     Err(RemoteError::Malformed(message)) => error(StatusCode::BAD_REQUEST, &message),
     Err(failure) => store_failure(&failure),
@@ -428,4 +572,17 @@ fn empty(status: StatusCode) -> Response<Body> {
   let mut response = Response::new(Full::new(Bytes::new()).boxed());
   *response.status_mut() = status;
   response
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn bootstrap_allows_only_the_pairing_post_even_with_a_client_certificate() {
+    assert_eq!(methods("/v1/pair", true), Some(POST));
+    for path in ["/v1/pairings", "/v1/talk", "/v1/speed", "/v1/device", "/v1/tailcat"] {
+      assert!(methods(path, true).is_none());
+    }
+  }
 }

@@ -16,8 +16,15 @@ public protocol TalkTransport: Sendable {
   func connect(_ start: HelloStart, to computer: PairedLink.ID) async throws -> any TalkChannel
 }
 
+/// The path actually carrying a stream, independent of the user's connection preference.
+public enum ConnectionRoute: Sendable, Equatable {
+  case direct
+  case tailcat
+}
+
 /// One open talk stream.
 public protocol TalkChannel: Sendable {
+  var route: ConnectionRoute? { get }
   /// What the computer sends, in order. It finishes when the stream ends and throws when it fails.
   var events: AsyncThrowingStream<TalkEvent, any Error> { get }
   /// Queues a message frame to the computer.
@@ -27,6 +34,10 @@ public protocol TalkChannel: Sendable {
   func sendAudio(_ pcm: Data)
   /// Ends the request body and the stream. `events` finishes.
   func close()
+}
+
+extension TalkChannel {
+  public var route: ConnectionRoute? { nil }
 }
 
 /// Why a talk stream could not open or broke.
@@ -57,32 +68,54 @@ public enum TalkError: Error, Equatable, LocalizedError {
 }
 
 /// The transport over URLSession: one bidirectional HTTP/2 stream per conversation, with the device's client
-/// certificate and the stored CA as the only anchor. Hosts are tried in order, the last one that worked first.
+/// certificate and the stored CA as the only anchor. Automatic selects one destination before sending `hello`.
 public struct URLSessionTalkTransport: TalkTransport {
+  typealias Open = @Sendable (URL, HelloStart, Duration, PairedRoute) async throws -> any TalkChannel
+
   private let store: any PairingStore
   private let connectTimeout: Duration
   private let localNetwork: LocalNetworkAccess
+  private let requester: any HostRequester
+  private let open: Open
 
   public init(keychain: DeviceKeychain = DeviceKeychain(), connectTimeout: Duration = .seconds(5)) {
     self.init(store: keychain, connectTimeout: connectTimeout)
   }
 
-  init(store: any PairingStore, connectTimeout: Duration = .seconds(5), localNetwork: LocalNetworkAccess = .live) {
+  init(
+    store: any PairingStore, connectTimeout: Duration = .seconds(5), localNetwork: LocalNetworkAccess = .live,
+    requester: any HostRequester = URLSessionHostRequester(),
+    open: @escaping Open = { try await TalkStream.open(url: $0, hello: $1, timeout: $2, route: $3) }
+  ) {
     self.store = store
     self.connectTimeout = connectTimeout
     self.localNetwork = localNetwork
+    self.requester = requester
+    self.open = open
   }
 
   public func connect(_ start: HelloStart, to computer: PairedLink.ID) async throws -> any TalkChannel {
     guard let pairing = try store.pairing(computer) else { throw PairingError.notPaired }
-    let credentials = try store.credentials(for: pairing)
+    let route: PairedRoute
+    do {
+      route = try await PairedRoute(pairing, store: store, requester: requester, forStream: true)
+    } catch PairingError.untrustedComputer {
+      throw TalkError.untrustedComputer
+    } catch PairingError.rejected(let status, let message) {
+      throw TalkError.rejected(status: status, message: message)
+    } catch PairingError.unreachable(let message) {
+      // Chat and voice can retry a failed route, but not a broken pairing.
+      throw TalkError.unreachable(message)
+    } catch PairingError.cancelled {
+      throw CancellationError()
+    }
     var failure: any Error = TalkError.unreachable("No address of the computer answered.")
-    for host in pairing.link.orderedHosts {
-      guard let url = pairing.link.url(host: host, path: "/v1/talk") else { continue }
+    for host in route.hosts {
+      guard let url = PairedLink.url(host: host, port: route.port, path: "/v1/talk") else { continue }
+      try Task.checkCancellation()
       do {
-        let stream = try await TalkStream.open(
-          url: url, hello: start, credentials: credentials, timeout: connectTimeout)
-        store.recordWorkingHost(host, for: computer)
+        let stream = try await open(url, start, connectTimeout, route)
+        if route.kind == .direct { store.recordWorkingHost(host, for: computer) }
         return stream
       } catch let error as TalkError {
         // A computer that answered with an error status gives the same answer on any address.

@@ -10,7 +10,7 @@ The iPhone app (with its CarPlay scene, Live Activity, and Control Center contro
 - `Watch/`: `App/` (`WatchModel`, `TestLaunch`, `Views/`), `Widget/`, `Tests/`, `UITests/`.
 - `SharedIntents/`: compiled into the iPhone app, its extension, and the watch app.
 - `AppTests/`, `AppUITests/`, `LoopbackTests/`: hosted in the iOS app; `LoopbackTests/` holds what needs the real keychain and audio session.
-- `project.yml`: the XcodeGen spec. The `.xcodeproj` and the targets' `Info.plist` files are generated and gitignored, so Info.plist keys, entitlements, and build settings change in `project.yml`.
+- `project.yml`: the XcodeGen spec. Set Info.plist keys, entitlements and build settings here. The Xcode project and target Info.plists are generated and gitignored.
 - `Config.xcconfig` includes the gitignored `Local.xcconfig` (`DEVELOPMENT_TEAM` for device builds); simulator builds need no signing. `ci_scripts/ci_post_clone.sh` generates the project and `Local.xcconfig` in Xcode Cloud.
 
 ## Conventions
@@ -18,9 +18,11 @@ The iPhone app (with its CarPlay scene, Live Activity, and Control Center contro
 - Deployment targets are iOS 27.0 and watchOS 27.0 only: no availability checks, no deprecated APIs. Check version-sensitive APIs in the Xcode SDK headers and `.swiftinterface` files (interruptions are `AVAudioSession.didBecomeInactive` and `.resumptionRecommendation`, the older notification is deprecated in 27).
 - A change to a `/v1/talk` message or frame follows the steps in `crates/noberro-remote/AGENTS.md`: the contract and both sides move together, and the protocol version too when an older peer cannot read the change.
 - Swift 6 language mode with complete strict concurrency and warnings as errors. App targets default to main actor isolation; the package does not and marks UI-facing types `@MainActor`.
-- The only third-party code is libopus, vendored by `apple/scripts/vendor-opus.sh <version>` against Xiph's published SHA-256 (version in `Sources/COpus/VERSION`, defines in `Package.swift`, `COPYING` copied into both app bundles). It builds the same on iOS, watchOS, and macOS, so `swift test` proves what a watch runs; no maintained Swift wrapper ships a current libopus for watchOS, and AudioToolbox's Opus converter is unproven on a watch.
+- libopus is vendored by `apple/scripts/vendor-opus.sh <version>` against Xiph's published SHA-256 (version in `Sources/COpus/VERSION`, defines in `Package.swift`, `COPYING` copied into both app bundles). It builds the same on iOS, watchOS, and macOS, so `swift test` proves what a watch runs.
+- Keep the `tailcat-rust` Swift package on the same release as the Mac helper. `PairedRoute` retains the tunnel and, on iOS, the shared path monitor for the entire request or stream.
+- When updating a package, run `swift package --package-path apple/NoberroKit resolve` and include `apple/NoberroKit/Package.resolved`. Xcode 27 uses that lock for the local package's dependencies. `just apple-check` requires the pin for both SwiftPM and the generated project.
 - `.swift-format` (2 spaces, 120 columns) with `swift format lint --strict` is part of `just apple-check`; `swift format -i -r <paths>` fixes most findings. No force unwraps, force `try`, or implicitly unwrapped optionals.
-- Transport is URLSession only, the same code on iOS and watchOS (watchOS guarantees only URLSession-level networking, TN3135). The one Network.framework use is `NWPathMonitor` in `LocalNetworkAccess`. Sessions keep `waitsForConnectivity` off so an address that does not answer fails over to the next.
+- Keep HTTP on URLSession, including over Tailcat's loopback port. Watch stays direct (TN3135). Direct sessions keep `waitsForConnectivity` off so an address that does not answer fails over to the next. In Automatic, race only pinned `HEAD /v1/pair` probes, never pairing tokens, writes or stream starts. Never replay a request on another route or save the forward's loopback address.
 - Trust is the standard evaluator, `SecPolicyCreateSSL(true, "noberro")` with the pairing CA as the only anchor; the only hand-written checks are the fingerprint comparisons the contract names.
 - Keychain items are `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` in the data protection keychain; the device key lives in the Secure Enclave when `SecureEnclave.isAvailable`.
 - Microphone audio never blocks the audio thread: `BodyWriter` drops the oldest of at most 16 waiting frames behind a 512-byte stream buffer, keeping unsent audio under half a second on a slow link, and never drops a message. A downlink packet that does not decode is skipped and still counted (`skippedAudio`), so `played` reaches what the computer sent.
@@ -34,6 +36,8 @@ The iPhone app (with its CarPlay scene, Live Activity, and Control Center contro
 - What a screen says or decides is a plain value with unit tests, and views only draw it: `ConversationWording`, `ActivityStep`, `Meter` and the rest of `App/Model/` (tested in `AppTests/`), `CarPlayPlan`, and the watch's `TalkStatus`, `TalkLook`, `Messages`, and `PairingChoice` (tested in `Watch/Tests/`).
 
 ## Tests
+
+Install Xcode and XcodeGen. The loopback tests also need CMake and Rust 1.100.1 or newer, and `just apple-loopback` uses `jq`. `just tailcat-test` opts into the live relay smoke test.
 
 - Unit and integration tests use Swift Testing with raw-identifier names; UI tests are XCTest (`XCUIApplication`). Time-dependent code takes a `Clock<Duration>`; tests drive it with `ManualClock` and the fakes in `NoberroKit/Tests/NoberroKitTests/Support/`.
 - `NoberroKit/Tests/NoberroKitTests/Loopback/` starts `noberro-remote`'s loopback listener (`target/debug/examples/loopback`, or `NOBERRO_LOOPBACK`) per test and drives the production pairing, transport, codec, and conversation code against it, with keys in `MemoryPairingStore` because `swift test` cannot reach the data protection keychain. Without the built listener they skip; `just apple-test` builds it first.

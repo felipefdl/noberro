@@ -1,5 +1,9 @@
 import Foundation
 
+#if !os(watchOS)
+  import Tailcat
+#endif
+
 /// A pairing offer: the `noberro://pair` URI shown as a QR code or handed over by a paired device.
 public struct PairingOffer: Equatable, Sendable {
   /// The computer's name, for display.
@@ -12,6 +16,10 @@ public struct PairingOffer: Equatable, Sendable {
   public let caFingerprint: Data
   /// The one-time pairing token, as written in the offer.
   public let token: String
+  #if !os(watchOS)
+    /// One-use invitation. Only the address returned over pinned TLS may be saved.
+    let tailcatInvitation: String?
+  #endif
 
   /// Parses and validates an offer URI.
   public init(uri: String) throws(PairingOfferError) {
@@ -34,6 +42,10 @@ public struct PairingOffer: Equatable, Sendable {
       throw .notAPairingOffer
     }
     let items = components.queryItems ?? []
+    var seen = Set<String>()
+    for item in items where ["v", "n", "p", "ca", "t", "tc"].contains(item.name) {
+      guard seen.insert(item.name).inserted else { throw .notAPairingOffer }
+    }
     func value(_ name: String) throws(PairingOfferError) -> String {
       guard let value = items.first(where: { $0.name == name })?.value, !value.isEmpty else {
         throw .missingField(name)
@@ -49,7 +61,7 @@ public struct PairingOffer: Equatable, Sendable {
     guard let port = UInt16(try value("p")), port > 0 else { throw .invalidPort }
     self.port = port
 
-    hosts = items.filter { $0.name == "h" }.compactMap(\.value).filter { !$0.isEmpty }
+    hosts = PairedLink.normalized(items.compactMap { $0.name == "h" ? $0.value : nil })
     guard !hosts.isEmpty else { throw .missingField("h") }
 
     guard let fingerprint = Data(base64URLUnpadded: try value("ca")), fingerprint.count == 32 else {
@@ -60,6 +72,17 @@ public struct PairingOffer: Equatable, Sendable {
     let token = try value("t")
     guard let tokenBytes = Data(base64URLUnpadded: token), tokenBytes.count == 32 else { throw .invalidToken }
     self.token = token
+
+    #if !os(watchOS)
+      if let item = items.first(where: { $0.name == "tc" }) {
+        guard let invitation = item.value, (try? TailcatClient.validate(invitation)) != nil else {
+          throw .notAPairingOffer
+        }
+        tailcatInvitation = invitation
+      } else {
+        tailcatInvitation = nil
+      }
+    #endif
   }
 }
 

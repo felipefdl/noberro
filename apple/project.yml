@@ -74,8 +74,6 @@ targets:
         NSMicrophoneUsageDescription: Noberro listens through the microphone while you talk with your computer.
         NSCameraUsageDescription: Noberro uses the camera to scan the pairing code your computer shows.
         NSLocalNetworkUsageDescription: Noberro connects to your computer on your network.
-        # The only encryption is the system's TLS, which is exempt: uploads skip the export compliance question.
-        ITSAppUsesNonExemptEncryption: false
         # The listener's certificate chains to the pairing CA, which the app pins itself (Trust.swift). For an
         # address that is not on the local network, such as a VPN's, App Transport Security would first require
         # a system-trusted chain and reject it.

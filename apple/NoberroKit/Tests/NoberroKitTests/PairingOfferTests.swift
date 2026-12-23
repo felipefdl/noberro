@@ -47,6 +47,7 @@ struct PairingOfferTests {
     (uri(port: "0"), .invalidPort),
     (uri(port: "70000"), .invalidPort),
     (uri(hosts: []), .missingField("h")),
+    (uri(hosts: ["%20%20"]), .missingField("h")),
     (uri(ca: Data(repeating: 1, count: 31).base64URLUnpadded), .invalidFingerprint),
     (uri(ca: Data(repeating: 1, count: 32).base64EncodedString()), .invalidFingerprint),
     (uri(token: "short"), .invalidToken),

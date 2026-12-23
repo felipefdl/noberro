@@ -53,7 +53,9 @@ final class ScriptedComputer: HostRequester {
   /// Every request an answer was taken for, held back or not.
   var requests: [Request] { state.withLock { $0.requests } }
 
-  func send(_ request: URLRequest, trust: TrustRequirement) async throws(HostRequestError) -> (Data, URLResponse) {
+  func send(
+    _ request: URLRequest, trust: TrustRequirement, session: URLSession?
+  ) async throws(HostRequestError) -> (Data, URLResponse) {
     guard let url = request.url, let host = url.host() else { throw .failed(URLError(.badURL)) }
     let answer = state.withLock { state -> Answer in
       state.attempts.append(host)

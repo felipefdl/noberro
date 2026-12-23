@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@v7
 
       # The workspace's rust-version: a newer stable brings lints the gate has not been run against.
-      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy, rustfmt
 
