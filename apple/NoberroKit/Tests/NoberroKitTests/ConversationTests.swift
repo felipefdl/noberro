@@ -126,6 +126,87 @@ struct ConversationTests {
     #expect(audio.flushes == 1)
   }
 
+  private static let longAnswer = TranscriptLine(
+    id: 1, role: .assistant,
+    text: """
+      The train from São Paulo arrives at noon. You have time to stop for coffee at the station before you take \
+      the bus to the museum. The last tour starts at three.
+      """, isFinal: true)
+
+  private func queueAnswer(_ line: TranscriptLine, seconds: Int, on channel: FakeChannel) async {
+    audio.isPlaybackDrained = false
+    channel.emit(.phase(.speaking))
+    channel.emit(audio: Data(count: seconds * 24_000 * 2))
+    channel.emit(.transcript(line))
+    channel.emit(.phase(.listening))
+    await settle()
+  }
+
+  @Test func `the caption and speaker follow playback after the computer finishes answering`() async throws {
+    let (conversation, channel) = await activeConversation()
+    let answer = Self.longAnswer
+    await queueAnswer(answer, seconds: 16, on: channel)
+    #expect(conversation.transcript.last == answer)
+    #expect(conversation.caption?.text.isEmpty ?? true)
+    #expect(conversation.state == .active(.speaking))
+
+    audio.playedSamples = 4 * 24_000
+    audio.levels.output = 0.25
+    await advance(clock, by: .milliseconds(100))
+    let first = try #require(conversation.caption?.text)
+    #expect(!first.isEmpty && answer.text.hasPrefix(first))
+    #expect(conversation.levels.output == 0.25)
+
+    await advance(clock, by: .seconds(1))
+    #expect(conversation.caption?.text == first)
+
+    audio.playedSamples = 12 * 24_000
+    audio.levels.output = 0.75
+    await advance(clock, by: .milliseconds(100))
+    let later = try #require(conversation.caption?.text)
+    #expect(later.hasPrefix(first) && later != first)
+    #expect(answer.text.hasPrefix(later) && later != answer.text)
+    #expect(conversation.levels.output == 0.75)
+    #expect(conversation.state == .active(.speaking))
+
+    audio.playedSamples = 16 * 24_000
+    audio.isPlaybackDrained = true
+    await advance(clock, by: .milliseconds(100))
+    #expect(conversation.caption == answer)
+    #expect(conversation.state == .active(.listening))
+  }
+
+  @Test func `cutting in discards unheard words without losing the next answer`() async throws {
+    let (conversation, channel) = await activeConversation()
+    await queueAnswer(Self.longAnswer, seconds: 16, on: channel)
+    audio.playedSamples = 4 * 24_000
+    await advance(clock, by: .milliseconds(100))
+    let heard = try #require(conversation.caption?.text)
+    #expect(!heard.isEmpty && heard != Self.longAnswer.text)
+
+    channel.emit(.flush)
+    await settle()
+    // The playback queue counts flushed samples as played.
+    audio.playedSamples = 16 * 24_000
+    audio.isPlaybackDrained = true
+    await advance(clock, by: .milliseconds(100))
+    #expect(heard.hasPrefix(conversation.caption?.text ?? ""))
+    #expect(conversation.state == .active(.listening))
+
+    let question = TranscriptLine(id: 2, role: .user, text: "Which bus?", isFinal: true)
+    channel.emit(.transcript(question))
+    await settle()
+    #expect(conversation.caption == question)
+
+    let reply = TranscriptLine(id: 3, role: .assistant, text: "Take the number seven.", isFinal: true)
+    await queueAnswer(reply, seconds: 2, on: channel)
+    #expect(conversation.caption?.text != reply.text)
+    audio.playedSamples += 2 * 24_000
+    audio.isPlaybackDrained = true
+    await advance(clock, by: .milliseconds(100))
+    #expect(conversation.caption == reply)
+  }
+
   @Test func `reports the audio setup once ready, on every change, and on every stream`() async {
     let speaker = AudioSetup(route: .speaker, hardwareRate: 48_000, outputRate: 48_000, input: .voiceProcessing)
     let airPods = AudioSetup(route: .bluetoothHFP, hardwareRate: 16_000, outputRate: 16_000, input: .voiceProcessing)
@@ -300,6 +381,8 @@ struct ConversationTests {
 
   @Test func `hanging up sends end and waits for the answer`() async {
     let (conversation, channel) = await activeConversation()
+    await queueAnswer(Self.longAnswer, seconds: 16, on: channel)
+    #expect(conversation.state == .active(.speaking))
     conversation.end()
     #expect(channel.sent.last == .end)
     await settle()

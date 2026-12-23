@@ -60,6 +60,42 @@ extension Array where Element == TranscriptLine {
   }
 }
 
+/// The current answer on the device's playback clock. A slow uplink must not stall the caption.
+struct SpokenCaption {
+  let start: UInt64
+  private(set) var line: TranscriptLine?
+  private var length = 0
+  private var shown = 0
+
+  init(start: UInt64) {
+    self.start = start
+  }
+
+  mutating func record(_ line: TranscriptLine) {
+    if self.line?.id != line.id { shown = 0 }
+    self.line = line
+    length = line.text.count
+  }
+
+  /// Return a new prefix only when another word has been heard. Until the final transcript, estimate
+  /// the remaining speech at the same 15 characters per second as the computer.
+  mutating func advance(to position: UInt64, received: UInt64) -> TranscriptLine? {
+    guard let line, position > start else { return nil }
+    let estimate = line.isFinal ? 0 : UInt64(length * PlaybackQueue.sampleRate / 15)
+    let duration = max(received - start, estimate)
+    let count = Int(UInt64(length) * (position - start) / duration)
+    guard count > shown else { return nil }
+    let text = line.text
+    var end = text.index(text.startIndex, offsetBy: count)
+    shown = count
+    while end < text.endIndex, !text[end].isWhitespace {
+      text.formIndex(after: &end)
+      shown += 1
+    }
+    return TranscriptLine(id: line.id, role: line.role, text: String(text[..<end]), isFinal: false)
+  }
+}
+
 /// A voice or chat stream that stops answering must close, even if the network never reports a failure.
 @MainActor
 final class StreamWatchdog {

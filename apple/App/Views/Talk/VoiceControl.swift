@@ -110,7 +110,7 @@ private struct VoiceCaption: View {
       .hidden()
       .frame(maxWidth: .infinity)
       .overlay(alignment: .bottom) {
-        if conversation.state.isLive, let line = conversation.transcript.last {
+        if conversation.state.isLive, let line = conversation.caption {
           // Grow upward so even a multiline reply always shows the latest words.
           Text(line.text)
             .fixedSize(horizontal: false, vertical: true)

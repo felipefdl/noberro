@@ -28,6 +28,8 @@ public final class Conversation {
   public private(set) var notice: String?
   /// The lines of this conversation, oldest first; an assistant line updates in place while it streams.
   public private(set) var transcript: [TranscriptLine] = []
+  /// The live voice line, up to the words heard so far. The transcript keeps the full text.
+  public private(set) var caption: TranscriptLine?
   /// The computer's name: the link's until the computer names itself.
   public private(set) var computerName: String?
   /// The computer of the current or last conversation; nil before the first start.
@@ -53,6 +55,8 @@ public final class Conversation {
     didSet { activeRoute = channel?.route }
   }
   @ObservationIgnored private var phase = SessionPhase.connecting
+  @ObservationIgnored private var receivedSamples: UInt64 = 0
+  @ObservationIgnored private var speech: SpokenCaption?
   @ObservationIgnored private var lastPlayedSent: UInt64 = 0
   @ObservationIgnored private var lastPlayedAt = Duration.zero
   @ObservationIgnored private var isEnding = false
@@ -90,6 +94,9 @@ public final class Conversation {
     activeTool = nil
     notice = nil
     transcript = []
+    caption = nil
+    receivedSamples = 0
+    speech = nil
     startedAt = nil
     phase = .connecting
     isEnding = false
@@ -209,6 +216,8 @@ public final class Conversation {
         state = .reconnecting
         activeTool = nil
         audio.resetPlayback()
+        receivedSamples = 0
+        speech = nil
         guard let deadline, ticker.now() < deadline else { return ConversationEnd(reason: .connectionLost) }
         if !wasReady {
           try? await ticker.sleepUntil(min(ticker.now() + Self.retryDelay, deadline))
@@ -228,9 +237,15 @@ public final class Conversation {
         watchdog.heard()
         switch event {
         case .audio(let pcm):
-          if wasReady { audio.enqueue(pcm) }
+          if wasReady {
+            audio.enqueue(pcm)
+            receivedSamples += UInt64(pcm.count / 2)
+          }
         case .skippedAudio(let samples):
-          if wasReady { audio.skip(samples) }
+          if wasReady {
+            audio.skip(samples)
+            receivedSamples += UInt64(samples)
+          }
         case .message(.ready(let version, let server)):
           guard version == remoteProtocolVersion else {
             return .ended(
@@ -283,9 +298,12 @@ public final class Conversation {
   private func apply(_ message: ServerMessage) -> ConversationEnd? {
     switch message {
     case .phase(let phase):
+      if phase == .speaking, speech == nil {
+        speech = SpokenCaption(start: audio.playedSamples)
+      }
       self.phase = phase
       if case .active = state {
-        state = .active(phase)
+        updatePlayback(at: audio.playedSamples)
         markStarted()
       }
     case .muted(let muted):
@@ -295,11 +313,32 @@ public final class Conversation {
         isMuted = muted
       }
     case .flush:
+      // A flush counts discarded samples as played. Stop the caption before that jump.
+      stopCaption()
       audio.flush()
     case .transcript(let line):
+      let newLine = transcript.last?.id != line.id
       transcript.record(line)
+      if line.role == .user {
+        stopCaption()
+        caption = line
+      } else if newLine || speech != nil {
+        // The first words can arrive before the speaking phase. A final update to a cut line
+        // belongs only in the transcript, not on the speaker's caption.
+        if speech == nil, !line.isFinal {
+          speech = SpokenCaption(start: audio.playedSamples)
+        }
+        if speech != nil {
+          speech?.record(line)
+          if newLine { caption = nil }
+        } else {
+          caption = line
+        }
+      }
     case .clear:
       transcript = []
+      stopCaption()
+      caption = nil
     case .tool(let name, let active):
       if active {
         activeTool = name
@@ -314,6 +353,26 @@ public final class Conversation {
       break
     }
     return nil
+  }
+
+  private func stopCaption() {
+    speech = nil
+    if case .active(.speaking) = state, phase != .speaking { state = .active(phase) }
+  }
+
+  /// Generation can finish seconds before the speaker does. Keep the meter on the speaker until the
+  /// last sample plays, even if there are no more messages from the computer.
+  private func updatePlayback(at position: UInt64) {
+    let playing = speech != nil && position < receivedSamples
+    let visible = phase == .listening && playing ? SessionPhase.speaking : phase
+    if state != .active(visible) { state = .active(visible) }
+    guard speech != nil else { return }
+    if !playing, phase != .speaking, speech?.line?.isFinal != false {
+      if let line = speech?.line { caption = line }
+      speech = nil
+    } else if let heard = speech?.advance(to: position, received: receivedSamples) {
+      caption = heard
+    }
   }
 
   private func forward(_ frame: Data) {
@@ -336,6 +395,7 @@ public final class Conversation {
       guard let channel else { continue }
       reportSetup(on: channel)
       let position = audio.playedSamples
+      if speech != nil { updatePlayback(at: position) }
       let now = ticker.now()
       if position != lastPlayedSent, now - lastPlayedAt >= Self.playedInterval || audio.isPlaybackDrained {
         channel.send(.played(position))
