@@ -50,6 +50,52 @@ struct TailcatLoopbackTests {
     try await phone.unpair(link.id)
   }
 
+  @Test func `switching a direct pairing to Automatic enrolls the same phone without another scan`() async {
+    var step = "starting the listener"
+    do {
+      let listener = try await LoopbackListener(arguments: ["--tailcat"])
+      defer { withExtendedLifetime(listener) {} }
+
+      // Simulate a code issued before Tailcat was enabled, so only the later PUT can authorize the phone.
+      step = "pairing directly"
+      var components = URLComponents(string: listener.firstOffer)
+      components?.queryItems?.removeAll { $0.name == "tc" }
+      guard let uri = components?.string else { throw PairingOfferError.notAPairingOffer }
+      let store = MemoryPairingStore()
+      let phone = PairingService(store: store)
+      let link = try await phone.pair(with: PairingOffer(uri: uri), deviceName: "Studio phone")
+      guard let direct = try store.pairing(link.id) else { throw PairingError.notPaired }
+      #expect(direct.link.connectionMode == .direct)
+      let startedWithoutAccess = direct.tailcat == nil
+      #expect(startedWithoutAccess)
+
+      step = "enrolling the existing pairing"
+      try await phone.setConnectionMode(.automatic, for: link.id)
+      try store.replaceHosts(["127.0.0.2"], for: link.id)
+      guard let enrolled = try store.pairing(link.id) else { throw PairingError.notPaired }
+      #expect(enrolled.link.connectionMode == .automatic)
+      let hasAccess = enrolled.tailcat != nil
+      #expect(hasAccess)
+      let sameIdentity = enrolled.link.deviceID == link.deviceID && enrolled.certificate == direct.certificate
+      #expect(sameIdentity)
+
+      step = "opening chat without a direct route"
+      let chat = Chat(transport: URLSessionTalkTransport(store: store))
+      chat.connect(to: enrolled.link)
+      defer { chat.disconnect() }
+      try await eventually("chat after enrollment", timeout: .seconds(30)) { chat.isReady }
+      #expect(chat.activeRoute == .tailcat)
+      chat.disconnect()
+
+      step = "unpairing over Tailcat"
+      try await phone.unpair(link.id)
+      let removed = try store.pairing(link.id) == nil && store.keyTags.isEmpty
+      #expect(removed)
+    } catch {
+      Issue.record("Failed while \(step) (\(type(of: error)))")
+    }
+  }
+
   @Test func `voice chat and paired requests work without a direct route`() async throws {
     let listener = try await LoopbackListener(arguments: ["--tailcat"])
     defer { withExtendedLifetime(listener) {} }

@@ -12,6 +12,10 @@
 //!   implements over its own settings.
 //! - [`AudioSwitch`]: the session's audio opener, the computer's own audio or a device's while it holds voice.
 
+// The gateway's offline tests share the integration suite's TLS client and scripted computer.
+#[cfg(all(test, unix))]
+extern crate self as noberro_remote;
+
 mod codec;
 mod conversation;
 mod frame;
@@ -60,7 +64,7 @@ pub enum RemoteError {
   #[error("This device cannot use that Tailcat key.")]
   TailcatConflict,
   /// A code that works over cellular could not be issued.
-  #[error("Tailcat isn't ready. Try again or turn it off to pair on your local network.")]
+  #[error("Tailcat isn't ready. Try again when it's connected.")]
   TailcatUnavailable,
   /// A name matches several devices.
   #[error("{0}")]

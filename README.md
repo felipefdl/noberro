@@ -181,9 +181,11 @@ Tailcat is experimental and off by default. It lets an iPhone reach your Mac fro
 
 1. Build the Mac app with `just app` (stable Rust 1.100.1 or newer, CMake and `jq`). For iPhone, install Xcode and XcodeGen, run `just apple-gen`, then open `apple/Noberro.xcodeproj` in Xcode. Swift Package Manager downloads the Tailcat client. For a debug build of `noberro talk`, run `just tailcat` to put the helper next to the command.
 2. On the Mac, open **Settings > Devices**, turn on **Let paired devices connect** and **Tailcat (experimental)**, then wait for **Ready**.
-3. Click **Pair** and scan the code on your iPhone. The same code works on Wi-Fi or cellular. Keep it private. It works once and expires after five minutes.
+3. Click **Pair** and scan the code on your iPhone. Keep it private. It works once and expires after five minutes.
 
-The iPhone starts in **Automatic**. It tries your Mac directly over Wi-Fi or VPN first and uses Tailcat if it can't reach the Mac. In **Settings > Connection**, **Connected via** shows which route chat and voice are using.
+A code marked **Wi-Fi or cellular** works on either network. If Tailcat is unavailable, you can still pair over your local network or VPN. Choose **New code** when Tailcat is ready if you need to pair over cellular.
+
+An iPhone paired with Tailcat starts in **Automatic**. It tries your Mac directly over Wi-Fi or VPN first and uses Tailcat if it can't reach the Mac. In **Settings > Connection**, **Connected via** shows which route chat and voice are using.
 
 Under **Mode**, choose **Direct only** to stop using Tailcat or **Tailcat only** to use only the tunnel. You can switch back to **Automatic** without pairing again. The iPhone remembers your choice for each computer, even after a restart.
 

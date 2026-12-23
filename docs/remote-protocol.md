@@ -35,7 +35,9 @@ noberro://pair?v=3&n=Studio&p=3440&h=192.168.1.20&h=studio.local&ca=<fingerprint
 | `t` | One-time pairing token, 32 random bytes, base64url without padding. It expires 5 minutes after it is made and is spent by the first successful pairing. |
 | `tc` | Optional, once only. A percent-encoded compact Tailcat invitation to a temporary server for this code. |
 
-The offer carries no long-lived secret. When Tailcat is enabled, the Mac's Pair button starts a separate server with a fresh identity and preshared key. Its only destination is a loopback listener that accepts `POST /v1/pair` for this offer alone, on virtual port `p`. Spending the token by either route closes enrollment. Replacing or closing the code, losing the server, or turning off Tailcat retires the pending offer. CLI and companion offers omit `tc`.
+The offer carries no long-lived secret. With Tailcat enabled, the Mac's Pair button tries to start a separate server with a fresh identity and preshared key. Its only destination is a loopback listener that accepts `POST /v1/pair` for this offer alone, on virtual port `p`. Spending the token by either route closes enrollment. Replacing or closing the code, losing the server, or turning off Tailcat retires the pending Tailcat offer.
+
+If Tailcat isn't ready or the temporary server can't start, the Mac issues a direct offer and labels the code for local network or VPN use only. As with CLI and companion offers, it omits `tc`. A code doesn't gain a new route when Tailcat comes online.
 
 ## HTTP API
 
@@ -77,7 +79,7 @@ Makes a new pairing offer, for a companion device with no camera. Response `200`
 
 ### `DELETE /v1/device` (client certificate)
 
-The device unpairs itself. Response `204`.
+The device unpairs itself. Response `204`. Removing a device here or on the computer revokes its certificate and removes its saved Tailcat access immediately. A running tunnel has a short window to deliver the `204` or the `removed` stream message. It doesn't authorize further requests.
 
 ### `PUT /v1/tailcat` (client certificate)
 

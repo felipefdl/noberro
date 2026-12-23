@@ -42,7 +42,7 @@ enum Pairing {
   /// A code is being made.
   Making,
   /// A code is shown until it expires or a device pairs with it.
-  Showing { qr: QrMatrix, until: String },
+  Showing { qr: QrMatrix, instructions: SharedString },
   /// A device paired with the code.
   Paired(String),
   /// The code expired unused.
@@ -204,8 +204,16 @@ impl SettingsView {
             .to_zoned_datetime(TimeZone::system())
             .strftime("%H:%M")
             .to_string();
+          let instructions = if code.uses_tailcat() {
+            format!("Scan on Wi-Fi or cellular before {until}.")
+          } else {
+            format!("Local network or VPN only. Scan before {until}.")
+          };
           let shown = this.update(cx, |view, cx| {
-            view.devices.pairing = Pairing::Showing { qr, until };
+            view.devices.pairing = Pairing::Showing {
+              qr,
+              instructions: instructions.into(),
+            };
             cx.notify();
           });
           if shown.is_err() {
@@ -338,11 +346,10 @@ impl SettingsView {
       ),
     );
     let listening = matches!(model.remote_status(), RemoteStatus::Listening(_));
-    let ready = listening && (!config.remote.tailcat || model.tailcat_status() == TailcatStatus::Ready);
     let connection = ui::group(
       "Remote access",
       Some("With Tailcat off, pair over your local network or VPN. Apple Watch always connects directly.".into()),
-      vec![connect, tailcat, self.pair_block(this, enabled, ready, cx)],
+      vec![connect, tailcat, self.pair_block(this, enabled, listening, cx)],
       cx,
     );
     let addresses = ui::group("Network", None, vec![self.hosts_block(this, cx)], cx);
@@ -407,10 +414,7 @@ impl SettingsView {
 
   fn pair_block(&self, this: &WeakEntity<Self>, enabled: bool, ready: bool, cx: &App) -> AnyElement {
     let (text, tone): (SharedString, Tone) = match (&self.devices.pairing, enabled) {
-      (Pairing::Showing { until, .. }, _) => (
-        format!("Scan once with Noberro on iPhone before {until}.").into(),
-        Tone::Muted,
-      ),
+      (Pairing::Showing { instructions, .. }, _) => (instructions.clone(), Tone::Muted),
       (Pairing::Paired(name), _) => (format!("Paired with {name}.").into(), Tone::Good),
       (Pairing::Making, _) => ("Making a code".into(), Tone::Muted),
       (Pairing::Expired, _) => ("The code expired. Make a new one.".into(), Tone::Bad),

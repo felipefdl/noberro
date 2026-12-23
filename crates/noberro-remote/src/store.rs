@@ -87,12 +87,14 @@ pub struct Identity {
   pub key: Vec<u8>,
 }
 
+pub type TailcatPeers = BTreeMap<String, [u8; 32]>;
+
 #[derive(Default, Serialize, Deserialize)]
 struct Devices {
   devices: Vec<Device>,
   // Keep admission and unpairing in the same atomic write, outside the public Device record.
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-  tailcat: BTreeMap<String, [u8; 32]>,
+  tailcat: TailcatPeers,
 }
 
 impl Devices {
@@ -112,11 +114,6 @@ pub struct TailcatGrant<'a> {
   pub offer_id: Option<&'a str>,
 }
 
-struct Removed {
-  device: Device,
-  peer: Option<[u8; 32]>,
-}
-
 #[derive(Serialize, Deserialize)]
 pub struct TailcatIdentity {
   pub key: [u8; 32],
@@ -125,7 +122,7 @@ pub struct TailcatIdentity {
 }
 
 pub enum Admission {
-  Accepted(Vec<[u8; 32]>),
+  Accepted(TailcatPeers),
   Unpaired,
   Conflict,
 }
@@ -207,15 +204,15 @@ impl Store {
   /// Removes the device with id `id_or_name`, or else the one named so (ignoring case); `None` when there is none.
   /// A name that several devices share removes none and says so.
   pub fn remove_device(&self, id_or_name: &str) -> Result<Option<Device>, RemoteError> {
-    Ok(self.remove(id_or_name, true)?.map(|removed| removed.device))
+    self.remove(id_or_name, true)
   }
 
   /// A request from a device may only remove its own id, never a matching name after concurrent removal.
-  pub(crate) fn unpair(&self, id: &str) -> Result<Option<[u8; 32]>, RemoteError> {
-    Ok(self.remove(id, false)?.and_then(|removed| removed.peer))
+  pub(crate) fn unpair(&self, id: &str) -> Result<(), RemoteError> {
+    self.remove(id, false).map(|_| ())
   }
 
-  fn remove(&self, id_or_name: &str, by_name: bool) -> Result<Option<Removed>, RemoteError> {
+  fn remove(&self, id_or_name: &str, by_name: bool) -> Result<Option<Device>, RemoteError> {
     self.locked(|| {
       let mut devices = self.read::<Devices>(DEVICES)?;
       let index = if let Some(index) = devices.devices.iter().position(|device| device.id == id_or_name) {
@@ -242,10 +239,10 @@ impl Store {
         }
       };
       let removed = devices.devices.remove(index);
-      let peer = devices.tailcat.remove(&removed.id);
+      devices.tailcat.remove(&removed.id);
       self.write(DEVICES, &devices)?;
       tracing::info!(device = %removed.id, "device removed");
-      Ok(Some(Removed { device: removed, peer }))
+      Ok(Some(removed))
     })
   }
 
@@ -281,8 +278,8 @@ impl Store {
     })
   }
 
-  pub(crate) fn tailcat_peers(&self) -> Result<Vec<[u8; 32]>, RemoteError> {
-    Ok(self.read::<Devices>(DEVICES)?.tailcat.into_values().collect())
+  pub(crate) fn tailcat_peers(&self) -> Result<TailcatPeers, RemoteError> {
+    Ok(self.read::<Devices>(DEVICES)?.tailcat)
   }
 
   pub(crate) fn admit_tailcat(&self, id: &str, key: [u8; 32]) -> Result<Admission, RemoteError> {
@@ -298,7 +295,7 @@ impl Store {
         devices.tailcat.insert(id.to_owned(), key);
         self.write(DEVICES, &devices)?;
       }
-      Ok(Admission::Accepted(devices.tailcat.into_values().collect()))
+      Ok(Admission::Accepted(devices.tailcat))
     })
   }
 
@@ -613,7 +610,7 @@ mod tests {
       .pair(&token(&offer), "Jordan's iPhone", Platform::Ios, key.public_key_raw())
       .unwrap();
     assert_eq!(store.devices().unwrap(), [phone.device]);
-    assert_eq!(store.tailcat_peers().unwrap(), Vec::<[u8; 32]>::new());
+    assert!(store.tailcat_peers().unwrap().is_empty());
   }
 
   #[test]
@@ -648,7 +645,7 @@ mod tests {
       Err(RemoteError::TailcatConflict)
     ));
     assert_eq!(store.devices().unwrap(), Vec::<Device>::new());
-    assert_eq!(store.tailcat_peers().unwrap(), Vec::<[u8; 32]>::new());
+    assert!(store.tailcat_peers().unwrap().is_empty());
 
     let phone = register(&first, Some(&first.id), Platform::Ios, [1; 32]).unwrap();
     store.revoke_offer(&first.id).unwrap();
@@ -663,7 +660,7 @@ mod tests {
     ));
     let reopened = Store::new(dir.path());
     assert_eq!(reopened.devices().unwrap(), [phone.device]);
-    assert_eq!(reopened.tailcat_peers().unwrap(), [[1; 32]]);
+    assert!(reopened.tailcat_peers().unwrap().values().copied().eq([[1; 32]]));
     register(&second, None, Platform::Ios, [2; 32]).unwrap();
     assert_eq!(reopened.tailcat_peers().unwrap().len(), 2);
   }
@@ -704,7 +701,7 @@ mod tests {
       }
     }
     assert_eq!(store.devices().unwrap(), Vec::<Device>::new());
-    assert_eq!(store.tailcat_peers().unwrap(), Vec::<[u8; 32]>::new());
+    assert!(store.tailcat_peers().unwrap().is_empty());
   }
 
   #[test]
@@ -734,15 +731,15 @@ mod tests {
     let reopened = Store::new(dir.path());
     let saved = reopened.tailcat_identity().unwrap();
     assert!(identity.key == saved.key && identity.psk == saved.psk && saved.region == 3);
-    assert_eq!(reopened.tailcat_peers().unwrap(), [[1; 32]]);
+    assert_eq!(reopened.tailcat_peers().unwrap().get(&phone), Some(&[1; 32]));
     reopened.admit_tailcat(&phone, [2; 32]).unwrap();
-    assert_eq!(store.tailcat_peers().unwrap(), [[2; 32]]);
+    assert!(store.tailcat_peers().unwrap().values().copied().eq([[2; 32]]));
     store.remove_device("Jordan's iPhone").unwrap();
-    assert_eq!(reopened.tailcat_peers().unwrap(), Vec::<[u8; 32]>::new());
+    assert!(reopened.tailcat_peers().unwrap().is_empty());
     assert!(matches!(store.admit_tailcat(&phone, [1; 32]), Ok(Admission::Unpaired)));
     reopened.admit_tailcat(&other, [2; 32]).unwrap();
     store.unpair(&other).unwrap();
-    assert_eq!(reopened.tailcat_peers().unwrap(), Vec::<[u8; 32]>::new());
+    assert!(reopened.tailcat_peers().unwrap().is_empty());
   }
 
   #[test]

@@ -331,7 +331,7 @@ async fn route(
       Err(failure) => store_failure(&failure),
     },
     "/v1/tailcat" => enroll_tailcat(&shared, device.id, request.into_body()).await,
-    "/v1/device" => match Tailcat::unpair(shared.tailcat.as_ref(), &shared.store, &device.id) {
+    "/v1/device" => match shared.store.unpair(&device.id) {
       Ok(()) => empty(StatusCode::NO_CONTENT),
       Err(failure) => store_failure(&failure),
     },

@@ -17,16 +17,16 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, Buf
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, interval_at, sleep, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
-use crate::store::{Admission, TailcatIdentity};
+use crate::Store;
+use crate::store::{Admission, TailcatIdentity, TailcatPeers};
 use crate::switch::lock;
-use crate::{RemoteError, Store};
 
 const START_WAIT: Duration = Duration::from_secs(30);
 const UPDATE_WAIT: Duration = Duration::from_secs(3);
 const CHECK_PEERS: Duration = Duration::from_secs(1);
-const REPLY_WINDOW: Duration = Duration::from_millis(250);
+const REMOVAL_DRAIN: Duration = Duration::from_secs(4);
 const INITIAL_RETRY: Duration = Duration::from_secs(1);
 const MAX_RETRY: Duration = Duration::from_secs(10);
 const STABLE_RUN: Duration = Duration::from_secs(60);
@@ -64,32 +64,52 @@ struct Publication {
   address: Arc<Mutex<String>>,
 }
 
-// The store revokes the certificate and peer together. Only a phone unpairing itself needs
-// its existing tunnel long enough for the listener's 204 to clear the helper's send queue.
-#[derive(Default)]
-struct UnpairReplies(Mutex<BTreeMap<[u8; 32], Instant>>);
+// Only this running helper keeps a removed phone's tunnel briefly for `removed`, the 204
+// and a prompt retry's 401. The listener checks the store, never this transport state.
+struct HelperPeers {
+  paired: TailcatPeers,
+  draining: BTreeMap<[u8; 32], Instant>,
+}
 
-impl UnpairReplies {
-  fn remove(&self, store: &Store, id: &str) -> Result<(), RemoteError> {
-    let mut pending = lock(&self.0);
-    if let Some(peer) = store.unpair(id)? {
-      pending.insert(peer, Instant::now() + REPLY_WINDOW);
+impl HelperPeers {
+  const fn new(paired: TailcatPeers) -> Self {
+    Self {
+      paired,
+      draining: BTreeMap::new(),
     }
-    drop(pending);
-    Ok(())
   }
 
-  fn preserve(&self, active: &[[u8; 32]], next: &mut Vec<[u8; 32]>) -> Option<Instant> {
+  fn keys(&self) -> Vec<[u8; 32]> {
+    self.paired.values().chain(self.draining.keys()).copied().collect()
+  }
+
+  fn next_check(&self, poll: Instant) -> Instant {
+    self.draining.values().copied().fold(poll, Instant::min)
+  }
+
+  // Return whether the helper needs an update. Only disappearance of a device starts
+  // a drain, once. Replacing its key must drop the old one immediately.
+  fn observe(&mut self, current: TailcatPeers) -> bool {
     let now = Instant::now();
-    let mut pending = lock(&self.0);
-    pending.retain(|peer, until| *until > now && active.contains(peer));
-    // A peer snapshot can predate a simultaneous delete. Keep its deadline for the next update.
-    for peer in pending.keys() {
-      if !next.contains(peer) {
-        next.push(*peer);
+    let mut changed = false;
+    if current != self.paired {
+      for (id, key) in &self.paired {
+        if !current.contains_key(id) {
+          self.draining.insert(*key, now + REMOVAL_DRAIN);
+        }
       }
+      for (id, key) in &current {
+        if self.paired.get(id) != Some(key) {
+          // A new pairing can claim a previously removed phone's key.
+          self.draining.remove(key);
+          changed = true;
+        }
+      }
+      self.paired = current;
     }
-    pending.values().copied().min()
+    let pending = self.draining.len();
+    self.draining.retain(|_, until| *until > now);
+    changed || self.draining.len() != pending
   }
 }
 
@@ -97,7 +117,6 @@ pub struct Tailcat {
   pub status: watch::Receiver<TailcatStatus>,
   address: Arc<Mutex<String>>,
   requests: mpsc::Sender<Request>,
-  replies: Arc<UnpairReplies>,
   task: JoinHandle<()>,
 }
 
@@ -126,13 +145,8 @@ impl Tailcat {
       address: Arc::clone(&address),
     };
     let (requests, receiver) = mpsc::channel(1);
-    let replies = Arc::new(UnpairReplies::default());
-    let pending = Arc::clone(&replies);
     let task = tokio::spawn(async move {
-      if supervise(&store, target, &state, receiver, command, &pending)
-        .await
-        .is_err()
-      {
+      if supervise(&store, target, &state, receiver, command).await.is_err() {
         state.status.send_replace(TailcatStatus::Failed);
         tracing::warn!("Tailcat is unavailable; direct connections are still enabled");
       }
@@ -141,7 +155,6 @@ impl Tailcat {
       status,
       address,
       requests,
-      replies,
       task,
     })
   }
@@ -159,15 +172,6 @@ impl Tailcat {
     if Self::request(worker, Request::Refresh(reply)).is_ok() {
       let _ = result.await;
     }
-  }
-
-  pub fn unpair(worker: Option<&Weak<Self>>, store: &Store, id: &str) -> Result<(), RemoteError> {
-    if let Some(active) = worker.and_then(Weak::upgrade)
-      && *active.status.borrow() == TailcatStatus::Ready
-    {
-      return active.replies.remove(store, id);
-    }
-    store.unpair(id).map(|_| ())
   }
 
   // A long-lived HTTP/2 connection must not keep a previous listener or its helper alive.
@@ -273,7 +277,6 @@ async fn supervise(
   state: &Publication,
   mut requests: mpsc::Receiver<Request>,
   command: io::Result<Command>,
-  replies: &UnpairReplies,
 ) -> io::Result<()> {
   let mut command = child_command(command?);
   let mut delay = INITIAL_RETRY;
@@ -281,7 +284,7 @@ async fn supervise(
     let started = Instant::now();
     match command.spawn() {
       Ok(child) => {
-        if run(store, target, state, &mut requests, child, replies).await.is_ok() {
+        if run(store, target, state, &mut requests, child).await.is_ok() {
           return Ok(());
         }
       }
@@ -313,33 +316,38 @@ async fn run(
   state: &Publication,
   requests: &mut mpsc::Receiver<Request>,
   mut child: Child,
-  replies: &UnpairReplies,
 ) -> Result<(), ()> {
   let identity = store.tailcat_identity().map_err(|_| ())?;
-  let mut peers = store.tailcat_peers().map_err(|_| ())?;
-  let start = Start {
-    target,
-    identity: &identity,
-    peers: &peers,
-  };
-  let (mut pipes, ready) = Pipes::start(&mut child, &start).await?;
+  let mut peers = HelperPeers::new(store.tailcat_peers().map_err(|_| ())?);
+  let (mut pipes, ready) = Pipes::start(
+    &mut child,
+    &Start {
+      target,
+      identity: &identity,
+      peers: &peers.keys(),
+    },
+  )
+  .await?;
   store.save_tailcat_region(&identity, ready.region).map_err(|_| ())?;
   // A phone may have been removed while the helper was connecting to a relay.
   let current = store.tailcat_peers().map_err(|_| ())?;
-  if current != peers {
-    pipes.update(&current).await?;
-    peers = current;
+  if current != peers.paired {
+    peers.paired = current;
+    pipes.update(&peers.keys()).await?;
   }
-  let mut check = interval_at(Instant::now() + CHECK_PEERS, CHECK_PEERS);
+  let mut poll = Instant::now() + CHECK_PEERS;
   lock(&state.address).clone_from(&ready.address);
   state.status.send_replace(TailcatStatus::Ready);
   loop {
     let request = tokio::select! {
       _ = child.wait() => return Err(()),
-      _ = check.tick() => None,
+      () = sleep_until(peers.next_check(poll)) => {
+        poll = Instant::now() + CHECK_PEERS;
+        None
+      },
       request = requests.recv() => Some(request.ok_or(())?),
     };
-    let mut current = if let Some(Request::Enroll { id, key, .. }) = &request {
+    let current = if let Some(Request::Enroll { id, key, .. }) = &request {
       match store.admit_tailcat(id, *key).map_err(|_| ())? {
         Admission::Accepted(peers) => peers,
         rejection => {
@@ -357,12 +365,8 @@ async fn run(
     } else {
       store.tailcat_peers().map_err(|_| ())?
     };
-    if let Some(until) = replies.preserve(&peers, &mut current) {
-      check.reset_at(until);
-    }
-    if current != peers {
-      pipes.update(&current).await?;
-      peers = current;
+    if peers.observe(current) {
+      pipes.update(&peers.keys()).await?;
     }
     match request {
       Some(Request::Enroll { reply, .. }) => {
@@ -399,7 +403,7 @@ mod tests {
   }
 
   #[tokio::test(start_paused = true)]
-  async fn unpair_revokes_credentials_before_the_response_and_drains_only_the_calling_phone() {
+  async fn self_unpair_and_computer_removal_revoke_immediately_and_drain_once_per_phone() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(dir.path());
     let pair = |name, peer| {
@@ -422,23 +426,45 @@ mod tests {
     };
     let phone = pair("Phone", [1; 32]);
     let other = pair("Tablet", [2; 32]);
-    let active = store.tailcat_peers().unwrap();
-    let replies = UnpairReplies::default();
-    replies.remove(&store, &phone).unwrap();
-    store.remove_device(&other).unwrap();
-    let mut stale = active.clone();
-    assert!(replies.preserve(&active, &mut stale).is_some());
-    assert_eq!(stale, active);
-    assert_eq!(store.devices().unwrap(), []);
+    let mut peers = HelperPeers::new(store.tailcat_peers().unwrap());
+    store.unpair(&phone).unwrap();
     assert!(matches!(store.admit_tailcat(&phone, [1; 32]), Ok(Admission::Unpaired)));
-    let mut next = store.tailcat_peers().unwrap();
-    assert_eq!(next, Vec::<[u8; 32]>::new());
-    let deadline = replies.preserve(&active, &mut next).unwrap();
-    assert_eq!(next, [[1; 32]]);
-    tokio::time::sleep_until(deadline).await;
-    let mut revoked = store.tailcat_peers().unwrap();
-    assert!(replies.preserve(&next, &mut revoked).is_none());
-    assert_eq!(revoked, Vec::<[u8; 32]>::new());
+    assert!(!peers.observe(store.tailcat_peers().unwrap()));
+    let first = Instant::now() + REMOVAL_DRAIN;
+    let poll = Instant::now() + CHECK_PEERS;
+    assert_eq!(peers.next_check(poll), poll);
+
+    tokio::time::advance(Duration::from_millis(1500)).await;
+    Store::new(dir.path()).remove_device(&other).unwrap();
+    assert_eq!(store.devices().unwrap(), []);
+    assert!(matches!(store.admit_tailcat(&other, [2; 32]), Ok(Admission::Unpaired)));
+    assert!(!peers.observe(store.tailcat_peers().unwrap()));
+    let second = Instant::now() + REMOVAL_DRAIN;
+    assert_eq!(
+      HelperPeers::new(store.tailcat_peers().unwrap()).keys(),
+      Vec::<[u8; 32]>::new()
+    );
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(!peers.observe(store.tailcat_peers().unwrap()));
+    assert_eq!(peers.keys(), [[1; 32], [2; 32]]);
+    assert_eq!(peers.next_check(Instant::now() + CHECK_PEERS), first);
+    sleep_until(first).await;
+    assert!(peers.observe(store.tailcat_peers().unwrap()));
+    assert_eq!(peers.keys(), [[2; 32]]);
+    sleep_until(second).await;
+    assert!(peers.observe(store.tailcat_peers().unwrap()));
+    assert_eq!(peers.keys(), Vec::<[u8; 32]>::new());
+  }
+
+  #[test]
+  fn rotating_a_key_drops_it_immediately_even_if_reclaimed_during_a_drain() {
+    let mut peers = HelperPeers::new(TailcatPeers::from([("old".to_owned(), [1; 32])]));
+    assert!(!peers.observe(TailcatPeers::new()));
+    peers.observe(TailcatPeers::from([("new".to_owned(), [1; 32])]));
+    assert_eq!(peers.keys(), [[1; 32]]);
+    assert!(peers.observe(TailcatPeers::from([("new".to_owned(), [2; 32])])));
+    assert_eq!(peers.keys(), [[2; 32]]);
   }
 
   #[tokio::test]

@@ -10,8 +10,8 @@ use global_hotkey::GlobalHotKeyEvent;
 use noberro_mcp_server::token::TokenFile;
 use noberro_mcp_server::{McpServer, server};
 use noberro_remote::{
-  AudioSwitch, Device, Listener, ListenerOptions, OfferState, PairingCode, SpeedError, SpeedSetting, SpeedState, Store,
-  TailcatStatus, offer_hosts,
+  AudioSwitch, Device, Listener, ListenerOptions, OfferState, PairingCode, RemoteError, SpeedError, SpeedSetting,
+  SpeedState, Store, TailcatStatus, offer_hosts,
 };
 use noberro_session::audio::{self, system_audio};
 use noberro_session::config::{RemoteSettings, Speed};
@@ -429,7 +429,11 @@ async fn serve_listener(listener: Listener, generation: u64, ui: &UiSender, code
       tokio::select! {
         () = reply.closed() => {}
         result = listener.pairing_code() => {
-          let _ = reply.send(result.map_err(|error| error.to_string()));
+          let code = match result {
+            Err(RemoteError::TailcatUnavailable) => listener.direct_pairing_code(),
+            other => other,
+          };
+          let _ = reply.send(code.map_err(|error| error.to_string()));
         }
       }
     }
