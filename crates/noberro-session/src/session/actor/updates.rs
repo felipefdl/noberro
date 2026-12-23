@@ -30,11 +30,21 @@ pub(super) enum News {
   /// The digest token, not the voice connection: a decision can arrive after a hangup.
   Reviewing(u64),
   Ready(String),
+  /// The report is already a summary of a check requested by the person.
+  Timer,
 }
 
 impl Held {
+  pub(super) const fn is_timer(&self) -> bool {
+    matches!(self.news, News::Timer)
+  }
+
+  pub(super) const fn alerts(&self) -> bool {
+    self.watch || self.is_timer()
+  }
+
   pub(super) const fn ready(&self) -> bool {
-    self.watch || matches!(self.news, News::Ready(_))
+    self.alerts() || matches!(self.news, News::Ready(_))
   }
 }
 
@@ -62,28 +72,31 @@ impl Report {
     serde_json::from_str(object).ok()
   }
 
-  fn message(&self, agent: &Mention, assigned: bool) -> Option<String> {
-    match self.kind {
-      Kind::Routine => return None,
-      Kind::Completed if !assigned || agent.state != "done" => return None,
-      Kind::Completed | Kind::Decision | Kind::Blocked => {}
+  fn message(&self, agent: &Mention, assigned: bool, watch: bool) -> Option<String> {
+    if !watch {
+      match self.kind {
+        Kind::Routine => return None,
+        Kind::Completed if !assigned || agent.state != "done" => return None,
+        Kind::Completed | Kind::Decision | Kind::Blocked => {}
+      }
     }
     let text = self.summary.trim();
-    if text.is_empty() || text.chars().count() > 320 || text.contains(['\n', '\r']) {
-      return None;
-    }
-    let lower = text.to_ascii_lowercase();
-    if ["[handle ", "last said:", "finished its latest turn", "```"]
-      .iter()
-      .any(|marker| lower.contains(marker))
-      || text
-        .split(|c: char| !c.is_alphanumeric() && c != '-')
-        .any(|word| word == agent.address)
-    {
-      return None;
-    }
-    Some(text.to_owned())
+    valid_summary(agent, text).then(|| text.to_owned())
   }
+}
+
+/// A model must produce a single short message, never a pasted terminal report or internal identifier.
+pub(super) fn valid_summary(agent: &Mention, text: &str) -> bool {
+  if text.is_empty() || text.chars().count() > 320 || text.contains(['\n', '\r']) {
+    return false;
+  }
+  let lower = text.to_ascii_lowercase();
+  !["[handle ", "last said:", "finished its latest turn", "```"]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    && !text
+      .split(|c: char| !c.is_alphanumeric() && c != '-')
+      .any(|word| word == agent.address)
 }
 
 /// Only a known blocker or error justifies interrupting when the model cannot give a reliable account.
@@ -105,12 +118,16 @@ impl Actor {
     else {
       return;
     };
-    let Some(request) = self.touched.get_mut(&agent.address) else {
+    let request = self.touched.get_mut(&agent.address);
+    if !held.watch && request.is_none() {
+      held.news = News::OnRequest;
       return;
-    };
+    }
     let summary = report.and_then(|report| {
-      let message = report.message(agent, request.is_some())?;
-      if matches!(report.kind, Kind::Completed) {
+      let message = report.message(agent, request.as_ref().is_some_and(|task| task.is_some()), held.watch)?;
+      if matches!(report.kind, Kind::Completed)
+        && let Some(request) = request
+      {
         *request = None;
       }
       Some(message)

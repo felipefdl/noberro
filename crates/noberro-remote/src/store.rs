@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::RemoteError;
+use crate::apns::DeviceToken;
 use crate::offer::{Offer, OfferState, OfferTarget, uri};
 use crate::pki;
 
@@ -90,14 +91,23 @@ pub struct Identity {
 pub type TailcatPeers = BTreeMap<String, [u8; 32]>;
 
 #[derive(Default, Serialize, Deserialize)]
-struct Devices {
+struct Pairings {
   devices: Vec<Device>,
   // Keep admission and unpairing in the same atomic write, outside the public Device record.
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   tailcat: TailcatPeers,
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  notifications: BTreeMap<String, DeviceToken>,
 }
 
-impl Devices {
+impl Pairings {
+  fn paired_phone(&self, id: &str) -> bool {
+    self
+      .devices
+      .iter()
+      .any(|phone| phone.id == id && phone.platform == Platform::Ios)
+  }
+
   fn can_admit(&self, device: &Device, key: &[u8; 32]) -> bool {
     device.platform == Platform::Ios
       && *key != [0; 32]
@@ -187,7 +197,7 @@ impl Store {
 
   /// The paired devices, oldest first.
   pub fn devices(&self) -> Result<Vec<Device>, RemoteError> {
-    Ok(self.read::<Devices>(DEVICES)?.devices)
+    Ok(self.read::<Pairings>(DEVICES)?.devices)
   }
 
   /// The paired device whose certificate hashes to `fingerprint`.
@@ -214,7 +224,7 @@ impl Store {
 
   fn remove(&self, id_or_name: &str, by_name: bool) -> Result<Option<Device>, RemoteError> {
     self.locked(|| {
-      let mut devices = self.read::<Devices>(DEVICES)?;
+      let mut devices = self.read::<Pairings>(DEVICES)?;
       let index = if let Some(index) = devices.devices.iter().position(|device| device.id == id_or_name) {
         index
       } else if !by_name {
@@ -240,6 +250,7 @@ impl Store {
       };
       let removed = devices.devices.remove(index);
       devices.tailcat.remove(&removed.id);
+      devices.notifications.remove(&removed.id);
       self.write(DEVICES, &devices)?;
       tracing::info!(device = %removed.id, "device removed");
       Ok(Some(removed))
@@ -278,13 +289,56 @@ impl Store {
     })
   }
 
+  pub(crate) fn notification_devices(&self) -> Result<Vec<String>, RemoteError> {
+    Ok(self.read::<Pairings>(DEVICES)?.notifications.into_keys().collect())
+  }
+
+  /// Recheck the pairing and registration together immediately before a send.
+  pub(crate) fn notification_token(&self, id: &str) -> Result<Option<DeviceToken>, RemoteError> {
+    let mut devices = self.read::<Pairings>(DEVICES)?;
+    if !devices.paired_phone(id) {
+      return Ok(None);
+    }
+    Ok(devices.notifications.remove(id))
+  }
+
+  pub(crate) fn set_notification_token(&self, id: &str, token: Option<DeviceToken>) -> Result<bool, RemoteError> {
+    self.locked(|| {
+      let mut devices = self.read::<Pairings>(DEVICES)?;
+      if !devices.paired_phone(id) {
+        return Ok(false);
+      }
+      if devices.notifications.get(id) != token.as_ref() {
+        if let Some(token) = token {
+          devices.notifications.insert(id.to_owned(), token);
+        } else {
+          devices.notifications.remove(id);
+        }
+        self.write(DEVICES, &devices)?;
+      }
+      Ok(true)
+    })
+  }
+
+  /// A phone may have replaced its token while the request to Apple was in flight.
+  pub(crate) fn retire_notification_token(&self, id: &str, rejected: &DeviceToken) -> Result<(), RemoteError> {
+    self.locked(|| {
+      let mut devices = self.read::<Pairings>(DEVICES)?;
+      if devices.notifications.get(id) == Some(rejected) {
+        devices.notifications.remove(id);
+        self.write(DEVICES, &devices)?;
+      }
+      Ok(())
+    })
+  }
+
   pub(crate) fn tailcat_peers(&self) -> Result<TailcatPeers, RemoteError> {
-    Ok(self.read::<Devices>(DEVICES)?.tailcat)
+    Ok(self.read::<Pairings>(DEVICES)?.tailcat)
   }
 
   pub(crate) fn admit_tailcat(&self, id: &str, key: [u8; 32]) -> Result<Admission, RemoteError> {
     self.locked(|| {
-      let mut devices = self.read::<Devices>(DEVICES)?;
+      let mut devices = self.read::<Pairings>(DEVICES)?;
       let Some(device) = devices.devices.iter().find(|device| device.id == id) else {
         return Ok(Admission::Unpaired);
       };
@@ -418,7 +472,7 @@ impl Store {
         certificate_sha256: URL_SAFE_NO_PAD.encode(pki::fingerprint(&certificate)),
         paired_at: now,
       };
-      let mut devices = self.read::<Devices>(DEVICES)?;
+      let mut devices = self.read::<Pairings>(DEVICES)?;
       if let Some(grant) = tailcat {
         if !devices.can_admit(&device, &grant.key) {
           return Err(RemoteError::TailcatConflict);
@@ -598,6 +652,39 @@ mod tests {
 
   fn token(offer: &Offer) -> String {
     offer.uri.rsplit_once("&t=").unwrap().1.to_owned()
+  }
+
+  #[test]
+  fn stale_push_responses_and_revocation_cannot_register_or_displace_a_phone() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path());
+    let pair = |name, platform| {
+      let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+      let offer = store.create_offer(&target()).unwrap();
+      store
+        .pair(&token(&offer), name, platform, key.public_key_raw())
+        .unwrap()
+        .device
+        .id
+    };
+    let phone = pair("Jordan's iPhone", Platform::Ios);
+    let watch = pair("Jordan's Watch", Platform::Watchos);
+    let first = || DeviceToken::try_from("aa".repeat(32)).unwrap();
+    let second = || DeviceToken::try_from("bb".repeat(40)).unwrap();
+    assert!(!store.set_notification_token(&watch, Some(first())).unwrap());
+    assert!(store.set_notification_token(&phone, Some(first())).unwrap());
+    let reopened = Store::new(dir.path());
+    assert!(reopened.notification_token(&phone).unwrap() == Some(first()));
+    assert!(store.set_notification_token(&phone, Some(second())).unwrap());
+    reopened.retire_notification_token(&phone, &first()).unwrap();
+    assert!(store.notification_token(&phone).unwrap() == Some(second()));
+    reopened.retire_notification_token(&phone, &second()).unwrap();
+    assert_eq!(store.notification_devices().unwrap().len(), 0);
+    assert!(store.set_notification_token(&phone, Some(first())).unwrap());
+    reopened.remove_device("Jordan's iPhone").unwrap();
+    assert!(store.notification_token(&phone).unwrap().is_none());
+    assert_eq!(store.notification_devices().unwrap().len(), 0);
+    assert!(!store.set_notification_token(&phone, Some(first())).unwrap());
   }
 
   #[test]

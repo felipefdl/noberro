@@ -95,6 +95,8 @@ pub struct ChatView {
   state: ChatState,
   scroller: Entity<MessageScrollerState>,
   tool: Option<String>,
+  /// A banner without its own transcript line (notifications and speech) uses the composer's status slot.
+  preview: Option<u64>,
   _updates: Task<()>,
   _subscriptions: Vec<Subscription>,
 }
@@ -128,8 +130,15 @@ impl ChatView {
       cx.observe(&app_state, |view, state, cx| {
         // Ignore microphone levels and usage ticks, which belong only to the panel.
         let state = state.read(cx);
-        if view.tool != state.tool {
+        let expired = view.preview.is_some_and(|id| state.notification(id).is_none());
+        let tool_changed = view.tool != state.tool;
+        if expired {
+          view.preview = None;
+        }
+        if tool_changed {
           view.tool.clone_from(&state.tool);
+        }
+        if expired || tool_changed {
           cx.notify();
         }
       }),
@@ -156,12 +165,13 @@ impl ChatView {
         cx.notify();
       }),
     ];
-    let view = Self {
+    let mut view = Self {
       model,
       draft,
       input,
       state,
       scroller,
+      preview: None,
       tool: app_state.read(cx).tool.clone(),
       _updates: cx.spawn(async move |this, cx| {
         while updates.changed().await.is_ok() {
@@ -177,11 +187,25 @@ impl ChatView {
     view
   }
 
-  pub(crate) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+  pub(crate) fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    self.preview = self.model.update(cx, AppModel::chat_opened);
+    self.reveal_update(cx);
+    cx.notify();
     self.input.update(cx, |input, cx| input.focus(window, cx));
   }
 
-  fn send(&self, window: &mut Window, cx: &mut Context<Self>) {
+  fn reveal_update(&mut self, cx: &mut Context<Self>) {
+    if let Some(id) = self.preview
+      && let Some(index) = self.state.lines.iter().position(|line| line.id == id)
+    {
+      self
+        .scroller
+        .update(cx, |scroller, cx| scroller.scroll_to_item(index, cx));
+      self.preview = None;
+    }
+  }
+
+  fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
     self.focus(window, cx);
     let Some(text) = self.draft.update(cx, |draft, _| draft.submit(self.state.busy)) else {
       return;
@@ -227,6 +251,8 @@ impl ChatView {
       }
     });
     self.state = next;
+    // The session event and the shared transcript arrive on different channels.
+    self.reveal_update(cx);
     cx.notify();
   }
 
@@ -269,7 +295,11 @@ impl ChatView {
 
   fn composer(&self, cx: &Context<Self>) -> Div {
     let draft = self.draft.read(cx);
-    let status = draft.status(&self.state, self.tool.as_deref());
+    let status = draft.status(&self.state, self.tool.as_deref()).or_else(|| {
+      let id = self.preview?;
+      let state = self.model.read(cx).state().read(cx);
+      Some((state.notification(id)?.body.clone().into(), Tone::Muted))
+    });
     let input = Textarea::new(&self.input)
       .aria_label("Message Noberro")
       .text_size(px(15.0))

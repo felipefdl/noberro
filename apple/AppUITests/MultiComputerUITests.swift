@@ -175,9 +175,7 @@ final class MultiComputerUITests: XCTestCase {
   }
 
   private func unpair() {
-    app.buttons["settings"].tap()
-    let unpair = app.buttons["unpair"]
-    XCTAssertTrue(unpair.waitForExistence(timeout: 5))
+    let unpair = app.revealUnpairButton()
     unpair.tap()
     let confirm = app.buttons.matching(NSPredicate(format: "label == 'Unpair' AND identifier != 'unpair'")).firstMatch
     XCTAssertTrue(confirm.waitForExistence(timeout: 5))

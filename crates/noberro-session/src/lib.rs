@@ -26,7 +26,7 @@ mod util;
 pub use config::{Config, ConfigError};
 pub use secrets::{KeyringSecrets, LayeredSecrets, MemorySecrets, Secrets, SecretsError};
 pub use session::{
-  CHAT_LINES, CHAT_TEXT_BYTES, ChatState, Phase, Role, Session, SessionBuilder, SessionEvent, ToolState,
-  TranscriptLine, Usage,
+  AgentNotification, CHAT_LINES, CHAT_TEXT_BYTES, ChatState, Phase, Role, Session, SessionBuilder, SessionEvent,
+  ToolState, TranscriptLine, Usage,
 };
 pub use util::BoxFuture;

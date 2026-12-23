@@ -1,15 +1,15 @@
 //! Debug builds only: `NOBERRO_PANEL_DEMO=<scene>` plays made-up session events into the app, so the floating
 //! panel can be looked at without a microphone or a provider. Scenes: `connecting`, `listening`, `thinking`,
 //! `speaking`, `muted`, `resting` (the connection rests: nothing billed), `error`, `watching` (Watch on, no session),
-//! `cycle` (each in turn), and `conversation` (turn after turn, as a real
-//! session sends them, in Portuguese and English, with long answers whose audio outlasts the turn). Every scene with
+//! `notifications` (idle timer alerts with no voice or provider), `cycle` (each panel in turn), and `conversation`
+//! (turn after turn, in Portuguese and English, with long answers whose audio outlasts the turn). Every scene with
 //! a conversation open reports made-up usage once a second; some start just before a number grows a digit (`9:59`,
 //! `$9.99`, `59:59`, `999`), so the panel can be watched not moving when it does.
 
 use std::time::Duration;
 
 use noberro_session::audio::Levels;
-use noberro_session::{Phase, Role, SessionEvent, ToolState, TranscriptLine, Usage};
+use noberro_session::{AgentNotification, Phase, Role, SessionEvent, ToolState, TranscriptLine, Usage};
 use tokio::runtime::Handle;
 use tray_icon::menu::{MenuEvent, MenuId};
 
@@ -39,6 +39,10 @@ pub fn start(runtime: &Handle, ui: UiSender) -> bool {
       line: 10,
       opened: 0,
     };
+    if scene == "notifications" {
+      demo.notifications().await;
+      return;
+    }
     if scene == "conversation" {
       demo.conversation().await;
     }
@@ -76,6 +80,31 @@ struct Demo {
 impl Demo {
   fn send(&self, event: SessionEvent) {
     let _ = self.ui.send(UiEvent::Session(event));
+  }
+
+  async fn notifications(&self) {
+    for (id, agent, title, body) in [
+      (
+        1,
+        "demo-studio",
+        "Studio: Scheduled check",
+        "All parser tests passed. The change is ready for review.",
+      ),
+      (
+        2,
+        "demo-docs",
+        "Docs: Waiting for you",
+        "The docs agent needs your approval for the new install steps.",
+      ),
+    ] {
+      self.send(SessionEvent::AgentNotification(AgentNotification {
+        id: u64::MAX - id,
+        agent: Some(agent.to_owned()),
+        title: title.to_owned(),
+        body: body.to_owned(),
+      }));
+      tokio::time::sleep(Duration::from_secs(5)).await;
+    }
   }
 
   fn transcript(&self, id: u64, role: Role, text: &str) {
@@ -245,12 +274,12 @@ xAI, demo-voice · open 7:42 · 12480 characters · connection connected
 
 ### Speaking up
 
-- While Watch is on, speak up when an agent finishes, fails, or needs the person.
+- When agent notifications are on, report when an agent finishes, fails, or needs the person.
 - Do not repeat what the person already heard.
 
 ### Since this conversation opened
 
-The person turned Watch on.
+The person turned agent notifications on.
 
 ## The conversation so far
 
@@ -273,10 +302,10 @@ Assistant: It is running the integration tests for the new block syntax. Forty o
 
 User: Tell me when it is done, please.
 
-Tool watch_agents {\"projects\":[\"atlas\"]}:
+Tool turn_on_watch {}:
 
 ```
-Watching atlas: you will hear when it finishes, fails, or needs you.
+Agent notifications are on.
 ```
 
 Assistant: Sure. I will tell you as soon as the parser agent finishes, and also if a test fails.

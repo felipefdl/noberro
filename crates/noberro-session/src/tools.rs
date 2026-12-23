@@ -513,6 +513,11 @@ impl Registry {
     self.lock().routes.contains_key(name)
   }
 
+  /// The installed owner of a tool. A scheduled check must not move to a replacement source.
+  pub(crate) fn source(&self, name: &str) -> Option<Arc<dyn ToolSource>> {
+    self.lock().routes.get(name).map(|route| route.source.clone())
+  }
+
   /// MCP services the model can call, in source order. A watch-only source has no public functions.
   pub(crate) fn services(&self) -> Vec<String> {
     self

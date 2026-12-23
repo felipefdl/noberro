@@ -18,12 +18,14 @@ Noberro lives in your Mac's menu bar. Ask it to check your coding agents, start 
 
 ## Features
 
-- **Menu bar app.** Talk with `Ctrl+Alt+Space`. The floating panel has microphone and end-call buttons. Drag its top row to move it, or point at the row and click the small mark at its left edge to minimize it to the orb. The menu also offers Brief me, Watch, the provider, and Settings.
-- **Chat.** Press `Ctrl+Alt+C` or click the chat bubble to open Chat. Click **Talk** at the top to start voice. You can close Chat or press Escape to collapse it without losing your draft or ending voice.
+- **Menu bar app.** Talk with `Ctrl+Alt+Space`. The floating panel has microphone and end-call buttons. Drag its top row to move it, or point at the row and click the small mark at its left edge to minimize it to the orb. The menu also offers Brief me, Agent notifications, the provider, and Settings.
+- **Chat.** The menu shows the number of unread agent updates next to **Chat**. Open Chat from the menu, press `Ctrl+Alt+C`, or click the chat bubble to jump to the first unread update and clear the count. Click **Talk** at the top to start voice. Close Chat or press Escape to collapse it without losing your draft or ending voice.
 - **Mini mode.** Choose **Minimize to orb** from Chat's **⋯** menu or the menu bar. Drag the orb anywhere. Click it to start or end voice, or click the small button at its edge to return to the floating panel. Its wave has the panel's colors. A crossed-out microphone replaces the wave while you are muted, and a pause mark while the connection rests. Captions appear below the orb and disappear after a pause. Right-click the orb for **Expand to panel**, **Open Chat**, **Mute microphone**, and the other menu bar actions. The menu bar also offers **Expand to panel** while the orb is showing. Set **Toggle orb** in **Settings → Shortcuts** to switch between the floating panel and the orb.
 - **Sees the screen.** On request, Noberro looks at the window in front (`look_at_screen`) or hands a screenshot to an agent (`show_screen_to_agent`).
 - **Starts and steers agents.** Starts a template or a command line in a tab of the [Herdr desktop app](https://github.com/herdrdev/herdr-app), types tasks into running agents, interrupts or stops them.
-- **Catch-ups.** Brief me speaks where your agents stand. Change what it covers, and in what order, in **Settings > Instructions > Catch-up**. With Watch on ("Tell me when an agent is ready" in the menu, or ask out loud), Noberro opens a conversation on its own to tell you about any agent.
+- **Catch-ups.** Brief me speaks where your agents stand. Change what it covers, and in what order, in **Settings > Instructions > Catch-up**.
+- **Agent notifications.** Turn this on in the menu or by voice for updates when any agent needs input, fails, or finishes a turn. During voice, Noberro waits for six seconds of quiet. Outside voice, you get a notification and a summary in Chat by default. In **Settings > Agents > When voice is off**, you can choose speech instead, or both. Click a notification to open Chat, **Show agent** to switch to that terminal, or **Talk** to discuss the update. Turning notifications off never ends a call.
+- **Timed checks.** Ask "Check the billing agent in five minutes" or "Check the build every ten minutes until it passes." Each check reads that agent's current status and visible output. The assistant can schedule the same check again without announcing routine progress. A new timer replaces the previous one for that terminal. Ask to cancel it, close the agent, or start a new conversation to stop it. Timers survive hanging up, not quitting Noberro.
 - **Two voice providers.** xAI or OpenAI, each with its own key, model, voice, and options. Switch from the menu.
 - **No billing for silence.** With xAI, which bills a voice session by its duration, the connection rests after 20 seconds in which nobody spoke and comes back at your next word, with what was said so far. The panel shows the time, an estimated cost, and how much context the model holds.
 - **Connectors.** Add your own MCP servers over Streamable HTTP or stdio in **Settings > Connectors**. New and imported connectors and their tools start off. Turn on the connector and only the tools you need.
@@ -131,6 +133,8 @@ Choose **Tools** in **Settings > External apps**. Reconnect clients that cache t
 
 Direct calls skip Noberro's model and personal instructions and stay out of Chat. Agent work is asynchronous: start or send, then wait or read later. Agents started through Noberro live in the Herdr window and keep running after Noberro exits.
 
+Timed checks belong to the shared conversation. You can request them through `ask_noberro`, by voice, or in Chat. The assistant uses `set_timer(agent, minutes, reason)` and `cancel_timer(agent)`. The reason includes any condition for checking again. These aren't direct MCP tools.
+
 Noberro recognizes omp, Claude Code, and Codex from the program reporting status in each terminal. It leaves recognized input boxes and suggestions out of agent output, but keeps permission prompts and questions when the agent is blocked. If a layout is unfamiliar, the session's text model can check the bottom of the visible screen during a background summary. Standalone MCP uses only built-in recognition.
 
 If you correct a prompt you already sent, Noberro sends the replacement to the original agent, even if you switched windows. If the agent is still working, Noberro presses its stop key and sends the correction only if the turn stops. If the agent is waiting for an answer or permission, answer it first. A correction does not rewind the conversation or undo changes.
@@ -175,6 +179,16 @@ noberro pair --host studio.tail1234.ts.net   # name a VPN address first
 
 The apps run on iOS 27 and watchOS 27 and are built from `apple/` with Xcode: see [apple/AGENTS.md](apple/AGENTS.md). The CarPlay scene needs Apple's entitlement for voice-based conversational apps on a real car or phone; the simulator runs without it. The wire contract is [docs/remote-protocol.md](docs/remote-protocol.md).
 
+### Agent notifications on iPhone
+
+Chat syncs without push notifications. To get the same alerts on the Lock Screen:
+
+1. Enable Push Notifications on the iPhone app's App ID and use a matching provisioning profile.
+2. On the paired computer, [configure APNs](docs/remote-protocol.md#iphone-alert-delivery) with a key for that app and restart Noberro. Use the sandbox for development builds and production for TestFlight.
+3. Open Settings in Noberro on your iPhone, turn on **Agent notifications** for that computer and allow notifications when iOS asks.
+
+The computer sends notification titles and summaries through Apple, without a Noberro relay. They can include project names and details about your work. Adjust notification previews in iOS Settings if those should stay off the Lock Screen. Never distribute the push key with the app.
+
 ### Try Tailcat on iPhone
 
 Tailcat is experimental and off by default. It lets an iPhone reach your Mac from another network without a VPN. Tailcat uses public relays to connect and can switch to a peer-to-peer path. Relays can see IP addresses and traffic timing, but they can't read your messages or listen to your audio.
@@ -202,6 +216,7 @@ provider = "xai"                 # or "openai"
 hotkey = "Ctrl+Alt+Space"
 
 [app]
+agent_delivery = "notifications" # outside voice: notifications, speech, or both
 chat_hotkey = "Ctrl+Alt+C"       # empty string disables the shortcut
 orb_hotkey = ""                  # optional, for example "Ctrl+Alt+O"; so are brief_hotkey, watch_hotkey,
                                  # mute_hotkey, new_conversation_hotkey, context_hotkey, and settings_hotkey

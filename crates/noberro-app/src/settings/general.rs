@@ -802,7 +802,7 @@ impl SettingsView {
     let purpose = match which {
       Shortcut::Talk => "Start or stop voice without clearing chat.",
       Shortcut::Brief => "Hear a summary without using the mic.",
-      Shortcut::Watch => "Announce when agents finish or stall.",
+      Shortcut::Watch => "Turn alerts for agent updates on or off.",
       Shortcut::Chat => "Open Chat and focus the message field.",
       Shortcut::Orb => "Switch between the orb and the floating panel.",
       Shortcut::Mute => "Mute or unmute your microphone.",

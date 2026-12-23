@@ -1,9 +1,16 @@
 //! What the app shows, folded from session events. Pure, so the tray, the panel, and the tests read the same state.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use noberro_session::prompts::display_name;
-use noberro_session::{Phase, Role, SessionEvent, ToolState, TranscriptLine, Usage};
+use noberro_session::{AgentNotification, CHAT_LINES, Phase, Role, SessionEvent, ToolState, TranscriptLine, Usage};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NotificationEntry {
+  update: AgentNotification,
+  unread: bool,
+}
 
 /// How many characters of the assistant's line the panel keeps: about two lines at its width.
 pub const ASSISTANT_TAIL: usize = 96;
@@ -51,11 +58,10 @@ pub struct Meter {
 /// What an event changed, so the caller redraws only what depends on it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Changes {
-  /// The phase or Watch changed: together they decide the tray, the pill, and whether the panel
-  /// shows.
+  /// The voice phase or microphone state changed.
   pub phase: bool,
-  /// The last notice or error changed.
-  pub notice: bool,
+  /// The menu's switches, unread count, or notice changed.
+  pub menu: bool,
   /// What the panel shows besides the phase changed: a transcript line or a level sample.
   pub content: bool,
 }
@@ -63,7 +69,7 @@ pub struct Changes {
 impl Changes {
   /// The tray depends on it (icon, menu texts, notice line).
   pub const fn tray(self) -> bool {
-    self.phase || self.notice
+    self.phase || self.menu
   }
 }
 
@@ -107,6 +113,10 @@ pub struct AppState {
   pub muted: bool,
   /// Whether Watch is on, as the session reports it (never saved: the app starts with it off).
   pub watch: bool,
+  /// Oldest first. Keep read alerts for native actions, not as a second transcript.
+  notifications: VecDeque<NotificationEntry>,
+  /// A one-shot jump, consumed when the Chat window is ready.
+  pub chat_target: Option<u64>,
   /// The last notice or error, shown in the menu.
   pub notice: Option<String>,
   /// Where the app's own update stands.
@@ -145,6 +155,8 @@ impl AppState {
       phase: Phase::Idle,
       muted: false,
       watch: false,
+      notifications: VecDeque::new(),
+      chat_target: None,
       notice: None,
       update: Update::Off,
       user_line: String::new(),
@@ -182,7 +194,7 @@ impl AppState {
           changes.content = true;
         }
         if let Phase::Error(message) = phase {
-          changes.notice = self.set_notice(message.clone());
+          changes.menu = self.set_notice(message.clone());
         }
         if *phase != Phase::Thinking {
           // A tool the provider runs itself may have no end event: the phase moving on ends it. A call the
@@ -219,11 +231,31 @@ impl AppState {
         }
         changes.content = true;
       }
-      SessionEvent::Notice(text) => changes.notice = self.set_notice(text.clone()),
+      SessionEvent::Notice(text) => changes.menu = self.set_notice(text.clone()),
       SessionEvent::Watch(on) if *on == self.watch => {}
       SessionEvent::Watch(on) => {
         self.watch = *on;
-        changes.phase = true;
+        changes.menu = true;
+      }
+      SessionEvent::AgentNotification(update) => {
+        if update.agent.is_some() {
+          self
+            .notifications
+            .retain(|previous| previous.update.agent != update.agent);
+        }
+        if self.notifications.len() == CHAT_LINES {
+          self.notifications.pop_front();
+        }
+        self.notifications.push_back(NotificationEntry {
+          update: update.clone(),
+          unread: true,
+        });
+        changes.menu = true;
+      }
+      SessionEvent::NotificationsCleared => {
+        self.notifications.clear();
+        self.chat_target = None;
+        changes.menu = true;
       }
       // Only while a conversation is open: one arriving late after its end would show numbers of nothing.
       SessionEvent::Usage(usage) if !self.phase.is_active() || self.usage == Some(*usage) => {}
@@ -305,9 +337,42 @@ impl AppState {
       .then_some((text.as_str(), *until))
   }
 
-  /// Watch is on: the app may open a conversation on its own to announce any agent.
+  /// Agent notifications are on, regardless of delivery mode.
   pub const fn watching(&self) -> bool {
     self.watch
+  }
+
+  /// Alerts not yet read in Chat or opened individually.
+  pub fn unread_count(&self) -> usize {
+    self.notifications.iter().filter(|entry| entry.unread).count()
+  }
+
+  /// Mark alerts read and return the oldest previously unread ID for Chat to reveal.
+  pub fn mark_all_read(&mut self) -> Option<u64> {
+    let mut oldest = None;
+    for entry in &mut self.notifications {
+      if entry.unread {
+        oldest.get_or_insert(entry.update.id);
+        entry.unread = false;
+      }
+    }
+    oldest
+  }
+
+  /// Look up an alert for a preview without changing its read state.
+  pub fn notification(&self, id: u64) -> Option<&AgentNotification> {
+    self
+      .notifications
+      .iter()
+      .rfind(|entry| entry.update.id == id)
+      .map(|entry| &entry.update)
+  }
+
+  /// A banner can outlive its update. Never redirect an old click to a newer alert.
+  pub fn open_update(&mut self, id: u64) -> Option<&AgentNotification> {
+    let entry = self.notifications.iter_mut().rfind(|entry| entry.update.id == id)?;
+    entry.unread = false;
+    Some(&entry.update)
   }
 
   /// Shows the latest tool still running, or none.
@@ -484,7 +549,7 @@ fn thousands(count: u32) -> String {
 /// The words the panel and the tray tooltip show for a phase.
 pub const fn phase_label(phase: &Phase, muted: bool) -> &'static str {
   match phase {
-    Phase::Watching => "Watching",
+    Phase::Watching => "Agent notifications on",
     Phase::Idle => "Off",
     Phase::Connecting => "Connecting",
     Phase::Reconnecting => "Reconnecting",
@@ -798,10 +863,10 @@ mod tests {
   fn errors_and_notices_become_the_menu_notice_once() {
     let mut state = AppState::new();
     let changes = state.apply(&SessionEvent::Phase(Phase::Error("no network".to_owned())));
-    assert!(changes.phase && changes.notice);
+    assert!(changes.phase && changes.menu);
     assert_eq!(state.notice.as_deref(), Some("no network"));
     let changes = state.apply(&SessionEvent::Notice("no network".to_owned()));
-    assert!(!changes.notice);
+    assert!(!changes.menu);
     let changes = state.apply(&SessionEvent::Notice("Reconnected".to_owned()));
     assert!(changes.tray());
     assert_eq!(state.notice.as_deref(), Some("Reconnected"));
@@ -814,7 +879,7 @@ mod tests {
     state.apply(&line(1, Role::User, "old question"));
     let changes = state.apply(&SessionEvent::Phase(Phase::Watching));
     assert!(changes.phase && changes.tray());
-    assert_eq!(phase_label(&state.phase, false), "Watching");
+    assert_eq!(phase_label(&state.phase, false), "Agent notifications on");
     assert!(!state.phase.is_active(), "watching is not a session");
     let changes = state.apply(&SessionEvent::Phase(Phase::Connecting));
     assert!(changes.content);
@@ -826,13 +891,86 @@ mod tests {
     let mut state = AppState::new();
     assert!(!state.watching());
     let changes = state.apply(&SessionEvent::Watch(true));
-    assert!(changes.phase && changes.tray() && !changes.content);
+    assert!(!changes.phase && changes.tray() && !changes.content);
     assert!(state.watching());
     let changes = state.apply(&SessionEvent::Watch(true));
     assert_eq!(changes, Changes::default(), "the same value changes nothing");
     let changes = state.apply(&SessionEvent::Watch(false));
-    assert!(changes.phase && changes.tray());
+    assert!(!changes.phase && changes.tray());
     assert!(!state.watching());
+  }
+
+  fn alert(id: u64, agent: Option<&str>) -> SessionEvent {
+    SessionEvent::AgentNotification(AgentNotification {
+      id,
+      agent: agent.map(str::to_owned),
+      title: "Studio".to_owned(),
+      body: format!("Build {id} finished."),
+    })
+  }
+
+  #[test]
+  fn alerts_replace_only_the_same_agent_and_reject_old_clicks() {
+    let mut state = AppState::new();
+    state.apply(&alert(1, Some("first")));
+    state.apply(&alert(2, Some("second")));
+    assert_eq!(state.open_update(1).unwrap().body, "Build 1 finished.");
+    assert!(state.open_update(1).is_some());
+    assert_eq!(state.unread_count(), 1);
+    let changes = state.apply(&alert(3, Some("first")));
+    assert!(changes.tray() && !changes.phase);
+    assert!(state.open_update(1).is_none());
+    assert_eq!(state.unread_count(), 2);
+    state.apply(&alert(4, Some("first")));
+    assert!(state.notification(3).is_none());
+    assert_eq!(state.unread_count(), 2);
+    assert_eq!(state.mark_all_read(), Some(2));
+  }
+
+  #[test]
+  fn chat_reads_all_alerts_without_disabling_banner_actions() {
+    let mut state = AppState::new();
+    state.apply(&alert(1, Some("first")));
+    state.apply(&alert(2, None));
+    state.apply(&alert(3, None));
+    assert!(state.open_update(1).is_some());
+    assert_eq!(state.notification(2).unwrap().body, "Build 2 finished.");
+    assert_eq!(state.unread_count(), 2);
+    assert_eq!(state.mark_all_read(), Some(2));
+    assert_eq!(state.unread_count(), 0);
+    assert_eq!(state.mark_all_read(), None);
+    assert_eq!(state.open_update(3).unwrap().body, "Build 3 finished.");
+    assert_eq!(state.unread_count(), 0);
+  }
+
+  #[test]
+  fn only_reset_clears_alerts_and_the_pending_chat_jump() {
+    let mut state = AppState::new();
+    state.apply(&alert(2, Some("first")));
+    state.apply(&alert(3, Some("second")));
+    state.apply(&SessionEvent::Watch(true));
+    state.apply(&SessionEvent::Watch(false));
+    state.apply(&SessionEvent::Phase(Phase::Listening));
+    assert!(state.open_update(3).is_some());
+    state.chat_target = Some(3);
+    assert_eq!(state.unread_count(), 1);
+    assert!(state.apply(&SessionEvent::NotificationsCleared).tray());
+    assert!(state.notification(2).is_none());
+    assert!(state.open_update(3).is_none());
+    assert!(state.chat_target.is_none());
+    assert_eq!(state.unread_count(), 0);
+  }
+
+  #[test]
+  fn unread_alerts_and_banner_actions_extend_to_the_chat_limit() {
+    let mut state = AppState::new();
+    for id in 0..=u64::try_from(CHAT_LINES).unwrap() {
+      state.apply(&alert(id, None));
+    }
+    assert_eq!(state.unread_count(), CHAT_LINES);
+    assert!(state.open_update(0).is_none());
+    assert!(state.open_update(1).is_some());
+    assert_eq!(state.mark_all_read(), Some(2));
   }
 
   #[test]

@@ -227,9 +227,7 @@ final class NoberroUITests: XCTestCase {
   }
 
   private func unpair() {
-    app.buttons["settings"].tap()
-    let unpair = app.buttons["unpair"]
-    XCTAssertTrue(unpair.waitForExistence(timeout: 5))
+    let unpair = app.revealUnpairButton()
     snap("settings")
     unpair.tap()
     let confirm = app.buttons.matching(NSPredicate(format: "label == 'Unpair' AND identifier != 'unpair'")).firstMatch
@@ -275,5 +273,18 @@ final class NoberroUITests: XCTestCase {
       predicate: NSPredicate(format: "label == %@", label), object: element)
     let result = XCTWaiter().wait(for: [expectation], timeout: timeout)
     XCTAssertEqual(result, .completed, "expected \(label), saw \(element.label)", file: file, line: line)
+  }
+}
+
+extension XCUIApplication {
+  /// A form builds its last row only after scrolling past the per-computer settings and addresses.
+  @MainActor
+  func revealUnpairButton() -> XCUIElement {
+    buttons["settings"].tap()
+    XCTAssertTrue(navigationBars["Settings"].waitForExistence(timeout: 5))
+    let unpair = buttons["unpair"]
+    if !unpair.exists || !unpair.isHittable { swipeUp() }
+    XCTAssertTrue(unpair.waitForExistence(timeout: 5))
+    return unpair
   }
 }

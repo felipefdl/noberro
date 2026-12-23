@@ -1,6 +1,7 @@
 //! The menu bar item: its icon follows the phase, a primary click toggles the session, and the secondary click opens
 //! the menu. Lives on the main thread.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use noberro_session::Config;
@@ -42,7 +43,7 @@ pub enum MenuAction {
   ToggleOrb,
   /// Ask for a spoken catch-up.
   Brief,
-  /// Turn Watch on or off ("Tell me when an agent is ready").
+  /// Turn agent notifications on or off.
   Watch,
   /// Mute or unmute the microphone.
   Mute,
@@ -126,6 +127,15 @@ fn item_id(action: MenuAction) -> &'static str {
   ITEMS.iter().find(|(_, item)| *item == action).map_or("", |(id, _)| *id)
 }
 
+fn chat_label(orb: bool, unread: usize) -> Cow<'static, str> {
+  let title = if orb { "Open Chat" } else { "Chat" };
+  if unread == 0 {
+    Cow::Borrowed(title)
+  } else {
+    Cow::Owned(format!("{title} ({unread} unread)"))
+  }
+}
+
 /// The orb item's label: what it does while the panel is, or is not, `minimized` to the orb.
 const fn orb_label(minimized: bool) -> &'static str {
   if minimized {
@@ -181,6 +191,7 @@ pub struct Tray {
   menu: Menu,
   talk: MenuItem,
   chat: MenuItem,
+  unread_shown: usize,
   /// The two items the orb replaces. The native menu exposes no shortcut getter.
   #[cfg(any(target_os = "macos", target_os = "windows"))]
   orb_shortcuts: std::cell::Cell<(Option<Accelerator>, Option<Accelerator>)>,
@@ -210,7 +221,7 @@ impl Tray {
   pub fn new(state: &AppState, current: &str) -> Result<Self, String> {
     let id = item_id;
     let talk = MenuItem::with_id(id(MenuAction::Talk), "Talk", true, None);
-    let chat = MenuItem::with_id(id(MenuAction::Chat), "Chat", true, None);
+    let chat = MenuItem::with_id(id(MenuAction::Chat), chat_label(false, 0), true, None);
     let orb = MenuItem::with_id(id(MenuAction::ToggleOrb), orb_label(false), true, None);
     let brief = MenuItem::with_id(id(MenuAction::Brief), "Brief me", true, None);
     let context = Submenu::with_id(CONTEXT_ID, CONTEXT_TITLE, true);
@@ -218,14 +229,9 @@ impl Tray {
     context
       .append_items(&[&reset, &show_context])
       .map_err(|error| error.to_string())?;
-    let watch = CheckMenuItem::with_id(
-      id(MenuAction::Watch),
-      "Tell me when an agent is ready",
-      true,
-      state.watching(),
-      None,
-    );
-    let mute = CheckMenuItem::with_id(id(MenuAction::Mute), "Mute microphone", true, state.muted, None);
+    let toggle = |action, label: &str, checked| CheckMenuItem::with_id(id(action), label, true, checked, None);
+    let watch = toggle(MenuAction::Watch, Shortcut::Watch.name(), state.watching());
+    let mute = toggle(MenuAction::Mute, "Mute microphone", state.muted);
     let settings = MenuItem::with_id(id(MenuAction::Settings), "Settings...", true, None);
     let notice = MenuItem::new("", false, None);
     let quit = MenuItem::with_id(id(MenuAction::Quit), format!("Quit {APP_NAME}"), true, None);
@@ -284,6 +290,7 @@ impl Tray {
       menu,
       talk,
       chat,
+      unread_shown: 0,
       #[cfg(any(target_os = "macos", target_os = "windows"))]
       orb_shortcuts: std::cell::Cell::default(),
       orb,
@@ -330,7 +337,12 @@ impl Tray {
       (MenuAction::StartVoice, "Talk")
     };
     let voice = MenuItem::with_id(item_id(action), label, self.talk.is_enabled(), talk_key);
-    let chat = MenuItem::with_id(self.chat.id().clone(), "Open Chat", self.chat.is_enabled(), chat_key);
+    let chat = MenuItem::with_id(
+      self.chat.id().clone(),
+      chat_label(true, self.unread_shown),
+      self.chat.is_enabled(),
+      chat_key,
+    );
     let menu = Menu::new();
     // The way back to the panel comes first here; the tray keeps it below Chat.
     menu.append(&self.orb)?;
@@ -430,6 +442,11 @@ impl Tray {
     self
       .talk
       .set_text(if state.phase.is_active() { "Stop" } else { "Talk" });
+    let unread = state.unread_count();
+    if self.unread_shown != unread {
+      self.chat.set_text(chat_label(false, unread));
+      self.unread_shown = unread;
+    }
     self.watch.set_checked(state.watching());
     self.mute.set_checked(state.muted);
     self.show_notice(state.notice.as_deref());
@@ -557,6 +574,19 @@ mod tests {
     );
     assert_eq!(Tray::action(&MenuId::new("provider:other")), None);
     assert_eq!(Tray::action(&MenuId::new("settings")), Some(MenuAction::Settings));
+  }
+
+  #[test]
+  fn chat_shows_only_nonzero_unread_counts_in_both_menus() {
+    for (unread, tray, orb) in [
+      (0, "Chat", "Open Chat"),
+      (1, "Chat (1 unread)", "Open Chat (1 unread)"),
+      (2, "Chat (2 unread)", "Open Chat (2 unread)"),
+    ] {
+      assert_eq!(chat_label(false, unread), tray);
+      assert_eq!(chat_label(true, unread), orb);
+    }
+    assert_eq!(Tray::action(&MenuId::new("chat")), Some(MenuAction::Chat));
   }
 
   #[test]

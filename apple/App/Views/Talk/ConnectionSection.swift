@@ -18,7 +18,10 @@ struct ConnectionSection: View {
         }
         .pickerStyle(.menu)
         .labelsHidden()
-        .disabled(model.conversation.state.isLive || model.savingConnection || model.speed.saving != nil || isUnpairing)
+        .disabled(
+          model.conversation.state.isLive || model.savingConnection || model.speed.saving != nil
+            || model.selectedAlerts?.saving == true || isUnpairing
+        )
         .accessibilityIdentifier("connectionPicker")
         .opacity(model.savingConnection ? 0 : 1)
         .overlay(alignment: .trailing) {

@@ -77,7 +77,7 @@ impl Shortcut {
     match self {
       Self::Talk => "Talk",
       Self::Brief => "Brief me",
-      Self::Watch => "Tell me when an agent is ready",
+      Self::Watch => "Agent notifications",
       Self::Chat => "Chat",
       Self::Orb => "Toggle orb",
       Self::Mute => "Mute microphone",

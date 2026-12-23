@@ -17,6 +17,7 @@ use noberro_agents::hc::{HcClient, HcConfig};
 use noberro_agents::{Agents, ExternalTools, Programs};
 use noberro_mcp_server::setup::Harness;
 use noberro_mcp_server::token::TokenFile;
+use noberro_session::config::AgentDelivery;
 use noberro_session::{Config, provider};
 
 use super::ui::{self, Tone};
@@ -483,7 +484,13 @@ impl SettingsView {
       ],
       cx,
     );
-    vec![permissions, launch, herdr_window, screen]
+    vec![
+      permissions,
+      delivery_group(model, config.app.agent_delivery, cx),
+      launch,
+      herdr_window,
+      screen,
+    ]
   }
 
   pub(super) fn external_apps_page(&self, this: &WeakEntity<Self>, cx: &App) -> Vec<Div> {
@@ -723,6 +730,47 @@ const fn external_tools_copy(tools: ExternalTools) -> (&'static str, &'static st
       "Let the app manage agents without Noberro's model, history, or instructions.",
     ),
   }
+}
+
+fn delivery_group(model: &Entity<AppModel>, current: AgentDelivery, cx: &App) -> Div {
+  const CHOICES: [(AgentDelivery, &str); 3] = [
+    (AgentDelivery::Notifications, "Notifications only"),
+    (AgentDelivery::Speech, "Speak automatically"),
+    (AgentDelivery::Both, "Notifications and speech"),
+  ];
+  let options = CHOICES
+    .into_iter()
+    .map(|(_, label)| (label.into(), label.into()))
+    .collect();
+  let selected = CHOICES
+    .into_iter()
+    .find(|(mode, _)| *mode == current)
+    .map_or("", |(_, label)| label);
+  let model = model.clone();
+  let menu = ui::menu(
+    "agent-delivery",
+    "When voice is off",
+    options,
+    selected,
+    move |value, _, cx| {
+      if let Some((mode, _)) = CHOICES.into_iter().find(|(_, label)| *label == value.as_ref()) {
+        model.update(cx, |app, cx| app.edit(|config| config.app.agent_delivery = mode, cx));
+      }
+    },
+  );
+  ui::group(
+    "Agent notifications",
+    None,
+    vec![ui::row(
+      "When voice is off",
+      Some(ui::help(
+        "Choose how to get agent updates and timer alerts. During voice, Noberro speaks them.",
+        cx,
+      )),
+      menu,
+    )],
+    cx,
+  )
 }
 
 /// Saves `program` as the default program when it changed.

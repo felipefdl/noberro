@@ -7,22 +7,26 @@
   reason = "test helpers outside #[test] functions may unwrap, panic, and index too"
 )]
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use noberro_session::audio::{AudioDevice, AudioOpener, Levels, Pcm};
-use noberro_session::config::{Config, McpRoute, McpServerConfig};
+use noberro_session::config::{AgentDelivery, Config, McpRoute, McpServerConfig};
 use noberro_session::prompts::{
-  CALIBRATION_INSTRUCTIONS, DEFERRED_OUTPUT, DIGEST_INSTRUCTIONS, Offered, backend_context, backend_instructions,
-  default_instructions, updates_section,
+  CALIBRATION_INSTRUCTIONS, DEFERRED_OUTPUT, DIGEST_INSTRUCTIONS, NOTIFICATION_INSTRUCTIONS, Offered,
+  TIMER_INSTRUCTIONS, UPDATE_INSTRUCTIONS, backend_context, backend_instructions, default_instructions,
+  updates_section,
 };
 use noberro_session::provider::{
   ProviderEvent, ProviderFactory, ProviderTool, Record, SessionSetup, TextProvider, ToolUpdate, VoiceProvider,
 };
 use noberro_session::tone::StartTone;
 use noberro_session::tools::{CallResult, Listing, Mention, SourceFactory, SourceTool, ToolSource, WatchReply};
-use noberro_session::{BoxFuture, MemorySecrets, Phase, Role, Secrets, Session, SessionEvent, ToolState, Usage};
+use noberro_session::{
+  AgentNotification, BoxFuture, MemorySecrets, Phase, Role, Secrets, Session, SessionEvent, ToolState, Usage,
+};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::Instant;
@@ -200,6 +204,12 @@ fn update_answer(kind: &str, summary: &str) -> String {
   json!({"digest": "Login work on web.", "kind": kind, "summary": summary}).to_string()
 }
 
+#[derive(Default)]
+struct TimerReviews {
+  inputs: Vec<Value>,
+  answers: VecDeque<TextMode>,
+}
+
 struct FakeText {
   mode: TextMode,
   inputs: Arc<Mutex<Vec<String>>>,
@@ -208,6 +218,7 @@ struct FakeText {
   calibration: TextMode,
   calibrations: Arc<Mutex<Vec<String>>>,
   update: TextMode,
+  timers: Arc<Mutex<TimerReviews>>,
 }
 
 impl TextProvider for FakeText {
@@ -222,9 +233,13 @@ impl TextProvider for FakeText {
       let answer = self.digest_answer.clone().unwrap_or_else(|| format!("Digest {count}."));
       return Box::pin(std::future::ready(Ok(answer)));
     }
-    let mode = if instructions == noberro_session::prompts::UPDATE_INSTRUCTIONS {
+    let mode = if matches!(instructions, UPDATE_INSTRUCTIONS | NOTIFICATION_INSTRUCTIONS) {
       self.digests.lock().unwrap().push(input.to_owned());
       self.update.clone()
+    } else if instructions == TIMER_INSTRUCTIONS {
+      let mut timers = self.timers.lock().unwrap();
+      timers.inputs.push(serde_json::from_str(input).unwrap());
+      timers.answers.pop_front().unwrap_or(TextMode::Fail)
     } else if instructions == CALIBRATION_INSTRUCTIONS {
       self.calibrations.lock().unwrap().push(input.to_owned());
       self.calibration.clone()
@@ -252,6 +267,7 @@ struct FakeProviders {
   chat_opened: tokio::sync::Notify,
   text: Mutex<TextMode>,
   update: Mutex<TextMode>,
+  timers: Arc<Mutex<TimerReviews>>,
   /// The input of every compaction asked for.
   compactions: Arc<Mutex<Vec<String>>>,
   /// The input of every digest asked for.
@@ -273,6 +289,7 @@ impl Default for FakeProviders {
       chat_opened: tokio::sync::Notify::new(),
       text: Mutex::new(TextMode::Answer("Last conversation: a talk.".to_owned())),
       update: Mutex::new(TextMode::Answer(update_answer("routine", ""))),
+      timers: Arc::default(),
       compactions: Arc::default(),
       digests: Arc::default(),
       digest_answer: Mutex::default(),
@@ -351,6 +368,7 @@ impl ProviderFactory for FakeProviders {
     Some(Arc::new(FakeText {
       mode: self.text.lock().unwrap().clone(),
       update: self.update.lock().unwrap().clone(),
+      timers: self.timers.clone(),
       inputs: self.compactions.clone(),
       digests: self.digests.clone(),
       digest_answer: self.digest_answer.lock().unwrap().clone(),
@@ -928,6 +946,8 @@ async fn a_session_opens_with_every_tool_and_the_prompt_sections() {
       "recent_updates",
       "turn_on_watch",
       "turn_off_watch",
+      "set_timer",
+      "cancel_timer",
       "check_agents",
       "home__lights",
       "list_agents",
@@ -979,6 +999,8 @@ async fn a_delegating_provider_gets_a_short_voice_prompt_and_its_backend_the_ses
       "recent_updates",
       "turn_on_watch",
       "turn_off_watch",
+      "set_timer",
+      "cancel_timer",
       "check_agents",
       "home__lights",
       "list_agents",
@@ -1126,7 +1148,9 @@ async fn chat_waits_for_ready_and_never_opens_voice_or_audio() {
     assert!(!chat.setup.instructions.contains("# Speaking"));
     assert!(!chat.setup.instructions.contains("end_conversation"));
     let tools = tool_names(&chat.setup.tools);
-    assert!(tools.iter().any(|name| name == "check_agents"));
+    for name in ["check_agents", "set_timer", "cancel_timer"] {
+      assert!(tools.iter().any(|tool| tool == name), "{name}");
+    }
     assert!(!tools.iter().any(|name| name == "end_conversation"));
     chat.emit(ProviderEvent::Ready);
     chat.emit(ProviderEvent::Ready);
@@ -1823,6 +1847,8 @@ async fn reload_updates_tools_in_place_and_reopens_for_voice_changes() {
       "recent_updates",
       "turn_on_watch",
       "turn_off_watch",
+      "set_timer",
+      "cancel_timer",
       "check_agents",
       "extra__ping",
       "home__lights",
@@ -2000,9 +2026,18 @@ async fn a_brief_in_an_open_session_only_asks() {
 
 // MARK: Updates never interrupt
 
+fn speech_config() -> Config {
+  let mut config = base_config();
+  config.app.agent_delivery = AgentDelivery::Speech;
+  config
+}
+
 /// A session with Watch on and resting in the watching phase.
-async fn watching() -> Harness {
-  let mut h = harness(Options::default());
+async fn watching(config: Config) -> Harness {
+  let mut h = harness(Options {
+    config,
+    ..Options::default()
+  });
   h.session.set_watch(true).await;
   h.phase(Phase::Watching).await;
   settle().await;
@@ -2011,7 +2046,7 @@ async fn watching() -> Harness {
 
 #[tokio::test(start_paused = true)]
 async fn an_update_waits_for_the_assistant_to_finish_and_a_six_second_pause() {
-  let mut h = watching().await;
+  let mut h = watching(base_config()).await;
   let provider = h.talk().await;
   provider.emit(ProviderEvent::AssistantDelta("Here is a long answer".to_owned()));
   settle().await;
@@ -2036,7 +2071,7 @@ async fn an_update_waits_for_the_assistant_to_finish_and_a_six_second_pause() {
 
 #[tokio::test(start_paused = true)]
 async fn updates_wait_while_the_person_keeps_talking_and_go_out_together() {
-  let mut h = watching().await;
+  let mut h = watching(base_config()).await;
   let provider = h.talk().await;
   h.updates.send(vec!["web: Ada finished.".to_owned()]).unwrap();
   for round in 0..10 {
@@ -2061,7 +2096,7 @@ async fn updates_wait_while_the_person_keeps_talking_and_go_out_together() {
 
 #[tokio::test(start_paused = true)]
 async fn an_update_waits_for_a_running_tool() {
-  let mut h = watching().await;
+  let mut h = watching(base_config()).await;
   let provider = h.talk().await;
   provider.emit(ProviderEvent::FunctionCall {
     call_id: "w1".to_owned(),
@@ -2188,8 +2223,21 @@ async fn a_tool_result_about_an_agent_drops_its_held_update() {
 
 fn assert_no_notices(h: &mut Harness) {
   while let Ok(event) = h.events.try_recv() {
-    assert!(!matches!(event, SessionEvent::Notice(_)), "{event:?}");
+    assert!(
+      !matches!(event, SessionEvent::Notice(_) | SessionEvent::AgentNotification(_)),
+      "{event:?}"
+    );
   }
+}
+
+fn notifications(h: &mut Harness) -> Vec<AgentNotification> {
+  let mut alerts = Vec::new();
+  while let Ok(event) = h.events.try_recv() {
+    if let SessionEvent::AgentNotification(alert) = event {
+      alerts.push(alert);
+    }
+  }
+  alerts
 }
 
 /// Emits a function call from the model.
@@ -2234,7 +2282,10 @@ fn no_watch_change(h: &mut Harness) -> Vec<SessionEvent> {
 
 #[tokio::test(start_paused = true)]
 async fn updates_held_before_watch_turns_on_are_never_announced() {
-  let mut h = harness(Options::default());
+  let mut h = harness(Options {
+    config: speech_config(),
+    ..Options::default()
+  });
   settle().await;
   h.updates
     .send(vec!["web: Ada finished.".to_owned(), "api: Ben failed.".to_owned()])
@@ -2490,6 +2541,7 @@ async fn hanging_up_keeps_touched_agents_until_a_reset() {
   assert_eq!(h.session.phase(), Phase::Idle);
   let state = h.session.chat_state();
   assert_eq!(state.borrow().lines.last().unwrap().text, LOGIN_SUMMARY);
+  assert_no_notices(&mut h);
   h.session.reset_context().await;
   h.updates.send(vec!["web: Ada is blocked.".to_owned()]).unwrap();
   settle().await;
@@ -2514,7 +2566,11 @@ async fn turn_on_watch_turns_it_on_once_and_announces_any_agent_from_then_on() {
   settle().await;
   assert_eq!(output(&provider, "w1"), noberro_session::prompts::WATCH_TURNED_ON);
   let update = provider.next_tool_update().await;
-  assert!(update.instructions.contains("Watch is on:"));
+  assert!(
+    update
+      .instructions
+      .contains(&updates_section(true, Offered::of(&update.tools)))
+  );
   assert!(update.instructions.contains("turn_off_watch"));
   assert!(!update.instructions.contains("turn_on_watch"));
   call(&provider, "w2", "turn_on_watch", &json!({}));
@@ -2543,7 +2599,11 @@ async fn turn_off_watch_keeps_the_conversation_and_its_touched_agents() {
   settle().await;
   assert_eq!(output(&provider, "w1"), noberro_session::prompts::WATCH_TURNED_OFF);
   let update = provider.next_tool_update().await;
-  assert!(!update.instructions.contains("Watch is on:"));
+  assert!(
+    update
+      .instructions
+      .contains(&updates_section(false, Offered::of(&update.tools)))
+  );
   assert!(update.instructions.contains("turn_on_watch"));
   assert!(!update.instructions.contains("turn_off_watch"));
   call(&provider, "w2", "turn_off_watch", &json!({}));
@@ -2665,6 +2725,8 @@ fn offer_cases() -> [OfferCase; 6] {
         "show_screen_to_agent",
         "turn_on_watch",
         "turn_off_watch",
+        "set_timer",
+        "cancel_timer",
         "recent_updates",
       ],
     },
@@ -2741,6 +2803,8 @@ fn known_tools() -> Vec<&'static str> {
     "recent_updates",
     "turn_on_watch",
     "turn_off_watch",
+    "set_timer",
+    "cancel_timer",
     "web_search",
     "x_search",
     "show_agent",
@@ -2763,6 +2827,9 @@ fn assert_only_offered(text: &str, known: &[&str], offered: &[String], what: &st
 fn assert_model_tools(known: &[&str], tools: &[ProviderTool], instructions: &str, voice: Option<&str>, what: &str) {
   let offered = tool_names(tools);
   let has = |name: &str| offered.iter().any(|tool| tool == name);
+  for timer in ["set_timer", "cancel_timer"] {
+    assert_eq!(has(timer), has("check_agents"), "{what}: {timer}");
+  }
   for excluded in ["skill", "watch_agents", "wait_agent"] {
     assert!(!has(excluded), "{what}: {excluded} is offered");
   }
@@ -2780,7 +2847,6 @@ fn assert_model_tools(known: &[&str], tools: &[ProviderTool], instructions: &str
       has("web_search") || !(lower.contains("web search") || lower.contains("search the web")),
       "{what}: advertises web search: {prompt}"
     );
-    assert!(lower.contains("never promise to check back"), "{what}: {prompt}");
     if !has("recent_updates") {
       assert!(
         !lower.contains("the app tells the person on its own"),
@@ -2848,6 +2914,8 @@ async fn a_prompt_names_only_the_tools_its_model_is_offered() {
           "correct_message",
           "turn_on_watch",
           "turn_off_watch",
+          "set_timer",
+          "cancel_timer",
           "recent_updates",
           "start_agent",
           "interrupt_agent",
@@ -3378,7 +3446,7 @@ async fn joined_announcement(h: &mut Harness) -> Arc<FakeProvider> {
 
 #[tokio::test(start_paused = true)]
 async fn a_watch_session_the_person_answered_stays_open_through_a_long_silence() {
-  let mut h = watching().await;
+  let mut h = watching(speech_config()).await;
   let provider = joined_announcement(&mut h).await;
   assistant_says(&provider, "It did not push.");
   tokio::time::sleep(Duration::from_secs(600)).await;
@@ -3422,13 +3490,13 @@ async fn a_conversation_the_person_opened_outlasts_a_long_silence_and_ends_with_
 
 #[tokio::test(start_paused = true)]
 async fn an_announcement_names_the_session_only_to_tell_apart_agents_of_one_project() {
-  let mut h = watching().await;
+  let mut h = watching(speech_config()).await;
   let provider = announce(&mut h, "web: Ada {Login fix} finished.").await;
   let told = follow_ups(&provider);
   assert!(told[0].contains("- web: Ada finished."), "{told:?}");
   assert!(!told[0].contains("Login fix"), "one agent of web: no title: {told:?}");
 
-  let mut h = watching().await;
+  let mut h = watching(speech_config()).await;
   h.updates
     .send(vec![
       "api: Ben {Cache layer} finished.".to_owned(),
@@ -3442,7 +3510,7 @@ async fn an_announcement_names_the_session_only_to_tell_apart_agents_of_one_proj
     "{told:?}"
   );
 
-  let mut h = watching().await;
+  let mut h = watching(speech_config()).await;
   h.updates
     .send(vec![
       "web: Ada {Login fix} finished.".to_owned(),
@@ -3459,15 +3527,78 @@ async fn an_announcement_names_the_session_only_to_tell_apart_agents_of_one_proj
 
 /// Watch on with the fake audio, so the microphone can be checked.
 async fn watching_with_audio() -> (Harness, Arc<FakeAudio>, MicSlot) {
-  let (device, mic) = audio();
-  let mut h = harness(Options {
-    audio: Some((device.clone(), mic.clone())),
-    ..Options::default()
-  });
+  let (mut h, device, mic) = with_microphone(speech_config());
   h.session.set_watch(true).await;
   h.phase(Phase::Watching).await;
   settle().await;
   (h, device, mic)
+}
+
+const DECISION_REPORT: &str = "web: Ada is blocked. Last said: \"Keep passwords or use passkeys?\" [handle t-web]";
+const DECISION_SUMMARY: &str = "web needs a choice between passwords and passkeys.";
+
+async fn watch_decision(h: &Harness) {
+  h.providers
+    .answer_updates(TextMode::Answer(update_answer("decision", DECISION_SUMMARY)));
+  h.updates.send(vec![DECISION_REPORT.to_owned()]).unwrap();
+  tokio::time::sleep(Duration::from_secs(10)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn watch_notifies_and_writes_to_chat_by_default_without_opening_the_microphone_until_talk() {
+  let (mut h, _device, mic) = with_microphone(base_config());
+  h.session.set_watch(true).await;
+  h.phase(Phase::Watching).await;
+  watch_decision(&h).await;
+  let [alert]: [_; 1] = notifications(&mut h).try_into().unwrap();
+  assert_eq!(alert.agent.as_deref(), Some("t-web"));
+  assert!(!alert.title.contains("t-web"));
+  assert_eq!(alert.body, DECISION_SUMMARY);
+  let view = h.session.chat_state();
+  {
+    let state = view.borrow();
+    assert_eq!(state.lines.len(), 1);
+    assert_eq!(state.lines[0].role, Role::Assistant);
+    assert!(state.lines[0].is_final);
+    assert_eq!(state.lines[0].text, DECISION_SUMMARY);
+  }
+  assert_eq!(h.session.phase(), Phase::Watching);
+  assert!(h.providers.opened().is_empty());
+  assert!(mic.lock().unwrap().is_none());
+
+  h.session.talk_about(alert).await;
+  h.phase(Phase::Listening).await;
+  let voice = h.providers.last();
+  assert!(voice.setup.instructions.contains("t-web"));
+  assert!(voice.setup.instructions.contains(DECISION_SUMMARY));
+  assert_eq!(texts(&voice).len(), 0);
+  assert_eq!(view.borrow().lines.len(), 1, "Talk did not invent a user turn");
+}
+
+#[tokio::test(start_paused = true)]
+async fn watch_speaks_the_full_update_once_and_only_both_also_notifies() {
+  for delivery in [AgentDelivery::Speech, AgentDelivery::Both] {
+    let mut config = base_config();
+    config.app.agent_delivery = delivery;
+    let mut h = watching(config).await;
+    watch_decision(&h).await;
+    let voice = h.providers.last();
+    let spoken = follow_ups(&voice);
+    assert_eq!(spoken.len(), 1);
+    assert!(spoken[0].contains(DECISION_REPORT));
+    assistant_says(&voice, "Web needs your decision about passkeys.");
+    settle().await;
+    let alerts = notifications(&mut h);
+    if delivery == AgentDelivery::Both {
+      assert_eq!(alerts.len(), 1);
+      assert_eq!(alerts[0].body, DECISION_SUMMARY);
+    } else {
+      assert_eq!(alerts.len(), 0);
+    }
+    let view = h.session.chat_state();
+    assert_eq!(view.borrow().lines.len(), 1, "the announcement is the only chat entry");
+    assert_eq!(view.borrow().lines[0].text, "Web needs your decision about passkeys.");
+  }
 }
 
 /// Sends an update and waits for the session it opens to listen.
@@ -3523,7 +3654,12 @@ async fn watching_without_an_update_never_connects_or_opens_the_microphone() {
 async fn an_update_opens_a_session_that_announces_it_with_the_microphone_open_then_stays_open() {
   let (mut h, device, _mic) = watching_with_audio().await;
   let provider = announce(&mut h, "web: Ada finished the login fix.").await;
-  assert!(provider.setup.instructions.contains("# Updates\nWatch is on:"));
+  assert!(
+    provider
+      .setup
+      .instructions
+      .contains(&updates_section(true, Offered::of(&provider.setup.tools)))
+  );
   assert!(tool_names(&provider.setup.tools).contains(&"recent_updates".to_owned()));
   let told = follow_ups(&provider);
   assert_eq!(told.len(), 1);
@@ -3581,7 +3717,7 @@ async fn answering_the_announcement_makes_a_normal_session_that_ends_back_in_wat
 
 #[tokio::test(start_paused = true)]
 async fn updates_arriving_together_are_one_announcement() {
-  let mut h = watching().await;
+  let mut h = watching(speech_config()).await;
   h.updates
     .send(vec!["web: Ada finished.".to_owned(), "api: Ben failed.".to_owned()])
     .unwrap();
@@ -3592,10 +3728,21 @@ async fn updates_arriving_together_are_one_announcement() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn turning_watch_off_mid_session_ends_it() {
-  let mut h = watching().await;
+async fn turning_watch_off_mid_session_keeps_voice_until_the_person_hangs_up() {
+  let mut h = watching(speech_config()).await;
   let provider = announce(&mut h, "web: Ada finished.").await;
   h.session.set_watch(false).await;
+  watch_is(&mut h, false).await;
+  assert!(h.session.phase().is_active());
+  assert!(!provider.sent().contains(&Sent::Close));
+  user_asks(&provider, "Which tests passed?");
+  assistant_says(&provider, "The login tests.");
+  settle().await;
+  assert_eq!(
+    h.session.chat_state().borrow().lines.last().unwrap().text,
+    "The login tests."
+  );
+  h.session.stop().await;
   assert_eq!(h.session.phase(), Phase::Idle);
   assert_eq!(provider.sent().last(), Some(&Sent::Close));
   h.updates.send(vec!["api: Ben finished.".to_owned()]).unwrap();
@@ -3605,7 +3752,7 @@ async fn turning_watch_off_mid_session_ends_it() {
 
 #[tokio::test(start_paused = true)]
 async fn a_failed_announcement_keeps_watch_and_the_update() {
-  let mut h = watching().await;
+  let mut h = watching(speech_config()).await;
   h.providers.mode.store(REFUSE, Ordering::SeqCst);
   h.updates.send(vec!["web: Ada finished.".to_owned()]).unwrap();
   h.until(Duration::from_secs(200), |event| {
@@ -3627,9 +3774,14 @@ async fn a_failed_announcement_keeps_watch_and_the_update() {
 
 #[tokio::test(start_paused = true)]
 async fn talk_and_brief_while_watching_return_to_watching() {
-  let mut h = watching().await;
+  let mut h = watching(base_config()).await;
   let provider = h.talk().await;
-  assert!(provider.setup.instructions.contains("# Updates\nWatch is on:"));
+  assert!(
+    provider
+      .setup
+      .instructions
+      .contains(&updates_section(true, Offered::of(&provider.setup.tools)))
+  );
   h.session.stop().await;
   assert_eq!(h.session.phase(), Phase::Watching);
   h.session.brief().await;
@@ -3640,6 +3792,198 @@ async fn talk_and_brief_while_watching_return_to_watching() {
   settle().await;
   h.session.stop().await;
   assert_eq!(h.session.phase(), Phase::Watching);
+}
+
+// MARK: Agent timers
+
+mod timers {
+  use super::*;
+
+  fn answer(summary: &str, rearm: bool) -> TextMode {
+    TextMode::Answer(json!({"summary": summary, "rearm": rearm}).to_string())
+  }
+
+  fn with_timers(agents: Vec<Mention>, answers: impl IntoIterator<Item = TextMode>) -> Harness {
+    let h = harness(Options {
+      agents,
+      ..Options::default()
+    });
+    h.providers.timers.lock().unwrap().answers.extend(answers);
+    h
+  }
+
+  fn take_reviews(h: &Harness) -> Vec<Value> {
+    std::mem::take(&mut h.providers.timers.lock().unwrap().inputs)
+  }
+
+  async fn run(h: &mut Harness, provider: &FakeProvider, id: &str, name: &str, args: Value) {
+    call(provider, id, name, &args);
+    let event = h.until(Duration::from_secs(5), |event| {
+      matches!(event, SessionEvent::Tool { state: ToolState::Finished { id: finished, .. }, .. } if finished == id)
+    }).await;
+    assert!(
+      matches!(
+        event,
+        SessionEvent::Tool {
+          state: ToolState::Finished { is_error: false, .. },
+          ..
+        }
+      ),
+      "{event:?}"
+    );
+  }
+
+  async fn set(h: &mut Harness, provider: &FakeProvider, target: &str, minutes: u64, reason: &str) {
+    let args = json!({"agent": target, "minutes": minutes, "reason": reason});
+    run(h, provider, target, "set_timer", args).await;
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn a_five_minute_check_survives_watch_changes_and_hangup_without_another_user_turn() {
+    let mut h = with_timers(vec![agent("web", "blocked")], [answer(DECISION_SUMMARY, false)]);
+    let voice = h.talk().await;
+    user_asks(&voice, "Check web in five minutes.");
+    set(&mut h, &voice, "web", 5, "Tell me if web is blocked.").await;
+    assistant_says(&voice, "I'll check in five minutes.");
+    settle().await;
+    h.session.set_watch(true).await;
+    h.session.set_watch(false).await;
+    h.session.stop().await;
+    tokio::time::sleep(Duration::from_secs(299)).await;
+    assert_eq!(take_reviews(&h).len(), 0);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let [review]: [_; 1] = take_reviews(&h).try_into().unwrap();
+    assert_eq!(review["reason"], "Tell me if web is blocked.");
+    assert_eq!(review["minutes"], 5);
+    assert_eq!(
+      review["state"], "blocked",
+      "the agent was working when the timer was set"
+    );
+    assert_eq!(review["terminal"], "Screen of t-web.");
+    let [alert]: [_; 1] = notifications(&mut h).try_into().unwrap();
+    assert_eq!(alert.agent.as_deref(), Some("t-web"));
+    assert_eq!(alert.body, DECISION_SUMMARY);
+    assert_eq!(h.session.phase(), Phase::Idle);
+    assert_eq!(h.providers.opened().len(), 1);
+    assert!(h.providers.chats.lock().unwrap().is_empty());
+    let view = h.session.chat_state();
+    let state = view.borrow();
+    assert_eq!(state.lines.len(), 3);
+    assert_eq!(state.lines[2].role, Role::Assistant);
+    assert!(state.lines[2].is_final);
+    assert_eq!(state.lines[2].text, DECISION_SUMMARY);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn a_chat_timer_can_rearm_silently_with_the_same_ten_minute_interval_and_reason() {
+    let reason = "Check every ten minutes until the login fix passes, then tell me.";
+    let mut h = with_timers(
+      vec![agent("web", "working")],
+      [answer("", true), answer(LOGIN_SUMMARY, false)],
+    );
+    h.session.chat(reason.to_owned()).await.unwrap();
+    settle().await;
+    let chat = h.providers.chat();
+    set(&mut h, &chat, "web", 10, reason).await;
+    assistant_says(&chat, "I'll check web.");
+    settle().await;
+    let view = h.session.chat_state();
+    for check in 1..=2 {
+      tokio::time::sleep(Duration::from_secs(598)).await;
+      assert!(take_reviews(&h).is_empty(), "check {check} ran early");
+      assert_eq!(notifications(&mut h).len(), 0);
+      assert_eq!(view.borrow().lines.len(), 2);
+      tokio::time::sleep(Duration::from_secs(3)).await;
+      let [review]: [_; 1] = take_reviews(&h).try_into().unwrap();
+      assert_eq!(review["minutes"], 10);
+      assert_eq!(review["reason"], reason);
+      assert_eq!(review["terminal"], "Screen of t-web.");
+    }
+    let [alert]: [_; 1] = notifications(&mut h).try_into().unwrap();
+    assert_eq!(alert.body, LOGIN_SUMMARY);
+    assert_eq!(view.borrow().lines.len(), 3);
+    assert_eq!(view.borrow().lines[2].text, LOGIN_SUMMARY);
+    tokio::time::sleep(Duration::from_secs(601)).await;
+    assert!(
+      take_reviews(&h).is_empty(),
+      "the final answer did not request another check"
+    );
+    assert!(h.providers.opened().is_empty());
+    assert_eq!(h.providers.chats.lock().unwrap().len(), 1);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn replacement_and_cancellation_use_the_terminal_not_the_name_used_to_set_the_timer() {
+    let agents = KNOWN.map(|project| agent(project, "working")).to_vec();
+    let mut h = with_timers(agents, [answer("api passed.", false), answer(LOGIN_SUMMARY, false)]);
+    let voice = h.talk().await;
+    set(&mut h, &voice, "web", 1, "Old check.").await;
+    set(&mut h, &voice, "api", 2, "Check the API tests.").await;
+    set(&mut h, &voice, "t-web", 3, "Check login instead.").await;
+    set(&mut h, &voice, "t-atlas", 1, "Check atlas.").await;
+    run(&mut h, &voice, "cancel", "cancel_timer", json!({"agent":"atlas"})).await;
+    h.session.stop().await;
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    assert_eq!(take_reviews(&h).len(), 0);
+    for (target, reason) in [("t-api", "Check the API tests."), ("t-web", "Check login instead.")] {
+      tokio::time::sleep(Duration::from_secs(60)).await;
+      let [review]: [_; 1] = take_reviews(&h).try_into().unwrap();
+      assert_eq!(review["reason"], reason);
+      assert_eq!(review["terminal"], format!("Screen of {target}."));
+      let [alert]: [_; 1] = notifications(&mut h).try_into().unwrap();
+      assert_eq!(alert.agent.as_deref(), Some(target));
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn cancel_or_reset_discards_an_in_flight_review_and_its_rearm() {
+    for reset in [false, true] {
+      let late = json!({"summary": LOGIN_SUMMARY, "rearm": true}).to_string();
+      let mut h = with_timers(
+        vec![agent("web", "working"), agent("api", "working")],
+        [TextMode::Slow(Duration::from_secs(10), late)],
+      );
+      let voice = h.talk().await;
+      set(&mut h, &voice, "web", 1, "Report every minute.").await;
+      if reset {
+        set(&mut h, &voice, "api", 2, "Check the API.").await;
+      }
+      h.session.stop().await;
+      tokio::time::sleep(Duration::from_secs(61)).await;
+      assert_eq!(take_reviews(&h).len(), 1);
+      if reset {
+        h.session.reset_context().await;
+        h.until(Duration::from_secs(1), |event| {
+          *event == SessionEvent::NotificationsCleared
+        })
+        .await;
+      } else {
+        let next = h.talk().await;
+        run(&mut h, &next, "cancel", "cancel_timer", json!({"agent":"t-web"})).await;
+        h.session.stop().await;
+      }
+      tokio::time::sleep(Duration::from_secs(75)).await;
+      assert_eq!(take_reviews(&h).len(), 0);
+      assert_eq!(notifications(&mut h).len(), 0);
+      assert_eq!(h.session.chat_state().borrow().lines.len(), 0);
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn a_closed_agent_does_not_transfer_its_timer_to_another_terminal_in_the_project() {
+    let replacement = Mention {
+      address: "t-other-web".to_owned(),
+      ..agent("web", "working")
+    };
+    let mut h = with_timers(vec![replacement], [answer(LOGIN_SUMMARY, false)]);
+    let voice = h.talk().await;
+    set(&mut h, &voice, "web", 1, "Report on login.").await;
+    h.session.stop().await;
+    tokio::time::sleep(Duration::from_secs(125)).await;
+    assert_eq!(take_reviews(&h).len(), 0);
+    assert_eq!(notifications(&mut h).len(), 0);
+    assert_eq!(h.session.chat_state().borrow().lines.len(), 0);
+  }
 }
 
 // MARK: The panel follows the voice
@@ -4012,7 +4356,7 @@ mod herdr_window {
   fn window_harness(window: &FakeWindow, auto_focus: bool) -> (Harness, Arc<FakeAudio>) {
     let (device, mic) = audio();
     device.hear(0);
-    let mut config = base_config();
+    let mut config = speech_config();
     config.herdr_app = window.settings(auto_focus);
     let h = harness(Options {
       config,
@@ -5405,7 +5749,11 @@ async fn a_long_conversation_folds_its_oldest_lines_into_the_memory_and_a_reconn
   assert!(provider.setup.instructions.contains("an old talk."));
   h.session.set_watch(true).await;
   let update = provider.next_tool_update().await;
-  assert!(update.instructions.contains("Watch is on:"));
+  assert!(
+    update
+      .instructions
+      .contains(&updates_section(true, Offered::of(&update.tools)))
+  );
   assert!(update.instructions.contains("an old talk."));
   let history = history_after_a_long_talk(&mut h, &provider).await;
   let compactions = h.providers.compactions();
@@ -5690,7 +6038,7 @@ async fn the_context_holds_a_record_longer_than_a_reconnect_carries() {
 
 /// A harness with fake audio and `tone` as the start tone.
 fn with_tone(tone: StartTone) -> (Harness, Arc<FakeAudio>) {
-  let mut config = base_config();
+  let mut config = speech_config();
   config.audio.start_tone = tone;
   let (device, mic) = audio();
   let h = harness(Options {

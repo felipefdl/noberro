@@ -1,7 +1,6 @@
 //! Native calls GPUI and the tray crate do not offer: the panel's click-through area, rounded blur and
 //! shadow, the system's Reduce Motion and Reduce Transparency, the menu bar item's name for screen readers,
-//! opening at login, the other processes playing audio and the play/pause media key, for pausing media, and
-//! opening the app again after it quits, for an update.
+//! opening at login, pausing other processes playing audio, agent notifications and reopening after an update.
 
 use gpui_kit::Window;
 
@@ -419,6 +418,296 @@ pub fn set_orange_title(item: &tray_icon::menu::MenuItem, text: &str) {
 #[cfg(not(target_os = "macos"))]
 pub fn set_orange_title(item: &tray_icon::menu::MenuItem, text: &str) {
   item.set_text(text);
+}
+
+/// A click on a banner or one of its actions. The app looks up the original update by ID.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+  not(target_os = "macos"),
+  allow(dead_code, reason = "only macOS delivers banner actions")
+)]
+pub enum NotificationAction {
+  /// The default click.
+  Chat,
+  /// Bring the agent's terminal to the front.
+  ShowAgent,
+  /// Start voice with the update in context.
+  Talk,
+}
+
+#[cfg(target_os = "macos")]
+pub use notifications::Notifications;
+
+#[cfg(target_os = "macos")]
+#[allow(
+  unsafe_code,
+  reason = "UserNotifications delegate methods, Objective-C constants and payload types"
+)]
+mod notifications {
+  use std::sync::{Mutex, PoisonError};
+
+  use block2::{DynBlock, RcBlock};
+  use noberro_session::AgentNotification;
+  use objc2::rc::Retained;
+  use objc2::runtime::{Bool, ProtocolObject};
+  use objc2::{AnyThread, DefinedClass, define_class, msg_send};
+  use objc2_foundation::{
+    NSArray, NSBundle, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSSet, NSString, ns_string,
+  };
+  use objc2_user_notifications::{
+    UNAuthorizationOptions, UNMutableNotificationContent, UNNotification, UNNotificationAction,
+    UNNotificationActionOptions, UNNotificationCategory, UNNotificationCategoryOptions,
+    UNNotificationDefaultActionIdentifier, UNNotificationPresentationOptions, UNNotificationRequest,
+    UNNotificationResponse, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+  };
+
+  use super::NotificationAction;
+
+  const AGENT: &str = "noberro.agent";
+  const UPDATE: &str = "noberro.update";
+  const SHOW: &str = "noberro.show";
+  const TALK: &str = "noberro.talk";
+  const ID: &str = "noberro.id";
+
+  enum Permission {
+    Unknown,
+    Asking(Vec<AgentNotification>),
+    Granted,
+  }
+
+  struct Callbacks {
+    action: Box<dyn Fn(NotificationAction, u64) + Send + Sync>,
+    permission: Mutex<Permission>,
+  }
+
+  define_class!(
+    // SAFETY: NSObject has no subclassing requirements. UserNotifications can call on any queue;
+    // the ivars are thread-safe and the action only forwards an event to the UI thread.
+    #[unsafe(super(NSObject))]
+    #[ivars = Callbacks]
+    struct Delegate;
+
+    // SAFETY: NSObject supplies the protocol methods.
+    unsafe impl NSObjectProtocol for Delegate {}
+
+    // SAFETY: Signatures match the protocol and each path calls its completion exactly once.
+    unsafe impl UNUserNotificationCenterDelegate for Delegate {
+      #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+      fn present(
+        &self,
+        _center: &UNUserNotificationCenter,
+        _notification: &UNNotification,
+        complete: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
+      ) {
+        complete.call((UNNotificationPresentationOptions::Banner | UNNotificationPresentationOptions::List,));
+      }
+
+      #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
+      fn respond(
+        &self,
+        _center: &UNUserNotificationCenter,
+        response: &UNNotificationResponse,
+        complete: &DynBlock<dyn Fn()>,
+      ) {
+        if let Some((action, id)) = selection(response) {
+          (self.ivars().action)(action, id);
+        }
+        complete.call(());
+      }
+    }
+  );
+
+  fn selection(response: &UNNotificationResponse) -> Option<(NotificationAction, u64)> {
+    let identifier = response.actionIdentifier();
+    // SAFETY: The framework exports an immutable, process-lifetime string.
+    let action = if &*identifier == unsafe { UNNotificationDefaultActionIdentifier } {
+      NotificationAction::Chat
+    } else if &*identifier == ns_string!(SHOW) {
+      NotificationAction::ShowAgent
+    } else if &*identifier == ns_string!(TALK) {
+      NotificationAction::Talk
+    } else {
+      return None; // Dismissal or an unknown action.
+    };
+    let info = response.notification().request().content().userInfo();
+    let id = info.objectForKey(ns_string!(ID))?;
+    Some((action, id.downcast_ref::<NSNumber>()?.unsignedLongLongValue()))
+  }
+
+  fn register_actions(center: &UNUserNotificationCenter) {
+    let foreground = UNNotificationActionOptions::Foreground;
+    let show =
+      UNNotificationAction::actionWithIdentifier_title_options(ns_string!(SHOW), ns_string!("Show agent"), foreground);
+    let talk =
+      UNNotificationAction::actionWithIdentifier_title_options(ns_string!(TALK), ns_string!("Talk"), foreground);
+    let category = |name: &NSString, actions: &[&UNNotificationAction]| {
+      UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(
+        name,
+        &NSArray::from_slice(actions),
+        &NSArray::new(),
+        UNNotificationCategoryOptions::empty(),
+      )
+    };
+    center.setNotificationCategories(&NSSet::from_retained_slice(&[
+      category(ns_string!(AGENT), &[&show, &talk]),
+      category(ns_string!(UPDATE), &[&talk]),
+    ]));
+  }
+
+  /// Retains the notification center's weak delegate for the lifetime of the app.
+  pub struct Notifications(Option<Retained<Delegate>>);
+
+  impl Notifications {
+    /// Register actions at launch without prompting for permission.
+    pub fn new(action: impl Fn(NotificationAction, u64) + Send + Sync + 'static) -> Self {
+      // Asking for the center itself raises an Objective-C exception in an unbundled process.
+      if !super::bundled() || NSBundle::mainBundle().bundleIdentifier().is_none() {
+        return Self(None);
+      }
+      let this = Delegate::alloc().set_ivars(Callbacks {
+        action: Box::new(action),
+        permission: Mutex::new(Permission::Unknown),
+      });
+      // SAFETY: NSObject's designated initializer takes no arguments.
+      let delegate: Retained<Delegate> = unsafe { msg_send![super(this), init] };
+      let center = UNUserNotificationCenter::currentNotificationCenter();
+      center.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+      register_actions(&center);
+      Self(Some(delegate))
+    }
+
+    /// Ask when the person turns on notifications, not when the app starts.
+    pub fn request_permission(&self) {
+      self.authorize(None);
+    }
+
+    /// A timer may produce the first notification without Watch ever being enabled.
+    pub fn post(&self, update: &AgentNotification) {
+      self.authorize(Some(update));
+    }
+
+    fn authorize(&self, update: Option<&AgentNotification>) {
+      let Some(delegate) = &self.0 else { return };
+      let mut permission = delegate
+        .ivars()
+        .permission
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+      match &mut *permission {
+        Permission::Granted => {
+          if let Some(update) = update {
+            submit(update);
+          }
+          return;
+        }
+        Permission::Asking(queue) => {
+          if let Some(update) = update {
+            if update.agent.is_some() {
+              queue.retain(|previous| previous.agent != update.agent);
+            }
+            queue.push(update.clone());
+          }
+          return;
+        }
+        Permission::Unknown => *permission = Permission::Asking(update.cloned().into_iter().collect()),
+      }
+      drop(permission);
+
+      let delegate = delegate.clone();
+      let complete = RcBlock::new(move |granted: Bool, error: *mut NSError| {
+        let mut permission = delegate
+          .ivars()
+          .permission
+          .lock()
+          .unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: The system lends the optional error for the duration of this callback.
+        if let Some(error) = unsafe { error.as_ref() } {
+          tracing::warn!(code = error.code(), "Could not request notification permission");
+          *permission = Permission::Unknown;
+        } else if granted.as_bool() {
+          // Submit under the same lock as clear so a reset during the prompt cannot revive old updates.
+          if let Permission::Asking(queue) = &*permission {
+            for update in queue {
+              submit(update);
+            }
+          }
+          *permission = Permission::Granted;
+        } else {
+          tracing::info!("Notifications are off. Allow them in System Settings > Notifications > Noberro.");
+          *permission = Permission::Unknown;
+        }
+      });
+      UNUserNotificationCenter::currentNotificationCenter()
+        .requestAuthorizationWithOptions_completionHandler(UNAuthorizationOptions::Alert, &complete);
+    }
+
+    /// Remove banners, including updates that are still waiting for permission.
+    pub fn clear(&self) {
+      let Some(delegate) = &self.0 else { return };
+      let mut permission = delegate
+        .ivars()
+        .permission
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+      if let Permission::Asking(queue) = &mut *permission {
+        queue.clear();
+      }
+      drop(permission);
+      let center = UNUserNotificationCenter::currentNotificationCenter();
+      center.removeAllPendingNotificationRequests();
+      center.removeAllDeliveredNotifications();
+    }
+  }
+
+  fn submit(update: &AgentNotification) {
+    let content = UNMutableNotificationContent::new();
+    content.setTitle(&NSString::from_str(&update.title));
+    content.setBody(&NSString::from_str(&update.body));
+    // Reuse an agent's request identifier to replace its previous banner, but route a click
+    // by the exact update the person saw, never by title, body, or mutable agent state.
+    let identifier = update.agent.as_ref().map_or_else(
+      || {
+        content.setCategoryIdentifier(ns_string!(UPDATE));
+        format!("{UPDATE}:{}", update.id)
+      },
+      |agent| {
+        content.setCategoryIdentifier(ns_string!(AGENT));
+        format!("{AGENT}:{agent}")
+      },
+    );
+    let id = NSNumber::numberWithUnsignedLongLong(update.id);
+    let info = NSDictionary::from_slices(&[ns_string!(ID)], &[&*id]);
+    // SAFETY: An immutable dictionary of property-list objects (NSString to NSNumber), erased to AnyObject.
+    unsafe { content.setUserInfo(info.cast_unchecked()) };
+    let request =
+      UNNotificationRequest::requestWithIdentifier_content_trigger(&NSString::from_str(&identifier), &content, None);
+    let complete = RcBlock::new(|error: *mut NSError| {
+      // SAFETY: The system lends the optional error for the duration of this callback.
+      if let Some(error) = unsafe { error.as_ref() } {
+        tracing::warn!(code = error.code(), "Could not deliver the agent notification");
+      }
+    });
+    UNUserNotificationCenter::currentNotificationCenter()
+      .addNotificationRequest_withCompletionHandler(&request, Some(&complete));
+  }
+}
+
+/// Other platforms keep updates in Chat and the menu without a native banner.
+#[cfg(not(target_os = "macos"))]
+pub struct Notifications;
+
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::unused_self, reason = "same notification interface as on macOS")]
+impl Notifications {
+  pub fn new(_action: impl Fn(NotificationAction, u64) + Send + Sync + 'static) -> Self {
+    Self
+  }
+
+  pub const fn request_permission(&self) {}
+
+  pub const fn post(&self, _update: &noberro_session::AgentNotification) {}
+
+  pub const fn clear(&self) {}
 }
 
 /// Whether the app opens at login, as the system has it.

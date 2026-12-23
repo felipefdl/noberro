@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime};
 
 use gpui_kit::{AppContext as _, Context, Entity, Task};
 use noberro_remote::{SpeedError, SpeedState, TailcatStatus};
-use noberro_session::config::Speed;
-use noberro_session::{Config, Phase, provider};
+use noberro_session::config::{AgentDelivery, Speed};
+use noberro_session::{Config, Phase, SessionEvent, provider};
 use tokio::sync::mpsc;
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
@@ -18,7 +18,7 @@ use crate::controller::{Controller, UiEvent};
 use crate::hotkey::{HotkeyError, Hotkeys, Shortcut};
 use crate::hud::Hud;
 use crate::media::Media;
-use crate::platform;
+use crate::platform::{self, NotificationAction, Notifications};
 use crate::settings::{self, Focus};
 use crate::state::{AppState, Changes, Update};
 use crate::tray::{MenuAction, Tray};
@@ -48,6 +48,7 @@ pub struct AppModel {
   hud: Entity<Hud>,
   draft: Entity<chat::Draft>,
   controller: Controller,
+  notifications: Notifications,
   tray: Option<Tray>,
   hotkeys: Option<Hotkeys>,
   /// Why a shortcut in the applied settings is not active.
@@ -88,6 +89,7 @@ impl AppModel {
       state,
       hud,
       draft: cx.new(|_| chat::Draft::default()),
+      notifications: controller.notifications(),
       controller,
       tray: None,
       hotkeys: None,
@@ -210,23 +212,8 @@ impl AppModel {
 
   fn handle(&mut self, event: UiEvent, cx: &mut Context<Self>) {
     match event {
-      UiEvent::Session(event) => {
-        let (changes, was_active, active) = self.state.update(cx, |state, cx| {
-          let was_active = state.phase.is_active();
-          let changes = state.apply(&event);
-          if changes != Changes::default() {
-            cx.notify();
-          }
-          (changes, was_active, state.phase.is_active())
-        });
-        self.media.follow(was_active, active, self.applied.app.pause_media);
-        if changes.phase {
-          self.sync_hud(cx);
-        }
-        if changes.tray() {
-          self.refresh_tray(cx);
-        }
-      }
+      UiEvent::Session(event) => self.session_event(&event, cx),
+      UiEvent::Notification(action, id) => self.notification_action(action, id, cx),
       UiEvent::Tray(TrayIconEvent::Click {
         button: MouseButton::Left,
         button_state: MouseButtonState::Up,
@@ -308,6 +295,68 @@ impl AppModel {
     }
   }
 
+  fn session_event(&mut self, event: &SessionEvent, cx: &mut Context<Self>) {
+    let (changes, was_active, active) = self.state.update(cx, |state, cx| {
+      let was_active = state.phase.is_active();
+      let changes = state.apply(event);
+      if let SessionEvent::AgentNotification(update) = event
+        && self.hud.read(cx).chat_visible()
+      {
+        state.open_update(update.id);
+      }
+      if changes != Changes::default() {
+        cx.notify();
+      }
+      (changes, was_active, state.phase.is_active())
+    });
+    self.media.follow(was_active, active, self.applied.app.pause_media);
+    if changes.phase {
+      self.sync_hud(cx);
+    }
+    if changes.tray() {
+      self.refresh_tray(cx);
+    }
+    match event {
+      SessionEvent::Watch(true) if changes.menu => self.request_notifications(),
+      SessionEvent::AgentNotification(update) => self.notifications.post(update),
+      SessionEvent::NotificationsCleared => self.notifications.clear(),
+      _ => {}
+    }
+  }
+
+  fn request_notifications(&self) {
+    if self.applied.app.agent_delivery != AgentDelivery::Speech {
+      self.notifications.request_permission();
+    }
+  }
+
+  fn notification_action(&mut self, action: NotificationAction, id: u64, cx: &mut Context<Self>) {
+    let opened = self.state.update(cx, |state, _| {
+      let Some(update) = state.open_update(id) else {
+        return false;
+      };
+      match action {
+        NotificationAction::Chat => state.chat_target = Some(id),
+        NotificationAction::ShowAgent => {
+          if let Some(agent) = &update.agent {
+            self
+              .controller
+              .show_agent(self.applied.herdr_app.clone(), agent.clone());
+          }
+        }
+        NotificationAction::Talk => self.controller.talk(&self.applied.provider, Some(update.clone())),
+      }
+      true
+    });
+    if opened {
+      if matches!(action, NotificationAction::Chat) {
+        self.show_chat(cx);
+      } else {
+        self.refresh_tray(cx);
+      }
+    }
+  }
+
   /// A paired device's speaking speed: the applied one, after `change` when there is one. A change goes through
   /// [`AppModel::edit`]'s path, as the Settings menu's speed row does, and fails when the settings could not be saved.
   fn device_speed(&mut self, change: Option<Speed>, cx: &mut Context<Self>) -> Result<SpeedState, SpeedError> {
@@ -357,6 +406,19 @@ impl AppModel {
     }
   }
 
+  /// Mark updates read only once the panel has opened. A banner targets its own report;
+  /// opening Chat directly starts at the first unread one.
+  pub fn chat_opened(&mut self, cx: &mut Context<Self>) -> Option<u64> {
+    let target = self.state.update(cx, |state, _| {
+      let first_unread = state.mark_all_read();
+      state.chat_target.take().or(first_unread)
+    });
+    if target.is_some() {
+      self.refresh_tray(cx);
+    }
+    target
+  }
+
   /// Defer until both the model and the window that sent the click are available again.
   pub fn show_chat(&self, cx: &mut Context<Self>) {
     let hud = self.hud.clone();
@@ -393,18 +455,15 @@ impl AppModel {
 
   /// Chat or the orb is already visible. The session's phase events keep the panel up if Chat collapses.
   pub fn start_voice(&self) {
-    self.controller.talk(&self.applied.provider);
+    self.controller.talk(&self.applied.provider, None);
   }
 
   /// The tray, orb and keyboard shortcut toggle voice in either direction.
   pub fn toggle(&self, cx: &mut Context<Self>) {
-    // The panel follows the click itself, not the session's later phase events; Watch keeps it up either way.
-    let state = self.state.read(cx);
-    let (active, watching) = (state.phase.is_active(), state.watching());
-    if self.applied.app.hud || watching {
-      self
-        .hud
-        .update(cx, |hud, cx| hud.sync(watching || !active, Duration::ZERO, cx));
+    // The panel follows the voice click itself, not the session's later phase events.
+    if self.applied.app.hud {
+      let active = self.state.read(cx).phase.is_active();
+      self.hud.update(cx, |hud, cx| hud.sync(!active, Duration::ZERO, cx));
     }
     self.controller.toggle(&self.applied.provider);
   }
@@ -430,9 +489,7 @@ impl AppModel {
   }
 
   fn toggle_watch(&self, cx: &Context<Self>) {
-    // Watch is one switch: the item and the shortcut flip it.
-    let on = !self.state.read(cx).watching();
-    self.controller.set_watch(&self.applied.provider, on);
+    self.controller.set_watch(!self.state.read(cx).watching());
   }
 
   fn brief(&self) {
@@ -453,11 +510,9 @@ impl AppModel {
 
   /// End is never a toggle: a late click after a remote hangup must not reopen the microphone.
   pub fn end_voice(&self, cx: &mut Context<Self>) {
-    let watching = self.state.read(cx).watching();
-    // GPUI lends the panel to its End button during the click. Wait until the window is back
-    // before checking whether Watch needs to open it.
+    // GPUI lends the panel to its End button during the click. Wait until the window is back.
     let hud = self.hud.clone();
-    cx.defer(move |cx| hud.update(cx, |hud, cx| hud.sync(watching, Duration::ZERO, cx)));
+    cx.defer(move |cx| hud.update(cx, |hud, cx| hud.sync(false, Duration::ZERO, cx)));
     self.controller.stop();
   }
 
@@ -485,12 +540,10 @@ impl AppModel {
     }
   }
 
-  /// The panel shows during a session when `[app] hud` is on, and the whole time Watch is on, since it is the
-  /// sign that the assistant may speak up.
+  /// Automatic panels follow voice only. Chat and the orb have their own lifetime.
   fn sync_hud(&self, cx: &mut Context<Self>) {
-    let state = self.state.read(cx);
-    let (phase, watching) = (state.phase.clone(), state.watching());
-    let visible = watching || (self.applied.app.hud && phase.is_active());
+    let phase = &self.state.read(cx).phase;
+    let visible = self.applied.app.hud && phase.is_active();
     let linger = match phase {
       _ if !self.applied.app.hud => Duration::ZERO,
       Phase::Error(_) => HUD_LINGER_ERROR,
@@ -574,6 +627,9 @@ impl AppModel {
     }
     if old.remote != self.applied.remote {
       self.restart_remote(cx);
+    }
+    if old.app.agent_delivery != self.applied.app.agent_delivery && self.state.read(cx).watching() {
+      self.request_notifications();
     }
     if old.app != self.applied.app {
       self.sync_hud(cx);

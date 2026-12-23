@@ -450,7 +450,9 @@ enum HTTPExchange {
           throw .rejected(status: http.statusCode, message: HTTPExchange.errorMessage(data))
         }
         #if !os(watchOS)
-          if path == "/v1/tailcat", http.statusCode != 200 { throw .invalidResponse }
+          if (path == "/v1/tailcat" || path == "/v1/notifications"), http.statusCode != 200 {
+            throw .invalidResponse
+          }
         #endif
         return .answered(data, host: host)
       }

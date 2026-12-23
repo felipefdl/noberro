@@ -14,15 +14,17 @@ use noberro_remote::{
   SpeedState, Store, TailcatStatus, offer_hosts,
 };
 use noberro_session::audio::{self, system_audio};
-use noberro_session::config::{RemoteSettings, Speed};
+use noberro_session::config::{HerdrAppSettings, RemoteSettings, Speed};
 use noberro_session::provider::{PROVIDERS, VoiceSamples};
 use noberro_session::secrets::keys;
-use noberro_session::{BoxFuture, ChatState, Config, Secrets, Session, SessionEvent};
+use noberro_session::{AgentNotification, BoxFuture, ChatState, Config, Secrets, Session, SessionEvent, herdr_app};
 use tokio::runtime::Handle;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tray_icon::TrayIconEvent;
 use tray_icon::menu::MenuEvent;
+
+use crate::platform::{NotificationAction, Notifications};
 
 /// How long Quit waits for the session to close audio and connections.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -32,6 +34,8 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 pub enum UiEvent {
   /// The session reported something.
   Session(SessionEvent),
+  /// A native banner was opened or one of its actions was chosen.
+  Notification(NotificationAction, u64),
   /// The tray item was clicked.
   Tray(TrayIconEvent),
   /// A menu item was chosen.
@@ -136,14 +140,18 @@ impl Controller {
 
   /// Starts or joins voice without hanging up on a second click. Without an API key for `provider` it sends
   /// [`UiEvent::NeedsKey`] instead.
-  pub fn talk(&self, provider: &str) {
+  pub fn talk(&self, provider: &str, update: Option<AgentNotification>) {
     let session = self.session.clone();
     let secrets = self.secrets.clone();
     let ui = self.ui.clone();
     let key = keys::api_key(provider);
     self.runtime.spawn(async move {
       if has_key(secrets, key).await {
-        session.talk().await;
+        if let Some(update) = update {
+          session.talk_about(update).await;
+        } else {
+          session.talk().await;
+        }
       } else {
         let _ = ui.send(UiEvent::NeedsKey);
       }
@@ -202,21 +210,30 @@ impl Controller {
     });
   }
 
-  /// Turns Watch on or off ([`Session::set_watch`]); the session reports it with [`SessionEvent::Watch`]. Turning it
-  /// on without an API key for `provider` sends [`UiEvent::NeedsKey`] instead, so Watch is never on when it could
-  /// not speak.
-  pub fn set_watch(&self, provider: &str, on: bool) {
-    let session = self.session.clone();
-    let secrets = self.secrets.clone();
+  /// Native callbacks share the same event queue as session and menu events.
+  pub fn notifications(&self) -> Notifications {
     let ui = self.ui.clone();
-    let key = keys::api_key(provider);
+    Notifications::new(move |action, id| {
+      let _ = ui.send(UiEvent::Notification(action, id));
+    })
+  }
+
+  /// Focus the exact terminal behind an alert, never a similarly named project.
+  pub fn show_agent(&self, settings: HerdrAppSettings, address: String) {
+    let ui = self.ui.clone();
     self.runtime.spawn(async move {
-      if on && !has_key(secrets, key).await {
-        let _ = ui.send(UiEvent::NeedsKey);
-        return;
+      if herdr_app::show(&settings, &address).await.is_err() {
+        let _ = ui.send(UiEvent::Notice(
+          "Could not show the agent. Check the Herdr window.".to_owned(),
+        ));
       }
-      session.set_watch(on).await;
     });
+  }
+
+  /// Enabling agent notifications does not start voice or require a voice provider key.
+  pub fn set_watch(&self, on: bool) {
+    let session = self.session.clone();
+    self.runtime.spawn(async move { session.set_watch(on).await });
   }
 
   /// Reads which built-in providers have an API key and reports them with [`UiEvent::Keys`].

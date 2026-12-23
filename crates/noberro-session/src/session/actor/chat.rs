@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use super::super::ChatReply;
-use super::{Actor, Internal, Opener, Phase, ProviderEvent, RestState, Role, Task, Turns, VoiceProvider};
+use super::{Actor, Internal, Opener, Phase, ProviderEvent, RestState, Task, Turns, VoiceProvider};
 
 /// Includes listing tools, connecting, and the model's tool calls. A stalled turn must eventually release voice.
 const TURN_TIMEOUT: Duration = Duration::from_secs(180);
@@ -208,28 +208,6 @@ impl Actor {
           self.ask_catch_up(catch_up);
         }
       }
-    }
-  }
-
-  /// Only Watch can turn on audio. Everything else reaches the shared transcript as a summary.
-  pub(super) fn deliver_idle_updates(&mut self) {
-    if !self.has_announced() || self.chat.is_some() || self.phase().is_active() {
-      return;
-    }
-    if self.pending.iter().any(|held| held.watch) {
-      self.start(Opener::Watch);
-      return;
-    }
-    self.begin_record();
-    for held in self.take_announced() {
-      let super::News::Ready(text) = held.news else {
-        continue;
-      };
-      if let Some(log) = self.memory.log() {
-        log.app(&held.update.text);
-        log.assistant(self.next_line + 1, &text);
-      }
-      self.line(Role::Assistant, text, true);
     }
   }
 }

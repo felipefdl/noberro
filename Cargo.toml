@@ -59,6 +59,7 @@ jiff = "1.1"
 strsim = "0.11"
 xcb = "1.7"
 # Paired devices (noberro-remote): mutual TLS over HTTP/2, the private CA, and pairing QR codes.
+aws-lc-rs = "1"
 bytes = "1"
 gethostname = "1.1"
 http-body-util = "0.1.5"
@@ -69,6 +70,7 @@ if-addrs = "0.16"
 opus = "0.4"
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
+rustls-pki-types = "1"
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
 sha2 = "0.11"
 time = "0.3.55"
@@ -112,8 +114,9 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 ] }
 # Telling whether another app plays audio, to pause it during a conversation (noberro-app).
 objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSAttributedString", "NSDictionary", "NSError", "NSGeometry", "NSString", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSAttributedString", "NSBundle", "NSDictionary", "NSError", "NSGeometry", "NSString", "objc2-core-foundation"] }
 objc2-service-management = { version = "0.3", default-features = false, features = ["std", "SMAppService", "objc2", "objc2-foundation"] }
+objc2-user-notifications = "0.3"
 raw-window-handle = "0.6"
 # Self-update of release builds (noberro-app, macOS). Over the system's TLS: its default pulls `ring` into rustls
 # next to `aws-lc-rs`, and rustls with both and no chosen provider panics in every WebSocket connection.

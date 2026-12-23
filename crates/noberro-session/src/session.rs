@@ -4,8 +4,8 @@
 //! It moves microphone audio to the provider and assistant audio to the speakers, runs tool calls (answering the
 //! model with a placeholder after 6 s and following up with the late result), and reconnects with backoff. It always
 //! collects updates from connected tools. Decisions, blockers and results of requested work reach the shared
-//! conversation at a pause. Routine reports wait for a question or catch-up. Watch explicitly asks for all
-//! updates by voice, opening a connection if needed. With `[audio] keep_ready` audio stays up between sessions.
+//! conversation at a pause. Routine reports wait for a question or catch-up. Watch includes all agents.
+//! When voice is closed, alerts use the configured delivery mode. With `[audio] keep_ready` audio stays up.
 
 mod actor;
 mod digests;
@@ -34,7 +34,7 @@ pub enum Phase {
   /// No session. Updates are still collected, and with `[audio] keep_ready` audio stays up.
   #[default]
   Idle,
-  /// No session; Watch is on: an update opens a session to announce it. Nothing is captured or sent.
+  /// Voice is closed and notifications for all agents are on.
   Watching,
   /// Opening a session.
   Connecting,
@@ -110,6 +110,19 @@ pub enum ToolState {
   Hosted,
 }
 
+/// A report ready for display outside a voice conversation. The body never contains the tool's raw report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentNotification {
+  /// Identifies the update for actions. In notifications-only mode this is also its chat line.
+  pub id: u64,
+  /// The terminal to show, when the source identifies one. Not display text.
+  pub agent: Option<String>,
+  /// A short description of the event.
+  pub title: String,
+  /// The summary for the person.
+  pub body: String,
+}
+
 /// What the session reports to its observers.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionEvent {
@@ -137,9 +150,12 @@ pub enum SessionEvent {
   Levels(Levels),
   /// Something worth showing, such as an unavailable server or a reconnect.
   Notice(String),
-  /// Watch turned on (`true`: the app may open a conversation on its own to announce any agent) or off, by
-  /// [`Session::set_watch`]. Sent only when it changes.
+  /// Agent notifications turned on or off, by voice or [`Session::set_watch`].
   Watch(bool),
+  /// Deliver a new alert, replacing any previous alert for the same terminal.
+  AgentNotification(AgentNotification),
+  /// The conversation was reset. Discard old alerts and their actions.
+  NotificationsCleared,
   /// What the open conversation has taken so far; once a second while one is open.
   Usage(Usage),
   /// The microphone was muted (`true`) or unmuted, whoever changed it ([`Session::set_muted`] from the app, the
@@ -171,6 +187,7 @@ type ChatReply = oneshot::Sender<Result<String, String>>;
 
 enum Command {
   Talk,
+  TalkAbout(AgentNotification),
   Stop,
   Toggle,
   Brief,
@@ -237,6 +254,11 @@ impl Session {
     self.request(Command::Talk).await;
   }
 
+  /// Opens or joins voice with the selected report as context, not as a new user request.
+  pub async fn talk_about(&self, update: AgentNotification) {
+    self.request(Command::TalkAbout(update)).await;
+  }
+
   /// Ends the session at once: back to watching or idle.
   pub async fn stop(&self) {
     self.request(Command::Stop).await;
@@ -254,10 +276,9 @@ impl Session {
     self.request(Command::Brief).await;
   }
 
-  /// Turns Watch on or off. While on, the session rests in [`Phase::Watching`] instead of idle, and a finished,
-  /// blocked, or failed agent opens a session that announces it with the microphone open, and stays open like any
-  /// other conversation; what finished before Watch turned on is never announced. Turning it off ends any open
-  /// session. Reported as [`SessionEvent::Watch`]. Not part of [`Config`]: Watch always starts off.
+  /// Turns notifications for all agents on or off, starting with the next update. With voice open, announcements
+  /// wait for a pause. Otherwise the delivery setting applies. This never ends a call or changes a timer.
+  /// Reported as [`SessionEvent::Watch`]. Watch always starts off.
   pub async fn set_watch(&self, on: bool) {
     self.request(Command::Watch(on)).await;
   }

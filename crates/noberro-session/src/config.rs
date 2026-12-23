@@ -120,7 +120,7 @@ pub struct Config {
   pub remote: RemoteSettings,
   /// MCP servers whose tools the session offers.
   pub mcp_servers: Vec<McpServerConfig>,
-  /// Settings of the desktop app only.
+  /// Desktop preferences, including how the host delivers updates outside a voice conversation.
   pub app: AppSettings,
   /// Seeing the screen: the `look_at_screen` and `show_screen_to_agent` tools.
   pub screen: ScreenSettings,
@@ -179,7 +179,20 @@ impl Default for ScreenSettings {
   }
 }
 
-/// Settings of the desktop app only; the session ignores them.
+/// How to deliver agent alerts when voice isn't already open.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentDelivery {
+  /// Add a chat summary and notify the person without starting voice.
+  #[default]
+  Notifications,
+  /// Open voice and announce the update.
+  Speech,
+  /// Show a notification and open voice for the same update.
+  Both,
+}
+
+/// Desktop preferences.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -215,6 +228,8 @@ pub struct AppSettings {
   /// Pause media other apps are playing while a conversation is open, and resume it when the conversation ends.
   /// Off by default.
   pub pause_media: bool,
+  /// Delivery for Watch and scheduled checks. Changing this never enables Watch.
+  pub agent_delivery: AgentDelivery,
 }
 
 impl Default for AppSettings {
@@ -231,6 +246,7 @@ impl Default for AppSettings {
       settings_hotkey: String::new(),
       debug_logs: false,
       pause_media: false,
+      agent_delivery: AgentDelivery::default(),
     }
   }
 }

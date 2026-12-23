@@ -3,6 +3,7 @@ import SwiftUI
 
 @main
 struct NoberroApp: App {
+  @UIApplicationDelegateAdaptor(PhoneNotifications.self) private var notifications
   private let model = AppModel.shared
 
   init() {

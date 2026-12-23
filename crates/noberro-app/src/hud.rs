@@ -4,9 +4,8 @@
 //! connects. Beside it, the phase, and under the phase what the conversation has taken: time connected, cost,
 //! context. Under the voice, live captions: the person's last line small and dim, the assistant's words as they are
 //! heard, the newest ones strongest. It is compact until there is something to read and grows smoothly when there is.
-//! While Watch is on and no session is open it shrinks to a small pill. Chat opens below the same header, replacing
-//! the captions. Its lifetime is independent of voice: neither collapsing the panel nor ending voice ends the
-//! conversation.
+//! Chat opens below the same header, replacing the captions. Its lifetime is independent of voice: neither
+//! collapsing the panel nor ending voice ends the conversation.
 
 mod orb;
 mod wave;
@@ -48,9 +47,6 @@ const HEARD: f32 = 88.0;
 const EXPANDED: f32 = 140.0;
 /// The transcript and composer extend down from the fixed voice row.
 const CHAT_HEIGHT: f32 = 548.0;
-/// The Watch pill: a dot and "Watching", at one fixed size.
-const PILL_WIDTH: f32 = 172.0;
-const PILL_HEIGHT: f32 = 34.0;
 /// Gap between the menu bar and the panel.
 const TOP_GAP: f32 = 10.0;
 /// Room around the panel inside its window for the panel's shadow (none above: it hangs from the menu bar).
@@ -164,6 +160,10 @@ impl Hud {
     }
   }
 
+  pub const fn chat_visible(&self) -> bool {
+    self.chat.is_some() && !self.minimized && self.window.is_some()
+  }
+
   pub const fn is_minimized(&self) -> bool {
     self.minimized
   }
@@ -184,7 +184,7 @@ impl Hud {
   /// Turns the orb back into the panel it came from.
   pub fn unminimize(&mut self, draft: Entity<Draft>, cx: &mut Context<Self>) {
     if self.minimized {
-      // Without voice or Watch the small panel would close at once, so Chat opens instead.
+      // Without a voice panel the small panel would close at once, so Chat opens instead.
       let chat = self.orb_from_chat || !self.wanted;
       self.set_chat(chat.then_some(draft), cx);
     }
@@ -366,7 +366,6 @@ pub struct HudView {
   access: Accessibility,
   input: Eased,
   output: Eased,
-  width: Eased,
   height: Eased,
   /// When the motion's clock started; it starts over at every rest.
   started: Instant,
@@ -386,7 +385,7 @@ impl HudView {
     cx: &mut Context<Self>,
   ) -> Self {
     let observe = cx.observe(&state, |_, _, cx| cx.notify());
-    let (width, height) = target_size(state.read(cx));
+    let height = target_height(state.read(cx));
     Self {
       state,
       model,
@@ -400,7 +399,6 @@ impl HudView {
       access: platform::accessibility(),
       input: Eased::default(),
       output: Eased::default(),
-      width: Eased { value: width },
       height: Eased { value: height },
       started: Instant::now(),
       last_frame: None,
@@ -487,24 +485,19 @@ impl HudView {
     };
     self.input.step(input, dt, LEVEL_RISE, LEVEL_FALL);
     self.output.step(output, dt, LEVEL_RISE, LEVEL_FALL);
-    let (width, height) = if self.chat.is_some() {
-      (WIDTH, self.chat_height)
+    let height = if self.chat.is_some() {
+      self.chat_height
     } else {
-      target_size(state)
+      target_height(state)
     };
     if self.access.reduce_motion {
-      self.width.value = width;
       self.height.value = height;
     } else {
-      self.width.step(width, dt, SIZE_EASE, SIZE_EASE);
       self.height.step(height, dt, SIZE_EASE, SIZE_EASE);
     }
-    let settled = self.input.settled(input, 0.002)
-      && self.output.settled(output, 0.002)
-      && self.width.settled(width, 0.25)
-      && self.height.settled(height, 0.25);
+    let settled =
+      self.input.settled(input, 0.002) && self.output.settled(output, 0.002) && self.height.settled(height, 0.25);
     if settled {
-      self.width.value = width;
       self.height.value = height;
     }
     !settled
@@ -520,15 +513,14 @@ impl HudView {
   }
 
   /// The same geometry drives the panel, its native blur and the clipping of the button hit area.
-  fn shape(&self) -> PanelShape {
-    let width = self.width.value.round();
+  const fn shape(&self) -> PanelShape {
     let height = self.height.value.round();
     PanelShape {
-      x: SHADOW_ROOM + ((WIDTH - width) / 2.0).round(),
+      x: SHADOW_ROOM,
       y: 0.0,
-      width,
+      width: WIDTH,
       height,
-      radius: radius(height),
+      radius: 20.0,
     }
   }
 
@@ -653,25 +645,15 @@ fn panel_button(id: &'static str, fill: Hsla, glyph: Hsla, cx: &App) -> Button {
     .rounded(px(BUTTON_SIZE / 2.0))
 }
 
-/// The panel's width and height for `state`: the pill while only Watch is up, compact with nothing to read, a line
-/// taller with only the person's words, and expanded with the assistant's captions or an error.
-fn target_size(state: &AppState) -> (f32, f32) {
-  if state.phase == Phase::Watching || (!state.phase.is_active() && state.watching()) {
-    return (PILL_WIDTH, PILL_HEIGHT);
-  }
-  let height = if matches!(state.phase, Phase::Error(_)) || !state.assistant_line.is_empty() {
+/// Compact with nothing to read, a line taller with only the person's words, and expanded with captions or an error.
+const fn target_height(state: &AppState) -> f32 {
+  if matches!(state.phase, Phase::Error(_)) || !state.assistant_line.is_empty() {
     EXPANDED
   } else if state.user_line.is_empty() {
     COMPACT
   } else {
     HEARD
-  };
-  (WIDTH, height)
-}
-
-/// Corner radius for a panel `height` tall: a capsule when small, a soft card when tall.
-fn radius(height: f32) -> f32 {
-  (height / 2.0).min(20.0)
+  }
 }
 
 /// The panel's colors for one appearance.
@@ -764,8 +746,7 @@ impl Render for HudView {
     if easing || wave::moving(voice, self.level(voice), still) {
       window.request_animation_frame();
     } else {
-      // At rest the motion's clock starts over, so it never grows past what an `f32` keeps exact: a panel up for
-      // days while Watch is on would otherwise move in visible steps.
+      // Reset the clock while still so a panel left open for days never loses animation precision.
       self.started = Instant::now();
     }
     let shape = self.shape();
@@ -795,10 +776,7 @@ impl Render for HudView {
       ),
     ));
     let panel = surface(shape, &palette);
-    let pill = !expanded && (state.phase == Phase::Watching || (!state.phase.is_active() && state.watching()));
-    let content = if pill {
-      Self::draggable(watching_pill(&palette), cx)
-    } else {
+    let content = {
       let t = self.started.elapsed().as_secs_f32();
       let level = self.level(voice);
       let buttons = self.buttons(state, &palette, cx);
@@ -811,11 +789,7 @@ impl Render for HudView {
         .pr(px(12.0))
         .gap(px(16.0))
         .child(if expanded && !state.phase.is_active() {
-          h_flex()
-            .flex_1()
-            .gap_2()
-            .child(Label::new("Noberro").font_semibold())
-            .when(state.watching(), |row| row.child(phase_aside(state, &palette)))
+          h_flex().flex_1().child(Label::new("Noberro").font_semibold())
         } else {
           voice_row(state, voice, level, t, still, &palette)
         })
@@ -1032,23 +1006,6 @@ fn captions(state: &AppState, palette: &Palette) -> Div {
         .font_medium()
         .line_clamp(2)
         .child(assistant),
-    )
-}
-
-/// Watch on with no session: a dot and "Watching", nothing else.
-fn watching_pill(palette: &Palette) -> Div {
-  h_flex()
-    .size_full()
-    .px(px(14.0))
-    .justify_center()
-    .gap(px(8.0))
-    .child(div().flex_none().size(px(7.0)).rounded(px(3.5)).bg(palette.watching))
-    .child(
-      Label::new(phase_label(&Phase::Watching, false))
-        .min_w_0()
-        .text_xs()
-        .font_medium()
-        .text_color(palette.text),
     )
 }
 
