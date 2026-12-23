@@ -578,16 +578,16 @@ int opus_multistream_surround_encoder_init(
       *streams=channels;
       *coupled_streams=0;
       for(i=0;i<channels;i++)
-         mapping[i] = i;
+         mapping[i] = (unsigned char)i;
    } else if (mapping_family==2)
    {
       int i;
       if (!validate_ambisonics(channels, streams, coupled_streams))
          return OPUS_BAD_ARG;
       for(i = 0; i < (*streams - *coupled_streams); i++)
-         mapping[i] = i + (*coupled_streams * 2);
+         mapping[i] = (unsigned char)(i + (*coupled_streams * 2));
       for(i = 0; i < *coupled_streams * 2; i++)
-         mapping[i + (*streams - *coupled_streams)] = i;
+         mapping[i + (*streams - *coupled_streams)] = (unsigned char)i;
    } else
       return OPUS_UNIMPLEMENTED;
 

@@ -20,9 +20,9 @@ actual=$(shasum -a 256 "opus-$version.tar.gz" | awk '{ print $1 }')
 tar xzf "opus-$version.tar.gz"
 cd "opus-$version"
 
-# Packet lengths fit the iterator's 32-bit input length. The capped channel rate fits only after division.
+# The packet format and channel limits bound the byte fields. Keep the scaled rate wide until after division.
 # Apply before replacing COpus so a changed upstream calculation stops the import for review.
-patch -f -F 0 -p1 < "$apple/scripts/opus-int32.patch"
+patch -f -F 0 -p1 < "$apple/scripts/opus-narrowing.patch"
 
 # The source lists of the floating-point build, read from the release's own make fragments.
 sources() {

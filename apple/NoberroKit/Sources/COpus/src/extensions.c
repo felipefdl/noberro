@@ -277,7 +277,7 @@ int opus_extension_iterator_next(OpusExtensionIterator *iter,
       }
       else if (id == 2) {
          int ret;
-         iter->repeat_l = L;
+         iter->repeat_l = (unsigned char)L;
          iter->repeat_frame = iter->curr_frame + 1;
          iter->repeat_len = (opus_int32)(curr_data0 - iter->repeat_data);
          iter->src_data = iter->repeat_data;
@@ -449,7 +449,7 @@ static int write_extension_payload(unsigned char *data, opus_int32 len,
             if (data) data[pos] = 255;
             pos++;
          }
-         if (data) data[pos] = ext->len % 255;
+         if (data) data[pos] = (unsigned char)(ext->len % 255);
          pos++;
       }
       if (data) OPUS_COPY(&data[pos], ext->data, ext->len);
@@ -463,7 +463,7 @@ static int write_extension(unsigned char *data, opus_int32 len, opus_int32 pos,
    if (len-pos < 1)
       return OPUS_BUFFER_TOO_SMALL;
    celt_assert(ext->id >= 3 && ext->id <= 127);
-   if (data) data[pos] = (ext->id<<1) + (ext->id < 32 ? ext->len : !last);
+   if (data) data[pos] = (unsigned char)((ext->id<<1) + (ext->id < 32 ? ext->len : !last));
    pos++;
    return write_extension_payload(data, len, pos, ext, last);
 }
@@ -578,7 +578,7 @@ opus_int32 opus_packet_extensions_generate(unsigned char *data, opus_int32 len,
                } else {
                   if (data) data[pos] = 0x03;
                   pos++;
-                  if (data) data[pos] = diff;
+                  if (data) data[pos] = (unsigned char)diff;
                   pos++;
                }
                curr_frame = f;
