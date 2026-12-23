@@ -69,6 +69,8 @@ targets:
         CFBundleDisplayName: Noberro
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        # Reassess the exemption if Tailcat's encryption changes or the app ships on the French App Store.
+        ITSAppUsesNonExemptEncryption: false
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         NSMicrophoneUsageDescription: Noberro listens through the microphone while you talk with your computer.
@@ -153,6 +155,7 @@ targets:
         CFBundleDisplayName: Noberro
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ITSAppUsesNonExemptEncryption: false
         WKApplication: true
         WKCompanionAppBundleIdentifier: git.felipefdl.noberro
         WKRunsIndependentlyOfCompanionApp: true
