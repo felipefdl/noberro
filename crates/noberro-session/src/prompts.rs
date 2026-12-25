@@ -1075,6 +1075,20 @@ pub fn shorten(text: &str, limit: usize) -> String {
   format!("{cut}…")
 }
 
+/// Whom speech is meant for: only for a model that hears the microphone, kept with the person's own instructions.
+const SELECTIVE_LISTENING: &str = "# Selective listening
+- These rules are only about speech you hear. Handle typed requests, messages from the app and results as usual.
+- Use the conversation so far to tell whether the person is speaking to you.
+- Take a follow-up, a correction or a short answer that fits your conversation as meant for you, even without your \
+name.
+- Speech between other people, or from the person to someone else, is not for you, even while the person waits for \
+your answer or a result.
+- Never treat speech that is not for you as an interruption, an acknowledgement, an instruction or a goodbye.
+- Stay silent about speech that is not for you: do not interrupt, acknowledge or answer it, and do not delegate it or \
+act on it.
+- When you are unsure whom speech is for, keep listening silently. Do not ask who it was for.
+- When speech is clearly for you and only the task is unclear, handle it like any other unclear request.";
+
 /// What the backend can do, one line each, for [`voice_instructions`].
 fn backend_tools(offered: Offered, services: &[String]) -> String {
   let mut tools = Vec::new();
@@ -1187,13 +1201,12 @@ pub fn voice_instructions(offered: Offered, services: &[String], language: &str,
      Speak naturally and briefly in plain spoken words: the answer first, usually in one or two short sentences, \
      and a fuller report only when asked for a briefing. No lists, code, or URLs, and never a commit hash, id, or \
      other machine identifier: say what the thing is instead. Keep names as the backend gives them.\n\
-     {language} Switch only when the person speaks another language to you.\n\
-     \n\
+     {language} Switch only when the person speaks another language to you.\n\n\
+     {SELECTIVE_LISTENING}\n\n\
      Backchannel policy: Use few backchannels. Stay quiet while the person is thinking aloud or still talking.\n\
      Interruption policy: When the person interrupts or corrects you, stop speaking right away, even in the middle \
      of a sentence. Listen until they finish, then respond to their latest request and drop an answer they \
-     replaced.\n\
-     \n\
+     replaced.\n\n\
      Delegation policy:\n\
      Backend tools:\n\
      {}\n\
@@ -1297,10 +1310,13 @@ enum Reply {
 }
 
 /// The prompt of a voice model that hears the person and does the work itself. The person's instructions replace the
-/// built-in body, not request routing.
+/// built-in body, not selective listening or request routing.
 pub fn single_voice_instructions(offered: Offered, own: Option<&str>) -> String {
   let body = own.map_or_else(|| default_instructions(offered), str::to_owned);
-  format!("{body}\n\n{}", requests_section(offered, Reply::Voice))
+  format!(
+    "{body}\n\n{SELECTIVE_LISTENING}\n\n{}",
+    requests_section(offered, Reply::Voice)
+  )
 }
 
 /// The text model answers directly. The person's instructions replace the built-in body, not request routing.
@@ -1862,6 +1878,25 @@ mod tests {
           !text.contains("Never call check_agents"),
           "its own prompt answers an unclear request with the agent tools"
         );
+      }
+    }
+  }
+
+  #[test]
+  fn only_a_model_that_hears_the_microphone_gets_selective_listening() {
+    let count = |text: &str| text.matches(SELECTIVE_LISTENING).count();
+    for offered in every_offer() {
+      for own in [None, Some("Call me Captain.")] {
+        assert_eq!(count(&single_voice_instructions(offered, own)), 1, "{offered:?}");
+        assert_eq!(count(&voice_instructions(offered, &[], "", own)), 1, "{offered:?}");
+        assert_eq!(count(&chat_instructions(offered, own)), 0, "{offered:?}");
+      }
+      for (prompt, text) in [
+        ("the editable body", default_instructions(offered)),
+        ("backend context", backend_context(offered)),
+        ("backend", backend_instructions(offered)),
+      ] {
+        assert_eq!(count(&text), 0, "{prompt} with {offered:?}");
       }
     }
   }
