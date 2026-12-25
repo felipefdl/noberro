@@ -1,7 +1,7 @@
 import NoberroKit
 import SwiftUI
 
-/// Connection and speaking speed save immediately. Save applies only to edited addresses.
+/// Save applies only to edited addresses. Other settings take effect immediately.
 struct SettingsSheet: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
@@ -51,6 +51,8 @@ struct SettingsSheet: View {
         } footer: {
           Text(addressFooter)
         }
+
+        CallerPhotoSection()
 
         Section {
           Button(role: .destructive) {

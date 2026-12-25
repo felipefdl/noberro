@@ -18,6 +18,23 @@ final class NoberroUITests: XCTestCase {
     continueAfterFailure = false
   }
 
+  func testCallerIDWarningAppearsBeforeOptingIn() throws {
+    guard let uri = ProcessInfo.processInfo.environment["NOBERRO_UI_CALLER_URI"], let link = URL(string: uri) else {
+      throw XCTSkip("Set TEST_RUNNER_NOBERRO_UI_CALLER_URI to an unused offer from the loopback listener.")
+    }
+    app.launch()
+    open(link)
+    assertVoiceHome()
+    app.buttons["settings"].tap()
+    XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
+    let warning = app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", "don't dial")).firstMatch
+    app.swipeUp()
+    XCTAssertTrue(warning.wait(for: \.isHittable, toEqual: true, timeout: 5))
+    XCTAssertTrue(app.buttons["callerPhoto"].isHittable)
+    XCTAssertFalse(springboard.alerts.firstMatch.exists)
+    snap("caller-id")
+  }
+
   /// Uses a separate, fresh loopback offer in `TEST_RUNNER_NOBERRO_UI_CHAT_URI`. Start with microphone access
   /// undetermined to check that the permission prompt waits for voice.
   func testChatSharesVoiceHistoryUntilConfirmedReset() throws {

@@ -1,6 +1,6 @@
 import XCTest
 
-/// Adds the Talk control to Control Center and starts a conversation with it, without opening the app.
+/// Exercises the Action button's Talk intent through the same system control in Control Center.
 ///
 /// Needs a paired app: it pairs with `NOBERRO_UI_LOOPBACK_URI` when the app is not paired yet, and is skipped when
 /// neither is the case. `NOBERRO_UI_SCREENSHOTS` works as in `NoberroUITests`.
@@ -15,7 +15,7 @@ final class ControlUITests: XCTestCase {
     continueAfterFailure = false
   }
 
-  func testControlStartsAConversationInTheBackground() throws {
+  private func launchPairedApp() throws {
     app.launch()
     if !app.buttons["settings"].waitForExistence(timeout: 3) {
       guard let uri = ProcessInfo.processInfo.environment["NOBERRO_UI_LOOPBACK_URI"], let link = URL(string: uri)
@@ -25,8 +25,21 @@ final class ControlUITests: XCTestCase {
       if confirm.waitForExistence(timeout: 3) { confirm.tap() }
       XCTAssertTrue(app.buttons["settings"].waitForExistence(timeout: 20))
     }
-    XCUIDevice.shared.press(.home)
+  }
 
+  func testControlStartsTalkAfterTheAppQuits() throws {
+    try launchPairedApp()
+    app.terminate()
+    startFromControlCenter()
+  }
+
+  func testControlStartsAConversationInTheBackground() throws {
+    try launchPairedApp()
+    XCUIDevice.shared.press(.home)
+    startFromControlCenter()
+  }
+
+  private func startFromControlCenter() {
     openControlCenter()
     let control = springboard.buttons[controlID].firstMatch
     if !control.waitForExistence(timeout: 2) {

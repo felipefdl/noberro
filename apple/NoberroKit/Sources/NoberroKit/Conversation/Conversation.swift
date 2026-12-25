@@ -48,6 +48,7 @@ public final class Conversation {
 
   @ObservationIgnored private let transport: any TalkTransport
   @ObservationIgnored private let audio: any ConversationAudio
+  @ObservationIgnored private let call: (any ConversationCall)?
   @ObservationIgnored private let ticker: Ticker
   @ObservationIgnored private let wallClock: @Sendable () -> Date
   @ObservationIgnored private var task: Task<Void, Never>?
@@ -59,7 +60,11 @@ public final class Conversation {
   @ObservationIgnored private var speech: SpokenCaption?
   @ObservationIgnored private var lastPlayedSent: UInt64 = 0
   @ObservationIgnored private var lastPlayedAt = Duration.zero
-  @ObservationIgnored private var isEnding = false
+  /// How this device ended the conversation, set until the next start: a hang-up or a failure of the call's audio.
+  @ObservationIgnored private var ending: ConversationEnd?
+  private var isEnding: Bool { ending != nil }
+  /// Whether audio can flow: at once without a system call, else once the system activated the call's audio.
+  private var isAudioActive = false
   @ObservationIgnored private var lastSetupSent: AudioSetup?
   /// The mute states sent on this stream that the computer has not confirmed yet, oldest first: the computer confirms
   /// each in order, and what it reports until the last is an echo of an earlier request.
@@ -68,14 +73,17 @@ public final class Conversation {
   /// - Parameters:
   ///   - transport: Opens talk streams.
   ///   - audio: Captures and plays.
+  ///   - call: The system call for voice, on devices where the system manages audio.
   ///   - clock: Drives the ping watchdog, the resume window, and the meters.
   ///   - now: The wall clock for `startedAt`.
   public init<C: Clock<Duration>>(
-    transport: any TalkTransport, audio: any ConversationAudio, clock: C = ContinuousClock(),
+    transport: any TalkTransport, audio: any ConversationAudio, call: (any ConversationCall)? = nil,
+    clock: C = ContinuousClock(),
     now: @escaping @Sendable () -> Date = { .now }
   ) {
     self.transport = transport
     self.audio = audio
+    self.call = call
     self.ticker = Ticker(clock)
     self.wallClock = now
   }
@@ -99,7 +107,8 @@ public final class Conversation {
     speech = nil
     startedAt = nil
     phase = .connecting
-    isEnding = false
+    ending = nil
+    isAudioActive = call == nil
     task = Task { await run(mode, with: computer.id) }
   }
 
@@ -119,8 +128,38 @@ public final class Conversation {
 
   /// Hangs up: the computer ends the conversation. Ignored when there is none.
   public func end() {
+    end(with: ConversationEnd(reason: .hangup))
+  }
+
+  /// The system activated the call's audio, before or after the stream is ready.
+  public func callAudioActivated() {
+    isAudioActive = true
+  }
+
+  /// The call's audio could not run: hangs up, and the conversation ends with `error` whatever the computer answers,
+  /// unless it unpaired this device. Ignored when there is no conversation or it is already ending.
+  public func callAudioFailed(_ error: any Error) {
+    end(with: ConversationEnd(reason: .audioFailed, message: error.localizedDescription))
+  }
+
+  /// Waits until the conversation just started is up: its first stream is ready and, with a system call, the call's
+  /// audio is active. Returns nil then, or the end when the conversation ended first. Throws only when cancelled.
+  public func waitForStartup() async throws -> ConversationEnd? {
+    for await _ in Observations({ (self.state, self.isAudioActive) }) {
+      // The state now, not the one observed: the conversation can end before this task runs.
+      switch state {
+      case .ended(let end): return end
+      case .active, .reconnecting: if isAudioActive, !isEnding { return nil }
+      case .idle, .connecting: break
+      }
+    }
+    throw CancellationError()
+  }
+
+  private func end(with end: ConversationEnd) {
     guard state.isLive, !isEnding else { return }
-    isEnding = true
+    ending = end
+    call?.end(end.reason)
     if let channel {
       channel.send(.end)
       // The computer answers `ended`; a stream that stays open past this is closed anyway.
@@ -137,7 +176,9 @@ public final class Conversation {
   /// Mutes or unmutes the microphone, at once on this device; the computer confirms with the state it applied. Before
   /// the stream is ready, the state goes once it is.
   public func setMuted(_ muted: Bool) {
+    guard state.isLive, !isEnding, muted != isMuted else { return }
     isMuted = muted
+    call?.setMuted(muted)
     guard let channel else { return }
     pendingMutes.append(muted)
     channel.send(.mute(muted))
@@ -150,15 +191,19 @@ public final class Conversation {
       await finish(ConversationEnd(reason: .microphoneDenied), stoppingAudio: false)
       return
     }
-    if isEnding {
-      await finish(ConversationEnd(reason: .hangup), stoppingAudio: false)
+    if let ending {
+      await finish(ending, stoppingAudio: false)
       return
     }
     let microphone: AsyncStream<Data>
+    var audioStarted = false
     do {
       microphone = try await audio.start()
+      audioStarted = true
+      if !isEnding { try await call?.start(muted: isMuted) }
     } catch {
-      await finish(ConversationEnd(reason: .audioFailed, message: error.localizedDescription), stoppingAudio: false)
+      let end = ending ?? ConversationEnd(reason: .audioFailed, message: error.localizedDescription)
+      await finish(end, stoppingAudio: audioStarted)
       return
     }
     let forwarding = Task {
@@ -182,21 +227,21 @@ public final class Conversation {
     var start = initial
     var deadline: Duration?
     while true {
-      if isEnding { return ConversationEnd(reason: .hangup) }
+      if let ending { return ending }
       let opened: any TalkChannel
       do {
         opened = try await transport.connect(start, to: computer)
       } catch {
-        if isEnding { return ConversationEnd(reason: .hangup) }
+        if let ending { return ending }
         let failure = Self.end(for: error)
         guard let deadline, failure.reason == .unreachable else { return failure }
         if ticker.now() >= deadline { return ConversationEnd(reason: .connectionLost) }
         try? await ticker.sleepUntil(min(ticker.now() + Self.retryDelay, deadline))
         continue
       }
-      if isEnding {
+      if let ending {
         opened.close()
-        return ConversationEnd(reason: .hangup)
+        return ending
       }
       let outcome = await receive(on: opened)
       opened.close()
@@ -206,7 +251,7 @@ public final class Conversation {
       case .ended(let end):
         return end
       case .dropped(let wasReady):
-        if isEnding { return ConversationEnd(reason: .hangup) }
+        if let ending { return ending }
         if wasReady {
           deadline = ticker.now() + Self.resumeWindow
         } else if deadline == nil {
@@ -246,6 +291,9 @@ public final class Conversation {
             audio.skip(samples)
             receivedSamples += UInt64(samples)
           }
+        case .message(.ready) where isEnding:
+          // The stream became ready just after this device gave up on it.
+          break
         case .message(.ready(let version, let server)):
           guard version == remoteProtocolVersion else {
             return .ended(
@@ -273,6 +321,7 @@ public final class Conversation {
     markStarted()
     lastPlayedSent = 0
     lastPlayedAt = ticker.now()
+    if state == .connecting { call?.connected() }
     state = .active(phase)
     // The device's state wins: a new conversation starts unmuted whatever the computer's session last had, and a
     // resume keeps the device's.
@@ -309,8 +358,9 @@ public final class Conversation {
     case .muted(let muted):
       if let first = pendingMutes.first {
         if first == muted { pendingMutes.removeFirst() }
-      } else {
+      } else if !isEnding, muted != isMuted {
         isMuted = muted
+        call?.setMuted(muted)
       }
     case .flush:
       // A flush counts discarded samples as played. Stop the caption before that jump.
@@ -405,7 +455,9 @@ public final class Conversation {
     }
   }
 
-  private func finish(_ end: ConversationEnd, stoppingAudio: Bool) async {
+  private func finish(_ outcome: ConversationEnd, stoppingAudio: Bool) async {
+    // The computer answers a local audio failure like a hang-up, which must not hide it. An unpairing still counts.
+    let end = if let ending, ending.reason == .audioFailed, outcome.reason != .removed { ending } else { outcome }
     channel?.close()
     channel = nil
     pendingMutes = []
@@ -413,8 +465,13 @@ public final class Conversation {
     levels = .silent
     outputs = []
     output = nil
+    if !isEnding {
+      // Nothing may end the call again while the audio stops.
+      ending = end
+      call?.end(end.reason)
+    }
     if stoppingAudio { await audio.stop() }
-    isEnding = false
+    ending = nil
     task = nil
     state = .ended(end)
   }
@@ -437,12 +494,3 @@ public final class Conversation {
     }
   }
 }
-
-#if os(iOS) || os(watchOS)
-  extension Conversation {
-    /// A conversation over URLSession, with the device's voice-processed audio.
-    public convenience init(keychain: DeviceKeychain = DeviceKeychain()) {
-      self.init(transport: URLSessionTalkTransport(keychain: keychain), audio: VoiceAudio())
-    }
-  }
-#endif

@@ -15,8 +15,8 @@ protocol ConversationCommands: AnyObject {
   var liveComputer: PairedLink? { get }
   /// Starting needs the app on screen first: the microphone permission has not been asked yet.
   var needsForegroundToStart: Bool { get }
-  /// Selects the computer and starts a conversation with it.
-  func start(_ mode: ConversationStart, with computer: PairedLink)
+  /// Keep the intent running until the call starts or fails. iOS can suspend us as soon as it returns.
+  func startFromIntent(_ mode: ConversationStart, with computer: PairedLink) async throws
   /// Hangs up and removes the Live Activity, also one left from a killed run, before returning: the app may be
   /// suspended as soon as the intent returns.
   func endConversation() async
@@ -141,7 +141,7 @@ private enum ConversationStarter {
         }
         try await intent.continueInForeground(alwaysConfirm: false)
       }
-      commands.start(mode, with: link)
+      try await commands.startFromIntent(mode, with: link)
     }
   }
 }

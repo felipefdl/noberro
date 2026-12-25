@@ -40,12 +40,14 @@
     private static let playbackFormat = AVAudioFormat(
       standardFormatWithSampleRate: Double(PlaybackQueue.sampleRate), channels: 1)
 
+    private let systemManaged: Bool
     private let playback = PlaybackBuffer()
     private var engine: AVAudioEngine?
     private var capture: MicrophoneCapture?
     private var frames: AsyncStream<Data>.Continuation?
     private var messageTokens: [NotificationCenter.ObservationToken] = []
     private var observers: [any NSObjectProtocol] = []
+    private var restartTask: Task<Void, Never>?
     private var isRunning = false
     private var isInterrupted = false
     private var inputMode = AudioInputMode.none
@@ -66,7 +68,10 @@
       didSet { playback.setBoost(boost) }
     }
 
-    public init() {}
+    /// With system-managed calls, `start()` prepares the session and only `setCallAudioActive(true)` starts audio.
+    public init(systemManaged: Bool = false) {
+      self.systemManaged = systemManaged
+    }
 
     public func requestPermission() async -> Bool {
       switch AVAudioApplication.shared.recordPermission {
@@ -79,16 +84,35 @@
     public func start() async throws -> AsyncStream<Data> {
       let (stream, continuation) = AsyncStream.makeStream(of: Data.self, bufferingPolicy: .bufferingNewest(50))
       frames = continuation
+      speaker = SpeakerPreference()
       do {
         try configureSession()
-        try await AVAudioSession.sharedInstance().activate(options: [])
-        try startEngine()
+        if !systemManaged {
+          try await AVAudioSession.sharedInstance().activate(options: [])
+          try startAudio()
+        }
       } catch {
         await stop()
         throw (error as? AudioError) ?? .engine(error.localizedDescription)
       }
+      return stream
+    }
+
+    /// Pausing a call keeps its microphone stream and queued voice until the system grants audio again.
+    public func setCallAudioActive(_ active: Bool) throws {
+      guard systemManaged, frames != nil, active != isRunning else { return }
+      guard active else {
+        pauseAudio()
+        return
+      }
+      // Media services may have reset while the call was inactive.
+      try configureSession()
+      try startAudio()
+    }
+
+    private func startAudio() throws {
+      try startEngine()
       isRunning = true
-      speaker = SpeakerPreference()
       refreshOutputs()
       routeOutput(after: .start)
       observe()
@@ -97,12 +121,13 @@
       #endif
       refreshSetup()
       refreshOutputs()
-      return stream
     }
 
-    public func stop() async {
+    private func pauseAudio() {
       isRunning = false
       isInterrupted = false
+      restartTask?.cancel()
+      tearDownEngine()
       for token in messageTokens { NotificationCenter.default.removeObserver(token) }
       messageTokens.removeAll()
       for observer in observers { NotificationCenter.default.removeObserver(observer) }
@@ -110,14 +135,18 @@
       #if os(iOS)
         stopWatchingProximity()
       #endif
-      defaultsToSpeaker = true
-      tearDownEngine()
-      frames?.finish()
-      frames = nil
-      playback.reset()
       setup = nil
       outputs = []
       currentOutput = nil
+    }
+
+    public func stop() async {
+      pauseAudio()
+      defaultsToSpeaker = true
+      frames?.finish()
+      frames = nil
+      playback.reset()
+      guard !systemManaged else { return }
       do {
         try await AVAudioSession.sharedInstance().deactivate(options: [.notifyOthersOnDeactivation])
       } catch {
@@ -306,7 +335,7 @@
             self?.proximityChanged()
           }
         }
-        if device.proximityState { routeOutput(after: .near) }
+        if device.proximityState != speaker.isNear { proximityChanged() }
       }
 
       private func proximityChanged() {
@@ -355,14 +384,18 @@
           [weak self] notification in
           let reason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
           MainActor.assumeIsolated {
-            self?.refreshOutputs()
-            self?.routeOutput(after: Self.cause(reason), reason: reason)
-            self?.refreshSetup()
+            guard let self, self.isRunning else { return }
+            self.refreshOutputs()
+            self.routeOutput(after: Self.cause(reason), reason: reason)
+            self.refreshSetup()
           }
         },
         center.addObserver(forName: AVAudioSession.mediaServicesWereLostNotification, object: nil, queue: .main) {
           [weak self] _ in
-          MainActor.assumeIsolated { self?.tearDownEngine() }
+          MainActor.assumeIsolated {
+            self?.restartTask?.cancel()
+            self?.tearDownEngine()
+          }
         },
         center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) {
           [weak self] _ in
@@ -373,34 +406,47 @@
 
     private func interrupted() {
       guard isRunning else { return }
+      if systemManaged {
+        pauseAudio()
+        return
+      }
+      restartTask?.cancel()
       isInterrupted = true
       tearDownEngine()
     }
 
-    /// Resumes after an interruption. A conversation is a call: it resumes whatever the system recommends.
+    /// Standalone audio resumes regardless of the recommendation. Calls wait for the next system activation.
     private func resume() {
       guard isRunning, isInterrupted else { return }
-      Task { await restart(configuringSession: false) }
+      scheduleRestart(configuringSession: false)
     }
 
     /// The engine stops itself when the hardware configuration changes, such as on a new route. A notice while it
     /// still runs comes from its own setup and needs nothing.
     private func configurationChanged() {
       guard isRunning, !isInterrupted, let engine, !engine.isRunning else { return }
-      Task { await restart(configuringSession: false) }
+      scheduleRestart(configuringSession: false)
     }
 
     private func mediaServicesReset() {
       guard isRunning else { return }
-      Task { await restart(configuringSession: true) }
+      scheduleRestart(configuringSession: true)
+    }
+
+    private func scheduleRestart(configuringSession: Bool) {
+      restartTask?.cancel()
+      restartTask = Task { await restart(configuringSession: configuringSession) }
     }
 
     private func restart(configuringSession: Bool) async {
+      guard isRunning, !Task.isCancelled else { return }
       tearDownEngine()
       do {
         if configuringSession { try configureSession() }
-        try await AVAudioSession.sharedInstance().activate(options: [])
-        guard isRunning else { return }
+        if !systemManaged {
+          try await AVAudioSession.sharedInstance().activate(options: [])
+          guard isRunning, !Task.isCancelled else { return }
+        }
         try startEngine()
         isInterrupted = false
         refreshOutputs()

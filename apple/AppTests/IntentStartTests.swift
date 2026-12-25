@@ -1,5 +1,9 @@
+import Foundation
+import Intents
 import NoberroKit
+import Synchronization
 import Testing
+import UIKit
 
 @testable import Noberro
 
@@ -44,5 +48,95 @@ struct IntentStartTests {
     #expect(throws: ConversationIntentError.talkingWith("Studio")) {
       try choose(office, selected: studio, live: studio)
     }
+  }
+
+  @Test func `ending during startup doesn't show a shortcut error`() {
+    #expect(VoiceStartError(ConversationEnd(reason: .hangup), computerName: studio.computerName) == nil)
+    #expect(VoiceStartError(ConversationEnd(reason: .ended), computerName: studio.computerName) == nil)
+  }
+
+  @Test func `an audio failure reaches the shortcut with its explanation`() throws {
+    let failure = ConversationEnd(reason: .audioFailed, message: "Microphone unavailable.")
+    let error = try #require(VoiceStartError(failure, computerName: studio.computerName))
+    #expect(String(localized: error.localizedStringResource).contains("Microphone unavailable."))
+  }
+
+  private func person(
+    _ handle: String, _ type: INPersonHandleType = .unknown, displayName: String? = nil
+  ) -> INPerson {
+    INPerson(
+      personHandle: INPersonHandle(value: handle, type: type), nameComponents: nil, displayName: displayName,
+      image: nil, contactIdentifier: nil, customIdentifier: nil)
+  }
+
+  private func call(
+    _ contacts: [INPerson]?, callingBack record: INCallRecord? = nil, capability: INCallCapability = .audioCall
+  ) -> INStartCallIntent {
+    INStartCallIntent(
+      callRecordFilter: nil, callRecordToCallBack: record, audioRoute: .unknown, destinationType: .normal,
+      contacts: contacts, callCapability: capability)
+  }
+
+  private func hasAudioContact(_ contacts: [INPerson]?) -> Bool {
+    INInteraction(intent: call(contacts), response: nil).hasNoberroAudioContact
+  }
+
+  private nonisolated struct CallOutcome: Equatable, Sendable {
+    let code: INStartCallIntentResponseCode
+    let activityType: String?
+
+    static let continuesInApp = CallOutcome(
+      code: .continueInApp, activityType: NSStringFromClass(INStartCallIntent.self))
+    static let fails = CallOutcome(code: .failure, activityType: nil)
+  }
+
+  /// Every response the app's own handler gives before returning; empty when it never answers.
+  private func outcomes(of intent: INStartCallIntent) throws -> [CallOutcome] {
+    let app = UIApplication.shared
+    let dispatched = app.delegate?.application?(app, handlerFor: intent)
+    let handler = try #require(dispatched as? any INStartCallIntentHandling)
+    let outcomes = Mutex<[CallOutcome]>([])
+    handler.handle(intent: intent) { @Sendable response in
+      let outcome = CallOutcome(code: response.code, activityType: response.userActivity?.activityType)
+      outcomes.withLock { $0.append(outcome) }
+    }
+    return outcomes.withLock { $0 }
+  }
+
+  @Test(
+    arguments: [
+      (CallerIdentity.name, .unknown),
+      (CallerIdentity.phoneNumber, .phoneNumber),
+      ("\(CallerIdentity.phoneNumber.prefix(3))-\(CallerIdentity.phoneNumber.dropFirst(3))", .phoneNumber),
+    ] as [(String, INPersonHandleType)])
+  func `a Noberro entry in Recents redials Noberro`(handle: String, type: INPersonHandleType) throws {
+    let noberro = person(handle, type)
+    #expect(try outcomes(of: call([noberro])) == [.continuesInApp])
+    #expect(hasAudioContact([noberro]))
+
+    let record = INCallRecord(
+      __identifier: "recent", dateCreated: nil, callRecordType: .outgoing, callCapability: .audioCall,
+      callDuration: nil, unseen: nil, participants: [noberro], numberOfCalls: nil, isCallerIdBlocked: nil)
+    #expect(try outcomes(of: call(nil, callingBack: record)) == [.continuesInApp])
+  }
+
+  @Test func `another number named Noberro is not a redial`() throws {
+    let other = person("5550101", .phoneNumber, displayName: CallerIdentity.name)
+    #expect(try outcomes(of: call([other])) == [.fails])
+    #expect(!hasAudioContact([other]))
+  }
+
+  @Test func `a call without exactly one target is not a redial`() throws {
+    let noberro = person(CallerIdentity.name)
+    #expect(try outcomes(of: call(nil)) == [.fails])
+    #expect(try outcomes(of: call([])) == [.fails])
+    #expect(try outcomes(of: call([noberro, person("5550101", .phoneNumber)])) == [.fails])
+    #expect(!hasAudioContact(nil))
+    #expect(!hasAudioContact([]))
+    #expect(!hasAudioContact([noberro, person("5550101", .phoneNumber)]))
+  }
+
+  @Test func `a video call is not a redial`() throws {
+    #expect(try outcomes(of: call([person(CallerIdentity.name)], capability: .videoCall)) == [.fails])
   }
 }

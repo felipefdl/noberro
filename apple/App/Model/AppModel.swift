@@ -40,15 +40,32 @@ final class AppModel {
     self.keychain = keychain
     service = PairingService(keychain: keychain)
     companion = CompanionLink(pairing: service)
-    conversation = Conversation(keychain: keychain)
+    #if targetEnvironment(simulator)
+      // The simulator has no system calling service to grant audio ownership.
+      let call: SystemCall? = nil
+      let audio = VoiceAudio()
+    #else
+      let audio = VoiceAudio(systemManaged: true)
+      let call: SystemCall? = SystemCall(audio: audio)
+      Task {
+        do {
+          try await CallerPhoto.refreshIfNeeded()
+        } catch {
+          Self.log.error("requesting a caller card refresh failed: \(error.localizedDescription)")
+        }
+      }
+    #endif
+    conversation = Conversation(transport: URLSessionTalkTransport(keychain: keychain), audio: audio, call: call)
     chat = Chat(keychain: keychain)
     speed = SpeedSetting(client: SpeedService(keychain: keychain))
     computers = Self.read(keychain)
+    call?.controls = self
     NoberroShortcuts.updateAppShortcutParameters()
     companion.activate()
     // Ending a phone process drops its connections and activity, never the computer's history.
     termination = NotificationCenter.default.addObserver(of: UIApplication.self, for: .willTerminate) {
-      [activities, chat] _ in
+      [activities, chat, conversation] _ in
+      conversation.end()
       chat.disconnect()
       activities.endBeforeExit()
     }
@@ -143,28 +160,30 @@ final class AppModel {
 
   /// Starts a conversation with the selected computer.
   func start(_ mode: ConversationStart) {
-    guard let selected else { return }
-    start(mode, with: selected)
-  }
-
-  /// Selects a computer and starts a conversation with it. Ignored while a conversation is live.
-  func start(_ mode: ConversationStart, with computer: PairedLink) {
-    guard !conversation.state.isLive, !savingConnection else { return }
-    select(computer.id)
-    guard selected?.id == computer.id else { return }
-    conversation.start(mode, with: computer)
-    activities.begin(computerName: computer.computerName, content: .init(conversation))
+    guard let selected, !conversation.state.isLive, !savingConnection else { return }
+    conversation.start(mode, with: selected)
+    activities.begin(computerName: selected.computerName, content: .init(conversation))
   }
 
   /// Hangs up, removing the Live Activity at once rather than when the computer confirms.
   func end() {
-    Task { await endConversation() }
+    Task.immediate { await endConversation() }
   }
 
   /// Hangs up and removes the Live Activity, an orphan's too, before returning.
   func endConversation() async {
     conversation.end()
     await activities.end()
+  }
+
+  func callAudioActivated() {
+    conversation.callAudioActivated()
+  }
+
+  func callAudioFailed(_ error: any Error) {
+    Self.log.error("activating call audio failed: \(error.localizedDescription)")
+    conversation.callAudioFailed(error)
+    Task.immediate { await activities.end() }
   }
 
   func setMuted(_ muted: Bool) {
@@ -319,6 +338,30 @@ extension AppModel: ConversationCommands {
 
   var needsForegroundToStart: Bool {
     AVAudioApplication.shared.recordPermission == .undetermined
+  }
+
+  func startFromIntent(_ mode: ConversationStart, with computer: PairedLink) async throws {
+    guard !savingConnection else { throw ConversationIntentError.unavailable }
+    select(computer.id)
+    guard selected?.id == computer.id else { throw ConversationIntentError.unavailable }
+    start(mode)
+
+    // iOS can suspend the app when the intent returns. Wait for the stream and the first audio activation.
+    if let end = try await conversation.waitForStartup(),
+      let failure = VoiceStartError(end, computerName: computer.computerName)
+    {
+      throw failure
+    }
+  }
+}
+
+nonisolated struct VoiceStartError: Error, CustomLocalizedStringResourceConvertible {
+  let localizedStringResource: LocalizedStringResource
+
+  @MainActor
+  init?(_ end: ConversationEnd, computerName: String) {
+    guard let reason = ConversationWording.endReason(end, computerName: computerName) else { return nil }
+    localizedStringResource = "\(reason)"
   }
 }
 

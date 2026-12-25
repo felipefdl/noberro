@@ -1,4 +1,4 @@
-# The Xcode project for the iPhone app, its Live Activity extension, and the Apple Watch app.
+# The Xcode project for the iPhone app, its extensions, and the Apple Watch app.
 # Generate it with `just apple-gen`; the .xcodeproj and the Info.plist files are not committed.
 name: Noberro
 
@@ -43,6 +43,7 @@ targets:
       - path: App/AppIcon.icon
         type: file
         buildPhase: resources
+      - path: CallerIdentity
       # The Computer entity and the start choice, shared with the watch app.
       - path: SharedIntents
       # libopus's license, as vendored with COpus, shipped as COPYING in the app bundle.
@@ -52,6 +53,7 @@ targets:
     dependencies:
       - package: NoberroKit
       - target: NoberroActivity
+      - target: NoberroCallerProvider
       - target: NoberroWatch
     settings:
       base:
@@ -81,8 +83,10 @@ targets:
         # a system-trusted chain and reject it.
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
-        UIBackgroundModes: [audio]
+        UIBackgroundModes: [audio, voip]
         NSSupportsLiveActivities: true
+        INIntentsSupported: [INStartCallIntent]
+        NSUserActivityTypes: [INStartCallIntent, INStartAudioCallIntent]
         CFBundleURLTypes:
           - CFBundleURLName: git.felipefdl.noberro
             CFBundleURLSchemes: [noberro]
@@ -121,6 +125,33 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
+
+  NoberroCallerProvider:
+    type: extensionkit-extension
+    platform: iOS
+    sources:
+      - path: CallerProvider
+        excludes: [Info.plist, Tests]
+      - path: CallerIdentity
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: git.felipefdl.noberro.caller-provider
+        PRODUCT_NAME: NoberroCallerProvider
+        TARGETED_DEVICE_FAMILY: "1"
+        SKIP_INSTALL: YES
+        # The provider exports this PNG to Contacts, not just to an iOS image view.
+        COMPRESS_PNG_FILES: NO
+        STRIP_PNG_TEXT: NO
+        LD_RUNPATH_SEARCH_PATHS: $(inherited) @executable_path/Frameworks @executable_path/../../Frameworks
+    info:
+      path: CallerProvider/Info.plist
+      properties:
+        CFBundleDisplayName: Noberro
+        CFBundlePackageType: $(PRODUCT_BUNDLE_PACKAGE_TYPE)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        EXAppExtensionAttributes:
+          EXExtensionPointIdentifier: com.apple.contact.provider.extension
 
   NoberroWatch:
     type: application
@@ -234,7 +265,11 @@ targets:
   NoberroTests:
     type: bundle.unit-test
     platform: iOS
-    sources: [AppTests]
+    sources:
+      - path: AppTests
+      - path: CallerProvider/Tests
+      - path: CallerProvider/CallerEnumerator.swift
+      - path: CallerProvider/CallerPhoto.png
     dependencies:
       - target: Noberro
       - package: NoberroKit
@@ -242,6 +277,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: git.felipefdl.noberro.tests
         GENERATE_INFOPLIST_FILE: YES
+        COMPRESS_PNG_FILES: NO
+        STRIP_PNG_TEXT: NO
 
   NoberroUITests:
     type: bundle.ui-testing

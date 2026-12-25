@@ -161,7 +161,7 @@ site-check: _site-lint site-build
 
 # Apple apps (macOS with Xcode only; not part of `check`). See apple/AGENTS.md.
 
-apple_sources := "apple/NoberroKit/Package.swift apple/NoberroKit/Sources apple/NoberroKit/Tests apple/App apple/AppTests apple/AppUITests apple/Activity apple/SharedIntents apple/Watch apple/LoopbackTests"
+apple_sources := "apple/NoberroKit/Package.swift apple/NoberroKit/Sources apple/NoberroKit/Tests apple/App apple/AppTests apple/AppUITests apple/Activity apple/CallerIdentity apple/CallerProvider apple/SharedIntents apple/Watch apple/LoopbackTests"
 
 # Generate apple/Noberro.xcodeproj from apple/project.yml.
 apple-gen:

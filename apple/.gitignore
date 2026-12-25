@@ -2,6 +2,7 @@
 *.xcodeproj/
 App/Info.plist
 Activity/Info.plist
+CallerProvider/Info.plist
 Watch/Info.plist
 Watch/Widget/Info.plist
 
