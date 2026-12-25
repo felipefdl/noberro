@@ -1,3 +1,4 @@
+import AppIntents
 import Foundation
 import Intents
 import NoberroKit
@@ -6,6 +7,33 @@ import Testing
 import UIKit
 
 @testable import Noberro
+
+/// A phone that can talk at once, and keeps the calls the intents ask of it.
+private final class PairedPhone: ConversationCommands {
+  nonisolated struct Call: Equatable, Sendable {
+    let mode: ConversationStart
+    let computer: PairedLink
+  }
+
+  let pairedComputers: [PairedLink]
+  let selectedComputer: PairedLink?
+  let liveComputer: PairedLink? = nil
+  let needsForegroundToStart = false
+  private(set) var calls: [Call] = []
+
+  init(computers: [PairedLink], selected: PairedLink) {
+    pairedComputers = computers
+    selectedComputer = selected
+  }
+
+  func startFromIntent(_ mode: ConversationStart, with computer: PairedLink) async throws {
+    calls.append(Call(mode: mode, computer: computer))
+  }
+
+  func endConversation() async {}
+
+  func setMutedShowingActivity(_ muted: Bool) async {}
+}
 
 struct IntentStartTests {
   private let office = PairedLink(
@@ -48,6 +76,35 @@ struct IntentStartTests {
     #expect(throws: ConversationIntentError.talkingWith("Studio")) {
       try choose(office, selected: studio, live: studio)
     }
+  }
+
+  // One test for both runs: they share `IntentHost`, and tests run in parallel.
+  @Test func `Talk calls the computer last used, or the one saved in the shortcut`() async throws {
+    let phone = PairedPhone(computers: [office, studio], selected: studio)
+    let app = IntentHost.commands
+    IntentHost.commands = phone
+    defer { IntentHost.commands = app }
+
+    _ = try await StartConversationIntent().perform()
+    #expect(phone.calls == [.init(mode: .talk, computer: studio)])
+
+    let saved = StartConversationIntent()
+    saved.computer = ComputerEntity(office)
+    _ = try await saved.perform()
+    #expect(phone.calls.dropFirst() == [.init(mode: .talk, computer: office)])
+  }
+
+  @Test func `Talk is an audio call to Noberro without being asked`() {
+    let intent = StartConversationIntent()
+    let person =
+      switch intent.destination {
+      case .person(let recipient): recipient.person
+      }
+    #expect(intent.audioVisualMode == .audio)
+    #expect(person.name == .displayName(CallerIdentity.name))
+    #expect(person.identifier == .applicationDefined("noberro"))
+    #expect(person.handle == nil)
+    #expect(person.aliases.isEmpty)
   }
 
   @Test func `ending during startup doesn't show a shortcut error`() {

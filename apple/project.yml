@@ -107,6 +107,8 @@ targets:
         excludes: [Info.plist]
       # The intents its buttons and control run, and the mark it draws.
       - path: App/Shared
+      # The name of the party the intents call.
+      - path: CallerIdentity
       - path: SharedIntents
     dependencies:
       - package: NoberroKit

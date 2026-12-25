@@ -36,6 +36,8 @@ enum IntentHost {
 }
 
 /// Opens a conversation with a paired computer, the one last used unless one is named, and starts listening.
+/// The phone schema lets iOS validate a background button press as a request to start a call.
+@AppIntent(schema: .phone.startCall)
 struct StartConversationIntent: AudioRecordingIntent, LiveActivityIntent {
   static let title: LocalizedStringResource = "Talk to your computer"
   static let description = IntentDescription(
@@ -43,14 +45,23 @@ struct StartConversationIntent: AudioRecordingIntent, LiveActivityIntent {
   )
   static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
   static var allowedExecutionTargets: IntentExecutionTargets { .main }
+  static var authenticationPolicy: IntentAuthenticationPolicy { .alwaysAllowed }
   static var parameterSummary: some ParameterSummary {
     Summary("Talk to \(\.$computer)")
   }
 
+  var destination: CallDestination
+  var audioVisualMode: CallMode
+
   @Parameter(title: "Computer", description: "Leave empty for the computer you used last.")
   var computer: ComputerEntity?
 
-  @MainActor
+  // Controls and saved Talk shortcuts already specify the action. Only the computer can vary.
+  init() {
+    destination = .person(NoberroRecipient())
+    audioVisualMode = .audio
+  }
+
   func perform() async throws -> some IntentResult {
     try await ConversationStarter.start(.talk, with: computer, from: self)
     return .result()
