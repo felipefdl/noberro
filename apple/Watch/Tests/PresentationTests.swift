@@ -16,6 +16,34 @@ struct PresentationTests {
     #expect(TalkStatus(.active(.thinking)).level(levels) == 0)
   }
 
+  @Test func `muted listening stays live and ignores the microphone until unmuted`() {
+    let muted = TalkStatus(.active(.listening), isMuted: true)
+    let unmuted = TalkStatus(.active(.listening), isMuted: false)
+    let levels = AudioLevels(input: 0.3, output: 0.8)
+
+    #expect(muted.title == "Muted")
+    #expect(muted.symbol == "mic.slash.fill")
+    #expect(muted.tone == .waiting)
+    #expect(muted.symbolMotion == .still)
+    #expect(muted.isLive)
+    #expect(muted.level(levels) == 0)
+    #expect(unmuted.title == "Listening")
+    #expect(unmuted.level(levels) == Double(Float(0.3)))
+  }
+
+  @Test func `muting changes nothing outside listening`() {
+    let states: [ConversationState] = [
+      .idle, .connecting, .active(.connecting), .reconnecting, .active(.reconnecting), .active(.thinking),
+      .active(.speaking), .ended(ConversationEnd(reason: .hangup)),
+    ]
+    for state in states {
+      #expect(TalkStatus(state, isMuted: true) == TalkStatus(state))
+    }
+
+    let speaking = TalkStatus(.active(.speaking), isMuted: true)
+    #expect(speaking.level(AudioLevels(input: 0.3, output: 0.8)) == Double(Float(0.8)))
+  }
+
   @Test func `the device's stream and the voice provider read the same`() {
     #expect(TalkStatus(.connecting) == TalkStatus(.active(.connecting)))
     #expect(TalkStatus(.reconnecting) == TalkStatus(.active(.reconnecting)))

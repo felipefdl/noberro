@@ -11,10 +11,27 @@ final class WatchModel {
   /// Where pairing through the iPhone is.
   enum PairingProgress: Equatable {
     case idle
-    case working
+    /// Waiting for the iPhone to list its computers.
+    case askingPhone
+    /// Waiting for the iPhone to get an offer from the computer named.
+    case gettingCode(computer: String)
+    /// Pairing with the computer named, using its offer.
+    case registering(computer: String)
     /// The iPhone has several computers this watch does not: the person picks one.
     case choosing([CompanionComputer])
     case failed(String)
+
+    /// What the watch is waiting for, or nil when no pairing is under way.
+    var status: String? {
+      switch self {
+      case .askingPhone: "Asking your iPhone for computers"
+      case .gettingCode(let computer): "Getting a pairing code for \(computer)"
+      case .registering(let computer): "Pairing with \(computer)"
+      case .idle, .choosing, .failed: nil
+      }
+    }
+
+    var isWorking: Bool { status != nil }
   }
 
   /// The paired computers and the selected one, read again after every change.
@@ -40,6 +57,7 @@ final class WatchModel {
   @ObservationIgnored private let applyBoost: @MainActor (VoiceBoost) -> Void
   @ObservationIgnored private let computersChanged: @MainActor () -> Void
   @ObservationIgnored private var watching: Task<Void, Never>?
+  @ObservationIgnored private var pairingTask: Task<Void, Never>?
   private static let log = Logger(subsystem: "git.felipefdl.noberro.watch", category: "model")
 
   /// - Parameters:
@@ -99,7 +117,8 @@ final class WatchModel {
 
   // MARK: Computers
 
-  /// Makes a computer the selected one. Ignored while a conversation is live: it stays with its computer.
+  /// Makes a computer the selected one, dropping the notice about the one before. Ignored while a conversation is
+  /// live: it stays with its computer.
   func select(_ id: PairedLink.ID) {
     guard !isLive, id != selected?.id else { return }
     do {
@@ -108,6 +127,7 @@ final class WatchModel {
       Self.log.error("selecting a computer failed: \(error.localizedDescription)")
     }
     refresh()
+    if selected?.id == id { endNotice = nil }
   }
 
   /// Reads the computers and the selection again, and tells `computersChanged` when the list changed.
@@ -125,6 +145,10 @@ final class WatchModel {
   }
 
   // MARK: Talking
+
+  func dismissEndNotice() {
+    endNotice = nil
+  }
 
   /// Opens a conversation with the selected computer. Ignored while one is open or when the watch is not paired.
   func start(_ mode: ConversationStart = .talk) {
@@ -206,41 +230,62 @@ final class WatchModel {
       if case .choosing = pairing { true } else { false }
     }
     set {
-      if !newValue { cancelPairing() }
+      if !newValue, isChoosingComputer { cancelPairing() }
     }
   }
 
   /// Asks the iPhone which computers it has, then pairs with the one this watch does not have yet, or asks which
   /// when there are several.
   func pairThroughPhone() async {
-    guard pairing != .working else { return }
-    pairing = .working
-    do {
-      switch PairingChoice(phone: try await client.requestPhoneComputers(), paired: computers.links) {
+    await runPairing(from: .askingPhone) { [self] in
+      let phone = try await client.requestPhoneComputers()
+      try Task.checkCancellation()
+      switch PairingChoice(phone: phone, paired: computers.links) {
       case .pair(let computer):
-        await pair(computer)
+        pairing = .gettingCode(computer: computer.name)
+        await pairWithComputer(computer)
       case .choose(let candidates):
         pairing = .choosing(candidates)
       case .phoneHasNone:
-        pairing = .failed(
-          Messages.pairingFailure(CompanionPairingError.phoneNotPaired, computer: nil, phoneAppInstalled: true))
+        throw CompanionPairingError.phoneNotPaired
       case .allPaired:
         pairing = .failed(Messages.allComputersPaired)
       }
-    } catch {
-      pairing = .failed(
-        Messages.pairingFailure(error, computer: nil, phoneAppInstalled: client.isPhoneAppInstalled))
     }
   }
 
   /// Pairs with one of the iPhone's computers using the watch's own key.
   func pair(_ computer: CompanionComputer) async {
-    pairing = .working
+    await runPairing(from: .gettingCode(computer: computer.name)) { await self.pairWithComputer(computer) }
+  }
+
+  private func runPairing(
+    from firstStep: PairingProgress, _ operation: @escaping @MainActor () async throws -> Void
+  ) async {
+    guard !pairing.isWorking else { return }
+    pairing = firstStep
+    let task = Task {
+      guard !Task.isCancelled else { return }
+      do {
+        try await operation()
+      } catch {
+        guard !Task.isCancelled else { return }
+        pairing = .failed(Messages.pairingFailure(error, computer: nil, phoneAppInstalled: client.isPhoneAppInstalled))
+      }
+    }
+    pairingTask = task
+    await task.value
+    // A cancelled task can finish after a retry has taken its place.
+    if pairingTask == task { pairingTask = nil }
+  }
+
+  private func pairWithComputer(_ computer: CompanionComputer) async {
     do {
-      let offer = try PairingOffer(uri: try await client.requestOfferURI(for: computer.id))
-      _ = try await client.pair(with: offer)
-      paired()
+      let uri = try await client.requestOfferURI(for: computer.id)
+      try Task.checkCancellation()
+      try await register(PairingOffer(uri: uri))
     } catch {
+      guard !Task.isCancelled else { return }
       pairing = .failed(
         Messages.pairingFailure(error, computer: computer.name, phoneAppInstalled: client.isPhoneAppInstalled))
     }
@@ -248,25 +293,36 @@ final class WatchModel {
 
   /// Pairs with an offer handed to the app directly, as the tests do.
   func pair(offerURI: String) async {
-    pairing = .working
-    var computer: String?
+    guard !pairing.isWorking else { return }
+    let offer: PairingOffer
     do {
-      let offer = try PairingOffer(uri: offerURI)
-      computer = offer.computerName
-      _ = try await client.pair(with: offer)
-      paired()
+      offer = try PairingOffer(uri: offerURI)
     } catch {
-      pairing = .failed(Messages.pairingFailure(error, computer: computer, phoneAppInstalled: true))
+      pairing = .failed(Messages.pairingFailure(error, computer: nil, phoneAppInstalled: true))
+      return
+    }
+    await runPairing(from: .registering(computer: offer.computerName)) { [self] in
+      do {
+        try await register(offer)
+      } catch {
+        guard !Task.isCancelled else { return }
+        pairing = .failed(Messages.pairingFailure(error, computer: offer.computerName, phoneAppInstalled: true))
+      }
     }
   }
 
-  /// Leaves a choice or a failure. Ignored while pairing is under way.
+  /// Stop waiting immediately, even if the iPhone is still preparing a reply.
   func cancelPairing() {
-    if pairing != .working { pairing = .idle }
+    pairingTask?.cancel()
+    pairingTask = nil
+    pairing = .idle
   }
 
-  /// The new computer is stored and selected.
-  private func paired() {
+  private func register(_ offer: PairingOffer) async throws {
+    try Task.checkCancellation()
+    pairing = .registering(computer: offer.computerName)
+    _ = try await client.pair(with: offer)
+    try Task.checkCancellation()
     refresh()
     pairing = .idle
     pairingNotice = nil
@@ -303,7 +359,7 @@ final class WatchModel {
 
   private func removed() {
     refresh()
-    pairing = .idle
+    cancelPairing()
     pairingNotice = nil
     endNotice = nil
   }

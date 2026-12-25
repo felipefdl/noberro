@@ -2,7 +2,9 @@ import XCTest
 
 /// The paired talk flow against `noberro-remote`'s loopback listener. Skipped unless `NOBERRO_LOOPBACK_URI` holds a
 /// fresh offer (pass it as `TEST_RUNNER_NOBERRO_LOOPBACK_URI` to `xcodebuild test`). The watch simulator has no
-/// microphone input, so a talk start stays listening and a catch-up start goes through thinking and speaking.
+/// microphone input, so the talk flow launches with `-NoberroPlaybackOnly YES`: a talk start stays listening and a
+/// catch-up start goes through thinking and speaking. `testReportsAMissingMicrophoneAndRetries` launches without it,
+/// needs `NOBERRO_NO_MICROPHONE=1` too, and runs alone because it spends the offer.
 final class TalkFlowUITests: XCTestCase {
   private var offerURI = ""
 
@@ -16,7 +18,9 @@ final class TalkFlowUITests: XCTestCase {
   @MainActor
   func testPairsTalksMutesEndsAndCatchesUp() throws {
     let app = XCUIApplication()
-    app.launchArguments = ["-NoberroForget", "YES", "-NoberroPairingURI", offerURI]
+    app.launchArguments = [
+      "-NoberroForget", "YES", "-NoberroPairingURI", offerURI, "-NoberroPlaybackOnly", "YES",
+    ]
     app.launch()
 
     let talk = app.buttons["talk"]
@@ -55,13 +59,17 @@ final class TalkFlowUITests: XCTestCase {
     // A second tap after Catch me up never lands on End.
     XCTAssertFalse(catchUpFrame.intersects(endFrame), "Catch me up sits where End does")
 
-    // The computer keeps the mute across conversations, so flip it and expect the computer to confirm the other one.
-    let before = mute.value as? String ?? ""
+    // Muting stops the input meter, not the conversation. Unmuting restores Listening.
+    XCTAssertEqual(mute.value as? String, "0")
     mute.tap()
-    XCTAssertTrue(waitForValue(of: mute, toBe: before == "1" ? "0" : "1", timeout: 5), "mute was \(before)")
+    XCTAssertTrue(waitForValue(of: mute, toBe: "1", timeout: 5))
+    XCTAssertTrue(waitForLabel(of: status, toStartWith: "Muted", timeout: 5))
     XCTAssertEqual(mute.frame, muteFrame, "Mute stays put")
     XCTAssertEqual(end.frame, endFrame, "End stays put")
     attachScreenshot(named: "listening muted")
+    mute.tap()
+    XCTAssertTrue(waitForValue(of: mute, toBe: "0", timeout: 5))
+    XCTAssertTrue(waitForLabel(of: status, toStartWith: "Listening", timeout: 5))
 
     end.tap()
     XCTAssertTrue(talk.waitForExistence(timeout: 10), "the conversation did not end")
@@ -86,7 +94,9 @@ final class TalkFlowUITests: XCTestCase {
 
     // The always-on look while listening: dimmed, with the volume control hidden.
     app.terminate()
-    app.launchArguments = ["-NoberroStart", "talk", "-NoberroLuminanceReduced", "YES"]
+    app.launchArguments = [
+      "-NoberroStart", "talk", "-NoberroLuminanceReduced", "YES", "-NoberroPlaybackOnly", "YES",
+    ]
     app.launch()
     XCTAssertTrue(waitForLabel(of: status, toStartWith: "Listening", timeout: 15))
     XCTAssertTrue(volume.waitForExistence(timeout: 5))
@@ -122,6 +132,47 @@ final class TalkFlowUITests: XCTestCase {
 
     XCTAssertTrue(app.buttons["pair"].waitForExistence(timeout: 15), "the watch did not return to pairing")
     attachScreenshot(named: "unpaired")
+  }
+
+  /// Talk without a microphone, as on a watch whose microphone does not start: the conversation ends with the reason,
+  /// and Talk tries again. Needs a simulator with no audio input and the microphone allowed.
+  @MainActor
+  func testReportsAMissingMicrophoneAndRetries() throws {
+    try XCTSkipUnless(
+      ProcessInfo.processInfo.environment["NOBERRO_NO_MICROPHONE"] == "1",
+      "Set NOBERRO_NO_MICROPHONE=1 on a simulator with no audio input, with a fresh offer and no other test.")
+    let app = XCUIApplication()
+    app.launchArguments = ["-NoberroForget", "YES", "-NoberroPairingURI", offerURI]
+    app.launch()
+
+    let talk = app.buttons["talk"]
+    XCTAssertTrue(talk.waitForExistence(timeout: 20), "the watch did not pair")
+    let status = app.staticTexts["status"]
+    let ready = status.label
+    let talkFrame = talk.frame
+    let failure = app.staticTexts["endNotice"]
+    XCTAssertFalse(failure.exists, "no failure before talking")
+
+    // Both entry points need to listen after starting, even when the computer would speak first.
+    for (attempt, button) in [("first", talk), ("retry", talk), ("catch-up", app.buttons["catch-up"].firstMatch)] {
+      button.tap()
+      let seen = phases(of: status, until: String(ready.prefix { $0 != " " }), timeout: 20)
+      XCTAssertTrue(seen.contains("Connecting"), "\(attempt): voice did not start, phases seen: \(seen)")
+      XCTAssertFalse(seen.contains("Listening"), "\(attempt): listening without a microphone")
+      XCTAssertTrue(failure.waitForExistence(timeout: 5), "\(attempt): no failure shown, phases seen: \(seen)")
+      XCTAssertEqual(failure.label, "Mic didn't start. Keep Noberro open and try again.")
+      XCTAssertEqual(status.label, ready, "\(attempt): the conversation is still open")
+      XCTAssertFalse(app.buttons["end"].exists, "\(attempt): the conversation is still open")
+      XCTAssertTrue(talk.isEnabled && talk.isHittable, "\(attempt): Talk is not ready to try again")
+      XCTAssertEqual(talk.frame, talkFrame, "\(attempt): Talk stays put")
+      attachScreenshot(named: "microphone failure \(attempt)")
+    }
+    let dismiss = app.buttons["dismissNotice"]
+    XCTAssertTrue(dismiss.isHittable)
+    dismiss.tap()
+    XCTAssertTrue(failure.waitForNonExistence(timeout: 5))
+    XCTAssertTrue(app.buttons["history"].firstMatch.waitForExistence(timeout: 5))
+    XCTAssertEqual(talk.frame, talkFrame)
   }
 
   /// The first word of each status label seen, until one starts with `last`.

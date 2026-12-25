@@ -159,6 +159,253 @@ struct WatchModelTests {
         == .failed("Noberro on your iPhone is no longer paired with Studio. Pair it there again, then try again."))
   }
 
+  // MARK: Cancelling
+
+  @Test(.timeLimit(.minutes(1)))
+  func `cancelling while the iPhone lists its computers pairs nothing, even when the list still arrives`() async {
+    let client = FakePairingClient([Sample.studio], selected: Sample.studio)
+    client.phone = [Sample.phoneOffice, Sample.phoneStudio]
+    let list = HeldReply<[CompanionComputer]>()
+    client.heldComputers = [list]
+    let model = Sample.model(client: client)
+
+    let attempt = Task { await model.pairThroughPhone() }
+    await list.requested()
+    #expect(model.pairing == .askingPhone)
+    model.cancelPairing()
+    #expect(model.pairing == .idle)
+    #expect(model.selected == Sample.studio)
+
+    list.answer(.success(client.phone.map(\.computer)))
+    await attempt.value
+    #expect(model.pairing == .idle)
+    #expect(client.offerRequests.isEmpty)
+    #expect(model.selected == Sample.studio)
+    #expect(model.computers.links == [Sample.studio])
+  }
+
+  @Test(.timeLimit(.minutes(1)))
+  func `cancelling while the iPhone gets an offer pairs nothing, even when the offer still arrives`() async {
+    let client = FakePairingClient([Sample.studio], selected: Sample.studio)
+    client.phone = [Sample.phoneOffice, Sample.phoneStudio]
+    let offer = HeldReply<String>()
+    client.heldOffers = [offer]
+    let model = Sample.model(client: client)
+
+    let attempt = Task { await model.pairThroughPhone() }
+    await offer.requested()
+    #expect(client.offerRequests == [Sample.office.id])
+    #expect(model.pairing == .gettingCode(computer: "Office"))
+    model.cancelPairing()
+    #expect(model.pairing == .idle)
+    #expect(model.selected == Sample.studio)
+
+    offer.answer(.success(Sample.phoneOffice.offerURI))
+    await attempt.value
+    #expect(model.pairing == .idle)
+    #expect(client.pairedOffers.isEmpty)
+    #expect(model.selected == Sample.studio)
+    #expect(model.computers.links == [Sample.studio])
+  }
+
+  @Test(.timeLimit(.minutes(1)))
+  func `a cancelled request that ends with an error shows no failure`() async {
+    let client = FakePairingClient([Sample.studio], selected: Sample.studio)
+    let list = HeldReply<[CompanionComputer]>()
+    client.heldComputers = [list]
+    let model = Sample.model(client: client)
+
+    let attempt = Task { await model.pairThroughPhone() }
+    await list.requested()
+    model.cancelPairing()
+    list.answer(.failure(CancellationError()))
+    await attempt.value
+
+    #expect(model.pairing == .idle)
+    #expect(model.selected == Sample.studio)
+  }
+
+  @Test(.timeLimit(.minutes(1)))
+  func `a list from a cancelled attempt does not replace the retry under way`() async {
+    let client = FakePairingClient()
+    client.phone = [Sample.phoneStudio]
+    let late = HeldReply<[CompanionComputer]>()
+    let current = HeldReply<[CompanionComputer]>()
+    client.heldComputers = [late, current]
+    let model = Sample.model(client: client)
+
+    let cancelled = Task { await model.pairThroughPhone() }
+    await late.requested()
+    model.cancelPairing()
+    let retry = Task { await model.pairThroughPhone() }
+    await current.requested()
+
+    late.answer(.success([Sample.phoneOffice.computer, Sample.phoneStudio.computer]))
+    await cancelled.value
+    #expect(model.pairing == .askingPhone)
+    #expect(client.offerRequests.isEmpty)
+
+    current.answer(.success([Sample.phoneStudio.computer]))
+    await retry.value
+    #expect(model.pairing == .idle)
+    #expect(model.selected == Sample.studio)
+    #expect(client.offerRequests == [Sample.studio.id])
+  }
+
+  @Test(.timeLimit(.minutes(1)))
+  func `an offer from a cancelled attempt is not used while another computer is being paired`() async {
+    let client = FakePairingClient()
+    let late = HeldReply<String>()
+    let current = HeldReply<String>()
+    client.heldOffers = [late, current]
+    let model = Sample.model(client: client)
+
+    let cancelled = Task { await model.pair(Sample.phoneOffice.computer) }
+    await late.requested()
+    model.cancelPairing()
+    let retry = Task { await model.pair(Sample.phoneStudio.computer) }
+    await current.requested()
+
+    late.answer(.success(Sample.phoneOffice.offerURI))
+    await cancelled.value
+    #expect(model.pairing == .gettingCode(computer: "Studio"))
+    #expect(client.pairedOffers.isEmpty)
+    #expect(model.selected == nil)
+
+    current.answer(.success(Sample.phoneStudio.offerURI))
+    await retry.value
+    #expect(model.pairing == .idle)
+    #expect(model.selected == Sample.studio)
+    #expect(model.computers.links == [Sample.studio])
+  }
+
+  @Test(.timeLimit(.minutes(1)))
+  func `a late error from a cancelled list request leaves the successful retry alone`() async {
+    let client = FakePairingClient()
+    client.phone = [Sample.phoneStudio]
+    let late = HeldReply<[CompanionComputer]>()
+    client.heldComputers = [late]
+    let model = Sample.model(client: client)
+
+    let cancelled = Task { await model.pairThroughPhone() }
+    await late.requested()
+    model.cancelPairing()
+    await model.pairThroughPhone()
+    #expect(model.selected == Sample.studio)
+
+    late.answer(.failure(CompanionPairingError.phoneUnreachable))
+    await cancelled.value
+    #expect(model.pairing == .idle)
+    #expect(model.selected == Sample.studio)
+  }
+
+  @Test(.timeLimit(.minutes(1)))
+  func `a late error from a cancelled offer request leaves the successful retry alone`() async {
+    let client = FakePairingClient()
+    client.phone = [Sample.phoneStudio]
+    let late = HeldReply<String>()
+    client.heldOffers = [late]
+    let model = Sample.model(client: client)
+
+    let cancelled = Task { await model.pairThroughPhone() }
+    await late.requested()
+    model.cancelPairing()
+    await model.pairThroughPhone()
+    #expect(model.selected == Sample.studio)
+
+    late.answer(.failure(CompanionPairingError.phoneUnreachable))
+    await cancelled.value
+    #expect(model.pairing == .idle)
+    #expect(model.selected == Sample.studio)
+  }
+
+  @Test(.timeLimit(.minutes(1)))
+  func `the choice closing after a computer was picked does not cancel its pairing`() async {
+    let client = FakePairingClient()
+    client.phone = [Sample.phoneOffice, Sample.phoneStudio]
+    let offer = HeldReply<String>()
+    client.heldOffers = [offer]
+    let model = Sample.model(client: client)
+    await model.pairThroughPhone()
+    #expect(model.isChoosingComputer)
+
+    let attempt = Task { await model.pair(Sample.phoneOffice.computer) }
+    await offer.requested()
+    // The sheet writes false as it goes away.
+    model.isChoosingComputer = false
+    #expect(model.pairing == .gettingCode(computer: "Office"))
+
+    offer.answer(.success(Sample.phoneOffice.offerURI))
+    await attempt.value
+    #expect(model.pairing == .idle)
+    #expect(model.selected == Sample.office)
+  }
+
+  // MARK: Progress
+
+  @Test(.timeLimit(.minutes(1)))
+  func `a retry says what each step waits for, then nothing once paired`() async {
+    let client = FakePairingClient()
+    client.phoneError = CompanionPairingError.phoneUnreachable
+    let model = Sample.model(client: client)
+    #expect(model.pairing.status == nil)
+    await model.pairThroughPhone()
+    #expect(model.pairing.status == nil, "a failure has its own message")
+
+    let list = HeldReply<[CompanionComputer]>()
+    let offer = HeldReply<String>()
+    let pairing = HeldReply<Void>()
+    client.heldComputers = [list]
+    client.heldOffers = [offer]
+    client.heldPairings = [pairing]
+
+    let attempt = Task { await model.pairThroughPhone() }
+    await list.requested()
+    #expect(model.pairing.status == "Asking your iPhone for computers")
+
+    list.answer(.success([Sample.phoneStudio.computer]))
+    await offer.requested()
+    #expect(model.pairing.status == "Getting a pairing code for Studio")
+
+    offer.answer(.success(Sample.phoneStudio.offerURI))
+    await pairing.requested()
+    #expect(model.pairing.status == "Pairing with Studio")
+
+    pairing.answer(.success(()))
+    await attempt.value
+    #expect(model.pairing == .idle)
+    #expect(model.pairing.status == nil)
+    #expect(model.selected == Sample.studio)
+  }
+
+  @Test(.timeLimit(.minutes(1)))
+  func `cancelling while the computer pairs clears the step, and its late error leaves the retry's step alone`() async {
+    let client = FakePairingClient()
+    client.phone = [Sample.phoneStudio]
+    let late = HeldReply<Void>()
+    client.heldPairings = [late]
+    let model = Sample.model(client: client)
+
+    let cancelled = Task { await model.pairThroughPhone() }
+    await late.requested()
+    #expect(model.pairing == .registering(computer: "Studio"))
+    model.cancelPairing()
+    #expect(model.pairing == .idle)
+
+    let list = HeldReply<[CompanionComputer]>()
+    client.heldComputers = [list]
+    let retry = Task { await model.pairThroughPhone() }
+    await list.requested()
+    late.answer(.failure(PairingError.unreachable("timed out")))
+    await cancelled.value
+    #expect(model.pairing == .askingPhone)
+
+    list.answer(.success([Sample.phoneStudio.computer]))
+    await retry.value
+    #expect(model.pairing == .idle)
+    #expect(model.selected == Sample.studio)
+  }
+
   // MARK: Selecting
 
   @Test func `picking a computer selects it, but not while a conversation is live`() async throws {
@@ -182,6 +429,24 @@ struct WatchModelTests {
     try await waitUntil { !model.isLive }
     model.select(Sample.studio.id)
     #expect(model.selected == Sample.studio)
+  }
+
+  @Test func `switching computers drops the last one's notice, but a selection that changes nothing keeps it`() {
+    let client = FakePairingClient([Sample.office, Sample.studio], selected: Sample.studio)
+    let model = Sample.model(client: client)
+    model.conversationChanged(.ended(ConversationEnd(reason: .connectionLost)))
+    let notice = "Lost the connection to Studio."
+    #expect(model.endNotice == notice)
+
+    model.select(Sample.studio.id)
+    #expect(model.endNotice == notice)
+    model.select("not paired")
+    #expect(model.selected == Sample.studio)
+    #expect(model.endNotice == notice)
+
+    model.select(Sample.office.id)
+    #expect(model.selected == Sample.office)
+    #expect(model.endNotice == nil)
   }
 
   @Test func `starting is ignored while unpaired`() {

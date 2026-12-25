@@ -20,6 +20,11 @@ final class FakePairingClient: PairingClient {
   var pairError: (any Error)?
   var unpairError: (any Error)?
   var isPhoneAppInstalled = true
+  /// Answers to the next requests in order, each held until the test gives it. With none left, a request is answered
+  /// at once.
+  var heldComputers: [HeldReply<[CompanionComputer]>] = []
+  var heldOffers: [HeldReply<String>] = []
+  var heldPairings: [HeldReply<Void>] = []
   private(set) var offerRequests: [PairedLink.ID] = []
   private(set) var pairedOffers: [PairingOffer] = []
   private(set) var unpaired: [PairedLink.ID] = []
@@ -41,12 +46,14 @@ final class FakePairingClient: PairingClient {
   }
 
   func requestPhoneComputers() async throws -> [CompanionComputer] {
+    if !heldComputers.isEmpty { return try await heldComputers.removeFirst().value() }
     if let phoneError { throw phoneError }
     return phone.map(\.computer)
   }
 
   func requestOfferURI(for computer: PairedLink.ID) async throws -> String {
     offerRequests.append(computer)
+    if !heldOffers.isEmpty { return try await heldOffers.removeFirst().value() }
     guard let entry = phone.first(where: { $0.computer.id == computer }) else {
       throw CompanionPairingError.phoneNotPaired
     }
@@ -55,6 +62,7 @@ final class FakePairingClient: PairingClient {
 
   func pair(with offer: PairingOffer) async throws -> PairedLink {
     pairedOffers.append(offer)
+    if !heldPairings.isEmpty { try await heldPairings.removeFirst().value() }
     if let pairError { throw pairError }
     let link = PairedLink(
       id: Sample.id(offer.caFingerprint), computerName: offer.computerName, hosts: offer.hosts, port: offer.port,
@@ -98,6 +106,30 @@ final class FakePairingClient: PairingClient {
   private func remove(_ id: PairedLink.ID) {
     links.removeAll { $0.id == id }
     if selectedID == id { selectedID = nil }
+  }
+}
+
+/// The iPhone's answer to one request, held until the test gives it. Cancelling the request does not end it, as with
+/// a reply already on its way.
+final class HeldReply<Value: Sendable> {
+  private let requests = AsyncStream<Void>.makeStream()
+  private var waiting: CheckedContinuation<Value, any Error>?
+
+  /// Returns once the request was made, or when the test is cancelled by its time limit.
+  func requested() async {
+    for await _ in requests.stream { return }
+  }
+
+  func answer(_ result: Result<Value, any Error>) {
+    waiting?.resume(with: result)
+    waiting = nil
+  }
+
+  fileprivate func value() async throws -> Value {
+    try await withCheckedThrowingContinuation { continuation in
+      waiting = continuation
+      requests.continuation.yield()
+    }
   }
 }
 

@@ -148,6 +148,7 @@ public struct PairingService: Sendable {
     _ = try store.credentials(for: pairing)
 
     try StoredPairing.mutations.withLock { _ throws(PairingError) in
+      guard !Task.isCancelled else { throw .cancelled }
       let previous = try? store.pairing(link.id)
       #if !os(watchOS)
         if pairing.tailcat != nil {

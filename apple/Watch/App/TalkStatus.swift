@@ -30,7 +30,7 @@ struct TalkStatus: Equatable {
   let tone: Tone
   /// A conversation is open or opening.
   let isLive: Bool
-  /// Which level drives the meter: the microphone while listening, the voice while speaking.
+  /// Which level drives the meter: the microphone while listening unmuted, the voice while speaking.
   let meter: Meter
 
   enum Meter: Equatable {
@@ -39,7 +39,8 @@ struct TalkStatus: Equatable {
     case output
   }
 
-  init(_ state: ConversationState) {
+  /// Muting changes only the listening phase: the other phases don't show the microphone.
+  init(_ state: ConversationState, isMuted: Bool = false) {
     switch state {
     case .idle, .ended:
       self.init(title: "Talk", symbol: "waveform", motion: .still, tone: .ready, isLive: false, meter: .none)
@@ -48,6 +49,8 @@ struct TalkStatus: Equatable {
     case .reconnecting, .active(.reconnecting):
       self.init(
         title: "Reconnecting", symbol: "arrow.clockwise", motion: .rotate, tone: .waiting, isLive: true, meter: .none)
+    case .active(.listening) where isMuted:
+      self.init(title: "Muted", symbol: "mic.slash.fill", motion: .still, tone: .waiting, isLive: true, meter: .none)
     case .active(.listening):
       self.init(title: "Listening", symbol: "mic.fill", motion: .still, tone: .listening, isLive: true, meter: .input)
     case .active(.thinking):

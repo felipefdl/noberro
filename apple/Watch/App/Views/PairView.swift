@@ -10,35 +10,50 @@ struct PairView: View {
   let isAddingComputer: Bool
 
   /// Four lines of footnote text: the longest failure on the smallest watch.
-  @ScaledMetric(relativeTo: .footnote) private var messageHeight = 72.0
-  @ScaledMetric(relativeTo: .title2) private var markSize = 40.0
+  @ScaledMetric(relativeTo: .footnote) private var messageHeight = 64.0
+  @ScaledMetric(relativeTo: .title2) private var markSize = 32.0
 
   var body: some View {
     ScrollView {
-      VStack(spacing: 10) {
+      VStack(spacing: 6) {
         NoberroMark()
           .frame(width: markSize, height: markSize)
-        // One text slot, sized for the longest failure, so the button stays put when a failure replaces the intro.
-        Text(failure ?? intro)
+        // One text slot, sized for the longest failure, so the button stays put when a pairing step or a failure
+        // replaces the intro. A long computer name truncates within it; VoiceOver still reads all of it.
+        Text(message)
           .font(.footnote)
           .foregroundStyle(failure == nil ? .primary : Palette.ready)
           .multilineTextAlignment(.center)
+          .lineLimit(isWorking ? 4 : nil)
           .frame(maxWidth: .infinity, minHeight: messageHeight, alignment: .top)
+          .accessibilityLabel(message)
           .accessibilityIdentifier(failure == nil ? "pairingNotice" : "pairingFailure")
         Button {
-          Task { await model.pairThroughPhone() }
+          if isWorking {
+            model.cancelPairing()
+          } else {
+            Task { await model.pairThroughPhone() }
+          }
         } label: {
           ZStack {
-            Text("Pair with iPhone")
-              .opacity(isWorking ? 0 : 1)
-            ProgressView()
-              .opacity(isWorking ? 1 : 0)
-              .accessibilityLabel("Pairing")
+            Text("Pair with iPhone").hidden()
+            if isWorking {
+              HStack(spacing: 6) {
+                ProgressView()
+                  .controlSize(.small)
+                  .frame(width: 16, height: 16)
+                  .accessibilityHidden(true)
+                Text("Cancel")
+              }
+            } else if failure != nil {
+              Text("Retry")
+            } else {
+              Text("Pair with iPhone")
+            }
           }
           .frame(maxWidth: .infinity)
         }
         .tint(Palette.ready)
-        .disabled(isWorking)
         .accessibilityIdentifier("pair")
         .handGestureShortcut(.primaryAction)
       }
@@ -49,6 +64,8 @@ struct PairView: View {
     }
   }
 
+  private var message: String { failure ?? model.pairing.status ?? intro }
+
   private var intro: String {
     if isAddingComputer {
       "Pair another computer your iPhone is paired with."
@@ -57,7 +74,7 @@ struct PairView: View {
     }
   }
 
-  private var isWorking: Bool { model.pairing == .working }
+  private var isWorking: Bool { model.pairing.isWorking }
 
   private var failure: String? {
     if case .failed(let message) = model.pairing { message } else { nil }

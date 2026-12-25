@@ -11,6 +11,13 @@
     private let output: AsyncStream<Data>.Continuation
     private let state: Mutex<State>
 
+    #if os(watchOS)
+      /// Yields once, when the microphone delivers its first whole frame, silent or not.
+      let firstFrame: AsyncStream<Void>
+      private let firstFrameArrived: AsyncStream<Void>.Continuation
+      private let hasFrame = Atomic(false)
+    #endif
+
     private struct State {
       var converter: AVAudioConverter
       var pending: [Int16] = []
@@ -27,6 +34,9 @@
       converter.downmix = true
       self.output = output
       state = Mutex(State(converter: converter))
+      #if os(watchOS)
+        (firstFrame, firstFrameArrived) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingOldest(1))
+      #endif
     }
 
     /// The microphone level of the last buffer, 0...1.
@@ -48,6 +58,12 @@
       for frame in frames {
         output.yield(frame)
       }
+      #if os(watchOS)
+        if !frames.isEmpty, !hasFrame.exchange(true, ordering: .relaxed) {
+          firstFrameArrived.yield()
+          firstFrameArrived.finish()
+        }
+      #endif
     }
 
     private static func convert(_ input: AVAudioPCMBuffer, with converter: AVAudioConverter) -> [Int16]? {

@@ -28,11 +28,11 @@ struct TalkView: View {
 
   var body: some View {
     let conversation = model.conversation
-    let status = TalkStatus(conversation.state)
+    let status = TalkStatus(conversation.state, isMuted: model.isMuted)
     let look = TalkLook(status: status, isLuminanceReduced: isLuminanceReduced, reduceMotion: reduceMotion)
     VStack(spacing: 4) {
       title(look)
-      orb(look, level: status.level(conversation.levels))
+      orb(look, level: status.meter == .none || isLuminanceReduced ? 0 : status.level(conversation.levels))
         .padding(.horizontal, volumeSlot)
         // Beside the orb, on its centerline, in room kept for it: nothing moves when it appears.
         .overlay(alignment: .trailing) { volume(look) }
@@ -45,20 +45,28 @@ struct TalkView: View {
     // room.
     .ignoresSafeArea(.container, edges: .bottom)
     .containerBackground(for: .navigation) { background(look) }
-    .animation(look.isLuminanceReduced ? nil : .smooth, value: status.tone)
+    .animation(isLuminanceReduced || reduceMotion ? nil : .smooth, value: status.tone)
     .navigationBarTitleDisplayMode(.inline)
     .toolbar {
       ToolbarItem(placement: .topBarLeading) {
         NavigationLink(value: Route.settings) {
-          cornerLabel("Settings", systemImage: "gearshape", isShown: true)
+          cornerLabel("Settings", systemImage: "gearshape")
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("settings")
       }
-      // The top trailing corner, across the screen from End, so a second tap after starting never ends what it
-      // started; its place stays while a conversation is open, empty.
-      ToolbarItem(placement: .topBarTrailing) {
-        catchUp(look)
+      // watchOS keeps the old button accessible if only the toolbar item's contents disappear.
+      if look.showsCatchUp {
+        ToolbarItem(placement: .topBarTrailing) {
+          Button {
+            model.start(.brief)
+          } label: {
+            cornerLabel("Catch me up", systemImage: "text.bubble")
+          }
+          .buttonStyle(.plain)
+          .accessibilityHint("Starts a conversation that begins with what happened while you were away.")
+          .accessibilityIdentifier("catch-up")
+        }
       }
     }
     .onChange(of: outputVolume.changes) {
@@ -119,29 +127,11 @@ struct TalkView: View {
     }
   }
 
-  /// Starts a conversation that opens with what happened while the person was away. Shown while ready; while a
-  /// conversation is open its place stays, empty and inert.
-  private func catchUp(_ look: TalkLook) -> some View {
-    Button {
-      model.start(.brief)
-    } label: {
-      cornerLabel("Catch me up", systemImage: "text.bubble", isShown: look.showsCatchUp)
-    }
-    .buttonStyle(.plain)
-    .disabled(!look.showsCatchUp)
-    .accessibilityHidden(!look.showsCatchUp)
-    .accessibilityHint("Starts a conversation that begins with what happened while you were away.")
-    .accessibilityIdentifier("catch-up")
-  }
-
-  /// A round glass corner button's face. The two corner buttons draw their own glass, one size for both, because
-  /// the toolbar's glass would stay behind a button that hides.
-  private func cornerLabel(_ title: LocalizedStringKey, systemImage: String, isShown: Bool) -> some View {
+  private func cornerLabel(_ title: LocalizedStringKey, systemImage: String) -> some View {
     Label(title, systemImage: systemImage)
       .labelStyle(.iconOnly)
       .frame(width: cornerButtonSize, height: cornerButtonSize)
-      .opacity(isShown ? 1 : 0)
-      .glassEffect(isShown ? .regular.interactive() : .identity, in: .circle)
+      .glassEffect(.regular.interactive(), in: .circle)
   }
 
   @ContentBuilder
@@ -176,15 +166,31 @@ struct TalkView: View {
       // The buttons stop growing at the largest sizes, so their glyphs do too.
       .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
     } else if let notice = model.endNotice {
-      Text(notice)
-        .font(.footnote)
-        .foregroundStyle(.secondary)
-        .multilineTextAlignment(.center)
-        .lineLimit(3)
-        .minimumScaleFactor(0.7)
-        .padding(.horizontal, 10)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .accessibilityIdentifier("endNotice")
+      HStack(spacing: 0) {
+        ScrollView {
+          Text(notice)
+            .font(.footnote)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityIdentifier("endNotice")
+        }
+        .defaultScrollAnchor(.center, for: .alignment)
+        .scrollBounceBehavior(.basedOnSize)
+        .clipped()
+        .padding(.leading, 16)
+        Button(action: model.dismissEndNotice) {
+          Label("Dismiss message", systemImage: "xmark.circle.fill")
+            .labelStyle(.iconOnly)
+            .symbolRenderingMode(.hierarchical)
+            .font(.title3)
+            .frame(width: 44, height: 44)
+            .contentShape(.circle)
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Shows the conversation shortcut.")
+        .accessibilityIdentifier("dismissNotice")
+      }
+      .padding(.trailing, 6)
+      .opacity(look.emphasis)
     } else {
       HistoryLink(isDimmed: look.isLuminanceReduced)
     }

@@ -176,7 +176,9 @@ noberro pair --host studio.tail1234.ts.net   # name a VPN address first
 - Use the iPhone Lock Screen or your car's Bluetooth call controls to mute or hang up. Hanging up ends voice and keeps your chat. Tap a Noberro call in **Phone > Recents** to start Talk with the last computer you selected.
 - To give iOS a photo for Noberro calls, tap **Settings > Show Noberro's logo on calls** on your iPhone. If you approve, a read-only Noberro card appears in Contacts. Noberro can't read your personal contacts. Tap the same button to remove the card.
 - With the card enabled, Noberro uses 555-0100 for caller ID so a car that syncs the card over Bluetooth can show the name and logo. **Don't dial the number.** It's reserved for fictional use in the North American Numbering Plan, but it could reach someone elsewhere. Start voice from Noberro instead.
-- A watch without a camera pairs through an iPhone already paired with the computer.
+- On Apple Watch, tap **Pair with iPhone** after pairing your iPhone with the computer. You can cancel while you wait. If the iPhone doesn't answer, open Noberro on it and tap **Retry** on the watch.
+- Start voice with Noberro open on your watch. When you mute the microphone, the watch shows **Muted** instead of **Listening**. You can still hear replies.
+- If the microphone doesn't start after an automatic retry, keep Noberro open and tap **Talk** again. Dismiss the message to get back to the conversation shortcut.
 - The iPhone and watch apps pair with several computers. Each paired computer also shows up as its own Talk and Catch me up shortcut for Siri, Spotlight, the Action button, and the Shortcuts app.
 - Multiple devices can follow chat at once. Only one holds voice. While a paired device holds voice, the computer's microphone and speakers stay closed. A dropped voice stream has 20 seconds to reconnect. Chat loads the latest messages when it reconnects.
 

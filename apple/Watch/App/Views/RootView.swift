@@ -54,7 +54,7 @@ struct RootView: View {
     .onChange(of: model.selected?.id) {
       path.removeAll()
     }
-    // Leaving the screen for pairing another computer drops a failure it showed.
+    // Leaving Pair another also stops an outstanding request to the iPhone.
     .onChange(of: path.contains(.pairAnother)) { _, isPairing in
       if !isPairing { model.cancelPairing() }
     }

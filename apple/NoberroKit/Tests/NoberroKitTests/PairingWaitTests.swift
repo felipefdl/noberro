@@ -112,6 +112,28 @@ struct PairingWaitTests {
     #expect(store.keyTags.isEmpty)
   }
 
+  @Test func `cancelling as the registration reply arrives does not save a watch pairing`() async throws {
+    struct LateRegistration: HostRequester {
+      let computer: ScriptedComputer
+
+      func send(
+        _ request: URLRequest, trust: TrustRequirement, session: URLSession?
+      ) async throws(HostRequestError) -> (Data, URLResponse) {
+        let reply = try await computer.send(request, trust: trust, session: session)
+        withUnsafeCurrentTask { $0?.cancel() }
+        return reply
+      }
+    }
+
+    let computer = ScriptedComputer(clock: clock, script: ["studio.local": [.pair(.studio)]])
+    let service = PairingService(store: store, requester: LateRegistration(computer: computer))
+    let offer = try PairingFixture.offer(hosts: ["studio.local"])
+    let task = Task { try await service.pair(with: offer, deviceName: "Watch", platform: .watchos) }
+    await #expect(throws: PairingError.cancelled) { try await task.value }
+    #expect(store.keyTags.isEmpty)
+    #expect(try store.pairings().isEmpty)
+  }
+
   @Test func `requests fail over instead of waiting for connectivity`() {
     let configuration = URLSessionConfiguration.noberro(requestTimeout: HTTPExchange.requestTimeout)
     #expect(!configuration.waitsForConnectivity)

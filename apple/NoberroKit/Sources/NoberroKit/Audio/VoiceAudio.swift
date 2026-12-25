@@ -16,7 +16,12 @@
     public var errorDescription: String? {
       switch self {
       case .unsupportedFormat: "The audio format is not supported on this device."
-      case .noMicrophone: "No microphone is available."
+      case .noMicrophone:
+        #if os(watchOS)
+          "Mic didn't start. Keep Noberro open and try again."
+        #else
+          "No microphone is available."
+        #endif
       case .engine(let message): "Audio could not start: \(message)"
       }
     }
@@ -31,9 +36,8 @@
   /// moves to the receiver while the phone is held to the ear, where the system turns the screen off
   /// (`SpeakerPreference`). A route or configuration change rebuilds the engine and keeps the queued voice; an
   /// interruption pauses it and the end of the interruption resumes it; a media services reset sets everything up
-  /// again. Where
-  /// voice processing is unavailable, as in some simulators, it runs without it, and with no audio input at all it
-  /// only plays. `setup` says how it plays and records after it starts and after every route or configuration change.
+  /// again. A watch waits for the first microphone frame before connecting, retrying without voice processing if
+  /// needed. `setup` reports how the device plays and records after a start or a route change.
   @MainActor
   public final class VoiceAudio: ConversationAudio {
     private static let log = Logger(subsystem: "git.felipefdl.noberro", category: "audio")
@@ -68,10 +72,24 @@
       didSet { playback.setBoost(boost) }
     }
 
-    /// With system-managed calls, `start()` prepares the session and only `setCallAudioActive(true)` starts audio.
-    public init(systemManaged: Bool = false) {
-      self.systemManaged = systemManaged
-    }
+    #if os(watchOS)
+      /// A restart failed after the conversation had already connected.
+      public var onMicrophoneFailure: (@MainActor (AudioError) -> Void)?
+
+      #if targetEnvironment(simulator) && DEBUG
+        /// The Watch simulator has no microphone for playback and navigation tests.
+        public var allowPlaybackOnlyForTesting = false
+      #endif
+
+      public init() {
+        systemManaged = false
+      }
+    #else
+      /// With system-managed calls, `start()` prepares the session and only `setCallAudioActive(true)` starts audio.
+      public init(systemManaged: Bool = false) {
+        self.systemManaged = systemManaged
+      }
+    #endif
 
     public func requestPermission() async -> Bool {
       switch AVAudioApplication.shared.recordPermission {
@@ -89,7 +107,8 @@
         try configureSession()
         if !systemManaged {
           try await AVAudioSession.sharedInstance().activate(options: [])
-          try startAudio()
+          try await startActivatedEngine()
+          audioStarted()
         }
       } catch {
         await stop()
@@ -98,20 +117,22 @@
       return stream
     }
 
-    /// Pausing a call keeps its microphone stream and queued voice until the system grants audio again.
-    public func setCallAudioActive(_ active: Bool) throws {
-      guard systemManaged, frames != nil, active != isRunning else { return }
-      guard active else {
-        pauseAudio()
-        return
+    #if os(iOS)
+      /// Pausing a call keeps its microphone stream and queued voice until the system grants audio again.
+      public func setCallAudioActive(_ active: Bool) throws {
+        guard systemManaged, frames != nil, active != isRunning else { return }
+        guard active else {
+          pauseAudio()
+          return
+        }
+        // Media services may have reset while the call was inactive.
+        try configureSession()
+        try startEngine()
+        audioStarted()
       }
-      // Media services may have reset while the call was inactive.
-      try configureSession()
-      try startAudio()
-    }
+    #endif
 
-    private func startAudio() throws {
-      try startEngine()
+    private func audioStarted() {
       isRunning = true
       refreshOutputs()
       routeOutput(after: .start)
@@ -127,6 +148,7 @@
       isRunning = false
       isInterrupted = false
       restartTask?.cancel()
+      restartTask = nil
       tearDownEngine()
       for token in messageTokens { NotificationCenter.default.removeObserver(token) }
       messageTokens.removeAll()
@@ -425,6 +447,10 @@
     /// still runs comes from its own setup and needs nothing.
     private func configurationChanged() {
       guard isRunning, !isInterrupted, let engine, !engine.isRunning else { return }
+      #if os(watchOS)
+        // Changing input modes can post this notification during the first-frame wait.
+        guard restartTask == nil else { return }
+      #endif
       scheduleRestart(configuringSession: false)
     }
 
@@ -435,7 +461,10 @@
 
     private func scheduleRestart(configuringSession: Bool) {
       restartTask?.cancel()
-      restartTask = Task { await restart(configuringSession: configuringSession) }
+      restartTask = Task {
+        await restart(configuringSession: configuringSession)
+        if !Task.isCancelled { restartTask = nil }
+      }
     }
 
     private func restart(configuringSession: Bool) async {
@@ -447,36 +476,80 @@
           try await AVAudioSession.sharedInstance().activate(options: [])
           guard isRunning, !Task.isCancelled else { return }
         }
-        try startEngine()
+        try await startActivatedEngine()
+        guard isRunning, !Task.isCancelled else { return }
         isInterrupted = false
         refreshOutputs()
         routeOutput(after: .rebuild)
         refreshSetup()
         refreshOutputs()
       } catch {
+        guard !Task.isCancelled else { return }
         Self.log.error("restarting audio failed: \(error.localizedDescription)")
+        #if os(watchOS)
+          pauseAudio()
+          onMicrophoneFailure?((error as? AudioError) ?? .engine(error.localizedDescription))
+        #endif
       }
     }
 
     // MARK: Engine
 
-    private func startEngine() throws {
-      guard let frames else { return }
-      var mode = AudioInputMode.voiceProcessing
-      while true {
+    private func startActivatedEngine() async throws {
+      #if os(watchOS)
+        guard let frames else { throw CancellationError() }
         do {
-          try buildEngine(frames: frames, input: mode)
+          let mode = try await MicrophoneStartup.start(
+            begin: { mode in
+              // Voice chat restricts available routes. A plain tap can use the default recording mode.
+              let session = AVAudioSession.sharedInstance()
+              let desired: AVAudioSession.Mode = mode == .voiceProcessing ? .voiceChat : .default
+              if session.mode != desired { try session.setMode(desired) }
+              try self.buildEngine(frames: frames, input: mode)
+              guard let capture = self.capture else { throw AudioError.noMicrophone }
+              return capture.firstFrame
+            },
+            tearDown: tearDownEngine)
+          try Task.checkCancellation()
+          guard engine?.isRunning == true else { throw AudioError.noMicrophone }
           inputMode = mode
-          return
         } catch {
-          tearDownEngine()
-          guard let fallback = mode.fallback else { throw error }
-          Self.log.notice(
-            "audio input \(mode.rawValue) failed, trying \(fallback.rawValue): \(error.localizedDescription)")
-          mode = fallback
+          try Task.checkCancellation()
+          #if targetEnvironment(simulator) && DEBUG
+            if allowPlaybackOnlyForTesting {
+              tearDownEngine()
+              try buildEngine(frames: frames, input: .none)
+              inputMode = .none
+              return
+            }
+          #endif
+          Self.log.error("watch microphone failed: \(error.localizedDescription)")
+          throw AudioError.noMicrophone
+        }
+      #else
+        try startEngine()
+      #endif
+    }
+
+    #if os(iOS)
+      private func startEngine() throws {
+        guard let frames else { return }
+        var mode = AudioInputMode.voiceProcessing
+        while true {
+          do {
+            try buildEngine(frames: frames, input: mode)
+            inputMode = mode
+            return
+          } catch {
+            tearDownEngine()
+            guard let fallback = mode.fallback else { throw error }
+            Self.log.notice(
+              "audio input \(mode.rawValue) failed, trying \(fallback.rawValue): \(error.localizedDescription)")
+            mode = fallback
+          }
         }
       }
-    }
+    #endif
 
     private func buildEngine(frames: AsyncStream<Data>.Continuation, input mode: AudioInputMode) throws {
       guard let playbackFormat = Self.playbackFormat else { throw AudioError.unsupportedFormat }
@@ -493,10 +566,10 @@
         let inputFormat = input.outputFormat(forBus: 0)
         guard Self.isUsable(inputFormat) else { throw AudioError.noMicrophone }
         let capture = try MicrophoneCapture(inputFormat: inputFormat, output: frames)
-        self.capture = capture
         try input.installAudioTap(onBus: 0, bufferSize: 1_024, format: inputFormat) { buffer, _ in
           capture.process(buffer)
         }
+        self.capture = capture
       }
       let source = AVAudioSourceNode(format: playbackFormat, renderBlock: Self.renderBlock(playback))
       engine.attach(source)

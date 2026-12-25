@@ -7,7 +7,7 @@ import XCTest
 /// Skipped unless `NOBERRO_UI_STUDIO_URI` and `NOBERRO_UI_OFFICE_URI` hold unused offers from a listener started
 /// with `--name Studio` and one with `--name Office` (pass them as `TEST_RUNNER_NOBERRO_UI_STUDIO_URI` and
 /// `TEST_RUNNER_NOBERRO_UI_OFFICE_URI`). With `NOBERRO_UI_SCREENSHOTS` naming a folder on the host, each step saves
-/// a screenshot there.
+/// a screenshot there. The watch simulator has no microphone, so it talks with `-NoberroPlaybackOnly YES`.
 final class MultiComputerUITests: XCTestCase {
   private let environment = ProcessInfo.processInfo.environment
 
@@ -25,7 +25,9 @@ final class MultiComputerUITests: XCTestCase {
       )
     }
     let app = XCUIApplication()
-    app.launchArguments = ["-NoberroForget", "YES", "-NoberroPairingURI", "\(studio) \(office)"]
+    app.launchArguments = [
+      "-NoberroForget", "YES", "-NoberroPairingURI", "\(studio) \(office)", "-NoberroPlaybackOnly", "YES",
+    ]
     app.launch()
 
     // Both paired; the one paired last is selected.
