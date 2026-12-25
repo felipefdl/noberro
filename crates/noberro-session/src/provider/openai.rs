@@ -15,14 +15,15 @@
 //!   makes a delegation too).
 //!
 //! This module derives the session's events from that: only the stretches of the stream with speech in them are
-//! played ([`ProviderEvent::Audio`]), a pause in the user's fragments ends an utterance, and an answer has ended
-//! ([`ProviderEvent::TurnDone`]) when the assistant's speech has stopped, the backend is idle, and a result the
-//! backend returned has been spoken.
+//! played ([`ProviderEvent::Audio`]), the user's words count once the assistant has reacted to them (`turns.rs`), a
+//! pause in their fragments ends an utterance, and an answer has ended ([`ProviderEvent::TurnDone`]) when the
+//! assistant's speech has stopped, the backend is idle, and a result the backend returned has been spoken.
 //!
 //! A connection is one Live session and cannot be reattached. On reconnect the session's shared transcript seeds
 //! Live (`session.input`). The backend gets the text record, including tool results, in its instructions.
 
 mod sequencer;
+mod turns;
 #[cfg(test)]
 mod wire_tests;
 
@@ -41,7 +42,8 @@ use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
-use self::sequencer::{RESPONSE_CREATE, Sequencer};
+use self::sequencer::{RESPONSE_CREATE, Sequencer, Source};
+use self::turns::{Exchange, RESULT_WAIT, Recovery, Stretch, Utterance};
 use super::responses::{self, HTTP, api_message};
 use super::{
   CatalogError, Delegation, ProviderEvent, ProviderTool, Record, SampleText, SessionSetup, ToolUpdate, VoiceOption,
@@ -81,12 +83,6 @@ const TEXT_MAX_TOKENS: u32 = 4_000;
 const WARM_FOR: Duration = Duration::from_secs(60);
 /// Largest message accepted from the socket.
 const MAX_MESSAGE: usize = 16 << 20;
-/// No transcript fragment from the user for this long ends their utterance. Fragments of one sentence arrive up to
-/// half a second apart.
-const USER_PAUSE: Duration = Duration::from_millis(900);
-/// How long the first words of an answer wait for the last fragments of what the user said, which arrive up to a
-/// quarter of a second after the answer begins.
-const LATE_FRAGMENT: Duration = Duration::from_millis(400);
 /// A chunk of output audio with a sample at least this loud has speech in it. The stream's silence peaks under 40;
 /// speech peaks in the thousands.
 const SPEECH_PEAK: u16 = 100;
@@ -102,9 +98,6 @@ const SPEECH_END: usize = 24_000;
 /// plays, at the price of answers heard 200 ms later: three of the four stalls measured fit in it, and the fourth
 /// becomes a 50 ms pause.
 pub const PLAYOUT_LEAD: Duration = Duration::from_millis(300);
-/// How long an answer stays open for speech that is due: the audio of words that arrived, or a result the backend
-/// just returned. It begins within a second or two.
-const RESULT_WAIT: Duration = Duration::from_secs(4);
 /// The backend models that take reasoning effort `none`, by the start of their id, from their model pages. The
 /// others start at `low`.
 const EFFORT_NONE_MODELS: [&str; 2] = ["gpt-6.1-terra", "gpt-6-luna"];
@@ -124,12 +117,15 @@ pub fn backend_effort(reasoning: bool, model: &str) -> &'static str {
 const INPUT_FILL: Duration = Duration::from_millis(100);
 /// The samples of one such chunk at [`SAMPLE_RATE`].
 const INPUT_FILL_SAMPLES: usize = 2_400;
-/// A delegation this long before the first transcribed words of an utterance belongs to that utterance.
-const HANDOVER_LEADS: Duration = Duration::from_secs(3);
-/// A received event for the detailed log: the backend's response objects repeat the whole backend configuration
+/// A received event for the detailed log. The words the microphone picked up are left out: nobody knows yet whether
+/// they were meant for the assistant. The backend's response objects repeat the whole backend configuration
 /// (prompt and tools, tens of kilobytes) in every lifecycle event, so those two fields give way to a note.
 fn received_for_log(event: &Map<String, Value>) -> Value {
   let mut event = event.clone();
+  let kind = event.get("type").and_then(Value::as_str).unwrap_or_default();
+  if kind.starts_with("session.input_transcript") {
+    return json!({"type": kind, "words": "(left out until the assistant answers them)"});
+  }
   let response = event
     .get_mut("event")
     .and_then(|nested| nested.get_mut("response"))
@@ -147,24 +143,61 @@ fn received_for_log(event: &Map<String, Value>) -> Value {
 /// How long the judge of an answer may take.
 const JUDGE_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// Asks the text model whether `answer`, given to `user`'s words with no backend work, needed some. A failed
-/// request counts as no: the conversation goes on as it would have.
-async fn needs_backend(api_key: String, user: String, answer: String) -> bool {
-  let body = json!({
-    "model": TEXT_MODEL,
-    "store": false,
-    "instructions": prompts::UNKEPT_PROMISE_JUDGE,
-    "max_output_tokens": 16,
-    "reasoning": {"effort": backend_effort(false, TEXT_MODEL)},
-    "input": [{"role": "user", "content": [{"type": "input_text", "text": prompts::unkept_promise_case(&user, &answer)}]}],
-  });
-  match responses::create(API_BASE, "OpenAI", &api_key, &body, JUDGE_TIMEOUT).await {
-    Ok(bytes) => responses::output_text(&bytes).is_some_and(|text| text.trim().to_lowercase().starts_with("yes")),
+/// What the judge of an answer says; anything else is no verdict.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Verdict {
+  needed: bool,
+}
+
+/// Asks the text model whether an answer given with no backend work needed some. Only a well-formed yes counts: a
+/// failed request or any other text is a no, and the conversation goes on as it would have.
+async fn needs_backend(api_key: String, exchange: Exchange) -> bool {
+  let body = judge_request(&exchange);
+  let answer = match responses::create(API_BASE, "OpenAI", &api_key, &body, JUDGE_TIMEOUT).await {
+    Ok(bytes) => responses::output_text(&bytes),
     Err(error) => {
       tracing::debug!(%error, "the judge of an answer failed");
-      false
+      None
     }
+  };
+  let verdict = answer.and_then(|text| verdict(&text));
+  if verdict.is_none() {
+    tracing::info!(
+      provider = "openai",
+      decision = "none",
+      reason = "the judge gave no verdict",
+      "voice recovery"
+    );
   }
+  verdict.unwrap_or(false)
+}
+
+fn verdict(text: &str) -> Option<bool> {
+  serde_json::from_str::<Verdict>(text).ok().map(|verdict| verdict.needed)
+}
+
+fn judge_request(exchange: &Exchange) -> Value {
+  let case = prompts::unkept_promise_case(&exchange.said, &exchange.answer, &exchange.confirmed);
+  with_format(
+    json!({
+      "model": TEXT_MODEL,
+      "store": false,
+      "instructions": prompts::UNKEPT_PROMISE_JUDGE,
+      "max_output_tokens": 32,
+      "reasoning": {"effort": backend_effort(false, TEXT_MODEL)},
+      "input": [{"role": "user", "content": [{"type": "input_text", "text": case}]}],
+    }),
+    prompts::UNKEPT_PROMISE_JUDGE,
+  )
+}
+
+/// `body` with the output format the app decodes for `instructions`, when they have one.
+fn with_format(mut body: Value, instructions: &str) -> Value {
+  if let (Some(format), Some(fields)) = (responses::format_for(instructions), body.as_object_mut()) {
+    fields.insert("text".to_owned(), format);
+  }
+  body
 }
 
 /// Microphone chunks summed into one line of the detailed log: 10 s of 20 ms chunks.
@@ -228,8 +261,8 @@ type WsStream = Pin<Box<dyn Stream<Item = Result<Message, WsError>> + Send>>;
 /// Opens the WebSocket for an API key: both halves, or why it failed.
 type Dial = Arc<dyn Fn(String) -> BoxFuture<'static, Result<(WsSink, WsStream), String>> + Send + Sync>;
 /// Whether what the voice model said in answer to the user needs backend work that it did not hand over: the API
-/// key, the user's words, and its answer.
-type Judge = Arc<dyn Fn(String, String, String) -> BoxFuture<'static, bool> + Send + Sync>;
+/// key and the exchange.
+type Judge = Arc<dyn Fn(String, Exchange) -> BoxFuture<'static, bool> + Send + Sync>;
 
 /// One GPT-Live conversation.
 pub struct OpenAiProvider {
@@ -243,14 +276,14 @@ impl OpenAiProvider {
     Self::with_parts(
       setup,
       Arc::new(|api_key| Box::pin(dial(api_key))),
-      Arc::new(|api_key, user, answer| Box::pin(needs_backend(api_key, user, answer))),
+      Arc::new(|api_key, exchange| Box::pin(needs_backend(api_key, exchange))),
     )
   }
 
   /// With `dial` for the connection and nothing that judges answers.
   #[cfg(test)]
   fn with_dial(setup: SessionSetup, dial: Dial) -> Result<Self, String> {
-    Self::with_parts(setup, dial, Arc::new(|_, _, _| Box::pin(async { false })))
+    Self::with_parts(setup, dial, Arc::new(|_, _| Box::pin(async { false })))
   }
 
   fn with_parts(mut setup: SessionSetup, dial: Dial, judge: Judge) -> Result<Self, String> {
@@ -346,8 +379,12 @@ enum Report {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Timer {
-  /// The user has sent no words for [`USER_PAUSE`], or [`LATE_FRAGMENT`] once an answer waits on them.
+  /// The user has sent no words for [`turns::USER_PAUSE`], or for less while an answer waits on them.
   UserPause,
+  /// Speech that ended unanswered was not answered for [`turns::ANSWER_WAIT`].
+  Unanswered,
+  /// A function call has waited [`turns::CALL_HOLD`] for the user's utterance to end.
+  Calls,
   /// Speech that was due has not begun for [`RESULT_WAIT`].
   Result,
 }
@@ -432,17 +469,19 @@ struct Client {
   delegation: Delegation,
   dial: Dial,
   judge: Judge,
-  /// The backend got work since the user's utterance began: a delegation, or work this client started.
+  /// The voice model handed the request being answered to the backend.
   handed_over: bool,
-  /// Where in [`Client::assistant`] the answer to the user's latest utterance begins.
-  answer_from: usize,
   /// When microphone audio last came, and whether silence is sent in its place.
   mic_at: Option<tokio::time::Instant>,
   filling: bool,
-  /// When the voice model last delegated.
-  handed_at: Option<tokio::time::Instant>,
-  /// What the user said in the turn being answered.
+  /// The admitted words of the turn being answered.
   asked: String,
+  /// What the voice model answered to them by itself, for the judge.
+  answer: String,
+  /// The assistant said something since the last utterance was admitted.
+  answered: bool,
+  /// The backend's last answer.
+  confirmed: String,
   /// Tells the judged answer apart from a later one: a verdict on an older answer is dropped.
   judged: u64,
   sequencer: Sequencer,
@@ -451,12 +490,19 @@ struct Client {
   timers: Timers,
   /// The session's record at the start of this connection.
   record: Record,
-  /// The user's utterance so far, from transcript fragments.
-  user: String,
-  /// [`ProviderEvent::UserSpeechStarted`] was sent for this utterance.
-  user_started: bool,
-  /// What the assistant said in the answer that is open.
-  assistant: String,
+  /// The user's utterance so far, and how many there were.
+  utterance: Utterance,
+  utterances: u64,
+  /// When the voice model last began to answer the user.
+  replied_at: Option<tokio::time::Instant>,
+  /// When speech last went to the session for review.
+  reviewed_at: Option<tokio::time::Instant>,
+  /// When backend work last started that the voice model has not said a word about.
+  work_started: Option<tokio::time::Instant>,
+  /// Function calls that wait for the user's utterance to end, with the backend reports after them.
+  held_calls: Vec<ProviderEvent>,
+  /// The assistant's stretch of speech, from its first words or audio.
+  stretch: Option<Stretch>,
   /// The first words of an answer, held until the user's utterance before it has ended.
   held: Vec<String>,
   /// The assistant spoke or the backend worked since the last [`ProviderEvent::TurnDone`].
@@ -469,13 +515,13 @@ struct Client {
   awaiting_result: bool,
   /// The backend response in flight has text for the Live model to speak.
   backend_answered: bool,
-  /// The turn [`Client::judge_answer`] sent to the judge: the user's words and the answer.
-  unkept_turn: Option<(String, String)>,
-  /// The session was told the backend is at work ([`ProviderEvent::Working`]).
+  /// The backend returned text the voice model has not begun to speak.
+  result_due: bool,
+  /// The answer with the judge.
+  recovery: Option<Recovery>,
+  /// The backend is at work, and whether the session was told ([`ProviderEvent::Working`]).
   working: bool,
-  /// The backend works on a follow-up the app sent on its own, not on a request of the user's, and the voice model
-  /// has not yet been told that its result is the app's news.
-  app_work: bool,
+  reported_working: bool,
   /// For the detailed log: when things on the wire happened, and what has been running since when.
   clock: WireClock,
   trace: Trace,
@@ -513,29 +559,35 @@ impl Client {
       dial,
       judge,
       handed_over: false,
-      answer_from: 0,
       mic_at: None,
       filling: false,
-      handed_at: None,
       asked: String::new(),
+      answer: String::new(),
+      answered: false,
+      confirmed: String::new(),
       judged: 0,
       sequencer: Sequencer::default(),
       connection: None,
       next_id: 0,
       timers: Timers::default(),
       record: Record::default(),
-      user: String::new(),
-      user_started: false,
-      assistant: String::new(),
+      utterance: Utterance::default(),
+      utterances: 0,
+      replied_at: None,
+      reviewed_at: None,
+      work_started: None,
+      held_calls: Vec::new(),
+      stretch: None,
       held: Vec::new(),
       turn_open: false,
       speaking: false,
       trailing: 0,
       awaiting_result: false,
       backend_answered: false,
-      unkept_turn: None,
+      result_due: false,
+      recovery: None,
       working: false,
-      app_work: false,
+      reported_working: false,
       clock: WireClock::default(),
       trace: Trace::default(),
       reports,
@@ -552,19 +604,14 @@ impl Client {
         tracing::info!("follow-up handed to the backend");
         tracing::debug!(%text, "follow-up for the backend");
         self.turn_open = true;
-        self.handed_over = true;
-        self.app_work = true;
-        // The voice model learns of backend work it did not delegate and speaks it like its own, acknowledgement
-        // included: it is told first that the user asked nothing.
-        let mut out = self.sequencer.append(thinking(prompts::APP_WORK_NOTE));
-        out.extend(self.sequencer.queue_message("developer", text));
+        let out = self.sequencer.queue(Source::App, text);
         self.send_or_explain(out, "the follow-up");
         self.set_working(true);
       }
       // The backend is the model that picks the agent a request is about, so the note is its to know.
       Command::Context(text) => {
         tracing::debug!(%text, "context for the backend");
-        let out = self.sequencer.queue_note(text);
+        let out = self.sequencer.queue(Source::Note, text);
         self.send_or_explain(out, "the context");
       }
       Command::History(record) => self.record = record,
@@ -662,24 +709,16 @@ impl Client {
     self.sequencer.reset();
   }
 
-  /// Deliver the last transcript fragments to the session before closing the event stream.
-  fn settle(&mut self) {
-    self.timers = Timers::default();
-    self.turn_open = false;
-    self.speaking = false;
-    self.trailing = 0;
-    self.awaiting_result = false;
-    self.backend_answered = false;
-    self.working = false;
-    self.app_work = false;
-    self.flush_user();
-    self.assistant.clear();
-  }
-
   fn emit(&self, event: ProviderEvent) {
     if let Some(connection) = &self.connection {
-      if !matches!(event, ProviderEvent::Audio(_) | ProviderEvent::Silence(_)) {
-        tracing::debug!(?event, "to the session");
+      match &event {
+        ProviderEvent::Audio(_) | ProviderEvent::Silence(_) => {}
+        // Nobody knows yet whether these words were meant for the assistant.
+        ProviderEvent::ReviewSpeech(_) => tracing::debug!("to the session: speech to review"),
+        ProviderEvent::FunctionCall { name, .. } => {
+          tracing::debug!(tool = %name, "to the session: a function call");
+        }
+        _ => tracing::debug!(?event, "to the session"),
       }
       let _ = connection.events.send(event);
     }
@@ -719,10 +758,17 @@ impl Client {
 
   /// Tells the session when the backend starts work and when all of it is done.
   fn set_working(&mut self, working: bool) {
-    if self.working != working {
-      self.working = working;
-      self.emit(ProviderEvent::Working(working));
+    self.working = working;
+    self.report_working();
+  }
+
+  /// The start of work waits for the words that asked for it: words that come after it read as a correction.
+  fn report_working(&mut self) {
+    if self.reported_working == self.working || (self.working && self.utterance.unannounced()) {
+      return;
     }
+    self.reported_working = self.working;
+    self.emit(ProviderEvent::Working(self.working));
   }
 
   fn send_all(&self, values: Vec<Value>) {
@@ -787,12 +833,15 @@ impl Client {
   fn typed(&mut self, text: String) {
     tracing::debug!(%text, "typed text for the backend");
     self.turn_open = true;
-    self.handed_over = true;
-    self.app_work = false;
+    // The typed message is the request now, whatever was said before it.
+    self.asked.clear();
+    self.answer.clear();
+    self.void_recovery("the user typed a message");
+    self.work_started = Some(tokio::time::Instant::now());
     let note = prompts::typed_message_note(&shorten(&text, 200));
     debug_assert!(note.len() <= APPEND_BYTES, "the note fits one context append");
     let mut out = self.sequencer.append(thinking(&note));
-    out.extend(self.sequencer.queue_message("user", text));
+    out.extend(self.sequencer.queue(Source::Person, text));
     self.send_or_explain(out, "the typed text");
     self.set_working(true);
   }
@@ -824,11 +873,12 @@ impl Client {
         tracing::debug!("the user's words stopped arriving: their utterance ends");
         self.flush_user();
       }
-      Timer::Result => {
-        tracing::debug!("speech that was due did not begin: the answer no longer waits for it");
-        self.awaiting_result = false;
-        self.maybe_turn_done();
+      Timer::Unanswered => self.unanswered(),
+      Timer::Calls => {
+        tracing::debug!("a function call waited long enough: the user's utterance ends");
+        self.flush_user();
       }
+      Timer::Result => self.result_overdue(),
     }
   }
 
@@ -847,6 +897,11 @@ impl Client {
           let out = self.sequencer.ready();
           self.emit(ProviderEvent::Ready);
           self.send_all(out);
+          if !self.sequencer.is_idle() {
+            // Work queued before the session was ready, such as the opening briefing, starts now.
+            self.turn_open = true;
+            self.set_working(true);
+          }
         }
       }
       "session.output_audio.delta" => {
@@ -874,13 +929,13 @@ impl Client {
           .and_then(Value::as_str)
           .unwrap_or_default();
         tracing::debug!(delegation = id, "work was delegated to the backend");
-        // A delegation of this client's own `response.create` names it; any other is the user's request, and the
-        // result is then the answer to it, not the app's news.
+        // A delegation of this client's own `response.create` names it; any other is the user's request.
         if !text("client_event_id").is_some_and(|client| client.starts_with(RESPONSE_CREATE)) {
-          self.app_work = false;
+          self.delegated_by_user();
         }
-        self.handed_over = true;
-        self.handed_at = Some(tokio::time::Instant::now());
+        if self.stretch.is_none() {
+          self.work_started = Some(tokio::time::Instant::now());
+        }
         self.trace.delegation = Some((id.to_owned(), std::time::Instant::now()));
         self.set_working(true);
       }
@@ -914,11 +969,17 @@ impl Client {
     };
     self.emit(ProviderEvent::Error(message));
     let command = field("client_event_id").or_else(|| event.get("client_event_id").and_then(Value::as_str));
-    if let Some(call) = command.and_then(|id| id.strip_prefix(sequencer::FUNCTION_OUTPUT)) {
-      tracing::warn!(call, "the backend refused a function output: its call stays unanswered");
+    if command.is_some_and(|id| id.starts_with(sequencer::FUNCTION_OUTPUT)) {
+      tracing::warn!("the backend refused a function output: its call stays unanswered");
     }
     if command.is_some_and(|id| id.starts_with(RESPONSE_CREATE)) {
       // The response asked for will not start.
+      tracing::info!(
+        provider = "openai",
+        decision = "none",
+        reason = "the backend refused the response asked for",
+        "voice recovery"
+      );
       let out = self.sequencer.response_done();
       self.send_all(out);
       self.backend_settled();
@@ -940,6 +1001,7 @@ impl Client {
         self.backend_answered = false;
         self.trace.response = Some(std::time::Instant::now());
         tracing::debug!("backend response started");
+        self.report_work(ProviderEvent::BackendResponseStarted);
         self.set_working(true);
       }
       "response.output_item.added" => {
@@ -960,7 +1022,7 @@ impl Client {
         Some("function_call") => {
           if let (Some(call_id), Some(name)) = (item_text("call_id"), item_text("name")) {
             self.sequencer.function_called(call_id, name);
-            self.emit(ProviderEvent::FunctionCall {
+            self.report_work(ProviderEvent::FunctionCall {
               call_id: call_id.to_owned(),
               name: name.to_owned(),
               arguments: item_text("arguments").unwrap_or("{}").to_owned(),
@@ -968,13 +1030,15 @@ impl Client {
           }
         }
         Some("message") => {
-          let answered = item.is_some_and(|item| !message_text(item).trim().is_empty());
-          self.backend_answered |= answered;
-          // While the app's message still waits in the queue, this answer belongs to earlier work.
-          if answered && !self.sequencer.has_queued() && std::mem::take(&mut self.app_work) {
-            tracing::debug!("the backend answered work the app started: the voice model relays it as news");
-            let out = self.sequencer.append(thinking(prompts::APP_RESULT_NOTE));
-            self.send_all(out);
+          if let Some(answer) = item.map(message_text).filter(|text| !text.trim().is_empty()) {
+            self.backend_answered = true;
+            self.result_due = true;
+            self.confirmed = answer;
+            if self.sequencer.take_app_answer() {
+              tracing::debug!("the backend answered work the app started: the voice model relays it as news");
+              let out = self.sequencer.append(thinking(prompts::APP_RESULT_NOTE));
+              self.send_all(out);
+            }
           }
         }
         _ => {
@@ -985,35 +1049,7 @@ impl Client {
         }
       },
       "response.completed" | "response.incomplete" | "response.failed" => {
-        if kind == "response.failed" {
-          let message = event
-            .get("response")
-            .and_then(|response| response.get("error"))
-            .and_then(|error| error.get("message"))
-            .and_then(Value::as_str)
-            .unwrap_or("The backend model failed to answer.");
-          self.emit(ProviderEvent::Error(message.to_owned()));
-        }
-        if kind == "response.incomplete" {
-          let reason = event
-            .get("response")
-            .and_then(|response| response.get("incomplete_details"))
-            .and_then(|details| details.get("reason"))
-            .and_then(Value::as_str)
-            .unwrap_or("no reason given");
-          self.emit(ProviderEvent::Error(format!(
-            "The backend's answer was cut short: {reason}"
-          )));
-        }
-        tracing::debug!(
-          outcome = kind,
-          ms = self.trace.response.take().map_or(0, |started| started.elapsed().as_millis()),
-          state = %self.sequencer.describe(),
-          "backend response ended"
-        );
-        let out = self.sequencer.response_done();
-        self.send_all(out);
-        self.backend_settled();
+        self.finish_backend(kind, event);
       }
       "error" => {
         let message = event
@@ -1028,6 +1064,38 @@ impl Client {
     }
   }
 
+  fn finish_backend(&mut self, kind: &str, event: &Map<String, Value>) {
+    if kind == "response.failed" {
+      let message = event
+        .get("response")
+        .and_then(|response| response.get("error"))
+        .and_then(|error| error.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("The backend model failed to answer.");
+      self.emit(ProviderEvent::Error(message.to_owned()));
+    }
+    if kind == "response.incomplete" {
+      let reason = event
+        .get("response")
+        .and_then(|response| response.get("incomplete_details"))
+        .and_then(|details| details.get("reason"))
+        .and_then(Value::as_str)
+        .unwrap_or("no reason given");
+      self.emit(ProviderEvent::Error(format!(
+        "The backend's answer was cut short: {reason}"
+      )));
+    }
+    tracing::debug!(
+      outcome = kind,
+      ms = self.trace.response.take().map_or(0, |started| started.elapsed().as_millis()),
+      state = %self.sequencer.describe(),
+      "backend response ended"
+    );
+    let out = self.sequencer.response_done();
+    self.send_all(out);
+    self.backend_settled();
+  }
+
   /// The backend may have finished a request. The Live model speaks its result by itself, so the answer stays open
   /// until that speech has begun.
   fn backend_settled(&mut self) {
@@ -1038,7 +1106,6 @@ impl Client {
       tracing::debug!(delegation = %id, ms = started.elapsed().as_millis(), "delegated work finished");
     }
     self.set_working(false);
-    self.app_work = false;
     if std::mem::take(&mut self.backend_answered) {
       tracing::debug!("the backend answered: the answer stays open until the voice model speaks the result");
       self.awaiting_result = true;
@@ -1046,198 +1113,6 @@ impl Client {
     } else {
       self.maybe_turn_done();
     }
-  }
-
-  /// A chunk of the output stream. Only stretches with speech in them are played: from the first chunk with speech,
-  /// through the short silences inside the answer, to [`SPEECH_END`] of silence. The silence between answers is
-  /// dropped, so the session hears audio only while the assistant speaks.
-  fn assistant_audio(&mut self, pcm: Pcm) {
-    let speech = pcm.iter().any(|sample| sample.unsigned_abs() >= SPEECH_PEAK);
-    if speech {
-      if !self.speaking {
-        self.speaking = true;
-        self.turn_open = true;
-        // Speech that begins after the backend answered is its result being spoken.
-        self.awaiting_result = false;
-        self.timers.cancel(Timer::Result);
-        tracing::debug!(
-          silent_chunks_dropped = self.trace.silent_chunks,
-          "speech gate opens: the output stream has speech in it"
-        );
-        self.trace.silent_chunks = 0;
-        self.trace.speech_chunks = 0;
-        self.trace.speech_samples = 0;
-        self.trace.speech_peak = 0;
-      }
-      self.trailing = 0;
-      self.trace.speech_chunks += 1;
-      self.trace.speech_samples += pcm.len();
-      self.trace.speech_peak = self
-        .trace
-        .speech_peak
-        .max(pcm.iter().map(|sample| sample.unsigned_abs()).max().unwrap_or(0));
-      self.emit(ProviderEvent::Audio(pcm));
-    } else if self.speaking {
-      self.trailing += pcm.len();
-      self.trace.speech_chunks += 1;
-      self.trace.speech_samples += pcm.len();
-      self.emit(ProviderEvent::Silence(pcm));
-      if self.trailing >= SPEECH_END {
-        self.speaking = false;
-        self.trailing = 0;
-        tracing::debug!(
-          chunks = self.trace.speech_chunks,
-          audio_ms = self.trace.speech_samples / 24,
-          peak = self.trace.speech_peak,
-          "speech gate closes: a second of silence"
-        );
-        if !self.user.is_empty() && !self.user_started {
-          // The user spoke over the assistant and it has stopped.
-          self.user_starts("they spoke over the assistant, which has stopped");
-        }
-        self.maybe_turn_done();
-      }
-    } else {
-      self.trace.silent_chunks += 1;
-    }
-  }
-
-  /// Words of the assistant. The first words of an answer wait until the utterance they answer has ended: its last
-  /// fragments arrive after the answer begins, and would otherwise read as a new utterance after it.
-  fn assistant_words(&mut self, delta: &str) {
-    self.turn_open = true;
-    if !self.speaking && !self.awaiting_result {
-      // Words arrive ahead of their audio: the answer is not over before it was spoken.
-      self.awaiting_result = true;
-      self.timers.arm(Timer::Result, RESULT_WAIT, &self.reports);
-    }
-    let answers_open_utterance = !self.user.is_empty() && (self.assistant.is_empty() || !self.held.is_empty());
-    if answers_open_utterance {
-      if self.held.is_empty() {
-        tracing::debug!("the answer's first words wait for the end of the user's utterance");
-        self.timers.arm(Timer::UserPause, LATE_FRAGMENT, &self.reports);
-      }
-      self.held.push(delta.to_owned());
-      return;
-    }
-    self.assistant.push_str(delta);
-    self.emit(ProviderEvent::AssistantDelta(delta.to_owned()));
-  }
-
-  /// Ends the assistant's answer once its speech has stopped, the backend is idle, and no backend result is
-  /// unspoken.
-  fn maybe_turn_done(&mut self) {
-    if !self.turn_open {
-      return;
-    }
-    if self.speaking || self.awaiting_result || !self.held.is_empty() || !self.sequencer.is_idle() {
-      tracing::debug!(
-        speaking = self.speaking,
-        speech_due = self.awaiting_result,
-        words_held = self.held.len(),
-        backend = %self.sequencer.describe(),
-        "the answer stays open"
-      );
-      return;
-    }
-    tracing::debug!("the answer ended: speech stopped, the backend is idle, nothing is due");
-    self.turn_open = false;
-    let answer = std::mem::take(&mut self.assistant);
-    self.emit(ProviderEvent::TurnDone);
-    let from = std::mem::take(&mut self.answer_from);
-    self.judge_answer(answer.get(from..).unwrap_or_default().to_owned());
-  }
-
-  /// The voice model sometimes says it is doing something and hands nothing to the backend, which leaves the user
-  /// waiting for nothing. An answer to the user's words that came with no backend work is judged, and
-  /// [`Client::unkept`] starts the work when it was needed.
-  fn judge_answer(&mut self, answer: String) {
-    let asked = std::mem::take(&mut self.asked);
-    if std::mem::replace(&mut self.handed_over, false) || asked.trim().is_empty() || answer.trim().is_empty() {
-      return;
-    }
-    self.judged += 1;
-    let token = self.judged;
-    tracing::debug!(%asked, %answer, "the voice model answered without the backend: judging whether work was due");
-    let verdict = (self.judge)(self.setup.api_key.clone(), asked.clone(), answer.clone());
-    let reports = self.reports.clone();
-    self.unkept_turn = Some((asked, answer));
-    tokio::spawn(async move {
-      let _ = reports.send(Report::Unkept(token, verdict.await));
-    });
-  }
-
-  /// The verdict on the last answer: when it needed backend work, the backend gets the request now.
-  fn unkept(&mut self, needed: bool) {
-    let Some((asked, answer)) = self.unkept_turn.take() else {
-      return;
-    };
-    tracing::debug!(needed, "verdict on the answer given without the backend");
-    if !needed || !self.sequencer.is_ready() {
-      return;
-    }
-    tracing::info!("the voice model promised work it did not hand over; starting it");
-    self.turn_open = true;
-    self.handed_over = true;
-    self.app_work = false;
-    let out = self
-      .sequencer
-      .queue_message("developer", prompts::unkept_promise(&asked, &answer));
-    self.send_or_explain(out, "the request the voice model kept");
-    self.set_working(true);
-  }
-
-  fn user_fragment(&mut self, delta: &str) {
-    if self.user.is_empty() && self.assistant.len() > self.answer_from {
-      // A new utterance after words of an answer, which may still be open: what was asked, answered, and handed
-      // to the backend so far is behind these words. A delegation can come just before the first words of a short
-      // utterance are transcribed, so a fresh one counts for it. Words after a mere pause carry on the utterance.
-      self.handed_over = self.handed_at.is_some_and(|at| at.elapsed() < HANDOVER_LEADS);
-      self.asked.clear();
-      self.answer_from = self.assistant.len();
-    }
-    self.user.push_str(delta);
-    let pause = if self.held.is_empty() {
-      USER_PAUSE
-    } else {
-      LATE_FRAGMENT
-    };
-    self.timers.arm(Timer::UserPause, pause, &self.reports);
-    if !self.user_started && !self.speaking {
-      self.user_starts("their words arrived while the assistant was silent");
-    }
-  }
-
-  /// The user has the floor, because of `reason`.
-  fn user_starts(&mut self, reason: &str) {
-    tracing::debug!(reason, "the user has the floor");
-    // A verdict on the answer before these words is void.
-    self.judged += 1;
-    self.unkept_turn = None;
-    self.user_started = true;
-    self.emit(ProviderEvent::UserSpeechStarted);
-  }
-
-  /// Ends the user's utterance, if one is open, and lets out the words of the answer that waited for it.
-  fn flush_user(&mut self) {
-    self.timers.cancel(Timer::UserPause);
-    if std::mem::take(&mut self.user_started) {
-      self.emit(ProviderEvent::UserSpeechStopped);
-    }
-    let said = std::mem::take(&mut self.user);
-    let said = said.trim();
-    if !said.is_empty() {
-      if !self.asked.is_empty() {
-        self.asked.push(' ');
-      }
-      self.asked.push_str(said);
-      self.emit(ProviderEvent::UserTranscript(said.to_owned()));
-    }
-    for delta in std::mem::take(&mut self.held) {
-      self.assistant.push_str(&delta);
-      self.emit(ProviderEvent::AssistantDelta(delta));
-    }
-    self.maybe_turn_done();
   }
 }
 
@@ -1365,12 +1240,22 @@ fn tool_payload(tool: &ProviderTool) -> Option<Value> {
       "description": spec.description,
       "parameters": spec.parameters,
     })),
-    ProviderTool::RemoteMcp { label, url, headers } => {
+    ProviderTool::RemoteMcp {
+      label,
+      url,
+      headers,
+      allowed_tools,
+    } => {
+      if allowed_tools.is_empty() {
+        tracing::warn!(server = %label, "a remote MCP server with no allowed tools is not offered");
+        return None;
+      }
       let mut payload = Map::new();
       payload.insert("type".to_owned(), json!("mcp"));
       payload.insert("server_label".to_owned(), json!(label));
       payload.insert("server_url".to_owned(), json!(url));
-      // The person routed this server through the provider: its tools run without asking the app each time.
+      // The person allowed these tools by name, and only these run, without asking the app each time.
+      payload.insert("allowed_tools".to_owned(), json!(allowed_tools));
       payload.insert("require_approval".to_owned(), json!("never"));
       // A bearer token goes in `authorization` as the token alone; every other header as it is.
       let mut others = Map::new();
@@ -1405,7 +1290,7 @@ async fn dial(api_key: String) -> Result<(WsSink, WsStream), String> {
     .max_frame_size(Some(MAX_MESSAGE));
   let (stream, _) = tokio_tungstenite::connect_async_with_config(request, Some(config), false)
     .await
-    .map_err(|error| connect_error(&error))?;
+    .map_err(|error| super::connect_error("OpenAI", &error))?;
   let (write, read) = stream.split();
   Ok((Box::pin(write), Box::pin(read)))
 }
@@ -1493,23 +1378,6 @@ async fn close_session(write: &mut WsSink, read: &mut WsStream) {
     tracing::debug!(confirmed, "Live session closed");
   }
   let _ = write.close().await;
-}
-
-/// A failed handshake, with the API's own message when it sent one.
-fn connect_error(error: &WsError) -> String {
-  if let WsError::Http(response) = error {
-    let status = response.status();
-    return response
-      .body()
-      .as_deref()
-      .map(api_message)
-      .filter(|message| !message.is_empty())
-      .map_or_else(
-        || format!("OpenAI {status}"),
-        |message| format!("OpenAI {}: {message}", status.as_u16()),
-      );
-  }
-  error.to_string()
 }
 
 /// Answers questions about an image with an `OpenAI` model over the Responses API.
@@ -1600,14 +1468,17 @@ impl super::TextProvider for OpenAiText {
 /// The Responses API request for text work: `input` as the user turn, output capped, reasoning low (an effort every
 /// model of [`BACKEND_MODELS`] accepts).
 fn text_request(model: &str, instructions: &str, input: &str) -> Value {
-  json!({
-    "model": model,
-    "store": false,
-    "instructions": instructions,
-    "max_output_tokens": TEXT_MAX_TOKENS,
-    "reasoning": {"effort": "low"},
-    "input": [{"role": "user", "content": [{"type": "input_text", "text": input}]}],
-  })
+  with_format(
+    json!({
+      "model": model,
+      "store": false,
+      "instructions": instructions,
+      "max_output_tokens": TEXT_MAX_TOKENS,
+      "reasoning": {"effort": "low"},
+      "input": [{"role": "user", "content": [{"type": "input_text", "text": input}]}],
+    }),
+    instructions,
+  )
 }
 
 /// The Responses API request: the image as an `input_image` data URL, then the question; output capped, reasoning
@@ -1909,6 +1780,7 @@ mod tests {
         ("authorization".to_owned(), "Bearer t".to_owned()),
         ("X-Team".to_owned(), "blue".to_owned()),
       ]),
+      allowed_tools: vec!["search_docs".to_owned()],
     };
     assert_eq!(
       tool_payload(&remote).unwrap(),
@@ -1916,6 +1788,7 @@ mod tests {
         "type": "mcp",
         "server_label": "docs",
         "server_url": "https://docs.example.com/mcp",
+        "allowed_tools": ["search_docs"],
         "require_approval": "never",
         "authorization": "t",
         "headers": {"X-Team": "blue"},
@@ -1925,6 +1798,7 @@ mod tests {
       label: "home".to_owned(),
       url: "https://home.example.com/mcp".to_owned(),
       headers: BTreeMap::from([("Authorization".to_owned(), "Basic abc".to_owned())]),
+      allowed_tools: vec!["turn_on".to_owned()],
     };
     let basic = tool_payload(&basic).unwrap();
     assert_eq!(basic["headers"], json!({"Authorization": "Basic abc"}));
@@ -1994,6 +1868,61 @@ mod tests {
     assert_eq!(text["model"], "gpt-6-luna");
     assert_eq!(text["max_output_tokens"], TEXT_MAX_TOKENS);
     assert_eq!(text["input"][0]["content"][0]["text"], "Transcript");
+    assert!(text.get("text").is_none(), "prose has no output format");
+    let decoded = text_request(TEXT_MODEL, prompts::SPEECH_REVIEW, "{}");
+    assert_eq!(
+      Some(&decoded["text"]),
+      responses::format_for(prompts::SPEECH_REVIEW).as_ref()
+    );
+  }
+
+  #[test]
+  fn a_remote_server_with_no_tool_allowed_by_name_is_not_offered() {
+    let open = ProviderTool::RemoteMcp {
+      label: "docs".to_owned(),
+      url: "https://docs.example.com/mcp".to_owned(),
+      headers: BTreeMap::new(),
+      allowed_tools: Vec::new(),
+    };
+    assert_eq!(tools_payload(&[open]), Vec::<Value>::new());
+  }
+
+  #[test]
+  fn only_a_well_formed_yes_of_the_judge_starts_work() {
+    let exchange = Exchange {
+      said: "How are my agents?".to_owned(),
+      answer: "Let me check.".to_owned(),
+      confirmed: "Two agents are working.".to_owned(),
+    };
+    let request = judge_request(&exchange);
+    assert_eq!(request["text"]["format"]["strict"], true);
+    assert_eq!(request["store"], false);
+    let case = request["input"][0]["content"][0]["text"].as_str().unwrap();
+    for part in [&exchange.said, &exchange.answer, &exchange.confirmed] {
+      assert!(case.contains(part.as_str()), "{case}");
+    }
+    assert_eq!(verdict(r#"{"needed":true}"#), Some(true));
+    assert_eq!(verdict(r#"{"needed":false}"#), Some(false));
+    for other in [
+      "yes",
+      "true",
+      "{}",
+      r#"{"needed":"true"}"#,
+      r#"{"needed":true,"why":"x"}"#,
+      r#"Yes: {"needed":true}"#,
+    ] {
+      assert_eq!(verdict(other), None, "{other}");
+    }
+  }
+
+  #[test]
+  fn the_wire_log_leaves_out_what_the_microphone_picked_up() {
+    let event = json!({"type": "session.input_transcript.delta", "event_id": "e", "delta": " dinner at eight"});
+    let logged = received_for_log(event.as_object().unwrap()).to_string();
+    assert!(
+      logged.contains("session.input_transcript.delta") && !logged.contains("dinner"),
+      "{logged}"
+    );
   }
 
   #[test]

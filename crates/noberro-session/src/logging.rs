@@ -1,10 +1,9 @@
 //! What the log holds.
 //!
-//! Every crate of the workspace logs what happened at INFO, with long arguments and results shortened. The detail
-//! that explains a conversation is logged at DEBUG: transcripts and tool calls in full, the prompts and tools a
-//! session opens with, every event on the provider's wire (audio as sizes only), and each thing the session or a
-//! provider derives from them, with the reason. `[app] debug_logs` turns DEBUG on for the workspace's crates
-//! ([`directives`]); nothing else checks the setting.
+//! INFO includes voice admission decisions and their reasons, accepted exchanges and shortened tool calls.
+//! DEBUG adds timing, full tool results, prompts, and wire events. Providers strip provisional transcripts before
+//! wire logging. Speech reviews log only the decision, timing and pending call count. Audio is logged as sizes,
+//! never samples. `[app] debug_logs` turns DEBUG on for the workspace's crates ([`directives`]).
 //!
 //! Credentials are never logged at any level: API keys and the MCP bearer token are never formatted, and the wire
 //! events that carry MCP header values go through [`redacted`] first.

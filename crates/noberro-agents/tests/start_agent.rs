@@ -518,6 +518,36 @@ async fn a_terminal_that_never_appears_is_an_error() {
 }
 
 #[tokio::test]
+async fn a_start_whose_answer_is_lost_is_unknown_and_not_repeated() {
+  let mut state = open_window("/elsewhere");
+  state["do_breaks"] = json!(true);
+  let rig = Rig::new(&state);
+  let outcome = rig.agents(None).call("start_agent", json!({"program": "omp"})).await;
+  assert!(outcome.is_error);
+  assert!(
+    outcome.text.contains("unknown whether the agent started") && !outcome.text.contains("was not started"),
+    "{}",
+    outcome.text
+  );
+  assert_eq!(rig.window_actions().len(), 1);
+}
+
+#[tokio::test]
+async fn a_program_that_exits_at_once_is_not_reported_as_started() {
+  let rig = Rig::new(&open_window("/elsewhere"));
+  let exited = json!({"address": "t9", "argv": ["omp"], "cwd": "/started", "state": "finished", "exit_code": 127});
+  let outcome = rig
+    .agents_seeing(&[exited])
+    .call("start_agent", json!({"program": "omp"}))
+    .await;
+  assert!(
+    outcome.is_error && outcome.text.contains("already exited with code 127"),
+    "{}",
+    outcome.text
+  );
+}
+
+#[tokio::test]
 async fn the_default_template_starts_its_command_with_its_instructions_then_the_task() {
   let (name, folder) = scratch();
   let rig = Rig::new(&open_window("/elsewhere"));
@@ -578,8 +608,9 @@ async fn a_task_that_reports_on_the_person_starts_nothing() {
   assert!(outcome.is_error);
   assert_eq!(
     outcome.text,
-    "Not started: the task reads as a report about the person (\"The user wants…\"). Write it in their own voice, \
-     as they would type it themselves (\"I want…\", or the request itself), and start it again."
+    "Not started, and nothing was opened: the task reads as a report about the person (\"The user wants…\"). Rewrite \
+     it once in their own voice, as they would type it themselves (\"I want…\", or the request itself), and call the \
+     tool again."
   );
   assert_eq!(rig.window_calls(), Vec::<Value>::new());
   assert_eq!(rig.hc_methods(), Vec::<String>::new());

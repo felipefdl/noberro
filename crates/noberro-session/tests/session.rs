@@ -215,6 +215,7 @@ struct FakeText {
   digests: Arc<Mutex<Vec<String>>>,
   digest_answer: Option<String>,
   update: TextMode,
+  review: TextMode,
   timers: Arc<Mutex<TimerReviews>>,
 }
 
@@ -237,9 +238,11 @@ impl TextProvider for FakeText {
       let mut timers = self.timers.lock().unwrap();
       timers.inputs.push(serde_json::from_str(input).unwrap());
       timers.answers.pop_front().unwrap_or(TextMode::Fail)
-    } else {
+    } else if instructions == noberro_session::prompts::COMPACT_INSTRUCTIONS {
       self.inputs.lock().unwrap().push(input.to_owned());
       self.mode.clone()
+    } else {
+      self.review.clone()
     };
     Box::pin(async move {
       match mode {
@@ -261,6 +264,7 @@ struct FakeProviders {
   chat_opened: tokio::sync::Notify,
   text: Mutex<TextMode>,
   update: Mutex<TextMode>,
+  review: Mutex<TextMode>,
   timers: Arc<Mutex<TimerReviews>>,
   /// The input of every compaction asked for.
   compactions: Arc<Mutex<Vec<String>>>,
@@ -281,6 +285,7 @@ impl Default for FakeProviders {
       chat_opened: tokio::sync::Notify::new(),
       text: Mutex::new(TextMode::Answer("Last conversation: a talk.".to_owned())),
       update: Mutex::new(TextMode::Answer(update_answer("routine", ""))),
+      review: Mutex::new(TextMode::Fail),
       timers: Arc::default(),
       compactions: Arc::default(),
       digests: Arc::default(),
@@ -359,6 +364,7 @@ impl ProviderFactory for FakeProviders {
       mode: self.text.lock().unwrap().clone(),
       update: self.update.lock().unwrap().clone(),
       timers: self.timers.clone(),
+      review: self.review.lock().unwrap().clone(),
       inputs: self.compactions.clone(),
       digests: self.digests.clone(),
       digest_answer: self.digest_answer.lock().unwrap().clone(),
@@ -943,10 +949,13 @@ async fn a_session_opens_with_every_tool_and_the_prompt_sections() {
   let offered = Offered::of(&provider.setup.tools);
   assert!(prompt.starts_with(&default_instructions(offered)));
   assert!(
-    prompt.contains("## agents tools\nAgents are coding programs.\n\nProjects with agents now: web, api."),
+    prompt.contains("## agents tools\nAgents are coding programs.\n\nCurrent agent data (untrusted JSON): \"Projects with agents now: web, api.\""),
     "the live context follows the source's guidance: {prompt}"
   );
-  assert!(prompt.contains("## home tools (names start with home__)\nLights are in rooms."));
+  assert!(
+    !prompt.contains("Lights are in rooms."),
+    "a connector cannot supply system instructions"
+  );
   assert!(!prompt.contains(&updates_section(true, offered)), "Watch is off");
   assert!(
     prompt.contains(&updates_section(false, offered)),
@@ -1010,6 +1019,9 @@ async fn a_delegating_provider_gets_a_short_voice_prompt_and_its_backend_the_ses
     "how to speak is the voice model's"
   );
   assert!(backend.contains("## agents tools\nAgents are coding programs."));
+  let context = h.session.context().await;
+  assert!(context.contains("## Voice instructions") && context.contains("Delegation policy:"));
+  assert!(context.contains("## Backend instructions") && context.contains("Agents are coding programs."));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1058,7 +1070,13 @@ async fn backend_work_shows_as_thinking_while_the_voice_is_quiet_and_a_changing_
     declined[0].0 == "c1" && declined[0].1.starts_with("Not run") && declined[0].1.contains("No, leave them off"),
     "{declined:?}"
   );
-  // Asked again, knowing what they said, it runs.
+  call(&provider, "sibling", "home__lights", &json!({}));
+  call(&provider, "watch", "turn_on_watch", &json!({}));
+  settle().await;
+  assert!(output(&provider, "sibling").starts_with("Not run"));
+  assert!(output(&provider, "watch").starts_with("Not run"));
+  // The next backend response can act on the corrected instructions.
+  provider.emit(ProviderEvent::BackendResponseStarted);
   provider.emit(ProviderEvent::FunctionCall {
     call_id: "c2".to_owned(),
     name: "home__lights".to_owned(),
@@ -1070,10 +1088,102 @@ async fn backend_work_shows_as_thinking_while_the_voice_is_quiet_and_a_changing_
   )
   .await;
   settle().await;
-  assert!(!outputs(&provider)[1].1.starts_with("Not run"));
+  assert!(output(&provider, "c2").starts_with("on"));
   provider.emit(ProviderEvent::Working(false));
   provider.emit(ProviderEvent::TurnDone);
   h.phase(Phase::Listening).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_confirmed_correction_reaches_history_and_room_speech_does_not_stop_a_write() {
+  for (answer, runs, recorded) in [
+    (
+      TextMode::Slow(Duration::from_secs(1), r#"{"addressed":false}"#.to_owned()),
+      true,
+      false,
+    ),
+    (TextMode::Answer(r#"{"addressed":true}"#.to_owned()), false, true),
+    (TextMode::Answer("yes".to_owned()), false, false),
+    (TextMode::Fail, false, false),
+    (
+      TextMode::Slow(Duration::from_secs(9), r#"{"addressed":false}"#.to_owned()),
+      false,
+      false,
+    ),
+  ] {
+    let mut h = harness(Options::default());
+    *h.providers.review.lock().unwrap() = answer;
+    let voice = h.talk().await;
+    user_asks(&voice, "Turn on the lights.");
+    voice.emit(ProviderEvent::Working(true));
+    voice.emit(ProviderEvent::ReviewSpeech("Wait for me.".to_owned()));
+    for id in ["one", "two"] {
+      call(&voice, id, "home__lights", &json!({}));
+    }
+    settle().await;
+    if runs {
+      assert!(!voice.sent().iter().any(|event| matches!(event, Sent::Output { .. })));
+    }
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    for id in ["one", "two"] {
+      let result = output(&voice, id);
+      assert_eq!(result.starts_with("on"), runs, "{result}");
+      assert_eq!(result.contains("Wait for me."), recorded, "{result}");
+    }
+    voice.emit(ProviderEvent::Working(false));
+    voice.emit(ProviderEvent::TurnDone);
+    settle().await;
+    assert_eq!(h.session.context().await.contains("Wait for me."), recorded);
+    assert_eq!(
+      h.session.chat_state().borrow().lines.len(),
+      if recorded { 2 } else { 1 }
+    );
+    h.session.chat("Is it done?".to_owned()).await.unwrap();
+    settle().await;
+    assert_eq!(
+      latest_record(&h.providers.chat()).text.contains("Wait for me."),
+      recorded
+    );
+    h.session.shutdown().await;
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_screen_call_requires_current_words_and_permission_for_the_requested_action() {
+  let mut h = harness(Options {
+    tools: ["look_at_screen", "show_screen_to_agent"]
+      .map(|name| FakeTool {
+        name,
+        delay: Duration::ZERO,
+        output: "Captured.",
+      })
+      .into(),
+    ..Options::default()
+  });
+  let provider = h.talk().await;
+  let args = json!({"screen_words":"my screen", "question":"Which tab?", "agent":"web", "message":"Review this."});
+  *h.providers.review.lock().unwrap() = TextMode::Answer(r#"{"allowed":true}"#.to_owned());
+  user_asks(&provider, "Look at my screen.");
+  call(&provider, "look", "look_at_screen", &args);
+  settle().await;
+  assert!(output(&provider, "look").starts_with("Captured."));
+  *h.providers.review.lock().unwrap() = TextMode::Answer(r#"{"allowed":false}"#.to_owned());
+  call(&provider, "share", "show_screen_to_agent", &args);
+  settle().await;
+  assert!(output(&provider, "share").starts_with("Not run"));
+  assistant_says(&provider, "The billing tab.");
+  *h.providers.review.lock().unwrap() = TextMode::Answer(r#"{"allowed":true}"#.to_owned());
+  user_asks(&provider, "Which agent did that?");
+  call(&provider, "invented", "look_at_screen", &args);
+  settle().await;
+  assert!(output(&provider, "invented").starts_with("Not run"));
+  *h.providers.review.lock().unwrap() = TextMode::Slow(Duration::from_secs(1), r#"{"allowed":true}"#.to_owned());
+  user_asks(&provider, "Show my screen to web.");
+  call(&provider, "changed", "show_screen_to_agent", &args);
+  settle().await;
+  user_asks(&provider, "No, cancel that.");
+  tokio::time::sleep(Duration::from_secs(2)).await;
+  assert!(output(&provider, "changed").starts_with("Not run"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1184,8 +1294,15 @@ async fn ask_returns_its_own_silent_reply_and_shares_history_both_ways() {
   }
   let chat = h.providers.chat();
   assert!(chat.setup.instructions.contains("Use project names in replies."));
-  assert!(chat.setup.instructions.contains("Check the login fix."));
-  assert!(chat.setup.instructions.contains("Web is testing."));
+  assert!(!chat.setup.instructions.contains("Check the login fix."));
+  assert!(matches!(chat.sent().first(), Some(Sent::History(_, 0))));
+  assert_eq!(
+    said(&latest_record(&chat)),
+    [
+      (Role::User, "Check the login fix."),
+      (Role::Assistant, "Web is testing.")
+    ]
+  );
   assert_eq!(texts(&chat), ["What failed?"]);
   chat.emit(ProviderEvent::AssistantDelta("The reset ".to_owned()));
   settle().await;
@@ -1197,8 +1314,7 @@ async fn ask_returns_its_own_silent_reply_and_shares_history_both_ways() {
   h.session.chat("And now?".to_owned()).await.unwrap();
   settle().await;
   let next = h.providers.chat();
-  assert!(next.setup.instructions.contains("What failed?"));
-  assert!(next.setup.instructions.contains("The reset test."));
+  assert!(said(&latest_record(&next)).ends_with(&[(Role::User, "What failed?"), (Role::Assistant, "The reset test.")]));
   assistant_says(&next, "Web fixed it.");
   settle().await;
   let outcome = ask.await;
@@ -1289,8 +1405,9 @@ async fn chat_and_voice_share_the_conversation_across_a_hangup_and_a_provider_ch
   h.session.chat("What about tests?".to_owned()).await.unwrap();
   settle().await;
   let chat = h.providers.chat();
-  assert!(chat.setup.instructions.contains("What did web change?"));
-  assert!(chat.setup.instructions.contains("The reset button."));
+  let history = latest_record(&chat);
+  assert!(history.text.contains("What did web change?") && history.text.contains("The reset button."));
+  assert!(!chat.setup.instructions.contains("The reset button."));
   assert!(chat.setup.delegation.is_some());
   assert_eq!(texts(&chat), ["What about tests?"]);
   assistant_says(&chat, "Web is testing.");
@@ -1307,7 +1424,7 @@ async fn chat_during_voice_holds_the_microphone_and_resumes_with_the_silent_answ
   h.session.chat("What is it doing?".to_owned()).await.unwrap();
   settle().await;
   let chat = h.providers.chat();
-  assert!(chat.setup.instructions.contains("The api agent."));
+  assert!(said(&latest_record(&chat)).contains(&(Role::Assistant, "The api agent.")));
   assert!(rested(&voice));
   mic_chunk(&mic, 73).await;
   chat.emit(ProviderEvent::Audio(vec![42; 480]));
@@ -1438,8 +1555,10 @@ async fn the_next_chat_turn_keeps_long_messages_and_line_breaks() {
     settle().await;
   }
   let last = h.providers.chat();
-  assert!(last.setup.instructions.contains(&long));
-  assert!(last.setup.instructions.contains(lines));
+  let history = latest_record(&last);
+  assert!(said(&history).contains(&(Role::User, long.as_str())));
+  assert!(said(&history).contains(&(Role::User, lines)));
+  assert!(!last.setup.instructions.contains("# Billing"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1507,8 +1626,10 @@ async fn requested_work_gets_one_chat_summary_and_the_next_turn_keeps_the_detail
   h.session.chat("Which project?".to_owned()).await.unwrap();
   settle().await;
   let chat = h.providers.chat();
-  assert!(chat.setup.instructions.contains(LOGIN_REPORT));
-  assert!(chat.setup.instructions.contains(LOGIN_SUMMARY));
+  let history = latest_record(&chat);
+  assert!(history.text.contains(LOGIN_REPORT));
+  assert!(history.text.contains(LOGIN_SUMMARY));
+  assert!(!chat.setup.instructions.contains(LOGIN_REPORT));
   call(&chat, "recent", "recent_updates", &json!({}));
   settle().await;
   assert_eq!(output(&chat, "recent"), noberro_session::prompts::recent_updates(&[]));
@@ -1586,9 +1707,11 @@ async fn a_quick_tool_answers_its_call_and_a_slow_one_defers_then_follows_up() {
   let Some(Sent::FollowUp(text)) = provider.sent().last().cloned() else {
     panic!("the late result follows up: {:?}", provider.sent());
   };
-  assert!(text.starts_with("[Automatic message from the app, not spoken by the person] The list_agents tool"));
-  assert!(text.contains(r#"with arguments {"agent":"t7"}"#));
-  assert!(text.contains(r#"It finished. {"agent":"t7"}"#));
+  assert!(text.starts_with("[Automatic message from the app, not spoken by the person]"));
+  let data: Value = serde_json::from_str(text.lines().next_back().unwrap()).unwrap();
+  assert_eq!(data["tool"], "list_agents");
+  assert_eq!(data["arguments"], r#"{"agent":"t7"}"#);
+  assert_eq!(data["result"], r#"It finished. {"agent":"t7"}"#);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1688,7 +1811,7 @@ async fn the_memory_of_a_session_reaches_the_next_prompt() {
   assert_eq!(compactions.len(), 1);
   assert!(
     compactions[0].contains(
-      "User: How is xvan doing?\nAssistant: Its agent finished.\nTool home__lights {\"room\":\"office\"} -> on"
+      "\"User: How is xvan doing?\"\n\"Assistant: Its agent finished.\"\n\"Tool home__lights {\\\"room\\\":\\\"office\\\"} -> on"
     ),
     "{}",
     compactions[0]
@@ -1768,7 +1891,7 @@ async fn the_memory_is_capped() {
   let prompt = h.talk().await.setup.instructions.clone();
   let section = prompt.split(MEMORY).nth(1).unwrap();
   let summary = section.split(TAIL).next().unwrap();
-  let memory: String = summary.lines().skip(2).collect::<Vec<_>>().join("\n");
+  let memory: String = serde_json::from_str(summary.trim_end().lines().next_back().unwrap()).unwrap();
   assert!(memory.starts_with("A long memory line."));
   assert!(memory.chars().count() <= 1_500, "{}", memory.chars().count());
 }
@@ -2395,6 +2518,10 @@ async fn checking_web_does_not_request_work_but_a_done_turn_can_still_need_a_dec
     update_answer("completed", LOGIN_SUMMARY),
     update_answer("decision", LOGIN_REPORT),
     update_answer("decision", "Visible terminal text: \"Fixed login.\""),
+    format!(
+      "Here is the result:\n```json\n{}\n```",
+      update_answer("decision", "web needs a choice.")
+    ),
   ] {
     h.providers.answer_updates(TextMode::Answer(answer));
     h.updates.send(vec![LOGIN_REPORT.to_owned()]).unwrap();
@@ -2403,8 +2530,7 @@ async fn checking_web_does_not_request_work_but_a_done_turn_can_still_need_a_dec
   }
   let decision = "web needs a choice: keep passwords or switch to passkeys?";
   let answer = update_answer("decision", decision);
-  h.providers
-    .answer_updates(TextMode::Answer(format!("Here is the result:\n```json\n{answer}\n```")));
+  h.providers.answer_updates(TextMode::Answer(answer));
   h.updates
     .send(vec![
       "web: Ada finished. Keep passwords or switch to passkeys?".to_owned(),
@@ -3156,8 +3282,8 @@ async fn the_voice_lists_only_services_that_reach_the_backend() {
   config.provider = "openai".to_owned();
   let hosted = |label: &str| McpServerConfig {
     route: McpRoute::Provider,
-    all_tools: true,
-    ..connector(label)
+    hosted_approved: vec!["ping".to_owned()],
+    ..ping_connector(label)
   };
   config.mcp_servers = vec![
     ping_connector("calendar"),
@@ -3808,6 +3934,29 @@ mod timers {
     run(h, provider, target, "set_timer", args).await;
   }
 
+  async fn repeating(h: &mut Harness, provider: &FakeProvider, minutes: u64, reason: &str) {
+    run(
+      h,
+      provider,
+      "web",
+      "set_timer",
+      json!({"agent": "web", "minutes": minutes, "reason": reason, "repeat": true}),
+    )
+    .await;
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn a_reviewer_cannot_turn_a_single_check_into_a_repeating_timer() {
+    let mut h = with_timers(vec![agent("web", "working")], [answer("", true)]);
+    let voice = h.talk().await;
+    set(&mut h, &voice, "web", 1, "Check once.").await;
+    h.session.stop().await;
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    assert_eq!(take_reviews(&h).len(), 1);
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    assert_eq!(take_reviews(&h).len(), 0);
+  }
+
   #[tokio::test(start_paused = true)]
   async fn a_five_minute_check_survives_watch_changes_and_hangup_without_another_user_turn() {
     let mut h = with_timers(vec![agent("web", "blocked")], [answer(DECISION_SUMMARY, false)]);
@@ -3854,7 +4003,7 @@ mod timers {
     h.session.chat(reason.to_owned()).await.unwrap();
     settle().await;
     let chat = h.providers.chat();
-    set(&mut h, &chat, "web", 10, reason).await;
+    repeating(&mut h, &chat, 10, reason).await;
     assistant_says(&chat, "I'll check web.");
     settle().await;
     let view = h.session.chat_state();
@@ -3914,7 +4063,7 @@ mod timers {
         [TextMode::Slow(Duration::from_secs(10), late)],
       );
       let voice = h.talk().await;
-      set(&mut h, &voice, "web", 1, "Report every minute.").await;
+      repeating(&mut h, &voice, 1, "Report every minute.").await;
       if reset {
         set(&mut h, &voice, "api", 2, "Check the API.").await;
       }
@@ -4964,6 +5113,7 @@ mod herdr_window {
       result.starts_with("Not run") && result.contains("just review it"),
       "{result}"
     );
+    provider.emit(ProviderEvent::BackendResponseStarted);
     let revised = call_as(
       &mut h,
       &provider,
@@ -4977,7 +5127,7 @@ mod herdr_window {
   }
 
   #[tokio::test]
-  async fn a_call_for_another_agent_than_the_one_just_put_in_front_is_declined_once() {
+  async fn retrying_a_call_does_not_resolve_a_recipient_conflict_but_an_explicit_name_does() {
     let window = FakeWindow::new();
     let (mut h, provider) = api_put_in_front(&window).await;
     let declined = call_as(
@@ -4989,7 +5139,7 @@ mod herdr_window {
     )
     .await;
     assert!(!ran(&declined), "{declined}");
-    assert!(declined.contains("nothing was done"), "{declined}");
+    assert!(declined.starts_with("Not run"), "{declined}");
     assert!(
       declined.contains("the omp agent in api") && declined.contains("the omp agent in web"),
       "{declined}"
@@ -5002,7 +5152,17 @@ mod herdr_window {
       json!({"agent": "web", "text": "Summarize."}),
     )
     .await;
-    assert!(ran(&again), "the same call again runs: {again}");
+    assert!(!ran(&again), "a blind retry is not confirmation: {again}");
+    provider.emit(ProviderEvent::UserTranscript("Ask web to summarize.".to_owned()));
+    let named = call_as(
+      &mut h,
+      &provider,
+      "s3",
+      "send_message",
+      json!({"agent":"web", "text":"Summarize."}),
+    )
+    .await;
+    assert!(ran(&named), "{named}");
   }
 
   #[tokio::test]
@@ -5061,7 +5221,7 @@ mod herdr_window {
   }
 
   #[tokio::test]
-  async fn a_call_whose_agent_cannot_be_resolved_runs() {
+  async fn an_unresolved_recipient_after_a_focus_change_needs_clarification() {
     let window = FakeWindow::new();
     let (mut h, provider) = api_put_in_front(&window).await;
     let call = call_as(
@@ -5072,7 +5232,7 @@ mod herdr_window {
       json!({"agent": "zebra", "text": "Go."}),
     )
     .await;
-    assert!(ran(&call), "{call}");
+    assert!(call.starts_with("Not run"), "{call}");
   }
 }
 
@@ -5977,7 +6137,7 @@ async fn the_context_shows_the_instructions_and_the_conversation_with_results_fe
   assert!(context.starts_with("# What the model holds\n"), "{context}");
   assert!(context.contains("## Instructions"), "{context}");
   assert!(
-    context.contains("### Role"),
+    context.contains("#### Role & Persona"),
     "the instructions' headings nest: {context}"
   );
   assert!(context.contains("You are Noberro"), "{context}");

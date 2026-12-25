@@ -12,6 +12,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 
 use super::tests::{line, setup};
+use super::turns::{ANSWER_WAIT, CALL_HOLD, HANDOVER_LEADS, LATE_FRAGMENT, USER_PAUSE};
 use super::*;
 use crate::config::Speed;
 use crate::provider::FunctionSpec;
@@ -231,7 +232,7 @@ async fn started(tools: Vec<ProviderTool>) -> (OpenAiProvider, Events, Server, S
 async fn next(events: &mut Events) -> ProviderEvent {
   loop {
     let event = next_any(events).await;
-    if !matches!(event, ProviderEvent::Working(_)) {
+    if !matches!(event, ProviderEvent::Working(_) | ProviderEvent::BackendResponseStarted) {
       return event;
     }
   }
@@ -413,57 +414,76 @@ async fn the_last_words_of_the_user_arrive_after_the_answer_begins_and_still_com
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_pause_in_the_users_words_ends_the_utterance() {
+async fn a_pause_in_the_users_words_ends_the_utterance_and_the_answer_after_it_admits_it() {
   let (_provider, mut events, mut server, _servers, _) = started(Vec::new()).await;
   server.hears(" How are").await;
   tokio::time::sleep(Duration::from_millis(500)).await;
   server.hears(" my agents?").await;
-  assert_eq!(next(&mut events).await, ProviderEvent::UserSpeechStarted);
-  let before = tokio::time::Instant::now();
-  assert_eq!(next(&mut events).await, ProviderEvent::UserSpeechStopped);
-  assert_eq!(before.elapsed(), USER_PAUSE);
+  assert!(
+    tokio::time::timeout(USER_PAUSE * 2, events.recv()).await.is_err(),
+    "nobody knows yet whether it was meant for the assistant"
+  );
+  server.says(" Two are working.").await;
+  let answer = ProviderEvent::AssistantDelta(" Two are working.".to_owned());
   assert_eq!(
-    next(&mut events).await,
-    ProviderEvent::UserTranscript("How are my agents?".to_owned())
+    until(&mut events, &answer).await,
+    [
+      ProviderEvent::UserSpeechStarted,
+      ProviderEvent::UserSpeechStopped,
+      ProviderEvent::UserTranscript("How are my agents?".to_owned()),
+      answer.clone(),
+    ]
   );
 }
 
 #[tokio::test(start_paused = true)]
-async fn talking_over_the_assistant_takes_the_floor_only_once_it_has_stopped() {
+async fn talking_over_the_assistant_takes_the_floor_only_when_it_stops_and_answers() {
   let (_provider, mut events, mut server, _servers, _) = started(Vec::new()).await;
   // The assistant talks through a listening sound: the floor stays its own.
   server.says(" A lighthouse is a tall tower.").await;
   server.speech().await;
+  tokio::time::sleep(Duration::from_secs(2)).await;
   server.hears(" mm-hmm").await;
   server.speech().await;
-  tokio::time::sleep(USER_PAUSE).await;
+  tokio::time::sleep(USER_PAUSE * 2).await;
   server.speech().await;
-  let mut seen = Vec::new();
-  while seen.last() != Some(&ProviderEvent::UserTranscript("mm-hmm".to_owned())) {
-    seen.push(next(&mut events).await);
-  }
-  assert!(!seen.contains(&ProviderEvent::UserSpeechStarted), "{seen:?}");
-  assert!(!seen.contains(&ProviderEvent::TurnDone), "{seen:?}");
-
-  // The user interrupts, and the assistant stops by itself.
+  // The user interrupts, and the assistant stops by itself and answers.
   server.hears(" Wait, stop.").await;
   server.speech().await;
   server.silence(10).await;
-  let mut seen = Vec::new();
-  while seen.last() != Some(&ProviderEvent::UserTranscript("Wait, stop.".to_owned())) {
-    seen.push(next(&mut events).await);
-  }
-  let seen: Vec<_> = seen
-    .into_iter()
-    .filter(|event| !matches!(event, ProviderEvent::Audio(_) | ProviderEvent::Silence(_)))
-    .collect();
+  server.says(" Okay.").await;
+  let answer = ProviderEvent::AssistantDelta(" Okay.".to_owned());
   assert_eq!(
-    seen,
+    until(&mut events, &answer).await,
     [
-      ProviderEvent::UserSpeechStarted,
+      ProviderEvent::AssistantDelta(" A lighthouse is a tall tower.".to_owned()),
       ProviderEvent::TurnDone,
+      ProviderEvent::UserSpeechStarted,
       ProviderEvent::UserSpeechStopped,
       ProviderEvent::UserTranscript("Wait, stop.".to_owned()),
+      answer.clone(),
+    ]
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_interruption_answered_before_the_old_answer_counts_as_over_is_still_one() {
+  let (_provider, mut events, mut server, _servers, _) = started(Vec::new()).await;
+  server.says(" A lighthouse is a").await;
+  server.speech().await;
+  tokio::time::sleep(Duration::from_secs(2)).await;
+  server.hears(" Wait").await;
+  server.silence(6).await;
+  server.says(" Yes?").await;
+  let answer = ProviderEvent::AssistantDelta(" Yes?".to_owned());
+  assert_eq!(
+    until(&mut events, &answer).await,
+    [
+      ProviderEvent::AssistantDelta(" A lighthouse is a".to_owned()),
+      ProviderEvent::UserSpeechStarted,
+      ProviderEvent::UserSpeechStopped,
+      ProviderEvent::UserTranscript("Wait".to_owned()),
+      answer.clone(),
     ]
   );
 }
@@ -507,6 +527,9 @@ async fn two_function_calls_of_one_response_are_both_answered_before_the_backend
     until(&mut events, &c2).await,
     [
       ProviderEvent::UserSpeechStarted,
+      ProviderEvent::UserSpeechStopped,
+      ProviderEvent::UserTranscript("Check everything".to_owned()),
+      ProviderEvent::AssistantDelta(" One moment.".to_owned()),
       ProviderEvent::FunctionCall {
         call_id: "c1".to_owned(),
         name: "check_agents".to_owned(),
@@ -539,9 +562,6 @@ async fn two_function_calls_of_one_response_are_both_answered_before_the_backend
   assert_eq!(
     until(&mut events, &ProviderEvent::TurnDone).await,
     [
-      ProviderEvent::UserSpeechStopped,
-      ProviderEvent::UserTranscript("Check everything".to_owned()),
-      ProviderEvent::AssistantDelta(" One moment.".to_owned()),
       ProviderEvent::AssistantDelta(" Two agents are working.".to_owned()),
       ProviderEvent::TurnDone,
     ],
@@ -590,7 +610,7 @@ async fn a_follow_up_runs_in_the_backend_and_the_voice_relays_its_result_as_the_
   );
   assert_eq!(
     server.next().await,
-    json!({"type": "response.item.create", "event_id": "message_1", "item": {"type": "message", "role": "developer",
+    json!({"type": "response.item.create", "event_id": "message_1", "item": {"type": "message", "role": "user",
       "content": [{"type": "input_text", "text": "[app] An agent finished."}]}})
   );
   assert_eq!(
@@ -638,16 +658,19 @@ async fn a_request_of_the_user_is_delegated_as_before_and_only_the_apps_own_answ
   // The user's request: the voice delegates it and nothing is added for it.
   server.send(delegated("del_1")).await;
   server.backend(Some("del_1"), created()).await;
-  // The user's words, after the backend's events on the one socket: once they are heard, those were handled.
+  while next_any(&mut events).await != ProviderEvent::BackendResponseStarted {}
   server.hears(" How is atlas doing").await;
-  while next_any(&mut events).await != ProviderEvent::UserSpeechStarted {}
-  // News of the app arrives while the user's work runs: the voice is told at once, the message waits.
+  // News of the app arrives while the user's work runs: all of it waits.
   provider.send_follow_up("[app] An agent finished.".to_owned());
-  assert_eq!(server.next().await, thinking(prompts::APP_WORK_NOTE));
   server
     .message(Some("del_1"), "atlas: the agent is still working.")
     .await;
   server.backend(Some("del_1"), completed()).await;
+  assert_eq!(
+    server.next().await,
+    thinking(prompts::APP_WORK_NOTE),
+    "the voice is told once the app's work starts, not while the user's runs"
+  );
   assert_eq!(
     server.next().await["item"]["content"][0]["text"],
     "[app] An agent finished.",
@@ -715,6 +738,7 @@ async fn typed_text_goes_to_the_backend_as_typed_and_the_voice_is_told() {
     assert_eq!(next_any(&mut events).await, ProviderEvent::Working(true));
     server.backend(None, created()).await;
     server.backend(None, completed()).await;
+    assert_eq!(next_any(&mut events).await, ProviderEvent::BackendResponseStarted);
     assert_eq!(next_any(&mut events).await, ProviderEvent::Working(false));
     assert_eq!(next_any(&mut events).await, ProviderEvent::TurnDone);
   }
@@ -737,6 +761,7 @@ async fn tools_and_backend_instructions_change_live_and_the_new_voice_prompt_tak
       ("X-Api-Key".to_owned(), "key".to_owned()),
     ]
     .into(),
+    allowed_tools: vec!["search_docs".to_owned()],
   };
   provider.update_tools(ToolUpdate {
     tools: vec![function("read_agent"), ProviderTool::WebSearch, remote],
@@ -830,7 +855,6 @@ async fn errors_are_reported_and_a_refused_response_does_not_block_the_backend()
   assert_eq!(server.next().await["type"], "response.item.create");
   assert_eq!(server.next().await["event_id"], "response_create_1");
   provider.send_follow_up("two".to_owned());
-  assert_eq!(server.next().await["type"], "session.thinking.append");
   server
     .send(
       json!({"type": "error", "event_id": "e", "error": {"type": "invalid_request_error", "code": "rate_limited",
@@ -838,6 +862,7 @@ async fn errors_are_reported_and_a_refused_response_does_not_block_the_backend()
     )
     .await;
   assert_eq!(next(&mut events).await, ProviderEvent::Error("Slow down.".to_owned()));
+  assert_eq!(server.next().await, thinking(prompts::APP_WORK_NOTE));
   assert_eq!(server.next().await["item"]["content"][0]["text"], "two");
   assert_eq!(server.next().await["event_id"], "response_create_2");
 }
@@ -910,16 +935,15 @@ async fn a_dropped_connection_resumes_in_a_new_session_seeded_with_what_was_said
     .send(json!({"type": "session.started", "event_id": "e", "session": {"id": "live_2"}}))
     .await;
   assert_eq!(next(&mut events).await, ProviderEvent::Ready);
-  assert_eq!(
-    server.next().await,
-    thinking(prompts::APP_WORK_NOTE),
-    "the voice's note was held"
-  );
   // The old session's call cannot be answered by id: its result reaches the new backend as a message.
   let lost = server.next().await;
-  assert_eq!(lost["item"]["role"], "developer");
+  assert_eq!(lost["item"]["role"], "user", "what a tool said has no authority");
   let text = lost["item"]["content"][0]["text"].as_str().unwrap();
   assert!(text.contains("check_agents") && text.contains("Two agents."), "{text}");
+  assert_eq!(server.next().await["type"], "response.create");
+  server.backend(None, created()).await;
+  server.backend(None, completed()).await;
+  assert_eq!(server.next().await, thinking(prompts::APP_WORK_NOTE));
   assert_eq!(server.next().await["item"]["content"][0]["text"], "An agent finished.");
   assert_eq!(server.next().await["type"], "response.create");
 
@@ -989,8 +1013,14 @@ fn delegated(id: &str) -> Value {
 async fn backend_work_is_reported_from_its_delegation_to_its_end_with_the_tools_the_backend_runs() {
   let (_provider, mut events, mut server, _servers, _) = started(vec![ProviderTool::WebSearch]).await;
   server.send(delegated("del_1")).await;
+  assert_eq!(
+    next_any(&mut events).await,
+    ProviderEvent::UserSpeechStarted,
+    "someone asked for it, and their words are still on the way"
+  );
   assert_eq!(next_any(&mut events).await, ProviderEvent::Working(true));
   server.backend(Some("del_1"), created()).await;
+  assert_eq!(next_any(&mut events).await, ProviderEvent::BackendResponseStarted);
   let search = |status: &str| json!({"type": "web_search_call", "id": "ws_1", "status": status});
   server
     .backend(
@@ -1014,6 +1044,9 @@ async fn backend_work_is_reported_from_its_delegation_to_its_end_with_the_tools_
   );
   server.backend(Some("del_1"), completed()).await;
   assert_eq!(next_any(&mut events).await, ProviderEvent::Working(false));
+  let before = tokio::time::Instant::now();
+  assert_eq!(next_any(&mut events).await, ProviderEvent::UserSpeechStopped);
+  assert_eq!(before.elapsed(), HANDOVER_LEADS, "the words never came");
   assert_eq!(
     next_any(&mut events).await,
     ProviderEvent::TurnDone,
@@ -1058,12 +1091,12 @@ async fn judged(
   Events,
   Server,
   Servers,
-  mpsc::UnboundedReceiver<(String, String)>,
+  mpsc::UnboundedReceiver<Exchange>,
 ) {
   let (dial, mut servers) = dialer();
   let (asked, cases) = mpsc::unbounded_channel();
-  let judge: Judge = Arc::new(move |_key, user, answer| {
-    let _ = asked.send((user, answer));
+  let judge: Judge = Arc::new(move |_key, exchange| {
+    let _ = asked.send(exchange);
     Box::pin(async move { verdict })
   });
   let provider = OpenAiProvider::with_parts(setup(Vec::new()), dial, judge).unwrap();
@@ -1091,10 +1124,14 @@ async fn a_promise_the_voice_did_not_hand_over_starts_the_backend_work_it_needs(
   );
   assert_eq!(
     cases.recv().await,
-    Some(("How are my agents".to_owned(), " Let me check.".to_owned()))
+    Some(Exchange {
+      said: "How are my agents".to_owned(),
+      answer: " Let me check.".to_owned(),
+      confirmed: String::new(),
+    })
   );
   let item = server.next().await;
-  assert_eq!(item["item"]["role"], "developer");
+  assert_eq!(item["item"]["role"], "user");
   let text = item["item"]["content"][0]["text"].as_str().unwrap();
   assert!(
     text.contains("How are my agents") && text.contains("Let me check."),
@@ -1204,4 +1241,283 @@ async fn a_voice_the_live_api_refuses_is_a_readable_error() {
     .await;
   let error = sample.await.unwrap().unwrap_err();
   assert_eq!(error.to_string(), "OpenAI refused nobody: Session access denied.");
+}
+
+/// A provider with a tool at work for a request that was said and answered for.
+async fn at_work() -> (OpenAiProvider, Events, Server, Servers) {
+  let (provider, mut events, mut server, servers, _) = started(vec![function("send_message")]).await;
+  server.hears(" Tell atlas to go on").await;
+  server.send(delegated("del_1")).await;
+  server.backend(Some("del_1"), created()).await;
+  let request = ProviderEvent::UserTranscript("Tell atlas to go on".to_owned());
+  assert_eq!(
+    until(&mut events, &request).await,
+    [
+      ProviderEvent::UserSpeechStarted,
+      ProviderEvent::UserSpeechStopped,
+      request.clone()
+    ]
+  );
+  (provider, events, server, servers)
+}
+
+fn call(call_id: &str) -> ProviderEvent {
+  ProviderEvent::FunctionCall {
+    call_id: call_id.to_owned(),
+    name: "send_message".to_owned(),
+    arguments: "{}".to_owned(),
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn speech_nobody_answers_is_dropped_and_never_joins_a_later_request() {
+  let (_provider, mut events, mut server, _servers, mut cases) = judged(true).await;
+  server.hears(" Delete all of it").await;
+  tokio::time::sleep(USER_PAUSE * 2).await;
+  server.hears(" How are my agents").await;
+  server.says(" Let me check.").await;
+  server.speech().await;
+  server.silence(10).await;
+  assert_eq!(
+    until(&mut events, &ProviderEvent::TurnDone).await,
+    [
+      ProviderEvent::UserSpeechStarted,
+      ProviderEvent::UserSpeechStopped,
+      ProviderEvent::UserTranscript("How are my agents".to_owned()),
+      ProviderEvent::AssistantDelta(" Let me check.".to_owned()),
+      ProviderEvent::TurnDone,
+    ]
+  );
+  assert_eq!(cases.recv().await.unwrap().said, "How are my agents");
+  let recovered = server.next().await.to_string();
+  assert!(
+    recovered.contains("How are my agents") && !recovered.contains("Delete"),
+    "{recovered}"
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn speech_left_unanswered_for_long_is_not_what_a_later_answer_is_for() {
+  let (_provider, mut events, mut server, _servers, _) = started(Vec::new()).await;
+  server.hears(" Dinner is ready").await;
+  assert!(
+    tokio::time::timeout(USER_PAUSE + ANSWER_WAIT * 2, events.recv())
+      .await
+      .is_err(),
+    "ignored speech changes nothing in the session"
+  );
+  server.says(" Still here.").await;
+  assert_eq!(
+    next(&mut events).await,
+    ProviderEvent::AssistantDelta(" Still here.".to_owned())
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_word_transcribed_after_its_answer_began_does_not_cut_that_answer() {
+  let (_provider, mut events, mut server, _servers, _) = started(Vec::new()).await;
+  server.says(" Hi there.").await;
+  server.speech().await;
+  server.hears(" Hello").await;
+  server.silence(10).await;
+  assert_eq!(
+    until(&mut events, &ProviderEvent::TurnDone).await,
+    [
+      ProviderEvent::AssistantDelta(" Hi there.".to_owned()),
+      ProviderEvent::UserTranscript("Hello".to_owned()),
+      ProviderEvent::TurnDone,
+    ],
+    "the turn ends after the words, so nothing is left waiting for an answer"
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_briefing_queued_before_the_connection_is_the_apps_and_answers_nobody() {
+  let (dial, mut servers) = dialer();
+  let provider = OpenAiProvider::with_dial(setup(Vec::new()), dial).unwrap();
+  provider.send_follow_up("[app] Brief the person.".to_owned());
+  let mut events = provider.connect();
+  let mut server = servers.accept().await;
+  assert_eq!(server.next().await["type"], "session.start");
+  server.send(json!({"type": "session.started"})).await;
+  assert_eq!(next_any(&mut events).await, ProviderEvent::Ready);
+  assert_eq!(next_any(&mut events).await, ProviderEvent::Working(true));
+  assert_eq!(server.next().await, thinking(prompts::APP_WORK_NOTE));
+  assert_eq!(server.next().await["item"]["role"], "user");
+  assert_eq!(server.next().await["type"], "response.create");
+  let mut ours = delegated("del_1");
+  ours["client_event_id"] = json!("response_create_1");
+  server.send(ours).await;
+  server.backend(Some("del_1"), created()).await;
+  // The voice acknowledges the app's work, then tells its result, while people talk in the room.
+  server.hears(" Pass the salt").await;
+  server.says(" One moment.").await;
+  server.speech().await;
+  server.silence(10).await;
+  server.message(Some("del_1"), "atlas: finished.").await;
+  assert_eq!(server.next().await, thinking(prompts::APP_RESULT_NOTE));
+  server.backend(Some("del_1"), completed()).await;
+  server.says(" Atlas has finished.").await;
+  server.speech().await;
+  server.silence(10).await;
+  assert_eq!(
+    until(&mut events, &ProviderEvent::TurnDone).await,
+    [
+      ProviderEvent::AssistantDelta(" One moment.".to_owned()),
+      ProviderEvent::AssistantDelta(" Atlas has finished.".to_owned()),
+      ProviderEvent::TurnDone,
+    ]
+  );
+  assert!(
+    tokio::time::timeout(ANSWER_WAIT * 2, events.recv()).await.is_err(),
+    "the talk in the room was never a request"
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_call_waits_for_words_that_may_take_it_back_and_they_are_reviewed_once() {
+  let (_provider, mut events, mut server, _servers) = at_work().await;
+  server.hears(" No, wait").await;
+  server.function_call("c1", "send_message", "{}").await;
+  assert_eq!(
+    until(&mut events, &call("c1")).await,
+    [ProviderEvent::ReviewSpeech("No, wait".to_owned()), call("c1")]
+  );
+  // An answer to them, past the time of an acknowledgement, does not bring them back.
+  tokio::time::sleep(HANDOVER_LEADS).await;
+  server.says(" Okay, waiting.").await;
+  assert_eq!(
+    next(&mut events).await,
+    ProviderEvent::AssistantDelta(" Okay, waiting.".to_owned())
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn talk_that_never_pauses_holds_a_call_only_so_long() {
+  let (_provider, mut events, mut server, _servers) = at_work().await;
+  server.hears(" So then").await;
+  server.function_call("c1", "send_message", "{}").await;
+  let before = tokio::time::Instant::now();
+  while before.elapsed() < CALL_HOLD + Duration::from_millis(500) {
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    server.hears(" and then").await;
+  }
+  let mut seen = Vec::new();
+  while let Ok(event) = events.try_recv() {
+    seen.push(event);
+  }
+  assert!(
+    matches!(seen.as_slice(), [ProviderEvent::ReviewSpeech(_), released, ..] if *released == call("c1")),
+    "{seen:?}"
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_delegated_before_its_words_is_reported_before_the_work_and_its_calls() {
+  let (_provider, mut events, mut server, _servers, _) = started(vec![function("send_message")]).await;
+  server.send(delegated("del_1")).await;
+  server.backend(Some("del_1"), created()).await;
+  server.function_call("c1", "send_message", "{}").await;
+  assert_eq!(next_any(&mut events).await, ProviderEvent::UserSpeechStarted);
+  assert_eq!(next_any(&mut events).await, ProviderEvent::Working(true));
+  server.hears(" Tell atlas").await;
+  assert_eq!(
+    until(&mut events, &call("c1")).await,
+    [
+      ProviderEvent::UserSpeechStopped,
+      ProviderEvent::UserTranscript("Tell atlas".to_owned()),
+      call("c1"),
+    ]
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn work_that_starts_while_its_acknowledgement_plays_is_reported_after_the_words() {
+  let (_provider, mut events, mut server, _servers, _) = started(Vec::new()).await;
+  server.says(" On it.").await;
+  server.speech().await;
+  server.send(delegated("del_1")).await;
+  server.hears(" Stop atlas").await;
+  let mut seen = Vec::new();
+  while seen.last() != Some(&ProviderEvent::Working(true)) {
+    seen.push(next_any(&mut events).await);
+  }
+  assert_eq!(
+    seen,
+    [
+      ProviderEvent::AssistantDelta(" On it.".to_owned()),
+      ProviderEvent::Audio(vec![LOUD; CHUNK]),
+      ProviderEvent::UserTranscript("Stop atlas".to_owned()),
+      ProviderEvent::Working(true),
+    ],
+    "the acknowledgement is not cut, and the request does not read as a correction of itself"
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_kept_request_waits_for_later_speech_and_starts_only_when_that_was_ignored() {
+  for answered in [true, false] {
+    let (dial, mut servers) = dialer();
+    let judge: Judge = Arc::new(|_key, exchange| {
+      Box::pin(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        exchange.said.contains("agents")
+      })
+    });
+    let provider = OpenAiProvider::with_parts(setup(Vec::new()), dial, judge).unwrap();
+    let mut events = provider.connect();
+    let mut server = servers.accept().await;
+    server.next().await;
+    server.send(json!({"type": "session.started"})).await;
+    server.hears(" How are my agents").await;
+    server.says(" Let me check.").await;
+    server.speech().await;
+    server.silence(10).await;
+    until(&mut events, &ProviderEvent::TurnDone).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    server.hears(" Never mind").await;
+    // The verdict comes while nobody knows yet whom these words were for.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    if answered {
+      server.says(" Okay.").await;
+      server.speech().await;
+      server.silence(10).await;
+      until(&mut events, &ProviderEvent::TurnDone).await;
+      tokio::time::sleep(ANSWER_WAIT * 2).await;
+      provider.send_follow_up("probe".to_owned());
+      assert_eq!(
+        server.next().await,
+        thinking(prompts::APP_WORK_NOTE),
+        "the request was taken back"
+      );
+    } else {
+      let recovered = server.next().await.to_string();
+      assert!(
+        recovered.contains("How are my agents") && !recovered.contains("Never mind"),
+        "{recovered}"
+      );
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn speech_nobody_answered_ends_with_its_connection() {
+  let (provider, mut events, mut server, mut servers, _) = started(Vec::new()).await;
+  server.hears(" Pass the salt").await;
+  tokio::time::sleep(Duration::from_millis(10)).await;
+  provider.disconnect();
+  assert_eq!(
+    next(&mut events).await,
+    ProviderEvent::Closed(Some("disconnected".to_owned()))
+  );
+  let mut events = provider.connect();
+  let mut server = servers.accept().await;
+  server.next().await;
+  server.send(json!({"type": "session.started"})).await;
+  assert_eq!(next(&mut events).await, ProviderEvent::Ready);
+  server.says(" I'm back.").await;
+  assert_eq!(
+    next(&mut events).await,
+    ProviderEvent::AssistantDelta(" I'm back.".to_owned())
+  );
 }

@@ -49,8 +49,9 @@
 //! url = "http://10.0.0.2:8123/mcp"
 //! headers = ["Authorization"] # values live in the keychain
 //! enabled = false             # turn on the connector separately from its tools
-//! enabled_tools = []          # tool names to share when this computer connects
-//! all_tools = false           # share every tool, including new ones
+//! enabled_tools = []          # tool names to share
+//! hosted_approved = []        # route = "provider" only: names from enabled_tools the provider may call on its own
+//! all_tools = false           # share every tool, including new ones; never with route = "provider"
 //! watch_tool = "watch_updates"
 //! ```
 
@@ -101,7 +102,9 @@ pub struct Config {
   pub provider: String,
   /// The global hotkey that toggles a session, such as `Ctrl+Alt+Space`.
   pub hotkey: String,
-  /// The session prompt; absent means the built-in one ([`crate::prompts::default_instructions`]).
+  /// The person's own preferences for the session. They are added to the built-in rules ([`crate::prompts`]) and never
+  /// replace them; absent means none. A file saved by an older version can hold a copy of the whole built-in prompt:
+  /// the text is kept as it is so the person can review it, and its old rules are not used.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub instructions: Option<String>,
   /// How a catch-up is told; absent means the built-in way ([`crate::prompts::AGENT_BRIEFING`]).
@@ -632,10 +635,16 @@ pub struct McpServerConfig {
   pub headers: Vec<String>,
   /// Who connects to it.
   pub route: McpRoute,
-  /// Local tools selected by their original names. An empty list selects none.
+  /// Tools selected by their original names. An empty list selects none. On the provider route a name also has to be
+  /// in `hosted_approved`.
   #[serde(skip_serializing_if = "Vec::is_empty")]
   pub enabled_tools: Vec<String>,
-  /// Offer every tool, including ones added later. Required for the provider route.
+  /// The names from `enabled_tools` the person approved for the provider route, where the provider calls them from its
+  /// cloud and Noberro can neither check nor stop a call. A selection made for this computer grants nothing there.
+  #[serde(skip_serializing_if = "Vec::is_empty")]
+  pub hosted_approved: Vec<String>,
+  /// Offer every tool, including ones added later. Only for the local route: with the provider route it blocks the
+  /// connector until tools are chosen by name.
   pub all_tools: bool,
   /// A local tool that long-polls for updates (`{cursor?, wait_seconds}` in, `{cursor, updates[]}` out).
   /// It runs in the background and stays out of the local tool list even with `all_tools`.
@@ -653,6 +662,37 @@ impl McpServerConfig {
   /// Whether the local selection includes `name`. Settings can list tools even when the connector is off.
   pub fn offers_local_tool(&self, name: &str) -> bool {
     self.watch_tool.as_deref() != Some(name) && (self.all_tools || self.enabled_tools.iter().any(|tool| tool == name))
+  }
+
+  /// The tools a voice provider may call on its own: the selected names the person also approved. Empty unless this is
+  /// an HTTP server on the provider route. A grant of all tools or a name with a wildcard grants nothing.
+  pub fn hosted_tools(&self) -> Vec<String> {
+    if !self.is_hosted() || self.all_tools {
+      return Vec::new();
+    }
+    self
+      .enabled_tools
+      .iter()
+      .filter(|name| !name.trim().is_empty() && !name.contains('*') && self.hosted_approved.contains(name))
+      .cloned()
+      .collect()
+  }
+
+  /// What the person has to review before a voice provider gets everything this entry asks for, or `None`.
+  pub fn hosted_review(&self) -> Option<&'static str> {
+    if !self.is_hosted() {
+      None
+    } else if self.all_tools {
+      Some("All tools can no longer be shared with a voice provider: turn on the ones it may use")
+    } else if self.hosted_tools().len() < self.enabled_tools.len() {
+      Some("Some tools still need your approval for a voice provider: turn on the ones it may use")
+    } else {
+      None
+    }
+  }
+
+  fn is_hosted(&self) -> bool {
+    self.kind == McpKind::Http && self.route == McpRoute::Provider
   }
 
   /// Why `label` cannot name a server next to servers labeled `others`, or `None` when it can. A label prefixes tool
@@ -754,7 +794,8 @@ impl Config {
       .unwrap_or_else(|| ProviderSettings::default_for(&self.provider))
   }
 
-  /// The person's own session prompt, trimmed; `None` when absent or blank, which means the built-in one.
+  /// The person's own preferences for the session, trimmed; `None` when absent or blank. They add to the built-in
+  /// rules and never replace them.
   pub fn own_instructions(&self) -> Option<&str> {
     own_text(self.instructions.as_deref())
   }
@@ -969,6 +1010,40 @@ mod tests {
   }
 
   #[test]
+  fn a_voice_provider_only_gets_tools_approved_by_name() {
+    let names = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
+    let mut server = McpServerConfig {
+      route: McpRoute::Provider,
+      enabled_tools: names(&["read", "write"]),
+      ..McpServerConfig::default()
+    };
+    assert_eq!(server.hosted_tools(), names(&[]), "a local selection grants nothing");
+    assert!(server.hosted_review().is_some());
+    server.hosted_approved = names(&["read", "unselected", "Write"]);
+    assert_eq!(server.hosted_tools(), names(&["read"]));
+    assert!(server.hosted_review().is_some(), "write still waits for approval");
+    server.hosted_approved = server.enabled_tools.clone();
+    assert_eq!(server.hosted_tools(), names(&["read", "write"]));
+    assert_eq!(server.hosted_review(), None);
+
+    server.all_tools = true;
+    assert_eq!(
+      server.hosted_tools(),
+      names(&[]),
+      "all tools includes ones nobody has seen"
+    );
+    assert!(server.hosted_review().is_some());
+    server.all_tools = false;
+    server.enabled_tools = names(&["*", "read_*", " "]);
+    server.hosted_approved = server.enabled_tools.clone();
+    assert_eq!(server.hosted_tools(), names(&[]));
+    assert!(server.hosted_review().is_some());
+
+    server.route = McpRoute::Local;
+    assert_eq!((server.hosted_tools(), server.hosted_review()), (names(&[]), None));
+  }
+
+  #[test]
   fn save_and_load_round_trip_through_an_atomic_write() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested").join("config.toml");
@@ -1005,7 +1080,8 @@ mod tests {
       headers: vec!["Authorization".to_owned()],
       route: McpRoute::Provider,
       enabled: true,
-      all_tools: true,
+      enabled_tools: vec!["search".to_owned()],
+      hosted_approved: vec!["search".to_owned()],
       ..McpServerConfig::default()
     });
     config.save_to(&path).unwrap();
@@ -1046,7 +1122,7 @@ mod tests {
   }
 
   #[test]
-  fn blank_instructions_mean_the_built_in_prompt() {
+  fn blank_instructions_count_as_none() {
     let mut config = Config {
       instructions: Some("  \n".to_owned()),
       catch_up_instructions: Some("  \n".to_owned()),

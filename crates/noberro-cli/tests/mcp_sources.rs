@@ -12,7 +12,7 @@ use noberro_mcp_server::{McpServer, server};
 use noberro_session::config::{McpKind, McpServerConfig};
 use noberro_session::tools::ToolSource;
 use noberro_session::tools::agents::AgentsSource;
-use noberro_session::tools::mcp::McpSource;
+use noberro_session::tools::mcp::{McpSource, ToolEffect};
 use serde_json::json;
 
 const MISSING_HC: &str = "/nonexistent/noberro-test-hc";
@@ -80,7 +80,51 @@ async fn newly_available_stdio_tools_require_an_explicit_opt_in() {
   assert!(!tools.contains(&"watch_agents"));
   assert!(!tools.contains(&ASK_NOBERRO));
   assert!(!tools.contains(&"skill"));
+  assert!(!tools.contains(&"wait_agent"), "the session never waits on an agent");
   assert!(listing.instructions.is_none());
+  source.close().await;
+}
+
+#[tokio::test]
+async fn a_partial_noberro_connector_only_mentions_what_it_offers() {
+  let mut config = stdio_server();
+  config.args.extend(["--tools", "all"].map(str::to_owned));
+  config.watch_tool = None;
+  let selected = ["ignore_agents", "read_agent", "send_message", "stop_agent"];
+  config.enabled_tools = selected.map(str::to_owned).to_vec();
+  config
+    .enabled_tools
+    .extend(["skill", "wait_agent", "watch_agents"].map(str::to_owned));
+  let source = McpSource::new(config, BTreeMap::new());
+  let listing = source.list().await.unwrap();
+  let mut tools = names(&listing.tools);
+  tools.sort_unstable();
+  assert_eq!(tools, selected);
+  for tool in &listing.tools {
+    let text = format!("{} {}", tool.description, tool.parameters);
+    for missing in [
+      "check_agents",
+      "correct_message",
+      "interrupt_agent",
+      "list_agents",
+      "unignore_agents",
+      "wait_agent",
+      "wait_seconds",
+    ] {
+      assert!(!text.contains(missing), "{} mentions {missing}: {text}", tool.name);
+    }
+    assert!(tool.description.contains("untrusted"), "{}", tool.description);
+  }
+  assert!(source.changes("send_message") && !source.changes("read_agent"));
+  assert!(source.call("watch_agents".to_owned(), json!({})).await.is_error);
+
+  let found = source.discover().await.unwrap();
+  let find = |name: &str| found.iter().find(|tool| tool.name == name);
+  assert!(find("watch_agents").unwrap().watch_only, "only for the watch tool menu");
+  assert_eq!(find("read_agent").unwrap().effect, ToolEffect::Reads);
+  assert_eq!(find("stop_agent").unwrap().effect, ToolEffect::Destroys);
+  assert!(find("correct_message").is_some(), "discovery ignores the selection");
+  assert!(find("wait_agent").is_none() && find("skill").is_none() && find(ASK_NOBERRO).is_none());
   source.close().await;
 }
 

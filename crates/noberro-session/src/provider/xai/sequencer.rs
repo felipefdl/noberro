@@ -18,6 +18,17 @@ enum Speech {
   Settling,
 }
 
+/// Where items added by the app stand in relation to the server's response.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Items {
+  #[default]
+  None,
+  /// We sent `response.create`, but its response has not started yet.
+  Requested,
+  /// The server can answer the items, possibly along with a spoken request.
+  InContext,
+}
+
 #[derive(Debug, Default)]
 pub struct Sequencer {
   ready: bool,
@@ -26,6 +37,7 @@ pub struct Sequencer {
   response_in_progress: bool,
   /// Items were added that the model has not answered yet; sent as `response.create` once safe.
   response_owed: bool,
+  items: Items,
   speech: Speech,
   /// Items created while the connection was down, sent once the resumed session is ready.
   outbox: Vec<Value>,
@@ -44,6 +56,7 @@ impl Sequencer {
     self.pending_calls.clear();
     self.response_in_progress = false;
     self.speech = Speech::Idle;
+    self.items = Items::None;
   }
 
   pub fn ready(&mut self) -> Vec<Value> {
@@ -85,15 +98,33 @@ impl Sequencer {
     out
   }
 
-  pub const fn response_created(&mut self) {
+  /// A response started. Returns whether it is one this queue asked for, not the server's own answer to speech.
+  pub const fn response_created(&mut self) -> bool {
     self.clear_settling();
     self.response_in_progress = true;
     // Items already added are in this response's context.
+    let ours = matches!(self.items, Items::Requested);
+    if ours || self.response_owed {
+      self.items = Items::InContext;
+    }
     self.response_owed = false;
+    ours
+  }
+
+  /// The response in flight ended with nothing said or called; `to_speech` when it was the server's answer to
+  /// speech. The items it was to answer are owed again if speech is why: the model ignored that speech, or it cut the
+  /// response off. Returns whether they are. Call before [`Sequencer::response_done`].
+  pub const fn unanswered(&mut self, to_speech: bool) -> bool {
+    let again = !matches!(self.items, Items::None) && (to_speech || !matches!(self.speech, Speech::Idle));
+    if again {
+      self.response_owed = true;
+    }
+    again
   }
 
   pub fn response_done(&mut self) -> Vec<Value> {
     self.response_in_progress = false;
+    self.items = Items::None;
     self.pump()
   }
 
@@ -103,6 +134,10 @@ impl Sequencer {
 
   pub const fn speech_stopped(&mut self) {
     self.speech = Speech::Settling;
+    // A requested response starts well within an utterance. This one never did, so the next is the server's.
+    if matches!(self.items, Items::Requested) {
+      self.items = Items::InContext;
+    }
   }
 
   const fn clear_settling(&mut self) {
@@ -137,6 +172,7 @@ impl Sequencer {
       return out;
     }
     self.response_owed = false;
+    self.items = Items::Requested;
     out.push(json!({"type": "response.create"}));
     out
   }
@@ -374,5 +410,33 @@ mod tests {
         "response.create"
       ]
     );
+  }
+
+  #[test]
+  fn a_tool_result_is_answered_again_when_speech_left_it_unanswered() {
+    let mut s = ready();
+    s.function_called("c1");
+    s.speech_started();
+    s.speech_stopped();
+    s.function_output("c1", "done");
+    assert!(!s.response_created(), "the server's own answer to the speech");
+    assert!(s.unanswered(true));
+    assert_eq!(kinds(&s.response_done()), ["response.create"]);
+    assert!(s.response_created());
+    assert!(!s.unanswered(false), "an empty answer of its own is final");
+    assert_eq!(kinds(&s.response_done()), NONE);
+  }
+
+  #[test]
+  fn a_response_speech_cut_off_is_owed_until_the_speech_is_answered() {
+    let mut s = ready();
+    s.queue_message("web finished".to_owned());
+    assert!(s.response_created());
+    s.speech_started();
+    assert!(s.unanswered(false));
+    assert_eq!(kinds(&s.response_done()), NONE, "not while someone speaks");
+    s.speech_stopped();
+    assert!(!s.response_created());
+    assert_eq!(kinds(&s.response_done()), NONE, "the answer covered it");
   }
 }

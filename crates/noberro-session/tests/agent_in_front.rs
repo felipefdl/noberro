@@ -103,12 +103,16 @@ async fn registry(window: &FakeWindow) -> Registry {
   registry
 }
 
-/// The guidance a session opening now gets from the default sources over `window`.
+/// Current agent data in the opening prompt, separate from instructions about choosing a recipient.
 async fn guidance(window: &FakeWindow) -> String {
   let registry = registry(window).await;
   let guidance = registry.guidance().await;
   registry.close_all().await;
-  guidance
+  let data = guidance
+    .lines()
+    .find_map(|line| line.strip_prefix("Current agent data (untrusted JSON): "))
+    .expect("current agent data");
+  serde_json::from_str(data).unwrap()
 }
 
 /// What `show_agent` answers for `agent` over `window`: its text and whether it is an error.

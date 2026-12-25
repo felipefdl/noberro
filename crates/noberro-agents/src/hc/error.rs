@@ -28,7 +28,7 @@ pub enum HcError {
     reason: String,
   },
   /// herdr-core did not answer in time. The request may still take effect.
-  #[error("herdr-core did not answer {method} within {}s", after.as_secs())]
+  #[error("herdr-core did not answer {method} within {}s; it may still take effect", after.as_secs())]
   Timeout {
     /// The method called.
     method: String,
@@ -51,6 +51,25 @@ impl HcError {
     match self {
       Self::Hc { kind, .. } => Some(kind),
       _ => None,
+    }
+  }
+
+  /// Whether the call was refused before it did anything. After any other error it may have taken effect.
+  pub(crate) fn is_refusal(&self) -> bool {
+    match self {
+      Self::Unavailable { .. } => true,
+      Self::Hc { kind, .. } => matches!(
+        kind.as_str(),
+        "blocked"
+          | "finished"
+          | "invalid_params"
+          | "machine_unknown"
+          | "needs_target"
+          | "not_found"
+          | "status_mismatch"
+          | "unknown_method"
+      ),
+      _ => false,
     }
   }
 }

@@ -1,9 +1,9 @@
 //! The Responses HTTP API as the providers that speak it share it: one request, the text of its answer, and the
 //! message of an error body.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::prompts::shorten;
+use crate::prompts::{self, shorten};
 
 /// One HTTP client for every REST call, so connections are kept alive and reused.
 pub(super) static HTTP: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
@@ -51,10 +51,82 @@ pub(super) async fn create(
   Ok(bytes.to_vec())
 }
 
-/// The `output_text` of every `message` in a Responses API answer, joined.
+/// The value of a request's `text` field for the background tasks whose answer the app decodes; `None` for a task
+/// that answers in prose.
+pub(super) fn format_for(instructions: &str) -> Option<Value> {
+  let (name, properties) = match instructions {
+    prompts::UPDATE_INSTRUCTIONS | prompts::NOTIFICATION_INSTRUCTIONS => (
+      "agent_report",
+      json!({
+        "digest": {"type": "string"},
+        "kind": {"type": "string", "enum": ["routine", "decision", "blocked", "completed"]},
+        "summary": {"type": "string"},
+      }),
+    ),
+    prompts::TIMER_INSTRUCTIONS => (
+      "timer_review",
+      json!({"summary": {"type": "string"}, "rearm": {"type": "boolean"}}),
+    ),
+    prompts::UNKEPT_PROMISE_JUDGE => ("backend_needed", json!({"needed": {"type": "boolean"}})),
+    prompts::SPEECH_REVIEW => ("speech_review", json!({"addressed": {"type": "boolean"}})),
+    prompts::SCREEN_REVIEW => ("screen_review", json!({"allowed": {"type": "boolean"}})),
+    _ => return None,
+  };
+  // Strict formats require every property to be listed.
+  let required: Value = properties
+    .as_object()
+    .into_iter()
+    .flat_map(|fields| fields.keys().map(String::as_str))
+    .collect();
+  Some(json!({
+    "format": {
+      "type": "json_schema",
+      "name": name,
+      "strict": true,
+      "schema": {
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false,
+      },
+    },
+  }))
+}
+
+/// The `output_text` of every `message` in a Responses API answer, joined. `None` when the answer was cut short or
+/// refused: part of one must not replace the memory or pass for a whole report.
 pub(super) fn output_text(body: &[u8]) -> Option<String> {
   let value: Value = serde_json::from_slice(body).ok()?;
-  text_from_output(value.get("output")?.as_array()?)
+  let output = value.get("output")?.as_array()?;
+  if unfinished(&value)
+    || output
+      .iter()
+      .any(|item| is_message(item) && (unfinished(item) || refuses(item)))
+  {
+    tracing::info!("a model's answer was cut short or refused");
+    return None;
+  }
+  text_from_output(output)
+}
+
+fn is_message(item: &Value) -> bool {
+  item.get("type").and_then(Value::as_str) == Some("message")
+}
+
+/// Whether a response or one of its items says it is anything but complete.
+fn unfinished(item: &Value) -> bool {
+  item
+    .get("status")
+    .and_then(Value::as_str)
+    .is_some_and(|status| status != "completed")
+}
+
+fn refuses(message: &Value) -> bool {
+  message.get("content").and_then(Value::as_array).is_some_and(|parts| {
+    parts
+      .iter()
+      .any(|part| part.get("type").and_then(Value::as_str) == Some("refusal"))
+  })
 }
 
 /// The visible answer, excluding reasoning and tool items.
@@ -84,4 +156,63 @@ pub(super) fn api_message(body: &[u8]) -> String {
     }
   }
   shorten(&String::from_utf8_lossy(body), 300)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn answer(status: &str, item_status: &str, part: &Value) -> Vec<u8> {
+    json!({
+      "status": status,
+      "output": [
+        {"type": "reasoning", "summary": []},
+        {"type": "message", "status": item_status, "content": [{"type": "output_text", "text": "Behavior: "}, part]},
+      ],
+    })
+    .to_string()
+    .into_bytes()
+  }
+
+  #[test]
+  fn a_cut_or_refused_answer_gives_no_text() {
+    let text = json!({"type": "output_text", "text": "be brief."});
+    assert_eq!(
+      output_text(&answer("completed", "completed", &text)).as_deref(),
+      Some("Behavior: be brief.")
+    );
+    assert_eq!(output_text(&answer("incomplete", "completed", &text)), None);
+    assert_eq!(output_text(&answer("failed", "completed", &text)), None);
+    assert_eq!(output_text(&answer("completed", "incomplete", &text)), None);
+    let refusal = json!({"type": "refusal", "refusal": "I can't help with that."});
+    assert_eq!(output_text(&answer("completed", "completed", &refusal)), None);
+  }
+
+  #[test]
+  fn decoded_tasks_get_a_strict_format_and_prose_tasks_none() {
+    for (instructions, fields) in [
+      (prompts::UPDATE_INSTRUCTIONS, vec!["digest", "kind", "summary"]),
+      (prompts::NOTIFICATION_INSTRUCTIONS, vec!["digest", "kind", "summary"]),
+      (prompts::TIMER_INSTRUCTIONS, vec!["rearm", "summary"]),
+      (prompts::UNKEPT_PROMISE_JUDGE, vec!["needed"]),
+      (prompts::SPEECH_REVIEW, vec!["addressed"]),
+      (prompts::SCREEN_REVIEW, vec!["allowed"]),
+    ] {
+      let text = format_for(instructions).unwrap();
+      let format = &text["format"];
+      assert_eq!(format["type"], "json_schema");
+      assert_eq!(format["strict"], true);
+      assert_eq!(format["schema"]["additionalProperties"], false);
+      let mut required: Vec<_> = format["schema"]["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|field| field.as_str().unwrap())
+        .collect();
+      required.sort_unstable();
+      assert_eq!(required, fields);
+    }
+    assert_eq!(format_for(prompts::COMPACT_INSTRUCTIONS), None);
+    assert_eq!(format_for(prompts::DIGEST_INSTRUCTIONS), None);
+  }
 }

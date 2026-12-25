@@ -24,20 +24,13 @@ pub(super) struct ChatTurn {
   /// Taken exactly once, on Ready.
   request: Option<String>,
   pub(super) reply: Option<ChatReply>,
-  /// The prompt section with the running record before the request. The request itself goes only in the user message.
-  previous: Option<String>,
+  /// Prior dialogue, before the current request is recorded. Never part of the instructions.
+  pub(super) previous: crate::provider::Record,
   voice: Voice,
   _deadline: Task,
 }
 
 impl ChatTurn {
-  pub(super) fn append_history(&self, instructions: &mut String) {
-    if let Some(section) = &self.previous {
-      instructions.push_str("\n\n");
-      instructions.push_str(section);
-    }
-  }
-
   pub(super) fn stop_voice(&mut self) {
     if let Voice::Resume(provider) = std::mem::replace(&mut self.voice, Voice::Off) {
       provider.close();
@@ -75,7 +68,7 @@ impl Actor {
     self.chat = Some(ChatTurn {
       request: Some(text.clone()),
       reply,
-      previous: self.memory.running_section(),
+      previous: self.memory.running_history().unwrap_or_default(),
       voice: self.provider.take().map_or(Voice::Off, Voice::Resume),
       _deadline: Task::spawn(async move {
         tokio::time::sleep(TURN_TIMEOUT).await;
@@ -149,6 +142,8 @@ impl Actor {
       | ProviderEvent::UserSpeechStarted
       | ProviderEvent::UserSpeechStopped
       | ProviderEvent::UserTranscript(_)
+      | ProviderEvent::ReviewSpeech(_)
+      | ProviderEvent::BackendResponseStarted
       | ProviderEvent::Working(_) => {}
     }
   }

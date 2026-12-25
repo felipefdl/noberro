@@ -12,12 +12,13 @@ use gpui_kit::{
 };
 use noberro_session::config::{McpKind, McpRoute, McpServerConfig};
 use noberro_session::secrets::{Secrets, keys};
+use noberro_session::tools::ToolSource as _;
 use noberro_session::tools::import::{self, Skipped, header_problem};
-use noberro_session::tools::mcp::McpSource;
-use noberro_session::tools::{SourceTool, ToolSource as _};
+use noberro_session::tools::mcp::{DiscoveredTool, McpSource, ToolEffect};
 
 use super::SettingsView;
 use super::ui::{self, FIELD_WIDTH, Tone};
+use crate::platform;
 
 /// Width of a header or variable name next to its value.
 const NAME_WIDTH: f32 = 140.0;
@@ -27,7 +28,7 @@ const NAME_WIDTH: f32 = 140.0;
 enum Probe {
   Idle,
   Running,
-  Listed(Vec<SourceTool>),
+  Listed(Vec<DiscoveredTool>),
   Failed(String),
 }
 
@@ -59,7 +60,13 @@ struct Editor {
   /// The header names stored before editing, whose secrets go when they are removed or the label changes.
   stored_headers: Vec<String>,
   route: McpRoute,
+  /// The tools selected for this Mac.
   enabled_tools: BTreeSet<String>,
+  /// The tools approved for the voice provider, all of the server at `hosted_url`.
+  hosted_tools: BTreeSet<String>,
+  hosted_url: String,
+  /// What the saved connector needs before the voice provider gets its tools.
+  review: Option<&'static str>,
   all_tools: bool,
   watch_tool: Option<String>,
   probe: Probe,
@@ -71,7 +78,65 @@ struct Editor {
   _search: Subscription,
   load_task: Option<Task<()>>,
   probe_task: Option<Task<()>>,
+  approve_task: Option<Task<()>>,
   save_task: Option<Task<()>>,
+}
+
+impl Editor {
+  fn listed(&self) -> &[DiscoveredTool] {
+    match &self.probe {
+      Probe::Listed(tools) => tools,
+      _ => &[],
+    }
+  }
+
+  /// The listed tools that can be selected.
+  fn available(&self) -> impl Iterator<Item = &DiscoveredTool> {
+    let watch = self.watch_tool.as_deref().filter(|_| self.route == McpRoute::Local);
+    self
+      .listed()
+      .iter()
+      .filter(move |tool| !tool.watch_only && watch != Some(tool.name.as_str()))
+  }
+
+  /// The names selected for the current route.
+  const fn picks(&self) -> &BTreeSet<String> {
+    match self.route {
+      McpRoute::Local => &self.enabled_tools,
+      McpRoute::Provider => &self.hosted_tools,
+    }
+  }
+
+  fn selected(&self, tool: &str) -> bool {
+    (self.route == McpRoute::Local && self.all_tools) || self.picks().contains(tool)
+  }
+
+  fn effect(&self, tool: &str) -> Option<ToolEffect> {
+    self
+      .available()
+      .find(|known| known.name == tool)
+      .map(|known| known.effect)
+  }
+
+  /// Shows what the server at `url` listed. An approval holds for one server and for a tool it still has.
+  fn show_listed(&mut self, url: String, tools: Vec<DiscoveredTool>) {
+    if self.hosted_url != url {
+      self.hosted_tools.clear();
+      self.hosted_url = url;
+    }
+    self
+      .hosted_tools
+      .retain(|name| tools.iter().any(|tool| &tool.name == name));
+    self.probe = Probe::Listed(tools);
+  }
+
+  /// Why the approved tools cannot be saved with `server`: they were approved for another address.
+  fn approval_problem(&self, server: &McpServerConfig) -> Option<String> {
+    (server.route == McpRoute::Provider
+      && !self.hosted_tools.is_empty()
+      && server.url.as_deref() != Some(self.hosted_url.as_str()))
+    .then(|| "The address changed. Test the connection and choose the tools again.".to_owned())
+  }
 }
 
 /// The labels an import added and the entries it skipped, or why nothing could be read.
@@ -157,8 +222,12 @@ impl SettingsView {
         McpKind::Http => server.route,
         McpKind::Stdio => McpRoute::Local,
       },
+      hosted_tools: server.hosted_tools().into_iter().collect(),
+      hosted_url: server.url.as_deref().unwrap_or_default().trim().to_owned(),
+      review: server.hosted_review(),
+      // All tools granted to a voice provider does not turn into all tools on this Mac.
+      all_tools: server.all_tools && server.hosted_review().is_none(),
       enabled_tools: server.enabled_tools.into_iter().collect(),
-      all_tools: server.all_tools,
       watch_tool: server.watch_tool,
       probe: Probe::Idle,
       search,
@@ -169,6 +238,7 @@ impl SettingsView {
       _search: search_changed,
       load_task: None,
       probe_task: None,
+      approve_task: None,
       save_task: None,
     });
     if let Some(server) = existing
@@ -269,8 +339,6 @@ impl SettingsView {
       label,
       kind: editor.kind,
       enabled,
-      enabled_tools: editor.enabled_tools.iter().cloned().collect(),
-      all_tools: editor.all_tools,
       watch_tool: editor.watch_tool.clone(),
       ..McpServerConfig::default()
     };
@@ -320,6 +388,16 @@ impl SettingsView {
         }
       }
     }
+    match server.route {
+      McpRoute::Local => {
+        server.enabled_tools = editor.enabled_tools.iter().cloned().collect();
+        server.all_tools = editor.all_tools;
+      }
+      McpRoute::Provider => {
+        server.enabled_tools = editor.hosted_tools.iter().cloned().collect();
+        server.hosted_approved.clone_from(&server.enabled_tools);
+      }
+    }
     Ok((server, header_values))
   }
 
@@ -327,7 +405,9 @@ impl SettingsView {
     let Some(editor) = &self.mcp.editor else {
       return;
     };
-    let edited = self.edited_server(editor, cx);
+    let edited = self
+      .edited_server(editor, cx)
+      .and_then(|edited| editor.approval_problem(&edited.0).map_or(Ok(edited), Err));
     let original = editor.original.clone();
     let stored = editor.stored_headers.clone();
     let Some(editor) = &mut self.mcp.editor else {
@@ -433,18 +513,12 @@ impl SettingsView {
       }
     };
     editor.probe = Probe::Running;
-    let probe = McpServerConfig {
-      enabled: true,
-      route: McpRoute::Local,
-      all_tools: true,
-      watch_tool: None,
-      ..server
-    };
+    let url = server.url.clone().unwrap_or_default();
     let listing = self.model.read(cx).controller().spawn(async move {
-      let source = McpSource::new(probe, headers);
-      let listing = source.list().await;
+      let source = McpSource::new(server, headers);
+      let tools = source.discover().await;
       source.close().await;
-      listing
+      tools
     });
     editor.probe_task = Some(cx.spawn(async move |this, cx| {
       let listing = listing
@@ -453,10 +527,10 @@ impl SettingsView {
         .and_then(|listing| listing);
       let _ = this.update(cx, |view, cx| {
         if let Some(editor) = &mut view.mcp.editor {
-          editor.probe = match listing {
-            Ok(listing) => Probe::Listed(listing.tools),
-            Err(error) => Probe::Failed(error),
-          };
+          match listing {
+            Ok(tools) => editor.show_listed(url, tools),
+            Err(error) => editor.probe = Probe::Failed(error),
+          }
         }
         cx.notify();
       });
@@ -464,15 +538,62 @@ impl SettingsView {
     cx.notify();
   }
 
+  /// Selects a tool for the current route. The voice provider calls its tools without Noberro in between, so one that
+  /// does not plainly read is only selected there after the person confirms it.
   fn set_tool_shown(&mut self, tool: &str, shown: bool, cx: &mut Context<Self>) {
-    if let Some(editor) = &mut self.mcp.editor {
-      if shown {
+    let Some(editor) = &mut self.mcp.editor else {
+      return;
+    };
+    match (editor.route, editor.effect(tool)) {
+      (McpRoute::Local, _) if shown => {
         editor.enabled_tools.insert(tool.to_owned());
-      } else {
+      }
+      (McpRoute::Local, _) => {
         editor.enabled_tools.remove(tool);
       }
-      cx.notify();
+      (McpRoute::Provider, _) if !shown => {
+        editor.hosted_tools.remove(tool);
+      }
+      (McpRoute::Provider, Some(ToolEffect::Reads)) => {
+        editor.hosted_tools.insert(tool.to_owned());
+      }
+      (McpRoute::Provider, Some(effect)) => {
+        let url = editor.hosted_url.clone();
+        editor.approve_task = Some(Self::approve_hosted(tool.to_owned(), effect, url, cx));
+      }
+      (McpRoute::Provider, None) => {}
     }
+    cx.notify();
+  }
+
+  /// Asks before the voice provider may call `tool` of the server at `url` on its own.
+  fn approve_hosted(tool: String, effect: ToolEffect, url: String, cx: &Context<Self>) -> Task<()> {
+    // The alert runs a nested event loop: ask from a task, outside this update.
+    cx.spawn(async move |this, cx| {
+      let detail = format!(
+        "{} The provider calls it from its own cloud, so Noberro can't check or stop a call. To keep calls on this \
+Mac, set Connects from to This Mac.",
+        effect_note(effect)
+      );
+      if !platform::confirm(
+        &format!("Let the voice provider use {tool} on its own?"),
+        &detail,
+        "Allow",
+        "Cancel",
+      ) {
+        return;
+      }
+      let _ = this.update(cx, |view, cx| {
+        // The answer is about the tool that was shown, not one a newer test found under its name.
+        if let Some(editor) = &mut view.mcp.editor
+          && editor.hosted_url == url
+          && editor.effect(&tool) == Some(effect)
+        {
+          editor.hosted_tools.insert(tool);
+          cx.notify();
+        }
+      });
+    })
   }
 
   fn open_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -626,12 +747,15 @@ impl SettingsView {
   fn server_row(&self, server: &McpServerConfig, this: &WeakEntity<Self>, cx: &App) -> AnyElement {
     let label = server.label.clone();
     let mut summary = String::new();
+    let mut tone = Tone::Muted;
     if server.kind == McpKind::Http && server.route == McpRoute::Provider {
-      summary.push_str(if server.all_tools {
-        "Voice provider: all tools"
+      summary.push_str("Voice provider: ");
+      if let Some(review) = server.hosted_review() {
+        tone = Tone::Bad;
+        summary.push_str(review);
       } else {
-        "Voice provider: no tools selected"
-      });
+        summary.push_str(&count_line(server.hosted_tools().len()));
+      }
     } else if server.all_tools {
       summary.push_str(if server.watch_tool.is_some() {
         "All tools except the watch tool"
@@ -639,18 +763,12 @@ impl SettingsView {
         "All tools"
       });
     } else {
-      match server
+      let count = server
         .enabled_tools
         .iter()
         .filter(|name| Some(name.as_str()) != server.watch_tool.as_deref())
-        .count()
-      {
-        0 => summary.push_str("No tools selected"),
-        1 => summary.push_str("1 tool selected"),
-        count => {
-          let _ = write!(summary, "{count} tools selected");
-        }
-      }
+        .count();
+      summary.push_str(&count_line(count));
       if let Some(watch) = &server.watch_tool {
         let _ = write!(summary, ", watch: {watch}");
       }
@@ -697,7 +815,7 @@ impl SettingsView {
     );
     ui::row(
       label,
-      Some(ui::status(summary, Tone::Muted, cx)),
+      Some(ui::status(summary, tone, cx)),
       h_flex().gap_3().items_center().child(edit).child(switch),
     )
   }
@@ -838,7 +956,7 @@ fn route_row(route: McpRoute, this: &WeakEntity<SettingsView>, cx: &App) -> AnyE
     Some(ui::help(
       match route {
         McpRoute::Local => "Local or network server. Choose which tools to share.",
-        McpRoute::Provider => "Public server. The provider can use all tools or none.",
+        McpRoute::Provider => "Public server. The provider calls the tools you turn on from its own cloud.",
       },
       cx,
     )),
@@ -992,127 +1110,162 @@ fn actions_bar(editor: &Editor, this: &WeakEntity<SettingsView>, cx: &App) -> Di
     .child(ui::status(text, tone, cx))
 }
 
+/// A voice provider never gets all tools, so its switch stays off and the help says why.
 fn all_tools_row(editor: &Editor, this: &WeakEntity<SettingsView>, cx: &App) -> AnyElement {
-  let hint = match editor.route {
-    McpRoute::Local => "Include tools added later, except the watch tool. Turn off to use your individual selections.",
-    McpRoute::Provider => "Share every tool with the voice provider, including tools added later. Off shares none.",
+  let local = editor.route == McpRoute::Local;
+  let hint: SharedString = match (editor.route, editor.review) {
+    (McpRoute::Local, _) => {
+      "Include tools added later, except the watch tool. Turn off to use your individual selections.".into()
+    }
+    (McpRoute::Provider, Some(review)) => format!("{review}.").into(),
+    (McpRoute::Provider, None) => {
+      "Not available for a voice provider. It only gets the tools you turn on below, never ones added later.".into()
+    }
   };
   let this = this.clone();
   ui::row(
     "All tools",
     Some(ui::help(hint, cx)),
-    ui::switch("all-tools", "All tools", editor.all_tools, true, move |on, cx| {
-      let _ = this.update(cx, |view, cx| {
-        if let Some(editor) = &mut view.mcp.editor {
-          editor.all_tools = on;
-          cx.notify();
-        }
-      });
-    }),
+    ui::switch(
+      "all-tools",
+      "All tools",
+      local && editor.all_tools,
+      local,
+      move |on, cx| {
+        let _ = this.update(cx, |view, cx| {
+          if let Some(editor) = &mut view.mcp.editor {
+            editor.all_tools = on;
+            cx.notify();
+          }
+        });
+      },
+    ),
   )
 }
 
-fn tools_group(editor: &Editor, this: &WeakEntity<SettingsView>, cx: &App) -> Div {
-  let local = editor.route == McpRoute::Local;
-  let listed: &[SourceTool] = match &editor.probe {
-    Probe::Listed(tools) => tools,
-    _ => &[],
-  };
-  let available = listed
-    .iter()
-    .filter(|tool| !local || editor.watch_tool.as_deref() != Some(tool.name.as_str()));
-  let selected = |tool: &SourceTool| editor.all_tools || (local && editor.enabled_tools.contains(&tool.name));
+fn connection_row(editor: &Editor, this: &WeakEntity<SettingsView>, cx: &App) -> AnyElement {
   let (text, tone): (SharedString, Tone) = match &editor.probe {
     Probe::Idle => ("Test from this Mac without changing your settings.".into(), Tone::Muted),
     Probe::Running => ("Connecting".into(), Tone::Muted),
-    Probe::Listed(_) if local => {
-      let total = available.clone().count();
-      let on = available.clone().filter(|tool| selected(tool)).count();
+    Probe::Listed(_) => {
+      let total = editor.available().count();
+      let on = editor.available().filter(|tool| editor.selected(&tool.name)).count();
       (
-        format!("Connected. Tools selected: {on} of {total}.").into(),
+        format!("Connected from this Mac. Tools selected: {on} of {total}.").into(),
         Tone::Good,
       )
     }
-    Probe::Listed(tools) => (
-      format!("Connected from this Mac. Tools found: {}.", tools.len()).into(),
-      Tone::Good,
-    ),
     Probe::Failed(error) => (format!("Could not connect: {error}").into(), Tone::Bad),
   };
-  let connect = {
-    let this = this.clone();
-    ui::button("mcp-test", "Test connection")
-      .disabled(editor.probe == Probe::Running)
-      .on_click(move |_, _, cx| {
-        let _ = this.update(cx, SettingsView::test_connection);
-      })
-  };
-  let mut rows = vec![
-    ui::row("Connection", Some(ui::status(text, tone, cx)), connect),
-    all_tools_row(editor, this, cx),
-  ];
-  if local {
+  let this = this.clone();
+  let connect = ui::button("mcp-test", "Test connection")
+    .disabled(editor.probe == Probe::Running)
+    .on_click(move |_, _, cx| {
+      let _ = this.update(cx, SettingsView::test_connection);
+    });
+  ui::row("Connection", Some(ui::status(text, tone, cx)), connect)
+}
+
+fn tools_group(editor: &Editor, this: &WeakEntity<SettingsView>, cx: &App) -> Div {
+  let listed = editor.listed();
+  let mut rows = vec![connection_row(editor, this, cx), all_tools_row(editor, this, cx)];
+  if editor.route == McpRoute::Local {
     rows.push(watch_row(editor, listed, this, cx));
   }
-  if listed.is_empty() {
-    if matches!(editor.probe, Probe::Listed(_)) {
-      rows.push(ui::note_row("The server listed no tools.", cx));
-    } else if local {
-      let names = editor
-        .enabled_tools
-        .iter()
-        .map(String::as_str)
-        .filter(|name| Some(*name) != editor.watch_tool.as_deref())
-        .collect::<Vec<_>>();
-      let line = if names.is_empty() {
-        "Test the connection to choose individual tools.".to_owned()
-      } else {
-        format!(
-          "Individual selection: {}. Test the connection to make changes.",
-          names.join(", ")
-        )
-      };
-      rows.push(ui::note_row(line, cx));
+  if !listed.is_empty() {
+    rows.push(filter_row(editor, this, cx));
+    let tools = tool_rows(editor, this, cx);
+    if tools.is_empty() {
+      rows.push(ui::note_row("No tools match.", cx));
     }
-    return ui::group("Tools", None, rows, cx);
-  }
-  let query = editor.search.read(cx).value().to_lowercase();
-  rows.push(filter_row(editor, this, cx));
-  let before_tools = rows.len();
-  for tool in available {
-    let on = selected(tool);
-    if local && matches!((editor.filter, on), (Filter::On, false) | (Filter::Off, true)) {
-      continue;
-    }
-    if !query.is_empty()
-      && !tool.name.to_lowercase().contains(&query)
-      && !tool.description.to_lowercase().contains(&query)
-    {
-      continue;
-    }
-    rows.push(tool_row(tool, editor, on, this, cx));
-  }
-  if rows.len() == before_tools {
-    rows.push(ui::note_row("No tools match.", cx));
+    rows.extend(tools);
+  } else if matches!(editor.probe, Probe::Listed(_)) {
+    rows.push(ui::note_row("The server listed no tools.", cx));
+  } else {
+    rows.push(ui::note_row(selection_line(editor), cx));
   }
   ui::group("Tools", None, rows, cx)
 }
 
-/// Provider tools are read-only. Local switches show the effective selection without overwriting individual choices.
-fn tool_row(tool: &SourceTool, editor: &Editor, on: bool, this: &WeakEntity<SettingsView>, cx: &App) -> AnyElement {
-  let switch = (editor.route == McpRoute::Local).then(|| {
+/// The individual selection while no tools are listed.
+fn selection_line(editor: &Editor) -> String {
+  let watch = editor.watch_tool.as_deref().filter(|_| editor.route == McpRoute::Local);
+  let names = editor
+    .picks()
+    .iter()
+    .map(String::as_str)
+    .filter(|name| Some(*name) != watch)
+    .collect::<Vec<_>>();
+  if names.is_empty() {
+    "Test the connection to choose individual tools.".to_owned()
+  } else {
+    format!(
+      "Individual selection: {}. Test the connection to make changes.",
+      names.join(", ")
+    )
+  }
+}
+
+/// The tools that match the search and the filter, the ones that only read apart from the rest.
+fn tool_rows(editor: &Editor, this: &WeakEntity<SettingsView>, cx: &App) -> Vec<AnyElement> {
+  let query = editor.search.read(cx).value().to_lowercase();
+  let matches = |tool: &DiscoveredTool| {
+    let shown = match editor.filter {
+      Filter::All => true,
+      Filter::On => editor.selected(&tool.name),
+      Filter::Off => !editor.selected(&tool.name),
+    };
+    shown && (tool.name.to_lowercase().contains(&query) || tool.description.to_lowercase().contains(&query))
+  };
+  let mut rows = Vec::new();
+  for (heading, reads) in [("Read-only tools", true), ("Tools that may change things", false)] {
+    let mut tools = editor
+      .available()
+      .filter(|tool| (tool.effect == ToolEffect::Reads) == reads && matches(tool))
+      .peekable();
+    if tools.peek().is_some() {
+      rows.push(ui::note_row(heading, cx));
+    }
+    rows.extend(tools.map(|tool| tool_row(tool, editor, this, cx)));
+  }
+  rows
+}
+
+/// What a call can do, as the server describes it.
+const fn effect_note(effect: ToolEffect) -> &'static str {
+  match effect {
+    ToolEffect::Reads => "Only reads.",
+    ToolEffect::Unknown => "The server doesn't say if this tool changes anything.",
+    ToolEffect::Writes => "This tool changes things.",
+    ToolEffect::Destroys => "This tool may delete or overwrite things.",
+  }
+}
+
+/// "1 tool selected".
+fn count_line(count: usize) -> String {
+  match count {
+    0 => "No tools selected".to_owned(),
+    1 => "1 tool selected".to_owned(),
+    count => format!("{count} tools selected"),
+  }
+}
+
+/// The switch shows the effective selection. All tools locks it without overwriting individual choices.
+fn tool_row(tool: &DiscoveredTool, editor: &Editor, this: &WeakEntity<SettingsView>, cx: &App) -> AnyElement {
+  let switch = {
     let this = this.clone();
     let name = tool.name.clone();
     ui::switch(
       SharedString::from(format!("tool-{name}")),
       format!("Offer {name}"),
-      on,
-      !editor.all_tools,
+      editor.selected(&name),
+      editor.route == McpRoute::Provider || !editor.all_tools,
       move |shown, cx| {
         let _ = this.update(cx, |view, cx| view.set_tool_shown(&name, shown, cx));
       },
     )
-  });
+  };
+  let detail = format!("{} {}", effect_note(tool.effect), one_line(&tool.description));
   h_flex()
     .w_full()
     .py_3p5()
@@ -1130,9 +1283,9 @@ fn tool_row(tool: &SourceTool, editor: &Editor, on: bool, this: &WeakEntity<Sett
             .truncate()
             .child(tool.name.clone()),
         )
-        .child(ui::status(one_line(&tool.description), Tone::Muted, cx)),
+        .child(ui::status(detail, Tone::Muted, cx)),
     )
-    .children(switch)
+    .child(switch)
     .into_any_element()
 }
 
@@ -1143,9 +1296,6 @@ fn filter_row(editor: &Editor, this: &WeakEntity<SettingsView>, cx: &App) -> Any
       .min_w_0()
       .child(Input::new(&editor.search).aria_label("Search tools")),
   );
-  if editor.route == McpRoute::Provider {
-    return search.into_any_element();
-  }
   let this = this.clone();
   search
     .child(ui::segmented(
@@ -1165,7 +1315,7 @@ fn filter_row(editor: &Editor, this: &WeakEntity<SettingsView>, cx: &App) -> Any
     .into_any_element()
 }
 
-fn watch_row(editor: &Editor, listed: &[SourceTool], this: &WeakEntity<SettingsView>, cx: &App) -> AnyElement {
+fn watch_row(editor: &Editor, listed: &[DiscoveredTool], this: &WeakEntity<SettingsView>, cx: &App) -> AnyElement {
   let mut options: Vec<(SharedString, SharedString)> = vec![(SharedString::default(), "None".into())];
   options.extend(
     listed

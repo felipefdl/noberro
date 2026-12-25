@@ -32,7 +32,7 @@ use crate::names::{self, NameMatch};
 use crate::overview;
 use crate::shape::{self, MAX_CHARS};
 use crate::voice;
-use crate::window::{Place, Window, Worker};
+use crate::window::{Place, StartError, Window, Worker};
 
 /// Most names a miss lists.
 const MAX_CANDIDATES: usize = 8;
@@ -138,19 +138,24 @@ const IN_THEIR_LANGUAGE: &str = "When you tell the person what an agent wrote, u
 names, paths, commands, and code as they are.";
 
 const READ_ONLY_NOTE: &str = "These tools are read-only: they tell how the agents are doing, list terminals and \
-templates, and read an agent's screen.";
+templates, and read an agent's screen. Ignoring an agent changes nothing in it, only which agents checks and update \
+alerts report on this computer.";
 
 const CATCH_UP: &str = "### Catch the person up\n\
 check_agents answers \"check my agents\" and every question about how agents are doing: it lists recent work and \
 only counts older agents. Default to recent work and never list old agents unless the person asks for them \
-(within_hours widens the window). For \"my last agent\", \"the last one\", \"did it finish\", or \"what did it \
-say\", pass latest=true; \"that one\" means the agent just discussed. For a question about one project (\"what did \
+(within_hours widens the window). \"Did it finish\", \"what did it say\", and \"that one\" mean the agent this \
+conversation last discussed or gave work to, even if another agent was active since: pass its project with scope \
+\"all\", and use its [handle …] to tell it from others there. Pass latest=true, the most recently active of all \
+agents, only for \"my last agent\" or \"the last one\", or when neither the conversation nor the agent in front of \
+the person tells which one they mean. For a question about one project (\"what did \
 the one in X do\"), pass project X with scope \"all\". Project names are folder names and can be ordinary words: a \
 project may be called \"working\" or \"server\", so read such a word in a question as a possible project name.\n\n\
 Status words: working, blocked (it needs a person: read its screen and ask the person), done, idle, error, none \
 (the program reports no status), finished (it exited). A session title is the name an agent gave its session from \
 its first request: it tells agents of one project apart and is never what the agent did, is doing, or finished.\n\n\
-In a summary, start with how many agents there are by state. Cover blocked, failed, finished and still working \
+In a summary, follow the order and format the person or their instructions ask for. Without any, start with how many \
+agents there are by state, then cover blocked, failed, finished and still working \
 agents in that order. Give each agent's project, then briefly describe the work its status and terminal text \
 confirm. If only the state is clear, report just that. Then stop and wait for the person.";
 
@@ -160,7 +165,10 @@ Tell the person that the task was handed over, naming the agent that got it by i
 once when it went to the wrong one. Write what you send in the language of that agent's own conversation, \
 and in English when the agent is new or its language is unknown, \
 whatever language the person uses with you. Translate what they want unless they ask for their exact wording. \
-Keep names, paths, code, and commands (including their arguments) exactly as given.";
+Keep names, paths, code, and commands (including their arguments) exactly as given.\n\n\
+A handover means delivered: tell the person that the agent started on the work or finished it only when a result \
+says so. When a call fails or its outcome is unknown, tell the person and stop: repeat it only when they ask. The \
+one exception is a result that says nothing was sent or started and asks you to rewrite the text: do that once.";
 
 const FOLLOW_UP: &str = "### Follow up and stop\n\
 When the person corrects or takes back a sent prompt (\"no, I meant ...\"), use correct_message on the original \
@@ -179,7 +187,8 @@ anything unsaved is lost.";
 
 const NAMING: &str = "### Name an agent\n\
 Wherever a tool asks for `agent`, pass the project (enough when it has one agent), the agent's name, words of its \
-session title, or the [handle …] a tool result gave it. A name may reach you misspelled or misheard: pass it \
+session title, or the [handle …] a tool result gave it. A terminal that is not an agent has only its handle: pass it \
+when the person asks for that terminal. A name may reach you misspelled or misheard: pass it \
 anyway, and the tools use the one name clearly closest and say which one they matched; when they list \
 candidates, ask the person which one they mean. Never tell the person that a name was not found without trying it. \
 When a name matches nothing, the result lists the projects and agents that exist, closest first: use the only \
@@ -196,17 +205,22 @@ const NO_DEFAULT_PROGRAM: &str = "No program was named and no default program is
 to start (a template from list_templates or a command such as claude or codex), then call start_agent again with \
 program.";
 
-const CORRECTION_PREFIX: &str =
-  "Correction: disregard my previous message and anything you started for it. Do this instead: ";
+/// What takes back a prompt the agent already got, for a correction that brings no words of its own for it.
+const RETRACTION: &str = "Correction: disregard my previous message and anything you started for it. Do this instead:";
+
+/// What follows when nobody knows whether an agent started.
+const START_UNKNOWN: &str = "Tell the person, ask them to look at the Herdr window, and do not start it again unless \
+they ask.";
 
 /// Refuse a message or correction that reports on the person instead of speaking as them.
-const NOT_SENT_REPORT: &str = "Not sent: this reads as a report about the person (\"The user wants…\"). Write it in \
-their own voice, as they would type it themselves (\"I want…\", or the request itself), and send it again.";
+const NOT_SENT_REPORT: &str = "Not sent, and nothing reached the agent: this reads as a report about the person \
+(\"The user wants…\"). Rewrite it once in their own voice, as they would type it themselves (\"I want…\", or the \
+request itself), and call the tool again.";
 
 /// `start_agent`'s answer when the task reports on the person instead of speaking as them.
-const NOT_STARTED_REPORT: &str = "Not started: the task reads as a report about the person (\"The user wants…\"). \
-Write it in their own voice, as they would type it themselves (\"I want…\", or the request itself), and start it \
-again.";
+const NOT_STARTED_REPORT: &str = "Not started, and nothing was opened: the task reads as a report about the person \
+(\"The user wants…\"). Rewrite it once in their own voice, as they would type it themselves (\"I want…\", or the \
+request itself), and call the tool again.";
 
 /// The paragraph about starting agents, naming the default program when there is one.
 fn starting_guide(default_program: Option<&str>) -> String {
@@ -328,6 +342,12 @@ pub struct CorrectMessageArgs {
   /// another agent. Then use `send_message` for the intended agent, if any.
   #[serde(default)]
   pub text: Option<String>,
+  /// For an agent whose conversation is not in English: the words that take back the earlier prompt, in that
+  /// language and in the person's own voice, such as "Correction: disregard my previous message and anything you
+  /// started for it. Do this instead:". They are typed before `text` when the agent already got the prompt. Leave
+  /// this out in English, where the tool uses those very words, and never put them in `text`.
+  #[serde(default)]
+  pub retraction: Option<String>,
   /// Leave this out for the last message sent to this agent. Set earlier=true for an older prompt. This takes
   /// back later messages too, so include everything that still applies from them in the complete new request in `text`.
   #[serde(default)]
@@ -726,7 +746,13 @@ impl Agents {
     };
     let put = match self.hc.put(&target.address, name, bytes).await {
       Ok(put) => put,
-      Err(error) => return ToolOutcome::error(failed(&error)),
+      Err(error) => {
+        return ToolOutcome::error(target.noted(format!(
+          "The message was not sent to {}: its file could not be put beside the agent. {}",
+          target.label,
+          failed(&error)
+        )));
+      }
     };
     let message = message.trim();
     let text = if note.is_empty() {
@@ -739,7 +765,7 @@ impl Agents {
         about: vec![target.mention.clone()],
         ..ToolOutcome::text(target.noted(text))
       },
-      Err(message) => ToolOutcome::error(message),
+      Err(message) => ToolOutcome::error(target.noted(message)),
     }
   }
 
@@ -747,8 +773,8 @@ impl Agents {
   /// as a few lines for a session prompt; `None` when herdr-core cannot be reached.
   ///
   /// `in_front` (awaited while herdr-core is asked) is the handle of the terminal in front in the person's Herdr
-  /// window. When it is one of the agents, a paragraph about that agent follows: the one a request that names no
-  /// agent is most likely about, with the end of its screen when that arrives within [`IN_FRONT_READ`].
+  /// window. When it is one of the agents, name it for references such as "this agent", with the end of its screen
+  /// when that arrives within [`IN_FRONT_READ`].
   pub async fn known_names(&self, in_front: impl Future<Output = Option<String>>) -> Option<String> {
     let in_front = async {
       let address = in_front.await?;
@@ -895,16 +921,27 @@ impl Agents {
     Ok(template_instructions(&text).to_owned())
   }
 
-  /// The terminal `address` once herdr-core lists it, waiting up to the launch bound.
+  /// The live terminal `address` once herdr-core lists it, waiting up to the launch bound. A program that has already
+  /// exited is an error.
   async fn appeared(&self, address: &str) -> Result<Terminal, String> {
     let deadline = Instant::now() + self.pace.launch;
     loop {
       match self.hc.get(address).await {
-        Ok(terminal) => return Ok(terminal),
+        Ok(terminal) if terminal.state == "live" => return Ok(terminal),
+        Ok(terminal) => {
+          let code = terminal
+            .exit_code
+            .map_or_else(String::new, |code| format!(" with code {code}"));
+          return Err(format!(
+            "The Herdr window opened a tab for the agent, but its program has already exited{code}. Tell the person; \
+             read_agent shows what it printed. {}",
+            overview::handle(&terminal.address)
+          ));
+        }
         Err(error) if Instant::now() >= deadline => {
           return Err(format!(
             "The Herdr window made a tab for the agent, but its terminal {address} never appeared in herdr-core ({}). \
-             Ask the person to look at the window before you start it again.",
+             {START_UNKNOWN}",
             failed(&error)
           ));
         }
@@ -991,7 +1028,10 @@ impl Agents {
       .window
       .start(&place, self.pace.launch)
       .await
-      .map_err(|error| format!("The agent was not started: {error}."))?;
+      .map_err(|error| match error {
+        StartError::NotStarted(why) => format!("The agent was not started: {why}."),
+        StartError::Unknown(why) => format!("It is unknown whether the agent started: {why}. {START_UNKNOWN}"),
+      })?;
     let terminal = self.appeared(&placed.terminal).await?;
     let mut text = notes.join(" ");
     if !text.is_empty() {
@@ -1005,11 +1045,14 @@ impl Agents {
       overview::handle(&terminal.address)
     );
     if task.is_some() {
-      text.push_str(" The task went to it as its first message.");
+      text.push_str(
+        " The task went to it as its first message. Nothing confirms yet that it is working on it, so tell the person \
+         that it has the task, not that work is under way.",
+      );
     }
     text.push_str(
-      " The window shows it now and the agent works on its own: tell the person that it started. Check on it only \
-       when they ask you to wait for it or ask for its answer, or when you need its answer to carry on.",
+      " The window shows it now: tell the person that it started. Check on it only when they ask you to wait for it \
+       or ask for its answer, or when you need its answer to carry on.",
     );
     Ok((text, vec![Mention::of(&terminal)]))
   }
@@ -1019,19 +1062,32 @@ impl Agents {
       return Err(NOT_SENT_REPORT.to_owned());
     }
     let target = self.target(&args.agent).await?;
-    let text = self.send_to(&target, args.text, args.wait_seconds).await?;
+    let text = self
+      .send_to(&target, args.text, args.wait_seconds)
+      .await
+      .map_err(|error| target.noted(error))?;
     Ok(target.about(text))
   }
 
   async fn correct_message(&self, args: CorrectMessageArgs) -> AboutResult {
     let replacement = args.text.filter(|text| !text.trim().is_empty());
-    if replacement.as_deref().is_some_and(voice::reports_on_person) {
+    let retraction = args.retraction.filter(|text| !text.trim().is_empty());
+    if [&replacement, &retraction]
+      .into_iter()
+      .flatten()
+      .any(|text| voice::reports_on_person(text))
+    {
       return Err(NOT_SENT_REPORT.to_owned());
     }
     let target = self.target(&args.agent).await?;
     let address = target.address.as_str();
     let who = target.label.as_str();
-    let terminal = self.hc.get(address).await.map_err(|error| failed(&error))?;
+    let terminal = self.hc.get(address).await.map_err(|error| {
+      target.noted(format!(
+        "No key pressed or correction sent: {who} could not be looked up. {}",
+        failed(&error)
+      ))
+    })?;
     if !reports_status(&terminal) {
       return Err(target.noted(format!(
         "No key pressed or correction sent: {who} does not report agent status."
@@ -1061,15 +1117,10 @@ impl Agents {
           self
             .send_prompt(address, terminal.created_ms, text, None)
             .await
-            .map_err(|error| {
-              target.noted(format!(
-                "{removed}The correction was not sent to {who}. {}",
-                failed(&error)
-              ))
-            })?;
+            .map_err(|error| target.noted(format!("{removed}{}", send_failed(who, "The correction", &error))))?;
           let result = format!(
-            "{removed}Sent the corrected prompt to {who}. \
-             It waits behind the work in progress. The running work was not interrupted."
+            "{removed}Sent the corrected prompt to {who}. The running work was not interrupted, so the prompt may \
+             wait behind it."
           );
           return Ok(target.about(result));
         }
@@ -1098,54 +1149,62 @@ impl Agents {
       let result = format!("{removed}{turn} in {who}. Nothing was sent. Nothing the agent already changed was undone.");
       return Ok(target.about(result));
     };
-    let marked = format!("{CORRECTION_PREFIX}{text}");
+    let marked = format!("{} {text}", retraction.as_deref().map_or(RETRACTION, str::trim));
     if let Err(error) = self.send_prompt(address, terminal.created_ms, marked, None).await {
-      return Err(target.noted(format!(
-        "{removed}{turn}. The correction was not sent to {who}. {}",
-        failed(&error)
-      )));
+      let failure = send_failed(who, "The correction", &error);
+      return Err(target.noted(format!("{removed}{turn}. {failure}")));
     }
     let text = format!("{removed}{turn}. Sent the correction to {who}. Nothing the agent already changed was undone.");
     Ok(target.about(text))
   }
 
+  /// Types `text` into `target`. Says that the agent started on it only when herdr-core saw that, and an error says
+  /// whether the text was refused or may have arrived.
   async fn send_to(&self, target: &Target, text: String, wait_seconds: Option<u32>) -> ToolResult {
     let agent = target.address.as_str();
     let who = target.label.as_str();
+    let send_error = |error: HcError| send_failed(who, "The message", &error);
     let Some(wait) = wait_seconds.map(|seconds| seconds_capped(seconds, MAX_WAIT_SECONDS)) else {
-      self
+      let sent = self
         .send_prompt(agent, target.created_ms, text, None)
         .await
-        .map_err(|error| failed(&error))?;
+        .map_err(send_error)?;
+      let progress = if target.mention.state == "working" {
+        "It was already working, so the message may wait behind that work."
+      } else if sent.started == Some(true) {
+        "It started on it."
+      } else {
+        "Nothing confirms yet that it started on it."
+      };
       return Ok(format!(
-        "Sent to {who}. It works on it now; check on it later only when the person asks, or when you need its answer \
-         to carry on."
+        "Sent to {who}. {progress} Check on it later only when the person asks, or when you need its answer to carry \
+         on."
       ));
     };
+    let not_sent = |error: HcError| format!("The message was not sent to {who}. {}", failed(&error));
     let started_at = Instant::now();
-    let terminal = self.hc.get(agent).await.map_err(|error| failed(&error))?;
+    let terminal = self.hc.get(agent).await.map_err(not_sent)?;
     if reports_status(&terminal) {
       let sent = self
         .send_prompt(agent, terminal.created_ms, text, Some(wait))
         .await
-        .map_err(|error| failed(&error))?;
+        .map_err(send_error)?;
       let summary = sent.wait.map_or_else(
-        || format!("{} took the message.", capitalized(who)),
+        || format!("Nothing confirms yet that {who} started on it."),
         |waited| wait_summary(who, &waited, wait),
       );
       return Ok(self.with_tail(agent, format!("Sent. {summary}")).await);
     }
-    let before = self.visible_screen(agent).await.map_err(|error| failed(&error))?;
+    let before = self.visible_screen(agent).await.map_err(not_sent)?;
     self
       .send_prompt(agent, terminal.created_ms, text, None)
       .await
-      .map_err(|error| failed(&error))?;
+      .map_err(send_error)?;
     let remaining = wait.saturating_sub(started_at.elapsed());
-    let settled = self
-      .settle(agent, remaining, Some(before))
-      .await
-      .map_err(|error| failed(&error))?;
-    let summary = self.quiet_summary(who, &settled, remaining, true);
+    let summary = match self.settle(agent, remaining, Some(before)).await {
+      Ok(settled) => self.quiet_summary(who, &settled, remaining, true),
+      Err(error) => format!("What {who} did next could not be checked: {}.", failed(&error)),
+    };
     Ok(self.with_tail(agent, format!("Sent. {summary}")).await)
   }
 
@@ -1263,6 +1322,12 @@ impl Agents {
   async fn stop_agent(&self, args: AgentArgs) -> ToolResult {
     let target = self.target(&args.agent).await?;
     let terminal = self.hc.kill(&target.address).await.map_err(|error| failed(&error))?;
+    if terminal.state == "live" {
+      return Err(target.noted(format!(
+        "Tried to end {}, but it is still running. Tell the person, and do not try again unless they ask.",
+        target.label
+      )));
+    }
     let end = terminal
       .exit_code
       .map_or_else(String::new, |code| format!(" (exit {code})"));
@@ -1270,60 +1335,68 @@ impl Agents {
     Ok(target.noted(text))
   }
 
-  /// The live terminal `query` names: a handle or name as given; else, as heard, an agent's name or a project
-  /// (closest match; a project needs one agent, or the candidates are listed); else a handle herdr-core knows (an
-  /// exited terminal); else words of one agent's session title.
+  /// The terminal `query` names. A handle comes first and is the only way to a terminal that is not an agent. Any
+  /// other text is matched among the agents: a name or project as given, else the one clearly closest as heard or
+  /// words of a session title, else an exited terminal's name. When several agents fit, the error lists them.
   async fn target(&self, query: &str) -> Result<Target, String> {
     let query = query.trim();
     let terminals = self.hc.list(false).await.map_err(|error| failed(&error))?;
-    if let Some(terminal) = terminals
-      .iter()
-      .find(|terminal| terminal.address == query || terminal.name.as_deref() == Some(query))
-    {
+    if let Some(terminal) = terminals.iter().find(|terminal| terminal.address == query) {
       return Ok(Target::of(terminal, None));
     }
-    // Names are looked up among agents only: a shell named like a project is never the answer.
-    let terminals: Vec<Terminal> = terminals.into_iter().filter(reports_status).collect();
-    let projects: Vec<String> = terminals.iter().map(overview::project_of).collect();
-    let mut known: Vec<&str> = terminals
-      .iter()
-      .filter_map(|terminal| terminal.name.as_deref())
-      .collect();
+    let (agents, others): (Vec<Terminal>, Vec<Terminal>) = terminals.into_iter().partition(reports_status);
+    let projects: Vec<String> = agents.iter().map(overview::project_of).collect();
+    let mut known: Vec<&str> = agents.iter().filter_map(|agent| agent.name.as_deref()).collect();
     known.extend(projects.iter().map(String::as_str));
-    let (name, note) = match names::best(query, &known) {
-      NameMatch::Same(name) => (name, None),
-      NameMatch::Close(name) => (name, Some(format!("Matched \"{name}\" for \"{query}\"."))),
-      NameMatch::Several(candidates) => {
-        return Err(format!(
-          "\"{query}\" could be {}. Ask the person which one they mean.",
-          candidates.join(" or ")
-        ));
+    let matched = names::best(query, &known);
+    if let NameMatch::Same(name) = matched {
+      return only_one(name, &called(&agents, name), None);
+    }
+    let titled = by_title(&agents, query);
+    // Neither a handle that is gone nor the name of a shell is a misheard agent.
+    let handle = is_handle(query);
+    let shell = others.iter().any(|terminal| {
+      terminal
+        .name
+        .as_deref()
+        .is_some_and(|name| name.eq_ignore_ascii_case(query))
+    });
+    match matched {
+      NameMatch::Close(name) if !handle && (!shell || !titled.is_empty()) => {
+        let mut found = called(&agents, name);
+        let close = found.len();
+        for agent in titled {
+          if !found.iter().any(|seen| seen.address == agent.address) {
+            found.push(agent);
+          }
+        }
+        let asked = if found.len() > close { query } else { name };
+        only_one(asked, &found, Some(format!("Matched \"{name}\" for \"{query}\".")))
       }
-      NameMatch::Nothing => {
+      NameMatch::Several(candidates) if !handle => Err(format!(
+        "\"{query}\" could be {}. Ask the person which one they mean.",
+        candidates.join(" or ")
+      )),
+      _ => {
+        // herdr-core looks names up too: take only this very handle, or an exited terminal, which gets no input.
         if !query.contains(char::is_whitespace)
           && let Ok(terminal) = self.hc.get(query).await
+          && (terminal.address == query || (titled.is_empty() && terminal.state != "live"))
         {
           return Ok(Target::of(&terminal, None));
         }
-        return by_title(&terminals, query).map_err(|several| several.unwrap_or_else(|| unknown_name(query, &known)));
+        if !titled.is_empty() {
+          return only_one(query, &titled, None);
+        }
+        let mut text = unknown_name(query, &known);
+        if shell {
+          text.push_str(
+            " A terminal that is not an agent has this name: only if the person means that terminal, pass its handle \
+             from list_agents.",
+          );
+        }
+        Err(text)
       }
-    };
-    if let Some(terminal) = terminals.iter().find(|terminal| terminal.name.as_deref() == Some(name)) {
-      return Ok(Target::of(terminal, note));
-    }
-    let in_project: Vec<&Terminal> = terminals
-      .iter()
-      .filter(|terminal| overview::project_of(terminal) == name)
-      .collect();
-    let agents: Vec<&Terminal> = in_project
-      .iter()
-      .copied()
-      .filter(|terminal| reports_status(terminal))
-      .collect();
-    let candidates = if agents.is_empty() { in_project } else { agents };
-    match candidates.as_slice() {
-      [one] => Ok(Target::of(one, note)),
-      several => Err(several_agents(name, several)),
     }
   }
 
@@ -1564,13 +1637,9 @@ fn in_front_paragraph(agent: &Mention, excerpt: Option<&str>) -> String {
     let _ = write!(text, " {}: \"{excerpt}\"", overview::SCREEN_LABEL);
   }
   text.push_str(
-    " A request that names no agent or project, and that nothing earlier in this conversation ties to another \
-     agent, is most likely about this one: use it without making the person name it. In doubt, confirm before acting: \
-     unless the request plainly fits what this agent is doing (from visible terminal text, never from its session \
-     title), read it with read_agent and compare; when the request does not fit what it is working on, or is still \
-     unclear, ask which agent the person means, offering this one by its project and what it last did, before \
-     sending to, interrupting, or stopping any agent. A request that names another agent or project, or is about all \
-     agents (checking them, what is new), is not about this one. Its handle is for tool calls only.",
+    " Use this context for an explicit reference to the agent in front. Keep the agent the person named or was \
+     discussing even if focus moved. If the intended agent is unclear, ask which one they mean before acting. \
+     The session title names the session, not the work. The handle is for tool calls only.",
   );
   text
 }
@@ -1702,22 +1771,55 @@ fn workers(terminals: &[Terminal]) -> Vec<Worker> {
     .collect()
 }
 
-/// The agent whose session title contains `query` (four characters or more). `Err(None)` when none does, the
-/// candidates when several do.
-fn by_title(terminals: &[Terminal], query: &str) -> Result<Target, Option<String>> {
+/// The agents whose name or project is exactly `name`.
+fn called<'a>(agents: &'a [Terminal], name: &str) -> Vec<&'a Terminal> {
+  agents
+    .iter()
+    .filter(|agent| agent.name.as_deref() == Some(name) || overview::project_of(agent) == name)
+    .collect()
+}
+
+/// The one agent in `found`, else the text that asks which of them `query` means.
+fn only_one(query: &str, found: &[&Terminal], note: Option<String>) -> Result<Target, String> {
+  match found {
+    [one] => Ok(Target::of(one, note)),
+    several => Err(several_agents(query, several)),
+  }
+}
+
+/// Whether `text` has the form of a herdr-core address: `t17k` or `machine/t7`, whose ids have a digit and no vowels.
+fn is_handle(text: &str) -> bool {
+  let last = text.rsplit_once('/').map_or(text, |(_, last)| last);
+  last.strip_prefix('t').is_some_and(|id| {
+    id.contains(|c: char| c.is_ascii_digit())
+      && id
+        .chars()
+        .all(|c| c.is_ascii_digit() || (c.is_ascii_lowercase() && !matches!(c, 'a' | 'e' | 'i' | 'o' | 'u')))
+  })
+}
+
+/// The agents whose session title contains `query` (four characters or more).
+fn by_title<'a>(agents: &'a [Terminal], query: &str) -> Vec<&'a Terminal> {
   let needle = query.to_lowercase();
-  let found: Vec<&Terminal> = if needle.chars().count() < 4 {
-    Vec::new()
+  if needle.chars().count() < 4 {
+    return Vec::new();
+  }
+  agents
+    .iter()
+    .filter(|agent| overview::tidy_title(&agent.title).to_lowercase().contains(&needle))
+    .collect()
+}
+
+/// The answer to a send that failed: `what` was refused before anything was typed, or it may have arrived.
+fn send_failed(who: &str, what: &str, error: &HcError) -> String {
+  let why = failed(error);
+  if error.is_refusal() {
+    format!("{what} was not sent to {who}. {why}")
   } else {
-    terminals
-      .iter()
-      .filter(|terminal| overview::tidy_title(&terminal.title).to_lowercase().contains(&needle))
-      .collect()
-  };
-  match found.as_slice() {
-    [one] => Ok(Target::of(one, None)),
-    [] => Err(None),
-    several => Err(Some(several_agents(query, several))),
+    format!(
+      "{what} may or may not have reached {who}: {why}. Tell the person, and do not send it again unless they ask. \
+       read_agent can show whether it arrived."
+    )
   }
 }
 
@@ -1765,7 +1867,10 @@ fn wait_summary(agent: &str, waited: &WaitResult, timeout: Duration) -> String {
       timeout.as_secs()
     ),
     ("not_started", _) => {
-      format!("{who} has not started on the message yet (status {status}); read its screen before sending again.")
+      format!(
+        "{who} has not started on the message yet (status {status}); read its screen to see why, and do not send it \
+         again unless the person asks."
+      )
     }
     _ if status == "blocked" => format!("{who} is blocked: it needs a person. Read its screen and ask the person."),
     _ if waited.ended => format!("{who} stopped working; its status is {status}."),

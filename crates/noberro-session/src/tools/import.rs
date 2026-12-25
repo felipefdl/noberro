@@ -248,7 +248,8 @@ mod tests {
         "home": {"type": "http", "url": "http://10.0.0.2:8123/mcp", "headers": {"Authorization": " Bearer t "}},
         "files": {"command": "files-mcp", "args": ["--root", "/tmp"], "env": {"LEVEL": "2"},
                   "enabled": true, "all_tools": true, "enabled_tools": ["read"]},
-        "docs": {"transport": "streamable-http", "url": "https://docs.example.com/mcp"}
+        "docs": {"transport": "streamable-http", "url": "https://docs.example.com/mcp",
+                 "route": "provider", "enabled_tools": ["read"], "hosted_approved": ["read"]}
       }}"#,
     )
     .unwrap();
@@ -263,6 +264,7 @@ mod tests {
       assert!(!server.config.enabled);
       assert!(!server.config.all_tools);
       assert_eq!(server.config.enabled_tools, Vec::<String>::new());
+      assert_eq!(server.config.hosted_approved, Vec::<String>::new());
     }
     let home = &imported.servers[2];
     assert_eq!(home.config.headers, ["Authorization"]);

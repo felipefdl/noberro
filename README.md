@@ -21,12 +21,13 @@ Noberro lives in your Mac's menu bar. Ask it to check your coding agents, start 
 - **Menu bar app.** Talk with `Ctrl+Alt+Space`. The floating panel has microphone and end-call buttons. Drag its top row to move it, or point at the row and click the small mark at its left edge to minimize it to the orb. The menu also offers Brief me, Agent notifications, the provider, and Settings.
 - **Chat.** The menu shows the number of unread agent updates next to **Chat**. Open Chat from the menu, press `Ctrl+Alt+C`, or click the chat bubble to jump to the first unread update and clear the count. Click **Talk** at the top to start voice. Close Chat or press Escape to collapse it without losing your draft or ending voice.
 - **Mini mode.** Choose **Minimize to orb** from Chat's **⋯** menu or the menu bar. Drag the orb anywhere. Click it to start or end voice, or click the small button at its edge to return to the floating panel. Its wave has the panel's colors. A crossed-out microphone replaces the wave while you are muted, and a pause mark while the connection rests. Captions appear below the orb and disappear after a pause. Right-click the orb for **Expand to panel**, **Open Chat**, **Mute microphone**, and the other menu bar actions. The menu bar also offers **Expand to panel** while the orb is showing. Set **Toggle orb** in **Settings → Shortcuts** to switch between the floating panel and the orb.
-- **Sees the screen.** On request, Noberro looks at the window in front (`look_at_screen`) or hands a screenshot to an agent (`show_screen_to_agent`).
+- **Sees the screen on request.** Noberro checks your current words before looking at the window in front (`look_at_screen`) or handing a screenshot to an agent (`show_screen_to_agent`). Asking it to look doesn't give it permission to send the picture.
 - **Starts and steers agents.** Starts a template or a command line in a tab of the [Herdr desktop app](https://github.com/herdrdev/herdr-app), types tasks into running agents, interrupts or stops them.
+- **Personal instructions.** Use **Settings > Instructions > Conversation** to set tone, detail and terminology. Your preferences apply alongside Noberro's built-in rules, at the next pause in voice or your next message in Chat. If you saved a copy of the old built-in prompt, the editor keeps it for review. Replace it with just your preferences to use them again.
 - **Catch-ups.** Brief me speaks where your agents stand. Change what it covers, and in what order, in **Settings > Instructions > Catch-up**.
 - **Agent notifications.** Turn this on in the menu or by voice for updates when any agent needs input, fails, or finishes a turn. During voice, Noberro waits for six seconds of quiet. Outside voice, you get a notification and a summary in Chat by default. In **Settings > Agents > When voice is off**, you can choose speech instead, or both. Click a notification to open Chat, **Show agent** to switch to that terminal, or **Talk** to discuss the update. Turning notifications off never ends a call.
-- **Timed checks.** Ask "Check the billing agent in five minutes" or "Check the build every ten minutes until it passes." Each check reads that agent's current status and visible output. The assistant can schedule the same check again without announcing routine progress. A new timer replaces the previous one for that terminal. Ask to cancel it, close the agent, or start a new conversation to stop it. Timers survive hanging up, not quitting Noberro.
-- **Two voice providers.** xAI or OpenAI, each with its own key, model, voice, and options. Switch from the menu.
+- **Timed checks.** Ask "Check the billing agent in five minutes" or "Check the build every ten minutes until it passes." Each check reads that agent's current status and visible output. Checks repeat only when requested. A new timer replaces the previous one for that terminal. Ask to cancel it, close the agent, or start a new conversation to stop it. Timers survive hanging up, not quitting Noberro.
+- **Two voice providers.** xAI and OpenAI each have their own key, model, voice and options. Both use context to tell when you're talking to Noberro. You don't need a wake word. The provider still receives microphone audio while you're talking to someone else. Mute for privacy.
 - **No billing for silence.** With xAI, which bills a voice session by its duration, the connection rests after 20 seconds in which nobody spoke and comes back at your next word, with what was said so far. The panel shows the time, an estimated cost, and how much context the model holds.
 - **Connectors.** Add your own MCP servers over Streamable HTTP or stdio in **Settings > Connectors**. New and imported connectors and their tools start off. Turn on the connector and only the tools you need.
 - **Updates itself.** The latest published release installs in the background, then the menu offers **Restart to update to \<version\>**. To check right away, use **Check for updates** in **Settings > About**.
@@ -133,7 +134,7 @@ Choose **Tools** in **Settings > External apps**. Reconnect clients that cache t
 
 Direct calls skip Noberro's model and personal instructions and stay out of Chat. Agent work is asynchronous: start or send, then wait or read later. Agents started through Noberro live in the Herdr window and keep running after Noberro exits.
 
-Timed checks belong to the shared conversation. You can request them through `ask_noberro`, by voice, or in Chat. The assistant uses `set_timer(agent, minutes, reason)` and `cancel_timer(agent)`. The reason includes any condition for checking again. These aren't direct MCP tools.
+Timed checks belong to the shared conversation. You can request them through `ask_noberro`, by voice, or in Chat. The assistant uses `set_timer(agent, minutes, reason, repeat)` and `cancel_timer(agent)`. `repeat` defaults to false. The reason includes any condition for stopping. These aren't direct MCP tools.
 
 Agent reads and background summaries send visible terminal text to the model, including the input area. Autocomplete suggestions, placeholders, and unsent drafts look like ordinary text. Noberro asks the model to ignore them in summaries. You can still ask it to read what's in the input area.
 
@@ -148,13 +149,13 @@ If you correct a prompt you already sent, Noberro sends the replacement to the o
 | `list_agents` | Live terminals, including shells: project, name, status (`working`, `blocked`, `done`, `idle`, `error`, `none`, `finished`), program, folder, session title, and a handle. `all` adds the ones that exited. | yes |
 | `list_templates` | hc templates: ready-made agent roles by name and description. | yes |
 | `start_agent` | Starts a template or command line in a Herdr tab, with an optional first task, project name or folder (`cwd`), and tab name. | |
-| `send_message` | Types a message into an agent, and with `wait_seconds` (up to 50) waits for the turn to end. `agent` takes a project, a name, words of the session title, or a handle. | |
-| `correct_message` | Takes back a sent prompt. Pass the complete new request in `text` or omit it for no replacement. Wrong agent? Omit `text` there, then use `send_message` for the right agent. If the prompt was not the last message sent to that agent, pass `earlier=true` and include everything that still applies from later messages in `text`. This removes the last message if queued, then stops the running turn. Otherwise, removing the last message from the queue leaves the running turn alone. With no queue, either mode stops a running turn. Refuses if it cannot identify the queued message. Never undoes changes. Only if the person asks to undo finished work, make that a new request with `send_message`. | |
+| `send_message` | Types a message into an agent. `agent` takes a project, name, words of the session title or handle. A shell requires its exact handle. Delivery alone doesn't mean work started. `wait_seconds` (up to 50) waits for the turn to end. | |
+| `correct_message` | Takes back a sent prompt. Pass the complete replacement in `text` or omit it for none. `retraction` supplies the take-back sentence in the agent's language when sending a replacement after delivery. Wrong agent? Retract there, then use `send_message` for the right agent. For an older prompt, set `earlier=true` and include everything still needed from later messages. This removes the last message if queued, then stops the running turn. Otherwise, removing the last queued message leaves the running turn alone. With no queue, either mode stops a running turn. Refuses if it cannot identify the queued message. Never undoes changes. | |
 | `wait_agent` | Waits up to 50 seconds for an agent to stop working and says whether it did. | |
 | `interrupt_agent` | Presses the stop key to try to cancel the current turn and reports what happened. The program may exit, keep working, or give no indication either way. | |
-| `stop_agent` | Ends the agent's program. | |
-| `ignore_agents` | Hides agents, or every agent in a project, from `check_agents` until they change, or with `until: "forever"` until shown again. | yes |
-| `unignore_agents` | Shows ignored agents again. | yes |
+| `stop_agent` | Asks the agent's program to exit and reports whether it stopped. | |
+| `ignore_agents` | Hides agents or a project from checks and notifications across apps, until they change or, with `until: "forever"`, until shown again. An exact name wins. A partial project name must be unambiguous. | yes |
+| `unignore_agents` | Shows ignored agents again, using the same name matching. | yes |
 | `watch_agents` | A long poll: returns as soon as an agent finishes, becomes blocked, or hits an error, or after `wait_seconds` (up to 50). The cursor carries the state, so the server keeps nothing per client. | yes |
 
 `check_agents` keeps what it reported and which agents are ignored in `noberro/state.json` under the per-user state folder. Deleting it only means the next check reports every agent again.
@@ -209,6 +210,7 @@ Settings in the menu bar app writes `noberro/config.toml` in the per-user config
 ```toml
 provider = "xai"                 # or "openai"
 hotkey = "Ctrl+Alt+Space"
+instructions = "Use short answers." # optional preferences for voice and Chat
 
 [app]
 agent_delivery = "notifications" # outside voice: notifications, speech, or both
@@ -244,16 +246,18 @@ label = "docs"
 url = "https://mcp.example.com/mcp"
 headers = ["Authorization"]      # values live in the keychain
 enabled = false                  # turn on the connector separately from its tools
-enabled_tools = []               # tool names to share when this computer connects
-all_tools = false                # share every tool, including new ones
+enabled_tools = []               # tool names to share
+hosted_approved = []             # with route = "provider", selected tools approved to run automatically
+all_tools = false                # share every tool, including new ones, on This Mac only
 ```
 
-- **Connectors.** Choose **This Mac** to select individual tools after **Test connection**. **Voice provider** requires **All tools** because the provider connects to the whole server. If you used `disabled_tools`, select the tools you want to keep using in **Settings > Connectors**.
+- **Connectors.** Choose **Test connection** and select individual tools. With **Voice provider**, approve the tools the provider may run automatically. Tools that can change things or lack a read-only declaration need confirmation when you enable them. Old **All tools** selections don't grant access through a provider. Review them in **Settings > Connectors**. On **This Mac**, an interrupted call is retried only if the server marked it read-only. Check an unknown outcome before repeating the action.
+- **Language.** For Grok transcription use a region for Portuguese (`pt-BR` or `pt-PT`) and Spanish (`es-MX` or `es-ES`). A language without a supported hint can still guide replies while Grok detects speech.
 - **Providers.** A switch from the menu or Settings is saved as `provider` and applies to the next conversation; the command has no switch, so set `provider` in the file. Settings plays a sample of each voice.
 - **Speaking speed.** Set the pace in Settings > Voice or on a paired device. xAI applies the multiplier directly. GPT-Live treats it as a request. It can slow down, but settings above 1x may make little difference. Changes take effect at the next quiet moment.
 - **Reasoning.** xAI always uses high reasoning effort for voice and chat. For OpenAI, **Backend reasoning effort** in Settings > Voice affects both voice and chat. On selects high effort. Off (the default) selects low or none, depending on the backend model.
 - **Projects.** In Settings > Projects, add the folders that contain your Git projects. Noberro looks only at direct subfolders with a `.git` directory or file, so linked worktrees count too. For example, add `~/Projects/studio` to say "Start an agent in billing" for `~/Projects/studio/billing`, even if it's not open in Herdr. If two projects match, Noberro asks which one you mean. Removing a folder from the list leaves its files alone.
-- **Logs.** The menu bar app writes one log per launch to `~/Library/Logs/noberro/` and keeps them 90 days. **Debug logs** in Settings (`[app] debug_logs`) records each conversation in detail. Audio, API keys, the MCP token, and MCP headers never go to a log.
+- **Logs.** The menu bar app writes one log per launch to `~/Library/Logs/noberro/` and keeps them 90 days. Look for `voice admission` to see why speech was accepted, held or ignored, and `speech review` for decisions during pending work. Logs can contain accepted conversations and tool results. **Debug logs** in Settings (`[app] debug_logs`) adds wire details. Treat logs as private. Noberro omits audio, API keys, the MCP token and MCP headers.
 
 ## Security
 
@@ -265,7 +269,7 @@ A client that holds the MCP token can use the tools you share on this computer, 
 - read the screen and history of any hc terminal, which can contain code, file contents, and secrets that were printed;
 - interrupt or stop any hc terminal.
 
-Only connect apps you trust. **Ask Noberro only** hides the direct tools but still lets Noberro act on a request. With both routes enabled, the guide tells clients when to bypass the model, but it cannot enforce that choice. Treat the token like a password for your account. `--read-only` and the app's **Read only** setting exclude `ask_noberro` from their respective endpoints and limit clients to listing and reading. Screens can still show secrets.
+Only connect apps you trust. **Ask Noberro only** hides the direct tools but still lets Noberro act on a request. With both routes enabled, the guide tells clients when to bypass the model, but it cannot enforce that choice. Treat the token like a password for your account. `--read-only` and the app's **Read only** setting exclude `ask_noberro` and prevent clients from controlling terminals. Clients can still list and read terminals and change the shared ignore list. Screens can still show secrets.
 
 The HTTP server has no TLS: requests, the token, and screen text travel unencrypted. On `127.0.0.1` that traffic stays on this computer. With `--bind 0.0.0.0`, anyone who can see the network traffic can read the token and use it, so bind a LAN address only on a network you trust, or put the server behind a VPN or a TLS proxy. Clients that cannot send a header put the token in the URL path, where proxies and client logs may record it; prefer the header form where the client supports it. If the token leaks, run `noberro token rotate` and set up each client again.
 

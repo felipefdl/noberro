@@ -10,6 +10,7 @@
 //! - `shown`: the id of the space the window shows, where `tab.new` without `space` goes.
 //! - `terminal` ("t9"): the address the next started terminal gets; null: the tab gets none.
 //! - `reply_terminal` (true): `tab.new` and `space.new` name the terminal in their reply; false: only `ls` has it.
+//! - `do_breaks` (false): `do` fails without an answer, so the caller cannot know what it did.
 
 #![allow(
   clippy::indexing_slicing,
@@ -59,6 +60,10 @@ fn main() -> io::Result<()> {
     Some(_) if !open => json!({"error": "no Herdr window is open"}),
     Some("status") => json!({"space": state.get("shown"), "overlays": []}),
     Some("ls") => json!({"spaces": state.get("spaces").cloned().unwrap_or_else(|| json!([]))}),
+    Some("do") if state.get("do_breaks").and_then(Value::as_bool) == Some(true) => {
+      writeln!(io::stderr(), "lost the window")?;
+      std::process::exit(1);
+    }
     Some("do") => {
       let with = call["with"].clone();
       match args.get(1).map(String::as_str) {

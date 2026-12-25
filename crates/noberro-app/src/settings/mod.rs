@@ -169,21 +169,23 @@ impl SettingsView {
     view.load_token(cx);
     view.focus(focus, window, cx);
     // Closing does not blur the focused field: save what it holds. The keychain write runs on tokio, so it finishes
-    // after the window is gone.
+    // after the window is gone. Instructions that could not be saved keep the window open.
     let this = cx.weak_entity();
-    window.on_window_should_close(cx, move |_, cx| {
-      let _ = this.update(cx, |view, cx| {
-        view.stop_sample(cx);
-        view.commit_key(cx);
-        view.commit_language(cx);
-        view.commit_bind(cx);
-        view.commit_hc(cx);
-        view.commit_program(None, cx);
-        view.commit_vision(cx);
-        view.commit_instructions(cx);
-        view.commit_host(None, cx);
-      });
-      true
+    window.on_window_should_close(cx, move |window, cx| {
+      this
+        .update(cx, |view, cx| {
+          view.stop_sample(cx);
+          view.commit_key(cx);
+          view.commit_language(window, cx);
+          view.commit_bind(cx);
+          view.commit_hc(cx);
+          view.commit_program(None, cx);
+          view.commit_vision(cx);
+          view.commit_instructions(cx);
+          view.commit_host(None, cx);
+          view.may_close(window, cx)
+        })
+        .unwrap_or(true)
     });
     view
   }
@@ -206,7 +208,7 @@ impl SettingsView {
     let config = self.model.read(cx).config().clone();
     self.sync_general(&config, window, cx);
     self.sync_agents(&config, window, cx);
-    self.sync_instructions(&config, window, cx);
+    self.sync_instructions(window, cx);
     self.sync_pairing(cx);
     self.sync_audio(cx);
     cx.notify();

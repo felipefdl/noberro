@@ -67,6 +67,22 @@ pub struct Placed {
   pub space: String,
 }
 
+/// Why [`Window::start`] has no agent to show, as a clause.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartError {
+  /// Nothing was started.
+  NotStarted(String),
+  /// The window was asked to start it, and whether it did is unknown.
+  Unknown(String),
+}
+
+/// Why a `herdr-app` call failed.
+struct Failure {
+  text: String,
+  /// The command never ran, or the window answered with an error: it did nothing.
+  refused: bool,
+}
+
 /// A space the window lists on this computer.
 struct Space {
   id: String,
@@ -103,22 +119,32 @@ impl Window {
   /// Runs `herdr-app args…`, waiting up to `timeout`: its JSON output (null when it printed none). The error is a
   /// sentence: the command is missing, took too long, failed, or answered with an `error`.
   pub async fn run(&self, args: &[&str], timeout: Duration) -> Result<Value, String> {
+    self.request(args, timeout).await.map_err(|failure| failure.text)
+  }
+
+  async fn request(&self, args: &[&str], timeout: Duration) -> Result<Value, Failure> {
+    let failure = |refused: bool, text: String| Failure { text, refused };
     let mut command = self.command();
     command.args(args).stdout(Stdio::piped()).kill_on_drop(true);
     let what = args.get(..2).unwrap_or(args).join(" ");
     let output = match tokio::time::timeout(timeout, command.output()).await {
       Ok(Ok(output)) => output,
-      Ok(Err(error)) => return Err(format!("{} is not available: {error}", self.program)),
-      Err(_) => return Err(format!("the Herdr window took too long to answer `{what}`")),
+      Ok(Err(error)) => return Err(failure(true, format!("{} is not available: {error}", self.program))),
+      Err(_) => {
+        return Err(failure(
+          false,
+          format!("the Herdr window took too long to answer `{what}`"),
+        ));
+      }
     };
     let reply: Option<Value> = serde_json::from_slice(&output.stdout).ok();
     if let Some(error) = reply.as_ref().and_then(|reply| reply.get("error")) {
       let error = error.as_str().map_or_else(|| error.to_string(), str::to_owned);
-      return Err(format!("the Herdr window refused `{what}`: {error}"));
+      return Err(failure(true, format!("the Herdr window refused `{what}`: {error}")));
     }
     if !output.status.success() {
       let stderr = String::from_utf8_lossy(&output.stderr);
-      return Err(format!("`{what}` failed: {}", stderr.trim()));
+      return Err(failure(false, format!("`{what}` failed: {}", stderr.trim())));
     }
     Ok(reply.unwrap_or(Value::Null))
   }
@@ -137,11 +163,11 @@ impl Window {
   }
 
   /// Starts `place.argv` in a new tab of the window and shows it, opening the window first when none is open. Each
-  /// wait (the window opening, each call, the terminal appearing) is bounded by `bound`. The error says why nothing
-  /// was started, or that the window made a tab whose terminal never appeared.
-  pub async fn start(&self, place: &Place<'_>, bound: Duration) -> Result<Placed, String> {
-    self.open(bound).await?;
-    let spaces = spaces(&self.run(&["ls"], bound).await?);
+  /// wait (the window opening, each call, the terminal appearing) is bounded by `bound`. The error tells a start that
+  /// did not happen from one that may have.
+  pub async fn start(&self, place: &Place<'_>, bound: Duration) -> Result<Placed, StartError> {
+    self.open(bound).await.map_err(StartError::NotStarted)?;
+    let spaces = spaces(&self.run(&["ls"], bound).await.map_err(StartError::NotStarted)?);
     let folder = place.folder;
     let (command, place_args, space) = space_for(&spaces, place.workers, folder).await.map_or_else(
       || {
@@ -163,7 +189,16 @@ impl Window {
     if let (Some(args), Value::Object(place_args)) = (args.as_object_mut(), place_args) {
       args.extend(place_args);
     }
-    let reply = self.act(command, &args, bound).await?;
+    let reply = self
+      .request(&["do", command, &args.to_string()], bound)
+      .await
+      .map_err(|failure| {
+        if failure.refused {
+          StartError::NotStarted(failure.text)
+        } else {
+          StartError::Unknown(failure.text)
+        }
+      })?;
     let text = |key: &str| reply.get(key).and_then(Value::as_str).map(str::to_owned);
     let tab = text("tab");
     let mut terminal = text("terminal");
@@ -180,10 +215,10 @@ impl Window {
       }
     }
     let terminal = terminal.ok_or_else(|| {
-      format!(
+      StartError::Unknown(format!(
         "the Herdr window made a tab for it, but no terminal appeared in that tab within {}s",
         bound.as_secs_f64()
-      )
+      ))
     })?;
     Ok(Placed { terminal, space })
   }

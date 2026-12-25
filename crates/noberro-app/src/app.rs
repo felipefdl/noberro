@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 use gpui_kit::{AppContext as _, Context, Entity, Task};
 use noberro_remote::{SpeedError, SpeedState, TailcatStatus};
 use noberro_session::config::{AgentDelivery, Speed};
-use noberro_session::{Config, Phase, SessionEvent, provider};
+use noberro_session::{Config, ConfigError, Phase, SessionEvent, provider};
 use tokio::sync::mpsc;
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
@@ -40,10 +40,7 @@ pub struct AppModel {
   config: Config,
   /// The settings the session, the shortcut, the endpoint, and the panel run with.
   applied: Config,
-  config_path: PathBuf,
-  /// The config file was read, so saving it loses nothing. Off while the file does not parse.
-  writable: bool,
-  config_stamp: Option<SystemTime>,
+  file: ConfigFile,
   state: Entity<AppState>,
   hud: Entity<Hud>,
   draft: Entity<chat::Draft>,
@@ -81,11 +78,13 @@ impl AppModel {
     let model = cx.weak_entity();
     let hud = cx.new(|_| Hud::new(state.clone(), model));
     let mut model = Self {
-      config_stamp: modified(&config_path),
+      file: ConfigFile {
+        stamp: modified(&config_path),
+        path: config_path,
+        writable: load_error.is_none(),
+      },
       applied: config.clone(),
       config,
-      config_path,
-      writable: load_error.is_none(),
       state,
       hud,
       draft: cx.new(|_| chat::Draft::default()),
@@ -142,7 +141,7 @@ impl AppModel {
     self.tasks.push(cx.spawn(async move |this, cx| {
       loop {
         cx.background_executor().timer(CONFIG_POLL).await;
-        if this.update(cx, Self::check_config_file).is_err() {
+        if this.update(cx, Self::follow_file).is_err() {
           return;
         }
       }
@@ -154,10 +153,17 @@ impl AppModel {
     &self.config
   }
 
-  /// Changes the settings with `edit`, then saves and applies them.
+  /// Changes the settings with `edit`, then saves and applies them. Edits made to the file since it was last read are
+  /// picked up first, so saving writes `edit` over them and nothing else.
   pub fn edit(&mut self, edit: impl FnOnce(&mut Config), cx: &mut Context<Self>) {
+    self.follow_file(cx);
     edit(&mut self.config);
     self.commit(true, cx);
+  }
+
+  /// The settings file can be saved to. Off while it has an error, so its text is never replaced.
+  pub const fn writable(&self) -> bool {
+    self.file.writable
   }
 
   /// The session's helpers on tokio.
@@ -361,6 +367,7 @@ impl AppModel {
   /// [`AppModel::edit`]'s path, as the Settings menu's speed row does, and fails when the settings could not be saved.
   fn device_speed(&mut self, change: Option<Speed>, cx: &mut Context<Self>) -> Result<SpeedState, SpeedError> {
     if let Some(speed) = change {
+      self.follow_file(cx);
       if !SpeedState::of(&self.applied).adjustable {
         return Err(SpeedError::NotAdjustable);
       }
@@ -597,18 +604,10 @@ impl AppModel {
     if self.config == self.applied {
       return None;
     }
-    let mut unsaved = None;
-    if save && self.writable {
-      match self.config.save_to(&self.config_path) {
-        Ok(()) => self.config_stamp = modified(&self.config_path),
-        Err(error) => {
-          let message = format!("Could not save the settings: {error}");
-          self.notice(message.clone(), cx);
-          unsaved = Some(message);
-        }
-      }
-    } else if save {
-      unsaved = Some("The settings file has an error, so the settings were not saved.".to_owned());
+    let unsaved = save.then(|| self.file.save(&self.config).err()).flatten();
+    // The notice of a file with an error already says what the error is.
+    if let Some(message) = unsaved.as_ref().filter(|_| self.file.writable) {
+      self.notice(message.clone(), cx);
     }
     let old = std::mem::replace(&mut self.applied, self.config.clone());
     if old.hotkey != self.applied.hotkey
@@ -644,23 +643,19 @@ impl AppModel {
   }
 
   /// Picks up edits made to the config file outside the app.
-  fn check_config_file(&mut self, cx: &mut Context<Self>) {
-    let stamp = modified(&self.config_path);
-    if stamp == self.config_stamp {
-      return;
-    }
-    self.config_stamp = stamp;
-    match Config::load_from(&self.config_path) {
-      Ok(config) => {
-        self.writable = true;
+  pub fn follow_file(&mut self, cx: &mut Context<Self>) {
+    match self.file.changed() {
+      None => {}
+      Some(Ok(config)) => {
         if config != self.config {
           self.config = config;
           self.commit(false, cx);
         }
       }
-      Err(error) => {
-        self.writable = false;
+      Some(Err(error)) => {
         self.notice(format!("The settings file has an error: {error}"), cx);
+        // Settings shows that the file cannot be saved to.
+        cx.notify();
       }
     }
   }
@@ -703,6 +698,41 @@ impl AppModel {
       cx.update(|cx| cx.quit());
     })
     .detach();
+  }
+}
+
+/// The config file, and whether the app may write it.
+struct ConfigFile {
+  path: PathBuf,
+  /// The file was read, so saving it loses nothing. Off while it does not parse.
+  writable: bool,
+  /// When it last changed, as last read or saved.
+  stamp: Option<SystemTime>,
+}
+
+impl ConfigFile {
+  /// Reads the file again when it changed since it was last read or saved; `None` when it did not.
+  fn changed(&mut self) -> Option<Result<Config, ConfigError>> {
+    let stamp = modified(&self.path);
+    if stamp == self.stamp {
+      return None;
+    }
+    self.stamp = stamp;
+    let read = Config::load_from(&self.path);
+    self.writable = read.is_ok();
+    Some(read)
+  }
+
+  /// Saves `config`, or says why it was not saved. A file with an error stays as it is.
+  fn save(&mut self, config: &Config) -> Result<(), String> {
+    if !self.writable {
+      return Err("The settings file has an error, so the settings were not saved.".to_owned());
+    }
+    config
+      .save_to(&self.path)
+      .map_err(|error| format!("Could not save the settings: {error}"))?;
+    self.stamp = modified(&self.path);
+    Ok(())
   }
 }
 
@@ -767,5 +797,45 @@ mod tests {
     assert_eq!(loaded.provider, "xai");
     assert_eq!(loaded.provider_settings(), xai);
     assert_eq!(loaded.providers.get("openai"), Some(&openai));
+  }
+
+  /// Writes `text` as another program would, with a time that differs whatever the file system's clock resolution.
+  fn write_outside(path: &std::path::Path, text: &str) {
+    std::fs::write(path, text).unwrap();
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(SystemTime::now() + Duration::from_secs(60)).unwrap();
+  }
+
+  #[test]
+  fn a_file_that_does_not_parse_is_never_saved_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let config = Config::default();
+    config.save_to(&path).unwrap();
+    let mut file = ConfigFile {
+      stamp: modified(&path),
+      path: path.clone(),
+      writable: true,
+    };
+    assert!(file.changed().is_none());
+
+    let broken = "instructions = \"half an edit";
+    write_outside(&path, broken);
+    assert!(matches!(file.changed(), Some(Err(_))));
+    // The same broken text reads as unchanged the next time, and is still kept.
+    assert!(file.changed().is_none());
+    assert!(file.save(&config).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+
+    std::fs::remove_file(&path).unwrap();
+    let outside = Config {
+      instructions: Some("Be brief.".to_owned()),
+      ..Config::default()
+    };
+    outside.save_to(&path).unwrap();
+    assert_eq!(file.changed().unwrap().unwrap(), outside);
+    file.save(&config).unwrap();
+    assert!(file.changed().is_none(), "the app's own save is not an outside edit");
+    assert_eq!(Config::load_from(&path).unwrap(), config);
   }
 }

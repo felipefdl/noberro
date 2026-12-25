@@ -1,8 +1,10 @@
 //! The session task. Every state change happens here, one message at a time; timers and slow work run as tasks
 //! that report back with the generation they belong to, so late reports from an ended session are dropped.
 
+mod admission;
 mod chat;
 mod notifications;
+mod permissions;
 mod timers;
 mod updates;
 
@@ -151,6 +153,8 @@ enum Internal {
   Timer(timers::Event),
   SpeechTick,
   WorkTick,
+  SpeechReviewed(admission::Reviewed),
+  ScreenReviewed(permissions::Reviewed),
   /// Time to report what the open conversation has taken.
   UsageTick {
     generation: u64,
@@ -364,7 +368,7 @@ struct Turns {
   finish: Option<Task>,
   /// Ends the conversation if `end_conversation`'s turn never finishes.
   end_fallback: Option<Task>,
-  /// The person is speaking (server VAD).
+  /// The provider has admitted an utterance and its end has not arrived.
   user_speaking: bool,
   /// The assistant's response is streaming.
   assistant_turn_open: bool,
@@ -388,8 +392,10 @@ struct Turns {
   meter: Meter,
   /// The session's instructions without the memory sections.
   base: String,
-  /// What the person said since a call last gave an agent work ([`Actor::declined_as_padded`]).
+  /// The latest accepted request. App messages and prior turns do not authorize screen access.
   asked: String,
+  request_line: u64,
+  padding_checked: bool,
 }
 
 /// What the Herdr window shows for an answer line.
@@ -420,8 +426,8 @@ struct BackendWork {
   working: bool,
   /// The user was mid-utterance when that work began: those words are the request it works on.
   request_open: bool,
-  /// What the user said after that work began and before it ended.
-  words: Option<String>,
+  /// Provisional speech and the correction barrier across calls in the same response.
+  admission: admission::Admission,
   /// Ticks while the work lasts, to show it once the voice goes quiet.
   tick: Option<Task>,
   /// Since when the output has been quiet during the work.
@@ -495,6 +501,8 @@ pub(super) struct Actor {
   speech_logged: Option<Instant>,
   /// The work of a model behind the voice model.
   work: BackendWork,
+  /// Incremented for every speech review. A result may outlive its connection.
+  review_token: u64,
   /// The memory of earlier conversations and the running session's transcript.
   memory: Memory,
   history: History,
@@ -565,6 +573,7 @@ impl Actor {
       speech_tick: None,
       speech_logged: None,
       work: BackendWork::default(),
+      review_token: 0,
       memory: Memory::default(),
       history,
       chat: None,
@@ -738,6 +747,8 @@ impl Actor {
       Internal::Compacted { token, result, covered } => self.compacted(token, result, covered),
       Internal::SpeechTick => self.speech_tick(),
       Internal::WorkTick => self.work_tick(),
+      Internal::SpeechReviewed(reviewed) => self.speech_reviewed(reviewed),
+      Internal::ScreenReviewed(reviewed) => self.screen_reviewed(reviewed),
       Internal::ReopenCheck { generation } if generation == self.generation && self.reopen.take().is_some() => {
         self.reopen_when_quiet();
       }
@@ -804,11 +815,14 @@ impl Actor {
     if let Some(log) = self.memory.log() {
       log.user(self.next_line + 1, &text);
     }
+    if std::mem::take(&mut self.turns.padding_checked) {
+      self.turns.asked.clear();
+    }
     if !self.turns.asked.is_empty() {
       self.turns.asked.push(' ');
     }
     self.turns.asked.push_str(&text);
-    self.line(Role::User, text, true);
+    self.turns.request_line = self.line(Role::User, text, true);
   }
 
   /// Finalizes the streaming assistant line (interrupted ones too), records it in the transcript, and returns its
@@ -929,37 +943,23 @@ impl Actor {
     }
   }
 
-  /// A spoken correction can arrive before a call or while we resolve its recipient. Keep reads
-  /// available to check a delivery, but send the new words back before letting a stale write through.
-  fn declined_after_correction(&mut self, call_id: &str, name: &str) -> bool {
-    let Some(words) = self
-      .work
-      .words
-      .take_if(|_| matches!(name, prompts::SET_TIMER | prompts::CANCEL_TIMER) || self.registry.changes(name))
-    else {
-      return false;
-    };
-    tracing::info!(%name, "function call not run: the user spoke again before it was made");
-    self.decline(call_id, name, prompts::unconfirmed_call(&words));
-    true
-  }
-
   /// A single voice model pads what it passes on with points, steps, and limits of its own, whatever its prompt says.
-  /// A text much longer than what the person said since the last one is sent back once; the next call goes through.
+  /// A text much longer than the current request is sent back once; the next call goes through.
   fn declined_as_padded(&mut self, call_id: &str, name: &str, arguments: &str) -> bool {
     let Some(text) = updates::assigned_text(name, arguments) else {
       return false;
     };
-    let asked = std::mem::take(&mut self.turns.asked);
+    let asked = &self.turns.asked;
     if self.chat.is_some()
       || self.delegates()
+      || std::mem::replace(&mut self.turns.padding_checked, true)
       || asked.is_empty()
       || text.chars().count() <= asked.chars().count() + PADDING_ALLOWED
     {
       return false;
     }
     tracing::info!(%name, "function call not run: its text asks for much more than the person did");
-    self.decline(call_id, name, prompts::more_than_asked(&asked));
+    self.decline(call_id, name, prompts::more_than_asked(asked));
     true
   }
 
@@ -981,7 +981,23 @@ impl Actor {
     self.close_open_line();
     tracing::info!(%name, arguments = prompts::compact_arguments(&arguments).as_deref().unwrap_or(""), "function call");
     tracing::debug!(%name, %call_id, %arguments, "function call in full");
-    if self.declined_after_correction(&call_id, &name) || self.declined_as_padded(&call_id, &name, &arguments) {
+    if let Some(held) = self.hold_for_review(&name) {
+      tracing::info!(%name, "holding action for speech review");
+      held.push(admission::Call::New {
+        call_id,
+        name,
+        arguments,
+      });
+      return;
+    }
+    self.dispatch_call(call_id, name, arguments);
+  }
+
+  fn dispatch_call(&mut self, call_id: String, name: String, arguments: String) {
+    if self.declined_after_correction(&call_id, &name)
+      || self.screen_request_missing(&call_id, &name, &arguments)
+      || self.declined_as_padded(&call_id, &name, &arguments)
+    {
       return;
     }
     if name == prompts::END_CONVERSATION && self.chat.is_some() {
@@ -1058,9 +1074,17 @@ impl Actor {
     );
   }
 
-  /// The agent a call names resolved: a call for another agent than the one the person just put in front is declined,
-  /// once per turn; anything else runs.
+  /// A change of focus disambiguates a reference, never an explicit name.
   fn call_target(&mut self, target: CallTarget) {
+    if self
+      .tools
+      .get(&target.call_id)
+      .is_some_and(|run| self.changes(&run.name))
+      && let Some(held) = self.work.admission.holding()
+    {
+      held.push(admission::Call::Resolved(target));
+      return;
+    }
     let CallTarget {
       generation,
       call_id,
@@ -1072,21 +1096,31 @@ impl Actor {
     let Some(run) = self.tools.remove(&call_id) else {
       return;
     };
-    if self.declined_after_correction(&call_id, &run.name) {
+    if self.declined_after_correction(&call_id, &run.name)
+      || self.screen_request_missing(&call_id, &run.name, &run.arguments)
+    {
       return;
     }
     let other = match (result, &self.turns.front_moved) {
-      (Some(Ok(agent)), Some(front)) if agent.address != front.address => agent,
+      (Some(Ok(agent)), Some(front))
+        if agent.address != front.address && !permissions::named(&agent, &run.arguments, &self.turns.asked) =>
+      {
+        agent
+      }
+      (None | Some(Err(_)), Some(_)) if self.changes(&run.name) => {
+        self.decline(&call_id, &run.name, permissions::UNKNOWN_TARGET.to_owned());
+        return;
+      }
       _ => {
         self.run_function(call_id, run.name, run.arguments);
         return;
       }
     };
-    let Some(front) = self.turns.front_moved.take() else {
+    let Some(front) = &self.turns.front_moved else {
       return;
     };
     tracing::info!(tool = %run.name, "function call not run: it is for another agent than the one just put in front");
-    let output = prompts::other_agent_call(&front, &other);
+    let output = prompts::other_agent_call(front, &other);
     self.emit(SessionEvent::Tool {
       name: run.name.clone(),
       state: ToolState::Started {
@@ -1115,15 +1149,7 @@ impl Actor {
     self.last_speech = Instant::now();
     self.user_said(text.to_owned());
     if self.work.working && !std::mem::take(&mut self.work.request_open) {
-      tracing::debug!(%text, "the user spoke while the backend works");
-      let words = self.work.words.get_or_insert_with(String::new);
-      if !words.is_empty() {
-        words.push(' ');
-      }
-      words.push_str(text);
-    }
-    if self.open_line.is_none() && !self.has_foreground_tools() {
-      self.set_phase(Phase::Thinking);
+      self.work.admission.correct(text);
     }
   }
 
@@ -1133,9 +1159,9 @@ impl Actor {
     self.work.working = working;
     self.work.quiet = None;
     self.work.request_open = working && self.turns.user_speaking;
-    self.work.words = None;
     tracing::debug!(working, phase = ?self.phase(), "backend work");
     if !working {
+      self.work.admission = admission::Admission::default();
       self.work.tick = None;
       return;
     }
@@ -1341,9 +1367,25 @@ impl Actor {
       speed: settings.speed,
       delegation,
     };
-    if self.chat.is_some() {
+    if let Some(chat) = &mut self.chat {
+      let mut previous = std::mem::take(&mut chat.previous);
+      let digests = self
+        .turns
+        .offered
+        .check_agents
+        .then(|| self.digests.section())
+        .flatten();
+      for section in [self.memory.prompt_sections(), digests].into_iter().flatten() {
+        if !previous.text.is_empty() {
+          previous.text.push_str("\n\n");
+        }
+        previous.text.push_str(&section);
+      }
       match self.providers.open_chat(&self.config.provider, setup) {
         Ok(provider) => {
+          if !previous.text.is_empty() || !previous.said.is_empty() {
+            provider.send_history(previous);
+          }
           self.attach(provider.connect());
           self.provider = Some(provider);
         }
@@ -1408,7 +1450,7 @@ impl Actor {
     if !offered.can_read_front() {
       self.turns.front_moved = None;
       self.turns.front_told = None;
-      self.turns.meter.clear_note();
+      self.drop_front_note();
     }
     let own = self.turns.own_instructions.as_deref();
     let voice_instructions = self.turns.default_backend.filter(|_| self.chat.is_none()).map(|_| {
@@ -1420,12 +1462,11 @@ impl Actor {
       }
       prompts::voice_instructions(offered, &services, &self.language_rule(), own)
     });
-    // A voice model that delegates speaks by its own prompt: its backend gets the built-in prompt without the
-    // rules for speech. The person's own prompt goes to both, unchanged.
+    // Each role keeps its own fixed policy even when the person has added preferences.
     let mut instructions = if self.chat.is_some() {
       prompts::chat_instructions(offered, own)
     } else if voice_instructions.is_some() {
-      own.map_or_else(|| prompts::backend_instructions(offered), str::to_owned)
+      prompts::backend_with_preferences(offered, own)
     } else {
       prompts::single_voice_instructions(offered, own)
     };
@@ -1433,7 +1474,8 @@ impl Actor {
       instructions.push_str("\n\n");
       instructions.push_str(&prompts::tool_guidance_section(&self.turns.guidance));
     }
-    if offered.check_agents
+    if self.chat.is_none()
+      && offered.check_agents
       && let Some(digests) = self.digests.section()
     {
       instructions.push_str("\n\n");
@@ -1446,9 +1488,7 @@ impl Actor {
       instructions.push_str("\n\n");
       instructions.push_str(&prompts::language_section(language));
     }
-    if let Some(chat) = &self.chat {
-      let mut instructions = self.with_memory(&instructions);
-      chat.append_history(&mut instructions);
+    if self.chat.is_some() {
       return ToolUpdate {
         tools,
         instructions,
@@ -1736,6 +1776,7 @@ impl Actor {
 
   /// A new turn: the person spoke or typed, or an announcement starts.
   fn new_turn(&mut self) {
+    self.turns.asked.clear();
     self.turn_about.clear();
     self.turn_overview = false;
   }
@@ -1758,6 +1799,7 @@ impl Actor {
 
   /// App context the model answers: a turn of its own.
   fn send_follow_up(&mut self, text: String) {
+    self.turns.asked.clear();
     self.wake("a message from the app");
     self.stir();
     if let Some(provider) = &self.provider {
@@ -1807,8 +1849,11 @@ impl Actor {
     for agent in result.about.clone() {
       if !overview {
         let request = self.touched.entry(agent.address.clone()).or_default();
-        if assignment.is_some() {
-          *request = assignment.take();
+        if let Some(assigned) = assignment.take() {
+          *request = match assigned {
+            updates::Assignment::Request(text) => Some(text),
+            updates::Assignment::Withdraw => None,
+          };
         }
       }
       self.mention(agent);
@@ -1956,6 +2001,9 @@ impl Actor {
     self.join_in();
     self.last_speech = Instant::now();
     self.user_said(text.to_owned());
+    if self.work.working {
+      self.work.admission.correct(text);
+    }
     self.set_phase(Phase::Thinking);
     self.turns.front_moved = None;
     self.send_after_front_check(text.to_owned());
@@ -2301,10 +2349,7 @@ impl Actor {
     let told: Vec<_> = self.pending.extract_if(.., |held| ready(held)).collect();
     for held in &told {
       if let Some(agent) = &held.update.about {
-        let request = self.touched.entry(agent.address.clone()).or_default();
-        if held.watch && agent.state == "done" {
-          *request = None;
-        }
+        self.touched.entry(agent.address.clone()).or_default();
       }
     }
     told
@@ -2411,7 +2456,7 @@ impl Actor {
     let token = self.compaction_token;
     let internal = self.internal.clone();
     tracing::info!(
-      transcripts = covered,
+      entries = covered,
       input_chars = input.chars().count(),
       "compacting the memory"
     );
@@ -2658,6 +2703,17 @@ impl Actor {
       self.timer_tool(call_id, name, arguments);
       return;
     }
+    if matches!(
+      name.as_str(),
+      crate::tools::screen::LOOK_AT_SCREEN | crate::tools::screen::SHOW_SCREEN_TO_AGENT
+    ) {
+      self.review_screen(call_id, name, arguments);
+      return;
+    }
+    self.execute_function(call_id, name, arguments);
+  }
+
+  fn execute_function(&mut self, call_id: String, name: String, arguments: String) {
     let generation = self.generation;
     self.emit(SessionEvent::Tool {
       name: name.clone(),
@@ -2853,6 +2909,7 @@ impl Actor {
   fn drop_turn(&mut self, was_ready: bool) {
     self.turns.user_speaking = false;
     self.turns.assistant_turn_open = false;
+    self.turns.asked.clear();
     self.work = BackendWork::default();
     if was_ready {
       self.turns.speaking_alone = false;
@@ -3124,7 +3181,13 @@ impl Actor {
       open % 60
     );
     let (instructions, note) = self.turns.meter.given();
-    doc.push_str("## Instructions\n\n");
+    if let Some(voice) = &self.turns.connected_voice {
+      doc.push_str("## Voice instructions\n\n");
+      doc.push_str(&nested(&prompts::paced_voice_instructions(voice, self.speed), 2));
+      doc.push_str("\n\n## Backend instructions\n\n");
+    } else {
+      doc.push_str("## Instructions\n\n");
+    }
     if instructions.is_empty() {
       doc.push_str("Not given yet: the conversation is still opening.\n");
     } else {
@@ -3260,7 +3323,7 @@ impl Actor {
   /// Withdraws the last note about the agent in front, once the prompt names that agent itself. A note of this very
   /// turn stays: the person just moved, and the prompt cannot say so.
   fn drop_front_note(&mut self) {
-    if self.turns.front_moved.is_some() || self.turns.meter.given().1.is_none() {
+    if self.turns.front_moved.is_some() || (self.chat.is_none() && self.turns.meter.given().1.is_none()) {
       return;
     }
     self.turns.meter.clear_note();
@@ -3325,6 +3388,9 @@ impl Actor {
   /// A response ended: an ending, or what the assistant says on its own, waits for its audio to play out once nothing
   /// else is running.
   fn turn_done(&mut self) {
+    if !self.work.working && self.tools.is_empty() {
+      self.turns.asked.clear();
+    }
     if self.turns.assistant_spoke {
       // Watch's announcement has been told.
       self.turns.announcing.clear();
@@ -3624,6 +3690,8 @@ impl Actor {
         self.last_speech = Instant::now();
       }
       ProviderEvent::UserTranscript(text) => self.user_transcript(&text),
+      ProviderEvent::ReviewSpeech(text) => self.review_speech(text),
+      ProviderEvent::BackendResponseStarted => self.work.admission.response_started(),
       ProviderEvent::AssistantDelta(delta) => self.assistant_delta(delta),
       ProviderEvent::TurnDone => {
         self.log_answer_audio();

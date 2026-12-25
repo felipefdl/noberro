@@ -14,6 +14,7 @@ use gpui_kit::{
 };
 use noberro_audio::Clip;
 use noberro_session::config::{ProviderSettings, Speed};
+use noberro_session::provider::xai::TRANSCRIPTION_HINTS;
 use noberro_session::provider::{self, ENGLISH, PROVIDERS, SampleText, VoiceOption};
 use noberro_session::secrets::keys;
 use noberro_session::tone::StartTone;
@@ -65,6 +66,10 @@ enum Sample {
 pub struct General {
   pub key_input: Entity<InputState>,
   language_input: Entity<InputState>,
+  /// The language as the field last took it from the settings or saved it.
+  language: String,
+  /// Why the typed language was not saved.
+  language_error: Option<String>,
   /// The provider whose key the field shows.
   provider: String,
   /// The key as the keychain has it.
@@ -98,11 +103,13 @@ impl General {
     let language_input = cx.new(|cx| {
       InputState::new(window, cx)
         .placeholder("Automatic")
-        .default_value(language)
+        .default_value(language.clone())
     });
     Self {
       key_input,
       language_input,
+      language,
+      language_error: None,
       provider: config.provider.clone(),
       stored: None,
       check: KeyCheck::Loading,
@@ -145,11 +152,15 @@ pub fn subscribe(general: &General, window: &mut Window, cx: &mut Context<Settin
         view.commit_key(cx);
       }
     }),
-    cx.subscribe_in(&general.language_input, window, |view, _, event: &InputEvent, _, cx| {
-      if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-        view.commit_language(cx);
-      }
-    }),
+    cx.subscribe_in(
+      &general.language_input,
+      window,
+      |view, _, event: &InputEvent, window, cx| {
+        if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+          view.commit_language(window, cx);
+        }
+      },
+    ),
   ]);
   for (which, recorder) in &general.recorders {
     let which = *which;
@@ -415,24 +426,76 @@ impl SettingsView {
     )
   }
 
-  pub(super) fn commit_language(&self, cx: &mut Context<Self>) {
-    let value = self.general.language_input.read(cx).value().trim().to_owned();
-    let hint = (!value.is_empty()).then_some(value);
-    if hint == self.model.read(cx).config().provider_settings().language_hint {
+  /// Saves the typed language. One the provider would ignore stays in the field, unsaved, with the reason.
+  pub(super) fn commit_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    let typed = self.general.language_input.read(cx).value();
+    if typed == self.general.language {
+      self.general.language_error = None;
+      cx.notify();
       return;
     }
-    edit_provider(&self.model, cx, |settings| settings.language_hint = hint);
+    self.model.update(cx, AppModel::follow_file);
+    let provider = &self.model.read(cx).config().provider;
+    if *provider != self.general.provider {
+      // The file switched providers: the field is about to show the other one's language.
+      return;
+    }
+    match checked_language(provider, &typed) {
+      Ok(hint) => {
+        let language = hint.clone().unwrap_or_default();
+        if typed != language {
+          self
+            .general
+            .language_input
+            .update(cx, |input, cx| input.set_value(language.clone(), window, cx));
+        }
+        self.general.language = language;
+        self.general.language_error = None;
+        edit_provider(&self.model, cx, |settings| settings.language_hint = hint);
+      }
+      Err(expected) => self.general.language_error = Some(format!("Not saved. Grok takes {expected}.")),
+    }
+    cx.notify();
   }
 
-  /// Follows outside changes: another provider's key, and the language when its field is not being edited.
+  /// Follows outside changes: another provider's key and language, and the language when nothing typed is lost.
   pub(super) fn sync_general(&mut self, config: &Config, window: &mut Window, cx: &mut Context<Self>) {
-    if config.provider != self.general.provider {
+    let switched = config.provider != self.general.provider;
+    if switched {
       self.load_key(window, cx);
     }
     let language = config.provider_settings().language_hint.unwrap_or_default();
     let input = &self.general.language_input;
-    if !input.read(cx).focus_handle(cx).is_focused(window) && input.read(cx).value() != language {
-      input.update(cx, |input, cx| input.set_value(language, window, cx));
+    let shown = input.read(cx).value();
+    let typing = shown != self.general.language && input.read(cx).focus_handle(cx).is_focused(window);
+    if switched || (language != self.general.language && !typing) {
+      if shown != language {
+        input.update(cx, |input, cx| input.set_value(language.clone(), window, cx));
+      }
+      self.general.language = language;
+      self.general.language_error = None;
+    }
+  }
+
+  /// The line under Language: why the typed code was not saved, what Grok does with the saved one, else what to
+  /// enter.
+  fn language_status(&self, config: &Config, cx: &App) -> Div {
+    if let Some(error) = &self.general.language_error {
+      return ui::status(error.clone(), Tone::Bad, cx);
+    }
+    let hint = config.provider_settings().language_hint.unwrap_or_default();
+    match checked_language(&config.provider, &hint) {
+      Err(expected) => ui::status(
+        format!("Grok ignores {hint} and detects speech. Use {expected}."),
+        Tone::Bad,
+        cx,
+      ),
+      Ok(Some(code)) if config.provider == "xai" && !TRANSCRIPTION_HINTS.contains(&code.as_str()) => ui::status(
+        format!("Grok has no hint for {code} and detects speech."),
+        Tone::Muted,
+        cx,
+      ),
+      Ok(_) => ui::status("A code like en or pt-BR. Blank detects it.", Tone::Muted, cx),
     }
   }
 
@@ -568,10 +631,7 @@ impl SettingsView {
     speech.extend([
       ui::row(
         "Language",
-        Some(ui::help(
-          "Enter a code like en or pt-BR, or leave blank to detect the language.",
-          cx,
-        )),
+        Some(self.language_status(config, cx)),
         Input::new(language).aria_label("Language").w(px(ui::FIELD_WIDTH)),
       ),
       self.start_tone_row(this, config.audio.start_tone, cx),
@@ -1079,9 +1139,55 @@ fn speed_row(model: &Entity<AppModel>, current: Speed, detail: Div) -> AnyElemen
   )
 }
 
-/// Changes the current provider's settings, then saves and applies them.
+/// Changes the current provider's settings, then saves and applies them. Nothing changes when the file switched
+/// providers meanwhile: the value is not the new one's.
 fn edit_provider(model: &Entity<AppModel>, cx: &mut App, change: impl FnOnce(&mut ProviderSettings)) {
-  model.update(cx, |model, cx| model.edit(|config| change(provider_block(config)), cx));
+  model.update(cx, |model, cx| {
+    let provider = model.config().provider.clone();
+    model.edit(
+      |config| {
+        if config.provider == provider {
+          change(provider_block(config));
+        }
+      },
+      cx,
+    );
+  });
+}
+
+/// What `typed` saves as for `provider`: `None` when blank, and Grok's own spelling of a code it takes. The error
+/// says what to enter instead of a code Grok would ignore. A language Grok has no hint for still saves, since it also
+/// sets the language Noberro starts in.
+fn checked_language(provider: &str, typed: &str) -> Result<Option<String>, String> {
+  let typed = typed.trim();
+  if typed.is_empty() {
+    return Ok(None);
+  }
+  if provider != "xai" {
+    return Ok(Some(typed.to_owned()));
+  }
+  let code = typed.replace('_', "-");
+  if let Some(known) = TRANSCRIPTION_HINTS
+    .iter()
+    .find(|known| known.eq_ignore_ascii_case(&code))
+  {
+    return Ok(Some((*known).to_owned()));
+  }
+  let primary = |code: &str| code.split('-').next().unwrap_or_default().to_ascii_lowercase();
+  let language = primary(&code);
+  if !matches!(language.len(), 2 | 3) || !language.bytes().all(|byte| byte.is_ascii_lowercase()) {
+    return Err("a code like en or pt-BR".to_owned());
+  }
+  let accepted: Vec<&str> = TRANSCRIPTION_HINTS
+    .iter()
+    .copied()
+    .filter(|known| primary(known) == language)
+    .collect();
+  if accepted.is_empty() {
+    Ok(Some(code))
+  } else {
+    Err(accepted.join(" or "))
+  }
 }
 
 /// The settings block of the provider in use, made from its defaults when the file has none. Only that block is
@@ -1237,5 +1343,44 @@ mod tests {
     assert_eq!(ids(backend_options(&["a", "b"], "b")), ["a", "b"]);
     assert_eq!(ids(backend_options(&["a", "b"], "c")), ["c", "a", "b"]);
     assert_eq!(ids(backend_options(&["a", "b"], "")), ["a", "b"]);
+  }
+
+  #[test]
+  fn grok_takes_spanish_and_portuguese_only_with_a_region_it_knows() {
+    for typed in ["es", "ES", "es-AR", "es-419"] {
+      assert_eq!(
+        checked_language("xai", typed),
+        Err("es-MX or es-ES".to_owned()),
+        "{typed}"
+      );
+    }
+    for typed in ["pt", "pt-AO"] {
+      assert_eq!(
+        checked_language("xai", typed),
+        Err("pt-BR or pt-PT".to_owned()),
+        "{typed}"
+      );
+    }
+    for (typed, saved) in [("pt-br", "pt-BR"), (" es_MX ", "es-MX"), ("EN", "en")] {
+      assert_eq!(checked_language("xai", typed), Ok(Some(saved.to_owned())), "{typed}");
+    }
+  }
+
+  #[test]
+  fn a_language_grok_would_ignore_is_refused_or_kept_for_speaking() {
+    assert_eq!(checked_language("xai", "en-US"), Err("en".to_owned()));
+    assert_eq!(
+      checked_language("xai", "spanish"),
+      Err("a code like en or pt-BR".to_owned())
+    );
+    assert_eq!(checked_language("xai", "nl"), Ok(Some("nl".to_owned())));
+    assert_eq!(checked_language("xai", "  "), Ok(None));
+  }
+
+  #[test]
+  fn other_providers_keep_the_language_as_typed() {
+    for typed in ["es", "pt", "en-US"] {
+      assert_eq!(checked_language("openai", typed), Ok(Some(typed.to_owned())));
+    }
   }
 }

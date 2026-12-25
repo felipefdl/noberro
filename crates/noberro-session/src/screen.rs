@@ -6,6 +6,7 @@
 //! [`SystemCapturer`] captures through `xcap` and reads the pointer with [`pointer::position`]; [`process`] does the
 //! rest on plain pixels so it can be tested without a screen. Capturing blocks: run it on a blocking thread.
 
+pub(crate) mod evidence;
 pub mod pointer;
 
 use std::io::{Cursor, Write as _};
@@ -52,7 +53,7 @@ pub struct Shot {
   pub app: Option<String>,
   /// The window's title, or the display's name.
   pub title: Option<String>,
-  /// Where the pointer is, in `image` pixels, when it is inside the captured area.
+  /// Where the pointer is, in `image` pixels. `None` when it is outside the captured area or the platform cannot say.
   pub pointer: Option<(f64, f64)>,
 }
 
@@ -77,17 +78,7 @@ pub struct Capture {
 }
 
 impl Capture {
-  /// "Safari, window “Docs”" style words for the capture's source.
-  pub fn source(&self) -> String {
-    match (&self.app, &self.title) {
-      (Some(app), Some(title)) => format!("{app}, window “{title}”"),
-      (Some(app), None) => app.clone(),
-      (None, Some(title)) => title.clone(),
-      (None, None) => "the screen".to_owned(),
-    }
-  }
-
-  /// Where the pointer is in the PNG for agents, in words, when it was inside the captured area.
+  /// Where the pointer is in the PNG for agents, in words, when it is known to be inside the captured area.
   pub fn share_pointer(&self) -> Option<String> {
     let ((width, height), factor) = fit_size(self.shot.image.dimensions(), SHARE_EDGE);
     let (x, y) = self.shot.pointer?;
@@ -522,7 +513,8 @@ mod tests {
       capture.share_pointer().as_deref(),
       Some("x 1000, y 250 in the 2000×500 image (center)")
     );
-    assert_eq!(capture.source(), "Editor, window “main.rs”");
+    assert_eq!(capture.app.as_deref(), Some("Editor"));
+    assert_eq!(capture.title.as_deref(), Some("main.rs"));
   }
 
   #[test]

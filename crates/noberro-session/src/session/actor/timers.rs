@@ -33,7 +33,12 @@ pub(super) fn tools() -> [ProviderTool; 2] {
           "minutes": {"type": "integer", "minimum": 1, "description": "Whole minutes until the check."},
           "reason": {
             "type": "string",
-            "description": "What the person wants checked and when to report it. Include when to check again at the same interval and when to stop only if the person asked for repeated checks."
+            "description": "What the person wants checked and when to report it. For repeated checks, include when to stop if the person said so."
+          },
+          "repeat": {
+            "type": "boolean",
+            "default": false,
+            "description": "True only if the person explicitly asked for repeated checks at this interval. Otherwise false, for a single check."
           }
         },
         "required": ["agent", "minutes", "reason"],
@@ -88,12 +93,23 @@ impl Timers {
 struct Schedule {
   minutes: u64,
   reason: String,
+  /// The person asked for repeated checks. The review can end them, never start them.
+  repeat: bool,
 }
 
 impl Schedule {
   fn deadline(&self) -> Option<Instant> {
     let seconds = self.minutes.checked_mul(60)?;
     Instant::now().checked_add(Duration::from_secs(seconds))
+  }
+
+  /// When to check again, if the person asked for that and the review found a reason to go on.
+  fn next(&self, review: &Review) -> Option<Instant> {
+    if self.repeat && review.rearm {
+      self.deadline()
+    } else {
+      None
+    }
   }
 }
 
@@ -130,6 +146,8 @@ fn parse(name: &str, arguments: &str) -> Result<(String, Option<Schedule>), &'st
     agent: String,
     minutes: u64,
     reason: String,
+    #[serde(default)]
+    repeat: bool,
   }
 
   #[derive(Deserialize)]
@@ -139,12 +157,25 @@ fn parse(name: &str, arguments: &str) -> Result<(String, Option<Schedule>), &'st
   }
 
   let (agent, schedule) = if name == SET_TIMER {
-    let Set { agent, minutes, reason } = serde_json::from_str(arguments)
-      .map_err(|_| "set_timer needs an agent, a positive whole number of minutes and a reason.")?;
+    let Set {
+      agent,
+      minutes,
+      reason,
+      repeat,
+    } = serde_json::from_str(arguments).map_err(
+      |_| "set_timer needs an agent, a positive whole number of minutes and a reason; repeat is true or false.",
+    )?;
     if minutes == 0 || reason.trim().is_empty() {
       return Err("Give a positive whole number of minutes and a reason for the check.");
     }
-    (agent, Some(Schedule { minutes, reason }))
+    (
+      agent,
+      Some(Schedule {
+        minutes,
+        reason,
+        repeat,
+      }),
+    )
   } else {
     let Cancel { agent } = serde_json::from_str(arguments).map_err(|_| "cancel_timer needs only an agent.")?;
     (agent, None)
@@ -221,6 +252,13 @@ impl Actor {
   }
 
   pub(super) fn timer_event(&mut self, Event(message): Event) {
+    if matches!(message, Message::Resolved { .. })
+      && let Some(held) = self.work.admission.holding()
+    {
+      // Preserve the original ordering token and lookup result across the speech decision.
+      held.push(super::admission::Call::Timer(Event(message)));
+      return;
+    }
     match message {
       Message::Resolved {
         generation,
@@ -288,7 +326,8 @@ impl Actor {
       let Some(deadline) = schedule.deadline() else {
         return CallResult::error("The timer interval is too long.");
       };
-      let output = format!("Timer set for {} in {} min.", agent.label, schedule.minutes);
+      let repeating = if schedule.repeat { ", repeating" } else { "" };
+      let output = format!("Timer set for {} in {} min{repeating}.", agent.label, schedule.minutes);
       self.arm_timer(
         Timer {
           token,
@@ -352,9 +391,7 @@ impl Actor {
     if !summary.is_empty() {
       self.timer_report(timer.agent.clone(), summary.to_owned());
     }
-    if review.rearm
-      && let Some(deadline) = timer.schedule.deadline()
-    {
+    if let Some(deadline) = timer.schedule.next(&review) {
       self.arm_timer(timer, deadline);
     }
   }
@@ -421,7 +458,8 @@ mod tests {
       r#"{"agent":"api","minutes":0,"reason":"Check the build"}"#,
       r#"{"agent":"api","minutes":1.5,"reason":"Check the build"}"#,
       r#"{"agent":"api","minutes":1,"reason":" "}"#,
-      r#"{"agent":"api","minutes":1,"reason":"Check the build","repeat":true}"#,
+      r#"{"agent":"api","minutes":1,"reason":"Check the build","repeat":"yes"}"#,
+      r#"{"agent":"api","minutes":1,"reason":"Check the build","every":1}"#,
     ] {
       assert!(parse(SET_TIMER, arguments).is_err());
     }
@@ -430,10 +468,28 @@ mod tests {
   }
 
   #[test]
+  fn a_check_repeats_only_when_the_call_asked_for_it_and_the_review_goes_on() {
+    let schedule = |arguments| parse(SET_TIMER, arguments).unwrap().1.unwrap();
+    let review = |rearm| Review {
+      summary: String::new(),
+      rearm,
+    };
+    let once = schedule(r#"{"agent":"api","minutes":1,"reason":"Check every minute until it passes"}"#);
+    assert!(
+      once.next(&review(true)).is_none(),
+      "the reason alone never repeats a check"
+    );
+    let repeated = schedule(r#"{"agent":"api","minutes":1,"reason":"Check until it passes","repeat":true}"#);
+    assert!(repeated.next(&review(true)).is_some());
+    assert!(repeated.next(&review(false)).is_none());
+  }
+
+  #[test]
   fn overflowing_minutes_do_not_wrap_to_a_shorter_timer() {
     let schedule = Schedule {
       minutes: u64::MAX / 60 + 1,
       reason: "Check the build".to_owned(),
+      repeat: false,
     };
     assert!(schedule.deadline().is_none());
   }

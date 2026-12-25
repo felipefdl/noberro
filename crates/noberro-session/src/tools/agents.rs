@@ -1,5 +1,6 @@
 //! The built-in herdr-core agent tools as a tool source, in process.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use noberro_agents::{ASK_NOBERRO, Agents};
@@ -11,17 +12,15 @@ use crate::herdr_app;
 use crate::util::BoxFuture;
 
 /// The agent tool the session polls itself for updates; never offered to the model.
-const WATCH_TOOL: &str = "watch_agents";
+pub(super) const WATCH_TOOL: &str = "watch_agents";
 /// The agent tool that blocks until an agent stops working; never offered to the voice model, which never waits:
 /// the session tells the person when an agent is ready.
-const WAIT_TOOL: &str = "wait_agent";
+pub(super) const WAIT_TOOL: &str = "wait_agent";
 /// The agent tool that returns [`Agents::instructions`] to a client that was never given them; never offered to the
 /// voice model, whose prompt already holds them.
 pub(super) const SKILL_TOOL: &str = "skill";
 /// The argument that makes `send_message` block until the agent's turn ends; left out for the voice model.
-const WAIT_ARGUMENT: &str = "wait_seconds";
-/// Where `send_message`'s description starts on [`WAIT_ARGUMENT`], which runs to its end.
-const WAIT_SENTENCE: &str = " With wait_seconds";
+pub(super) const WAIT_ARGUMENT: &str = "wait_seconds";
 /// Shows an agent in the Herdr app window; a desktop session's own tool, never served to other clients.
 pub const SHOW_AGENT: &str = "show_agent";
 
@@ -111,6 +110,135 @@ an agent."
   }
 }
 
+/// Makes the texts of the agent tools `tools` true for this session, where they are all there is: takes out
+/// [`WAIT_ARGUMENT`], and what a description says about it or about a tool that is not in the list.
+pub(super) fn fit_to_session(tools: &mut [SourceTool]) {
+  let offered: BTreeSet<String> = tools.iter().map(|tool| tool.name.clone()).collect();
+  for tool in tools {
+    if let Some(properties) = tool.parameters.get_mut("properties").and_then(Value::as_object_mut) {
+      properties.remove(WAIT_ARGUMENT);
+    }
+    let mut own = BTreeSet::new();
+    schema_words(&tool.parameters, &mut own);
+    let gone = |word: &str| {
+      word.starts_with(|c: char| c.is_ascii_lowercase())
+        && word.contains('_')
+        && !offered.contains(word)
+        && !own.contains(word)
+    };
+    fit_text(&mut tool.description, &gone);
+    fit_schema(&mut tool.parameters, &gone);
+  }
+}
+
+/// The argument names and fixed values of `schema`, which its descriptions may name.
+fn schema_words(schema: &Value, words: &mut BTreeSet<String>) {
+  match schema {
+    Value::Object(object) => {
+      for (key, value) in object {
+        match (key.as_str(), value) {
+          ("properties", Value::Object(properties)) => words.extend(properties.keys().cloned()),
+          ("const" | "default", Value::String(word)) => {
+            words.insert(word.clone());
+          }
+          ("enum", Value::Array(values)) => words.extend(values.iter().filter_map(Value::as_str).map(str::to_owned)),
+          _ => {}
+        }
+        schema_words(value, words);
+      }
+    }
+    Value::Array(values) => values.iter().for_each(|value| schema_words(value, words)),
+    _ => {}
+  }
+}
+
+fn fit_schema(schema: &mut Value, gone: &dyn Fn(&str) -> bool) {
+  match schema {
+    Value::Object(object) => {
+      for (key, value) in object {
+        match value {
+          Value::String(text) if key == "description" => fit_text(text, gone),
+          value => fit_schema(value, gone),
+        }
+      }
+    }
+    Value::Array(values) => values.iter_mut().for_each(|value| fit_schema(value, gone)),
+    _ => {}
+  }
+}
+
+/// Takes the names `gone` matches out of `text`: the asides and sentences that hold one go. The first sentence says
+/// what the thing is, so it stays, with the name in plain words.
+fn fit_text(text: &mut String, gone: &dyn Fn(&str) -> bool) {
+  let names_gone = |part: &str| part.split(|c| !is_word_char(c)).any(gone);
+  if !names_gone(text) {
+    return;
+  }
+  let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+  let line = without_asides(&line, &names_gone);
+  let mut fitted = String::with_capacity(line.len());
+  for (index, sentence) in line.split_inclusive(". ").enumerate() {
+    if !names_gone(sentence) {
+      fitted.push_str(sentence);
+    } else if index == 0 {
+      fitted.push_str(&in_plain_words(sentence, gone));
+    }
+  }
+  fitted.truncate(fitted.trim_end().len());
+  *text = fitted;
+}
+
+const fn is_word_char(c: char) -> bool {
+  c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// `text` without the parentheses `drop` picks.
+fn without_asides(text: &str, drop: &dyn Fn(&str) -> bool) -> String {
+  let mut kept = String::with_capacity(text.len());
+  let mut rest = text;
+  while let Some((head, aside, tail)) = rest
+    .split_once(" (")
+    .and_then(|(head, tail)| tail.split_once(')').map(|(aside, tail)| (head, aside, tail)))
+  {
+    kept.push_str(head);
+    if !drop(aside) {
+      kept.push_str(" (");
+      kept.push_str(aside);
+      kept.push(')');
+    }
+    rest = tail;
+  }
+  kept.push_str(rest);
+  kept
+}
+
+/// `text` with each name `gone` matches, and the backticks around it, replaced by what it stands for.
+fn in_plain_words(text: &str, gone: &dyn Fn(&str) -> bool) -> String {
+  let mut plain = String::with_capacity(text.len());
+  for piece in text.split_inclusive(|c| !is_word_char(c)) {
+    let word = piece.trim_end_matches(|c| !is_word_char(c));
+    if !gone(word) {
+      plain.push_str(piece);
+      continue;
+    }
+    let mut after = piece.strip_prefix(word).unwrap_or_default();
+    if let Some(unquoted) = after.strip_prefix('`')
+      && plain.ends_with('`')
+    {
+      plain.pop();
+      after = unquoted;
+    }
+    plain.push_str(match word {
+      "check_agents" => "the agent overview",
+      "ignore_agents" => "a request to hide them",
+      "list_templates" => "the person",
+      _ => "another tool",
+    });
+    plain.push_str(after);
+  }
+  plain
+}
+
 impl AgentsSource {
   /// The tools' client, shared with this source.
   pub const fn agents(&self) -> &Agents {
@@ -146,25 +274,16 @@ impl ToolSource for AgentsSource {
       .tool_defs()
       .into_iter()
       .filter(|tool| ![WATCH_TOOL, WAIT_TOOL, SKILL_TOOL, ASK_NOBERRO].contains(&tool.name))
-      .map(|tool| {
-        let mut parameters = tool.input_schema;
-        if let Some(properties) = parameters.get_mut("properties").and_then(Value::as_object_mut) {
-          properties.remove(WAIT_ARGUMENT);
-        }
-        let description = tool
-          .description
-          .split_once(WAIT_SENTENCE)
-          .map_or(tool.description, |(head, _)| head);
-        SourceTool {
-          name: tool.name.to_owned(),
-          description: description.to_owned(),
-          parameters,
-        }
+      .map(|tool| SourceTool {
+        name: tool.name.to_owned(),
+        description: tool.description.to_owned(),
+        parameters: tool.input_schema,
       })
       .collect();
     if self.window.is_some() {
       tools.push(show_agent_tool());
     }
+    fit_to_session(&mut tools);
     let listing = Listing {
       tools,
       instructions: Some(self.agents.instructions()),
@@ -232,5 +351,64 @@ impl ToolSource for AgentsSource {
 
   fn close(&self) -> BoxFuture<'_, ()> {
     Box::pin(std::future::ready(()))
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use serde_json::json;
+
+  use super::*;
+
+  fn tool(name: &str, description: &str, parameters: Value) -> SourceTool {
+    SourceTool {
+      name: name.to_owned(),
+      description: description.to_owned(),
+      parameters,
+    }
+  }
+
+  #[test]
+  fn descriptions_only_name_the_tools_and_arguments_that_are_offered() {
+    let mut tools = [
+      tool(
+        "stop_agent",
+        "End a program. Use only when asked, not to cancel a turn (interrupt_agent), wait, or hold on (see until). \
+         Its terminal stays under list_agents all=true.",
+        json!({"properties": {}}),
+      ),
+      tool(
+        "ignore_agents",
+        "Hide agents from `check_agents`: by default until a change. To replace a prompt, use stop_agent.",
+        json!({"properties": {
+          "until": {
+            "description": "`it_changes` when left out. Then use `send_message`.",
+            "oneOf": [{"const": "it_changes", "description": "Until it changes."}]
+          },
+          "wait_seconds": {"type": "integer"},
+          "within_hours": {"description": "Pass within_hours."}
+        }}),
+      ),
+    ];
+    fit_to_session(&mut tools);
+    let [stop, ignore] = tools;
+    assert_eq!(
+      stop.description,
+      "End a program. Use only when asked, not to cancel a turn, wait, or hold on (see until)."
+    );
+    assert_eq!(
+      ignore.description,
+      "Hide agents from the agent overview: by default until a change. To replace a prompt, use stop_agent."
+    );
+    assert_eq!(
+      ignore.parameters,
+      json!({"properties": {
+        "until": {
+          "description": "`it_changes` when left out.",
+          "oneOf": [{"const": "it_changes", "description": "Until it changes."}]
+        },
+        "within_hours": {"description": "Pass within_hours."}
+      }})
+    );
   }
 }

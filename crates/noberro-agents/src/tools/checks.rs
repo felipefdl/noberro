@@ -53,7 +53,8 @@ pub struct CheckAgentsArgs {
   #[serde(default)]
   #[schemars(range(min = 0.1, max = 720.0))]
   pub within_hours: Option<f64>,
-  /// Only the single most recently active agent, with a longer excerpt of visible terminal text.
+  /// Only the most recently active of all agents, with a longer excerpt of visible terminal text. Not for an agent
+  /// already discussed ("did it finish"): another may have been active since, so pass its project with scope `all`.
   #[serde(default)]
   pub latest: bool,
 }
@@ -61,8 +62,8 @@ pub struct CheckAgentsArgs {
 /// `ignore_agents` arguments.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct IgnoreAgentsArgs {
-  /// Agent handles, names, or project names (every agent in that project); a misspelled or misheard name is matched
-  /// to the closest one.
+  /// Agent handles, names, or project names (every agent in that project). A misspelled or misheard name, or part of
+  /// a project's name, is matched when only one fits.
   pub agents: Vec<String>,
   /// `it_changes` when left out.
   #[serde(default)]
@@ -199,10 +200,7 @@ impl Agents {
 
   pub(super) async fn ignore_agents(&self, args: IgnoreAgentsArgs) -> ToolResult {
     let snapshot = self.snapshot().await.map_err(|error| failed(&error))?;
-    let (matched, unmatched) = resolve(&snapshot.agents, &args.agents);
-    if matched.is_empty() {
-      return Err(no_match(&unmatched));
-    }
+    let (matched, note) = resolve(&snapshot.agents, &args.agents)?;
     let _guard = self.memory_lock.lock().await;
     let mut memory = self.memory().load();
     for agent in &matched {
@@ -231,16 +229,13 @@ impl Agents {
       "Ignoring {} {until}: {}.{}",
       count(matched.len()),
       names(&matched),
-      unmatched_note(&unmatched)
+      note
     ))
   }
 
   pub(super) async fn unignore_agents(&self, args: UnignoreAgentsArgs) -> ToolResult {
     let snapshot = self.snapshot().await.map_err(|error| failed(&error))?;
-    let (matched, unmatched) = resolve(&snapshot.agents, &args.agents);
-    if matched.is_empty() {
-      return Err(no_match(&unmatched));
-    }
+    let (matched, note) = resolve(&snapshot.agents, &args.agents)?;
     let _guard = self.memory_lock.lock().await;
     let mut memory = self.memory().load();
     let shown: Vec<&Terminal> = matched
@@ -257,16 +252,13 @@ impl Agents {
       .save(&memory)
       .map_err(|error| format!("cannot save the ignore list: {error}"))?;
     if shown.is_empty() {
-      return Ok(format!(
-        "None of those agents were ignored.{}",
-        unmatched_note(&unmatched)
-      ));
+      return Ok(format!("None of those agents were ignored.{note}"));
     }
     Ok(format!(
       "Showing {} again: {}.{}",
       count(shown.len()),
       names(&shown),
-      unmatched_note(&unmatched)
+      note
     ))
   }
 }
@@ -446,36 +438,29 @@ pub(super) async fn screen_excerpts(
   excerpts
 }
 
-/// The agents each query names: a handle or name, else every agent whose project contains it, else the agents of the
-/// name or project clearly closest as heard. Also the queries that matched nothing.
-fn resolve<'a>(agents: &'a [Terminal], queries: &[String]) -> (Vec<&'a Terminal>, Vec<String>) {
+/// The agents `queries` name, each once, and a note on the rest: names matched loosely, names that could mean several
+/// projects, and names that matched nothing. The error is that note when no agent was found.
+fn resolve<'a>(agents: &'a [Terminal], queries: &[String]) -> Result<(Vec<&'a Terminal>, String), String> {
   let mut matched: Vec<&Terminal> = Vec::new();
   let mut unmatched = Vec::new();
+  let mut notes = String::new();
   for query in queries
     .iter()
     .map(|query| query.trim())
     .filter(|query| !query.is_empty())
   {
-    let direct: Vec<&Terminal> = agents
-      .iter()
-      .filter(|agent| agent.address == query || agent.name.as_deref() == Some(query))
-      .collect();
-    let found: Vec<&Terminal> = if direct.is_empty() {
-      let needle = query.to_lowercase();
-      let containing: Vec<&Terminal> = agents
-        .iter()
-        .filter(|agent| overview::project_of(agent).to_lowercase().contains(&needle))
-        .collect();
-      if containing.is_empty() {
-        heard(agents, query)
-      } else {
-        containing
+    let (found, note) = match named(agents, query) {
+      Ok((found, note)) => {
+        if found.is_empty() {
+          unmatched.push(query.to_owned());
+        }
+        (found, note)
       }
-    } else {
-      direct
+      Err(question) => (Vec::new(), Some(question)),
     };
-    if found.is_empty() {
-      unmatched.push(query.to_owned());
+    if let Some(note) = note {
+      notes.push(' ');
+      notes.push_str(&note);
     }
     for agent in found {
       if !matched.iter().any(|seen| seen.address == agent.address) {
@@ -483,7 +468,85 @@ fn resolve<'a>(agents: &'a [Terminal], queries: &[String]) -> (Vec<&'a Terminal>
       }
     }
   }
-  (matched, unmatched)
+  if matched.is_empty() && notes.is_empty() {
+    return Err(no_match(&unmatched));
+  }
+  notes.push_str(&unmatched_note(&unmatched));
+  if matched.is_empty() {
+    return Err(format!("Nothing was changed.{notes}"));
+  }
+  Ok((matched, notes))
+}
+
+/// The agents one name means, with a note when the match was loose: a handle, the exact name of a project or agent,
+/// the only project whose name contains it, else the project or agent clearly closest as heard. The error asks which
+/// one when several fit, so that a name never covers more projects than the person named.
+fn named<'a>(agents: &'a [Terminal], query: &str) -> Result<(Vec<&'a Terminal>, Option<String>), String> {
+  if let Some(agent) = agents.iter().find(|agent| agent.address == query) {
+    return Ok((vec![agent], None));
+  }
+  let projects: Vec<String> = agents.iter().map(overview::project_of).collect();
+  let mut known: Vec<&str> = agents.iter().filter_map(|agent| agent.name.as_deref()).collect();
+  known.extend(projects.iter().map(String::as_str));
+  let matched = names::best(query, &known);
+  if let NameMatch::Same(name) = matched {
+    return Ok((project_or_agent(agents, name)?, None));
+  }
+  if super::is_handle(query) {
+    return Ok((Vec::new(), None));
+  }
+  let needle = query.to_lowercase();
+  let mut containing: Vec<&str> = projects
+    .iter()
+    .map(String::as_str)
+    .filter(|project| project.to_lowercase().contains(&needle))
+    .collect();
+  containing.sort_unstable();
+  containing.dedup();
+  let candidates = match (containing.as_slice(), matched) {
+    ([project], _) => {
+      let found = agents
+        .iter()
+        .filter(|agent| overview::project_of(agent) == *project)
+        .collect();
+      let note = format!("Matched the project \"{project}\" for \"{query}\".");
+      return Ok((found, Some(note)));
+    }
+    ([], NameMatch::Close(name)) => {
+      let note = format!("Matched \"{name}\" for \"{query}\".");
+      return Ok((project_or_agent(agents, name)?, Some(note)));
+    }
+    ([], NameMatch::Several(candidates)) => candidates,
+    ([], _) => return Ok((Vec::new(), None)),
+    (several, _) => several.to_vec(),
+  };
+  let choices = candidates
+    .iter()
+    .take(super::MAX_CANDIDATES)
+    .copied()
+    .collect::<Vec<_>>()
+    .join(" or ");
+  Err(format!(
+    "\"{query}\" could mean {choices}. Ask the person which one they mean, and pass its full name; for several, pass \
+     each."
+  ))
+}
+
+/// Every agent of the project `name`, else the agent of that name. A name that is a project and also an agent of
+/// another project is an error that asks.
+fn project_or_agent<'a>(agents: &'a [Terminal], name: &str) -> Result<Vec<&'a Terminal>, String> {
+  let (project, other): (Vec<&Terminal>, Vec<&Terminal>) = super::called(agents, name)
+    .into_iter()
+    .partition(|agent| overview::project_of(agent) == name);
+  match (project.is_empty(), other.is_empty()) {
+    (true, _) => Ok(other),
+    (false, true) => Ok(project),
+    (false, false) => Err(format!(
+      "\"{name}\" is a project and also the name of an agent in another project: {}. Ask the person which one they \
+       mean, then pass handles.",
+      names(&[project, other].concat())
+    )),
+  }
 }
 
 /// `text` after `note`, if any.
@@ -519,20 +582,6 @@ fn project_filter(agents: &[Terminal], project: Option<&str>) -> Result<(Option<
       candidates.join(" or ")
     )),
     NameMatch::Nothing => Err(super::unknown_name(project, &known)),
-  }
-}
-
-/// The agents whose name or project is the one clearly closest to `query` as heard.
-fn heard<'a>(agents: &'a [Terminal], query: &str) -> Vec<&'a Terminal> {
-  let projects: Vec<String> = agents.iter().map(overview::project_of).collect();
-  let mut known: Vec<&str> = agents.iter().filter_map(|agent| agent.name.as_deref()).collect();
-  known.extend(projects.iter().map(String::as_str));
-  match names::best(query, &known) {
-    NameMatch::Same(name) | NameMatch::Close(name) => agents
-      .iter()
-      .filter(|agent| agent.name.as_deref() == Some(name) || overview::project_of(agent) == name)
-      .collect(),
-    NameMatch::Several(_) | NameMatch::Nothing => Vec::new(),
   }
 }
 

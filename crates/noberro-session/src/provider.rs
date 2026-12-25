@@ -85,6 +85,8 @@ pub enum ProviderTool {
     url: String,
     /// Headers for every request (an `Authorization` header included).
     headers: BTreeMap<String, String>,
+    /// The nonempty list of server tool names explicitly approved for automatic execution.
+    allowed_tools: Vec<String>,
   },
   /// The provider's own web search.
   WebSearch,
@@ -148,12 +150,17 @@ pub enum ProviderEvent {
   /// The pause inside or after assistant speech, from a provider that streams it: played, so the stream stays
   /// continuous, but nobody speaks in it.
   Silence(Pcm),
-  /// The user started speaking: stop playback.
+  /// The provider accepted an utterance addressed to the assistant. Only now interrupt playback.
   UserSpeechStarted,
   /// The user stopped speaking.
   UserSpeechStopped,
-  /// What the user said.
+  /// The final words of an accepted utterance.
   UserTranscript(String),
+  /// Unanswered speech during delegated work: check for a correction before permitting further changes.
+  /// These words are provisional, not a transcript.
+  ReviewSpeech(String),
+  /// A new backend decision, before any of its sibling calls.
+  BackendResponseStarted,
   /// More of what the assistant is saying.
   AssistantDelta(String),
   /// The assistant's response ended.
@@ -183,6 +190,16 @@ pub enum ProviderEvent {
 /// The close reason of a connection task that panicked: reported like any other close, since a task that dies
 /// without a word leaves the session waiting for a connection that never comes.
 pub(crate) const CRASHED: &str = "the connection crashed";
+
+/// Handshake failures reach the log and the transcript. A rejection body can quote the key, even on HTTP 400.
+fn connect_error(provider: &str, error: &tokio_tungstenite::tungstenite::Error) -> String {
+  if let tokio_tungstenite::tungstenite::Error::Http(response) = error {
+    let status = response.status();
+    tracing::info!(provider, status = status.as_u16(), "voice handshake rejected");
+    return format!("{provider} {status}");
+  }
+  error.to_string()
+}
 
 /// The running conversation before a new connection.
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
@@ -456,6 +473,17 @@ impl ProviderFactory for BuiltinProviders {
 mod tests {
   use super::*;
   use crate::config::Config;
+
+  #[test]
+  fn a_rejected_handshake_reports_the_provider_and_status_without_echoing_the_key() {
+    use tokio_tungstenite::tungstenite::{Error, http::Response};
+
+    let mut response = Response::new(Some(b"Incorrect API key provided: example-secret".to_vec()));
+    *response.status_mut() = reqwest::StatusCode::BAD_REQUEST;
+    let message = connect_error("xAI", &Error::Http(Box::new(response)));
+    assert!(message.contains("xAI") && message.contains("400"));
+    assert!(!message.contains("example-secret"));
+  }
 
   #[tokio::test]
   async fn every_listed_provider_opens_and_has_a_default_model() {

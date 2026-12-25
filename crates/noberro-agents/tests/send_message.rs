@@ -44,8 +44,9 @@ async fn a_report_about_the_person_is_refused_and_reaches_no_agent() {
   assert!(outcome.is_error);
   assert_eq!(
     outcome.text,
-    "Not sent: this reads as a report about the person (\"The user wants…\"). Write it in their own voice, as they \
-     would type it themselves (\"I want…\", or the request itself), and send it again."
+    "Not sent, and nothing reached the agent: this reads as a report about the person (\"The user wants…\"). Rewrite \
+     it once in their own voice, as they would type it themselves (\"I want…\", or the request itself), and call the \
+     tool again."
   );
   assert_eq!(calls(&log), Vec::<Value>::new());
 }
@@ -733,4 +734,179 @@ async fn a_failed_send_reports_that_the_turn_was_stopped() {
     error && result.contains("Stopped the running turn") && result.contains("not sent"),
     "{result}"
   );
+}
+
+/// The terminal the only `terminal.send` of `calls` went to.
+fn recipient(calls: &[Value]) -> &Value {
+  let writes = writes(calls);
+  assert_eq!(writes.len(), 1, "{writes:?}");
+  assert_eq!(writes[0]["method"], "terminal.send");
+  &writes[0]["params"]["terminal"]
+}
+
+#[tokio::test]
+async fn an_agent_wins_over_a_shell_of_the_same_name_which_only_its_handle_reaches() {
+  for (shell, query) in [
+    ("billing", "billing"),
+    ("reviewer", "reviewer"),
+    ("invoices", "invoices"),
+  ] {
+    let scenario = json!({"terminals": [
+      {"address": "t1", "name": shell, "state": "live", "cwd": "/home/x"},
+      {"address": "t2", "name": "reviewer", "state": "live", "cwd": "/work/billing", "title": "Fix the invoices",
+        "status": {"app": "omp", "state": "idle"}},
+    ]});
+    let (error, result, calls) = run(
+      scenario.clone(),
+      "send_message",
+      json!({"agent": query, "text": "Commit."}),
+    )
+    .await;
+    assert!(!error, "{query}: {result}");
+    assert_eq!(recipient(&calls), "t2", "{query}");
+    let (error, result, calls) = run(scenario, "send_message", json!({"agent": "t1", "text": "ls"})).await;
+    assert!(!error, "{result}");
+    assert_eq!(recipient(&calls), "t1");
+  }
+}
+
+#[tokio::test]
+async fn a_name_only_a_shell_has_is_refused_even_when_an_agent_sounds_close() {
+  for shell in ["biling", "scratchpad"] {
+    let scenario = json!({"terminals": [
+      {"address": "t1", "name": shell, "state": "live", "cwd": "/home/x"},
+      {"address": "t2", "state": "live", "cwd": "/work/billing", "status": {"app": "omp", "state": "idle"}},
+    ]});
+    for tool in ["send_message", "stop_agent"] {
+      let (error, result, calls) = run(scenario.clone(), tool, json!({"agent": shell, "text": "Commit."})).await;
+      assert!(error && result.contains("pass its handle"), "{result}");
+      assert!(
+        !calls
+          .iter()
+          .any(|call| matches!(call["method"].as_str(), Some("terminal.send" | "terminal.kill"))),
+        "{calls:?}"
+      );
+    }
+  }
+}
+
+#[tokio::test]
+async fn a_name_two_agents_could_have_asks_instead_of_choosing() {
+  let agent = |address: &str, name: Option<&str>, cwd: &str, title: &str| {
+    json!({"address": address, "name": name, "state": "live", "cwd": cwd, "title": title,
+      "status": {"app": "omp", "state": "idle"}})
+  };
+  for (query, first, second) in [
+    (
+      "api",
+      agent("t1", Some("api"), "/work/web", ""),
+      agent("t2", None, "/work/api", ""),
+    ),
+    (
+      "expand",
+      agent("t1", None, "/work/xvan", ""),
+      agent("t2", None, "/work/docs", "Expand the guide"),
+    ),
+  ] {
+    let scenario = json!({"terminals": [first, second]});
+    let (error, result, calls) = run(scenario, "send_message", json!({"agent": query, "text": "Commit."})).await;
+    assert!(
+      error && result.contains("[handle t1]") && result.contains("[handle t2]"),
+      "{result}"
+    );
+    assert_eq!(writes(&calls).len(), 0);
+  }
+}
+
+#[tokio::test]
+async fn a_handle_that_is_gone_never_reaches_another_agent_of_its_machine() {
+  let scenario = json!({"terminals": [
+    {"address": "homeserver/t2", "state": "live", "cwd": "/srv/infra", "status": {"app": "omp", "state": "idle"}},
+  ]});
+  let (error, result, calls) = run(
+    scenario,
+    "send_message",
+    json!({"agent": "homeserver/t10", "text": "Commit."}),
+  )
+  .await;
+  assert!(error, "{result}");
+  assert_eq!(writes(&calls).len(), 0);
+}
+
+#[tokio::test]
+async fn a_send_says_the_agent_started_only_when_that_was_seen() {
+  for (state, started, expected) in [
+    ("idle", json!(true), "It started on it."),
+    ("idle", json!(false), "Nothing confirms yet"),
+    ("idle", Value::Null, "Nothing confirms yet"),
+    ("working", json!(true), "may wait behind"),
+  ] {
+    let mut scenario = working("omp");
+    scenario["terminals"][0]["status"]["state"] = json!(state);
+    scenario["send"] = json!({"turn": 1, "started": started});
+    let (error, result, _) = run(scenario, "send_message", json!({"agent": "t1", "text": "Commit."})).await;
+    assert!(!error && result.contains(expected), "{result}");
+    assert_eq!(result.contains("It started on it."), expected == "It started on it.");
+  }
+}
+
+#[tokio::test]
+async fn a_send_whose_answer_is_lost_is_reported_as_unknown_and_never_repeated() {
+  for (tool, args) in [
+    ("send_message", json!({"agent": "t1", "text": "Commit."})),
+    (
+      "send_message",
+      json!({"agent": "t1", "text": "Commit.", "wait_seconds": 5}),
+    ),
+    ("correct_message", json!({"agent": "t1", "text": "Commit."})),
+  ] {
+    let mut scenario = working("omp");
+    scenario["terminals"][0]["status"]["state"] = json!("idle");
+    scenario["send_exits"] = json!(true);
+    let (error, result, calls) = run(scenario, tool, args).await;
+    assert!(
+      error && result.contains("may or may not have reached") && !result.contains("was not sent"),
+      "{result}"
+    );
+    assert_eq!(recipient(&calls), "t1");
+  }
+}
+
+#[tokio::test]
+async fn a_refused_send_says_nothing_was_sent() {
+  let mut scenario = working("omp");
+  scenario["terminals"][0]["address"] = json!("blocked");
+  let (error, result, _) = run(scenario, "send_message", json!({"agent": "blocked", "text": "Commit."})).await;
+  assert!(
+    error && result.contains("was not sent") && result.contains("waiting for a person"),
+    "{result}"
+  );
+}
+
+#[tokio::test]
+async fn a_correction_takes_the_prompt_back_in_the_words_it_is_given() {
+  let text = "Lista dos tipos.";
+  let retraction = "Corrección: ignora mi mensaje anterior y lo que empezaste por él. Haz esto:";
+  let args = json!({"agent": "t1", "text": text, "retraction": retraction});
+  let mut scenario = working("omp");
+  scenario["interrupt"] = json!("stopped");
+  let (error, result, calls) = run(scenario, "correct_message", args.clone()).await;
+  assert!(!error, "{result}");
+  assert_eq!(writes(&calls)[1]["params"]["text"], format!("{retraction} {text}"));
+
+  // A prompt taken out of the queue never reached the agent: there is nothing to disregard.
+  let mut scenario = working("omp");
+  scenario["screens"] = json!({"t1": OMP_QUEUE});
+  scenario["screens_after_keys"] = json!([{"t1": "Working"}]);
+  let (error, result, calls) = correct_after_send(scenario, ORIGINAL, args).await;
+  assert!(!error, "{result}");
+  assert_eq!(writes(&calls)[1]["params"]["text"], text);
+}
+
+#[tokio::test]
+async fn a_program_still_running_after_a_stop_is_not_reported_as_stopped() {
+  let mut scenario = working("omp");
+  scenario["kill"] = scenario["terminals"][0].clone();
+  let (error, result, _) = run(scenario, "stop_agent", json!({"agent": "t1"})).await;
+  assert!(error && result.contains("still running"), "{result}");
 }

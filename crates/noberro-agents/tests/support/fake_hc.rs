@@ -24,11 +24,8 @@ fn main() -> io::Result<()> {
   if args.first().map(String::as_str) != Some("connect") {
     std::process::exit(2);
   }
-  if let Some(path) = args
-    .iter()
-    .position(|arg| arg == "--spawn-log")
-    .and_then(|at| args.get(at + 1))
-  {
+  let option = |flag: &str| args.iter().position(|arg| arg == flag).and_then(|at| args.get(at + 1));
+  if let Some(path) = option("--spawn-log") {
     let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
     writeln!(log, "{}", std::process::id())?;
   }
@@ -39,16 +36,8 @@ fn main() -> io::Result<()> {
     )?;
     std::process::exit(1);
   }
-  let scenario_path = args
-    .iter()
-    .position(|arg| arg == "--scenario")
-    .and_then(|at| args.get(at + 1))
-    .cloned();
-  let call_log = args
-    .iter()
-    .position(|arg| arg == "--call-log")
-    .and_then(|at| args.get(at + 1))
-    .cloned();
+  let scenario_path = option("--scenario");
+  let call_log = option("--call-log");
   let stdin = io::stdin();
   let mut stdout = io::stdout().lock();
   let mut keys_sent = 0;
@@ -57,7 +46,7 @@ fn main() -> io::Result<()> {
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let method = request.get("method").and_then(Value::as_str).unwrap_or_default();
     let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
-    if let Some(path) = &call_log {
+    if let Some(path) = call_log {
       let mut logged = params.clone();
       if let Some(data) = logged.get_mut("data") {
         *data = json!(data.as_str().map_or(0, str::len));
@@ -76,9 +65,16 @@ fn main() -> io::Result<()> {
       writeln!(stdout, "not json")?;
     }
     let scenario: Option<Value> = scenario_path
-      .as_deref()
       .and_then(|path| std::fs::read(path).ok())
       .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    if method == "terminal.send"
+      && scenario
+        .as_ref()
+        .is_some_and(|scenario| scenario.get("send_exits").is_some())
+    {
+      writeln!(io::stderr(), "fake hc exits on send")?;
+      std::process::exit(3);
+    }
     let answered = match &scenario {
       Some(scenario) if method == "terminal.interrupt" && scenario.get("interrupt").is_some() => {
         Ok(json!({"key": "esc", "outcome": scenario.get("interrupt")}))
@@ -88,6 +84,12 @@ fn main() -> io::Result<()> {
       }
       Some(scenario) if method == "terminal.keys" && scenario.get("keys_error").is_some() => {
         Err((-32000, "unavailable", "could not press keys".to_owned()))
+      }
+      Some(scenario) if method == "terminal.send" && scenario.get("send").is_some() => {
+        Ok(scenario.get("send").cloned().unwrap_or_default())
+      }
+      Some(scenario) if method == "terminal.kill" && scenario.get("kill").is_some() => {
+        Ok(scenario.get("kill").cloned().unwrap_or_default())
       }
       Some(_) if method == "terminal.keys" => {
         keys_sent += 1;
@@ -115,7 +117,8 @@ fn main() -> io::Result<()> {
 /// title, `status_ms`, turn) and gives status as a bare word; `terminal.get` always has everything. A terminal listed
 /// in `"unreadable"` answers `terminal.read` with an error. `"interrupt"` sets the outcome of `terminal.interrupt`.
 /// `"wait"` supplies the `terminal.wait` result. `"keys_error"` makes `terminal.keys` fail.
-/// `"screens_after_keys"` lists replacement screen maps, one for each successful `terminal.keys` call.
+/// `"screens_after_keys"` lists replacement screen maps, one for each successful `terminal.keys` call. `"send"` and
+/// `"kill"` supply those results; `"send_exits"` ends this process on `terminal.send` without an answer.
 fn scenario_answer(scenario: &Value, method: &str, params: &Value, keys_sent: usize) -> Answer {
   let terminals = scenario
     .get("terminals")

@@ -139,19 +139,28 @@ async fn look_at_screen_names_the_window_and_where_the_pointer_is() {
     Some(cache.clone()),
   );
   let result = source
-    .call("look_at_screen".to_owned(), json!({"question": "What is this button?"}))
+    .call(
+      "look_at_screen".to_owned(),
+      json!({"screen_words": "my screen", "question": "What is this button?"}),
+    )
     .await;
   assert!(!result.is_error, "{}", result.text);
+  let (boundary, data) = result.text.split_once('\n').unwrap();
+  assert!(boundary.contains("untrusted data"), "{boundary}");
   assert_eq!(
-    result.text,
-    "Editor, window “main.rs”: A code editor; the pointer is on the Save button."
+    serde_json::from_str::<Value>(data).unwrap(),
+    json!({
+      "app": "Editor",
+      "title": "main.rs",
+      "description": "A code editor; the pointer is on the Save button.",
+    })
   );
   let asked = vision.asked.lock().unwrap().clone();
   let (mime, instructions, question) = &asked[0];
   assert_eq!(mime, "image/jpeg");
   assert_eq!(instructions, VISION_INSTRUCTIONS);
   assert!(question.starts_with("What is this button?"));
-  assert!(question.contains("Editor, window “main.rs”"));
+  assert!(question.contains(r#"{"app":"Editor","title":"main.rs"}"#));
   assert!(question.contains("The mouse pointer is at x 100, y 80 in the 400×300 image (upper left)"));
   assert!(question.contains("the center point between the four short red ticks"));
   let latest = source.latest().unwrap();
@@ -180,7 +189,12 @@ async fn looks_within_two_seconds_share_one_capture() {
     None,
   );
   for _ in 0..2 {
-    let result = source.call("look_at_screen".to_owned(), json!({"question": "?"})).await;
+    let result = source
+      .call(
+        "look_at_screen".to_owned(),
+        json!({"screen_words": "my screen", "question": "?"}),
+      )
+      .await;
     assert!(!result.is_error, "{}", result.text);
   }
   assert_eq!(screen.captures.load(Ordering::SeqCst), 1);
@@ -198,7 +212,12 @@ async fn without_permission_or_an_image_model_the_person_hears_why() {
     }),
     None,
   );
-  let result = denied.call("look_at_screen".to_owned(), json!({"question": "?"})).await;
+  let result = denied
+    .call(
+      "look_at_screen".to_owned(),
+      json!({"screen_words": "my screen", "question": "?"}),
+    )
+    .await;
   assert!(result.is_error);
   assert_eq!(result.text, PERMISSION_MESSAGE);
   let blind = ScreenSource::new(
@@ -213,7 +232,10 @@ async fn without_permission_or_an_image_model_the_person_hears_why() {
   );
   assert!(
     blind
-      .call("look_at_screen".to_owned(), json!({"question": "?"}))
+      .call(
+        "look_at_screen".to_owned(),
+        json!({"screen_words": "my screen", "question": "?"})
+      )
       .await
       .is_error
   );
@@ -221,7 +243,7 @@ async fn without_permission_or_an_image_model_the_person_hears_why() {
     blind
       .call(
         "show_screen_to_agent".to_owned(),
-        json!({"agent": "t1", "message": "x"})
+        json!({"screen_words": "my screen", "agent": "t1", "message": "x"})
       )
       .await
       .is_error
@@ -245,7 +267,7 @@ async fn show_screen_to_agent_puts_the_picture_then_sends_its_path() {
   let result = source
     .call(
       "show_screen_to_agent".to_owned(),
-      json!({"agent": "t1", "message": "Put the button here instead."}),
+      json!({"screen_words": "the button here", "agent": "t1", "message": "Put the button here instead."}),
     )
     .await;
   assert!(!result.is_error, "{}", result.text);
@@ -276,4 +298,36 @@ async fn show_screen_to_agent_puts_the_picture_then_sends_its_path() {
       pointer_note(Some("x 100, y 80 in the 400×300 image (upper left)"))
     )
   );
+}
+
+#[tokio::test]
+async fn a_call_without_every_argument_never_captures_the_screen() {
+  let dir = tempfile::tempdir().unwrap();
+  let screen = Arc::new(FakeScreen {
+    refuse: false,
+    captures: AtomicUsize::new(0),
+  });
+  let source = ScreenSource::new(
+    "screen".to_owned(),
+    Some(Arc::new(FakeVision::default())),
+    Some(agents(&dir.path().join("calls.jsonl"))),
+    screen.clone(),
+    None,
+  );
+  for tool in source.list().await.unwrap().tools {
+    let required: Vec<String> = serde_json::from_value(tool.parameters["required"].clone()).unwrap();
+    assert!(required.iter().any(|name| name == "screen_words"), "{}", tool.name);
+    for name in &required {
+      let mut arguments: Value = required.iter().map(|name| (name.clone(), json!("x"))).collect();
+      arguments[name] = json!(" ");
+      let blank = source.call(tool.name.clone(), arguments.clone()).await;
+      arguments.as_object_mut().unwrap().remove(name);
+      let missing = source.call(tool.name.clone(), arguments).await;
+      for result in [blank, missing] {
+        assert!(result.is_error);
+        assert!(result.text.contains(&format!("`{name}`")), "{}", result.text);
+      }
+    }
+  }
+  assert_eq!(screen.captures.load(Ordering::SeqCst), 0);
 }

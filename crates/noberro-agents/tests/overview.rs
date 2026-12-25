@@ -432,6 +432,41 @@ async fn ignoring_hides_until_the_turn_advances_and_forever_until_shown_again() 
 }
 
 #[tokio::test]
+async fn ignoring_a_project_never_hides_others_whose_names_contain_it() {
+  let fixture = Fixture::new(&json!({"terminals": [
+    agent("t1", Some("done"), 5, "/work/api"),
+    agent("t2", Some("done"), 5, "/work/api-docs"),
+    agent("t3", Some("done"), 5, "/work/api-web"),
+  ]}));
+  let client = fixture.client(false);
+
+  let (error, unclear) = client.call("ignore_agents", json!({"agents": ["ap"]})).await;
+  assert!(
+    error && unclear.contains("could mean api or api-docs or api-web"),
+    "{unclear}"
+  );
+  let (_, all) = client.call("check_agents", json!({"scope": "all"})).await;
+  assert!(!all.contains("ignored"), "{all}");
+
+  let (_, exact) = client
+    .call("ignore_agents", json!({"agents": ["api"], "until": "forever"}))
+    .await;
+  assert_eq!(exact, "Ignoring 1 agent until you show them again: api [handle t1].");
+  let (_, part) = client.call("ignore_agents", json!({"agents": ["docs"]})).await;
+  assert_eq!(
+    part,
+    "Ignoring 1 agent until they change: api-docs [handle t2]. Matched the project \"api-docs\" for \"docs\"."
+  );
+
+  fixture.change(|scenario| scenario["terminals"][2]["name"] = json!("api"));
+  let (error, both) = client.call("unignore_agents", json!({"agents": ["api"]})).await;
+  assert!(
+    error && both.contains("[handle t1]") && both.contains("[handle t3]"),
+    "{both}"
+  );
+}
+
+#[tokio::test]
 async fn a_project_filter_narrows_the_report_and_keeps_the_scope() {
   let fixture = Fixture::new(&scenario(false));
   let client = fixture.client(false);
@@ -810,9 +845,9 @@ async fn the_known_names_add_the_agent_in_front_in_the_herdr_window() {
   );
   assert!(paragraph.contains("a draft the person typed"), "{paragraph}");
   assert!(
-    paragraph.contains("never from its session title")
-      && paragraph.contains("read_agent")
-      && paragraph.contains("Its handle is for tool calls only."),
+    paragraph.contains("Keep the agent the person named or was discussing")
+      && paragraph.contains("ask which one they mean before acting")
+      && paragraph.contains("The handle is for tool calls only."),
     "{paragraph}"
   );
   assert!(!paragraph.contains("task"), "the title is never the task: {paragraph}");

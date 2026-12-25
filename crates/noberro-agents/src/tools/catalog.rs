@@ -153,7 +153,8 @@ fn terminal_tools() -> Vec<ToolDef> {
     It never undoes changes. Only if the \
     person asks to undo finished work, make that a new request with send_message. \
     Write in the person's own voice, never a report about them. Use the agent's conversation language \
-    (English if unknown) unless the person asks for their exact wording. Keep names, paths, code, and commands \
+    (English if unknown) unless the person asks for their exact wording. When that conversation is not in English, \
+    also pass retraction. Keep names, paths, code, and commands \
     with their arguments exactly as given.",
       input_schema: input_schema::<CorrectMessageArgs>(),
       output_schema: None,
@@ -219,7 +220,8 @@ fn status_tools() -> Vec<ToolDef> {
       name: "check_agents",
       summary: Some("how the agents are doing, with terminal excerpts: the answer to \"check my agents\"."),
       description: "Check agent status and visible terminal text for \"check my agents\" or \"is anything working\". \
-    For \"my last agent\", \"did it finish\", or \"what did it say\", pass latest=true. For \
+    For \"my last agent\", pass latest=true: the most recently active of all agents. \"Did it finish\" or \"what did \
+    it say\" is about the agent just discussed or given work, so pass its project with scope \"all\". For \
     \"what did the one in project X do\", pass project X with scope \"all\". After a headline that counts agents by \
     state, it lists the agents active in the last within_hours, and blocked and error agents of any age; by default \
     only those that changed since the last check (scope). Each entry gives the project, the program and session \
@@ -255,7 +257,8 @@ fn overview_tools() -> Vec<ToolDef> {
     ToolDef {
       name: "ignore_agents",
       summary: Some("hide agents, or a whole project, from check_agents."),
-      description: "Hide agents, or every agent of a project, from check_agents: by default until the agent's turn \
+      description: "Hide agents, or every agent of a project, from check_agents and from update alerts, in every app \
+    that uses these tools on this computer: by default until the agent's turn \
     or state changes (see until). Ignored agents are still counted. Changes nothing in the agents themselves.",
       input_schema: input_schema::<IgnoreAgentsArgs>(),
       output_schema: None,

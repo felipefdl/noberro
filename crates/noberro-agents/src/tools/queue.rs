@@ -104,7 +104,9 @@ impl Agents {
         }
         Ok(Some(text))
       }
-      _ => Err("Could not confirm that the queued prompt was removed. The correction was not sent.".to_owned()),
+      _ => Err(format!(
+        "Could not confirm that the queued prompt was removed. {not_sent}"
+      )),
     }
   }
 

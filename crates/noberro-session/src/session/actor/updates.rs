@@ -7,7 +7,7 @@ use super::{Actor, Held, Mention, ToolRun};
 use crate::prompts;
 
 /// The text a call gives an agent as work, unlike looking at an agent or asking for a status report. A correction is
-/// not one: it repeats what still holds of an earlier text.
+/// not one: it repeats what still holds of an earlier text, so its length says nothing about padding.
 pub(super) fn assigned_text(tool: &str, arguments: &str) -> Option<String> {
   let key = match tool {
     "send_message" => "text",
@@ -20,9 +20,28 @@ pub(super) fn assigned_text(tool: &str, arguments: &str) -> Option<String> {
   (!text.is_empty()).then(|| text.to_owned())
 }
 
-/// What a finished call assigned, shortened for the review of the agent's reports.
-pub(super) fn assignment(run: &ToolRun) -> Option<String> {
-  assigned_text(&run.name, &run.arguments).map(|text| prompts::shorten(&text, 2_000))
+/// How a successful call changes the request used to review the agent's reports.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Assignment {
+  Request(String),
+  Withdraw,
+}
+
+pub(super) fn assignment(run: &ToolRun) -> Option<Assignment> {
+  let text = if run.name == "correct_message" {
+    let args: serde_json::Value = serde_json::from_str(&run.arguments).ok()?;
+    args
+      .get("text")
+      .and_then(serde_json::Value::as_str)
+      .map(str::trim)
+      .filter(|text| !text.is_empty())
+      .map(str::to_owned)
+  } else {
+    Some(assigned_text(&run.name, &run.arguments)?)
+  };
+  Some(text.map_or(Assignment::Withdraw, |text| {
+    Assignment::Request(prompts::shorten(&text, 2_000))
+  }))
 }
 
 pub(super) enum News {
@@ -58,6 +77,7 @@ enum Kind {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Report {
   pub(super) digest: String,
   kind: Kind,
@@ -65,11 +85,9 @@ pub(super) struct Report {
 }
 
 impl Report {
-  /// Text providers may wrap the object in Markdown or an introduction. Decode one complete
-  /// object, rejecting multiple or incomplete answers rather than guessing which one to show.
+  /// The request asks for exactly this object. Anything else is a malformed answer, not one to guess from.
   pub(super) fn parse(text: &str) -> Option<Self> {
-    let object = text.get(text.find('{')?..=text.rfind('}')?)?;
-    serde_json::from_str(object).ok()
+    serde_json::from_str(text).ok()
   }
 
   fn message(&self, agent: &Mention, assigned: bool, watch: bool) -> Option<String> {
@@ -87,7 +105,8 @@ impl Report {
 
 /// A model must produce a single short message, never a pasted terminal report or internal identifier.
 pub(super) fn valid_summary(agent: &Mention, text: &str) -> bool {
-  if text.is_empty() || text.chars().count() > 320 || text.contains(['\n', '\r']) {
+  let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+  if text.is_empty() || text.chars().count() > 320 || text.contains(breaks) {
     return false;
   }
   let lower = text.to_ascii_lowercase();
@@ -135,6 +154,85 @@ impl Actor {
     held.news = summary.map_or_else(|| fallback(agent), News::Ready);
     if held.ready() {
       self.dispatch_updates();
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::util::Task;
+
+  fn assigned(name: &str, arguments: &str) -> Option<Assignment> {
+    assignment(&ToolRun {
+      name: name.to_owned(),
+      arguments: arguments.to_owned(),
+      background: false,
+      _task: Task::spawn(async {}),
+      deadline: None,
+    })
+  }
+
+  #[tokio::test]
+  async fn a_correction_replaces_or_retracts_the_request_but_is_not_checked_for_padding() {
+    let replaced = r#"{"agent":"web","text":" Fix the logout instead. "}"#;
+    assert_eq!(
+      assigned("correct_message", replaced),
+      Some(Assignment::Request("Fix the logout instead.".to_owned()))
+    );
+    assert_eq!(assigned_text("correct_message", replaced), None);
+    for retracted in [
+      r#"{"agent":"web"}"#,
+      r#"{"agent":"web","text":null}"#,
+      r#"{"agent":"web","text":"  "}"#,
+    ] {
+      assert_eq!(
+        assigned("correct_message", retracted),
+        Some(Assignment::Withdraw),
+        "{retracted}"
+      );
+    }
+    assert_eq!(assigned("check_agents", r#"{"project":"web"}"#), None);
+    assert_eq!(
+      assigned("send_message", r#"{"agent":"web","text":"Fix the login."}"#),
+      Some(Assignment::Request("Fix the login.".to_owned()))
+    );
+  }
+
+  #[test]
+  fn only_one_exact_report_object_is_accepted() {
+    let report = r#"{"digest":"Login work.","kind":"decision","summary":"web needs a choice."}"#;
+    assert!(Report::parse(report).is_some());
+    for malformed in [
+      format!("{report}{report}"),
+      format!("Here it is: {report}"),
+      report.replace("decision", "urgent"),
+      report.replace(r#""digest":"Login work.","#, ""),
+      report.replace('}', r#","handle":"t7"}"#),
+      report.trim_end_matches('}').to_owned(),
+    ] {
+      assert!(Report::parse(&malformed).is_none(), "{malformed}");
+    }
+  }
+
+  #[test]
+  fn a_summary_is_one_line_without_control_characters() {
+    let agent = Mention {
+      address: "t7".to_owned(),
+      project: "web".to_owned(),
+      title: String::new(),
+      state: "done".to_owned(),
+      label: "Claude Code in web".to_owned(),
+      active_ms: None,
+    };
+    assert!(valid_summary(&agent, "web terminou a correção do login."));
+    for text in [
+      "web is done.\nNext",
+      "web\u{2028}is done.",
+      "web \u{1b}[31mfailed",
+      "web (t7) is done.",
+    ] {
+      assert!(!valid_summary(&agent, text), "{text:?}");
     }
   }
 }
