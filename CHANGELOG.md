@@ -2,6 +2,16 @@
 
 What changed in each release of Noberro, newest first, written for the people who use it. Each release has a `## <version> - <YYYY-MM-DD>` heading, then one `- ` line for each change. A change may start with a short `**title.**` in bold; the rest is plain text. A release's section opens its notes on GitHub.
 
+## 0.10.0 - 2026-12-25
+
+- **Fewer replies to side conversations.** Noberro asks both voice providers to ignore speech meant for someone else and keep listening when unsure. You can still ask a follow-up without saying Noberro's name.
+- **Use iPhone call controls.** Mute or hang up from the Lock Screen or your car's Bluetooth controls. Hanging up keeps your chat.
+- **Call again from Recents.** Tap a Noberro call in **Phone > Recents** to talk to the last computer you selected.
+- On iPhone, turn on **Settings > Show Noberro's logo on calls** to add a read-only contact so compatible cars can show Noberro's name and logo.
+- The iPhone Action button can start **Talk** again while Noberro is in the background. The shortcut uses the computer you saved or the last one you selected.
+- On Apple Watch, you can cancel pairing or tap **Retry** if your iPhone doesn't respond.
+- Apple Watch retries the microphone if it doesn't start and shows an error instead of **Listening** if it still can't hear you. When you mute the microphone, the watch shows **Muted**.
+
 ## 0.9.0 - 2026-12-23
 
 - **Schedule agent checks.** Ask "Check the build in five minutes" or "Check every ten minutes until it passes." Each terminal can have one timer. Hanging up leaves it running. Ask Noberro to cancel it or close the agent to stop it.
