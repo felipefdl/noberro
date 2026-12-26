@@ -84,3 +84,111 @@ async fn words_held_for_a_session_that_never_connected_do_not_reach_the_next_one
     h.session.shutdown().await;
   }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_first_connection_is_replaced_and_the_held_words_follow() {
+  let (device, mic) = audio();
+  let h = harness(Options {
+    audio: Some((device, mic.clone())),
+    list_delay: Duration::from_secs(1),
+    ..Options::default()
+  });
+  h.providers.mode.store(SILENT, Ordering::SeqCst);
+  h.session.talk().await;
+  settle().await;
+  mic_chunk(&mic, 1).await;
+  tokio::time::sleep(Duration::from_secs(2)).await;
+  let provider = h.providers.last();
+  let connecting = provider.connect_times()[0];
+  mic_chunk(&mic, 2).await;
+  // This connection never reports `Closed` on its own, not even when it is dropped.
+  let (unheard, _) = mpsc::unbounded_channel();
+  let late = std::mem::replace(&mut provider.connects.lock().unwrap()[0].1, unheard);
+  h.providers.mode.store(READY, Ordering::SeqCst);
+
+  // The second spent listing the tools does not count.
+  tokio::time::sleep_until(connecting + Duration::from_millis(9_900)).await;
+  assert_eq!(h.session.phase(), Phase::Connecting);
+  assert!(!provider.sent().contains(&Sent::Disconnect));
+  tokio::time::sleep_until(connecting + Duration::from_millis(10_100)).await;
+  assert_eq!(h.session.phase(), Phase::Reconnecting);
+  assert!(provider.sent().contains(&Sent::Disconnect));
+
+  let _ = late.send(ProviderEvent::Ready);
+  mic_chunk(&mic, 3).await;
+  settle().await;
+  assert_eq!(h.session.phase(), Phase::Reconnecting, "too late to count");
+  assert_eq!(provider.audio(), [], "a late Ready released the held words");
+  assert_eq!(provider.connect_times().len(), 1, "the backoff comes first");
+
+  tokio::time::sleep_until(connecting + Duration::from_millis(11_100)).await;
+  assert_eq!(h.session.phase(), Phase::Listening);
+  let _ = late.send(ProviderEvent::Closed(None));
+  mic_chunk(&mic, 100).await;
+  // Past the deadline of the second connection too.
+  tokio::time::sleep(Duration::from_secs(11)).await;
+  assert_eq!(h.session.phase(), Phase::Listening);
+  assert_eq!(provider.connect_times().len(), 2);
+  assert_eq!(h.providers.opened().len(), 1, "the same conversation goes on");
+  assert_eq!(
+    provider.audio(),
+    [(true, 1), (true, 2), (true, 3), (true, 100)],
+    "each chunk once, in the order it was said"
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn text_typed_while_connecting_does_not_lift_the_deadline() {
+  let h = harness(Options::default());
+  h.providers.mode.store(SILENT, Ordering::SeqCst);
+  h.session.talk().await;
+  settle().await;
+  let provider = h.providers.last();
+  let connecting = provider.connect_times()[0];
+  h.session.send_text("How is web?".to_owned()).await;
+  tokio::time::sleep_until(connecting + Duration::from_millis(9_900)).await;
+  assert_eq!(h.session.phase(), Phase::Thinking);
+  tokio::time::sleep_until(connecting + Duration::from_millis(10_100)).await;
+  assert_eq!(h.session.phase(), Phase::Reconnecting);
+  h.providers.mode.store(READY, Ordering::SeqCst);
+  tokio::time::sleep_until(connecting + Duration::from_millis(11_100)).await;
+  assert_eq!(provider.connect_times().len(), 2);
+  assert_eq!(
+    texts(&provider),
+    ["How is web?"],
+    "the provider keeps the request for the next connection"
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_first_connection_ready_before_the_deadline_stays_open_past_it() {
+  let h = harness(Options::default());
+  h.providers.mode.store(SILENT, Ordering::SeqCst);
+  h.session.talk().await;
+  settle().await;
+  let provider = h.providers.last();
+  tokio::time::sleep(Duration::from_secs(9)).await;
+  ready(&provider);
+  tokio::time::sleep(Duration::from_secs(3)).await;
+  assert_eq!(h.session.phase(), Phase::Listening);
+  assert!(!provider.sent().contains(&Sent::Disconnect));
+  assert_eq!(provider.connect_times().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_typed_chat_waits_past_the_voice_deadline() {
+  let h = harness(Options::default());
+  let state = h.session.chat_state();
+  h.providers.mode.store(SILENT, Ordering::SeqCst);
+  h.session.chat("Which one is blocked?".to_owned()).await.unwrap();
+  settle().await;
+  let chat = h.providers.chat();
+  tokio::time::sleep(Duration::from_secs(15)).await;
+  assert!(state.borrow().busy);
+  assert_eq!(h.session.phase(), Phase::Idle);
+  assert!(!chat.sent().contains(&Sent::Disconnect));
+  ready(&chat);
+  settle().await;
+  assert_eq!(texts(&chat), ["Which one is blocked?"]);
+  assert_eq!(chat.connect_times().len(), 1);
+}

@@ -44,7 +44,7 @@ impl Actor {
       return Err("Wait for the current reply before sending another message.".to_owned());
     }
     let active = self.phase().is_active();
-    if active && (self.turn_in_progress() || matches!(self.turns.rest.state, RestState::Waking { .. })) {
+    if active && (self.turn_in_progress() || matches!(self.turns.rest.state, RestState::Waking)) {
       return Err("Wait for a pause in the voice conversation before sending a message.".to_owned());
     }
     let Some(key) = self.api_key() else {

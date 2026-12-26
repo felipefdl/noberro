@@ -54,7 +54,7 @@ const RECONNECT_DELAYS: [Duration; 5] = [
   Duration::from_secs(8),
   Duration::from_secs(15),
 ];
-/// How long a reconnect attempt may take to become ready.
+/// How long a voice connection may take to become ready.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long one watch call holds.
 const WATCH_WAIT: Duration = Duration::from_secs(25);
@@ -126,7 +126,6 @@ enum Internal {
     generation: u64,
   },
   ConnectTimeout {
-    generation: u64,
     connection: u64,
   },
   ErrorShown {
@@ -267,17 +266,15 @@ enum RestState {
   Awake,
   /// Disconnected for quiet; the microphone is held.
   Resting,
-  /// Connecting again, with the connect timeout.
-  Waking { _timeout: Task },
+  /// Connecting again.
+  Waking,
 }
 
 struct Reconnect {
   started: Instant,
   reason: String,
   attempt: usize,
-  /// A connect is open and waiting for the session to become ready.
-  in_flight: bool,
-  /// The backoff sleep, or the timeout of the attempt in flight.
+  /// The backoff sleep.
   timer: Option<Task>,
 }
 
@@ -374,6 +371,8 @@ struct Turns {
   front_again: bool,
   /// Reading the prompt's facts again after the connection came back ([`Actor::refresh_facts`]).
   refresh: Option<Task>,
+  /// The deadline of a voice connection that is not ready yet, whatever the phase shows meanwhile.
+  handshake: Option<Task>,
   /// The connection resting while nobody speaks.
   rest: Rest,
   /// What the conversation has taken so far.
@@ -684,14 +683,14 @@ impl Actor {
           self.attempt_reconnect();
         }
       }
-      Internal::ConnectTimeout { generation, connection } => {
-        let waking = matches!(self.turns.rest.state, RestState::Waking { .. });
-        if generation == self.generation && connection == self.connection && (self.reconnect.is_some() || waking) {
-          tracing::info!("connect attempt timed out");
-          // Ends the stream, which counts as a failed attempt.
-          if let Some(provider) = &self.provider {
-            provider.disconnect();
-          }
+      Internal::ConnectTimeout { connection } => {
+        if connection == self.connection && self.turns.handshake.is_some() {
+          // The provider may never report the end of a connection that hangs.
+          self.drop_connection();
+          self.connection_lost(Some(format!(
+            "the voice connection was not ready within {} seconds",
+            CONNECT_TIMEOUT.as_secs()
+          )));
         }
       }
       Internal::ErrorShown { generation } => self.error_shown(generation),
@@ -1783,7 +1782,7 @@ impl Actor {
       return;
     }
     if self.busy()
-      || matches!(turns.rest.state, RestState::Waking { .. })
+      || matches!(turns.rest.state, RestState::Waking)
       || self.last_speech.elapsed() < REOPEN_QUIET
       || (!turns.reopen_settings && self.tool_sync.is_some())
     {
@@ -2599,20 +2598,35 @@ impl Actor {
         event: ProviderEvent::Closed(None),
       });
     }));
+    // A typed turn has a deadline of its own.
+    if self.chat.is_none() {
+      let internal = self.internal.clone();
+      self.turns.handshake = Some(Task::spawn(async move {
+        tokio::time::sleep(CONNECT_TIMEOUT).await;
+        let _ = internal.send(Internal::ConnectTimeout { connection });
+      }));
+    }
+  }
+
+  /// Disconnects the provider and stops listening: nothing that connection still reports counts, `Closed` included.
+  fn drop_connection(&mut self) {
+    self.forwarder = None;
+    self.connection += 1;
+    if let Some(provider) = &self.provider {
+      provider.disconnect();
+    }
   }
 
   fn connection_lost(&mut self, reason: Option<String>) {
     if !self.phase().is_active() || self.provider.is_none() {
       return;
     }
-    let was_ready = self.phase() != Phase::Connecting && !matches!(self.turns.rest.state, RestState::Waking { .. });
+    let was_ready = self.turns.handshake.take().is_none();
     // A wake that failed goes on as a reconnect; the microphone stays held until a connection is ready.
     self.turns.rest.state = RestState::Awake;
     self.turns.meter.down();
     let reason = reason.unwrap_or_else(|| "stream ended".to_owned());
     if let Some(current) = &mut self.reconnect {
-      current.timer = None;
-      current.in_flight = false;
       tracing::info!(attempt = current.attempt, %reason, "reconnect attempt failed");
       current.reason = reason;
     } else {
@@ -2621,7 +2635,6 @@ impl Actor {
         started: Instant::now(),
         reason,
         attempt: 0,
-        in_flight: false,
         timer: None,
       });
       // Keep the first words through a failed handshake and subsequent reconnects alike.
@@ -2698,28 +2711,18 @@ impl Actor {
     let Some(current) = &mut self.reconnect else {
       return;
     };
-    if current.in_flight {
+    if self.turns.handshake.is_some() {
       return;
     }
     current.attempt += 1;
-    current.in_flight = true;
     tracing::info!(attempt = current.attempt, "reconnect attempt");
     self.renew_prompt(&provider);
     self.attach(provider.connect());
-    let generation = self.generation;
-    let connection = self.connection;
-    let internal = self.internal.clone();
-    let timeout = Task::spawn(async move {
-      tokio::time::sleep(CONNECT_TIMEOUT).await;
-      let _ = internal.send(Internal::ConnectTimeout { generation, connection });
-    });
-    if let Some(current) = &mut self.reconnect {
-      current.timer = Some(timeout);
-    }
   }
 
   fn reconnected(&mut self) {
     self.turns.rest.state = RestState::Awake;
+    self.turns.handshake = None;
     if self.feed.borrow().hold {
       tracing::debug!("the connection is ready: the held microphone audio goes first");
       self.feed.send_modify(|feed| feed.hold = false);
@@ -2819,20 +2822,18 @@ impl Actor {
 
   /// Drops the connection while nobody speaks; everything else stays as it is, and the microphone is held.
   fn rest(&mut self) {
-    let Some(provider) = self.provider.clone() else {
+    if self.provider.is_none() {
       return;
-    };
+    }
     self.turns.rest.state = RestState::Resting;
     // The turn the person moved in is over: the prompt read again on the way back names that agent.
     self.turns.front_moved = false;
     // Words still due went with the connection.
     self.turns.awaited_line = None;
     self.feed.send_modify(|feed| feed.hold = true);
-    // The disconnect's `Closed` belongs to a connection no longer listened to: no reconnect follows.
-    self.forwarder = None;
-    self.connection += 1;
+    // No reconnect follows: the microphone or new text wakes it.
+    self.drop_connection();
     self.turns.meter.down();
-    provider.disconnect();
   }
 
   // MARK: Usage
@@ -2988,15 +2989,7 @@ impl Actor {
     self.renew_record();
     self.renew_prompt(&provider);
     self.attach(provider.connect());
-    let generation = self.generation;
-    let connection = self.connection;
-    let internal = self.internal.clone();
-    self.turns.rest.state = RestState::Waking {
-      _timeout: Task::spawn(async move {
-        tokio::time::sleep(CONNECT_TIMEOUT).await;
-        let _ = internal.send(Internal::ConnectTimeout { generation, connection });
-      }),
-    };
+    self.turns.rest.state = RestState::Waking;
   }
 
   /// Readies the provider for a connection after the first. The conversation so far goes along, as the service may
