@@ -1505,9 +1505,9 @@ dependencies = [
 
 [[package]]
 name = "tailcat-rust"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2697449bb24703d96dd559a1179c76839d1e9cb12debed267fd02e11317502de"
+checksum = "2ffaa53bf7a36218511bf6a6718739f404c9a48d83ec1c831ffe8849b1bea464"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

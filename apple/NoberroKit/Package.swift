@@ -15,7 +15,7 @@ let package = Package(
     .library(name: "NoberroKit", targets: ["NoberroKit"])
   ],
   dependencies: [
-    .package(url: "https://github.com/rcanoff/tailcat-rust.git", exact: "0.2.1")
+    .package(url: "https://github.com/rcanoff/tailcat-rust.git", exact: "0.2.2")
   ],
   targets: [
     .target(

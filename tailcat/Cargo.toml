@@ -7,7 +7,7 @@ members = ["helper"]
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
 rustversion = "1"
 # Match the Swift package pin in apple/NoberroKit/Package.swift.
-tailcat-rust = "=0.2.1"
+tailcat-rust = "=0.2.2"
 tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt", "time"] }
 zeroize = "1"
 

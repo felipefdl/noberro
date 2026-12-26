@@ -1,13 +1,13 @@
 {
-  "originHash" : "6730f39b8ac0149ccaa525a86e3668ea5f7dd3db4fd59e173df10ba5b2506865",
+  "originHash" : "116a64e089f4a4dcf9ab79402bc1428feada835bf53c9ce8e126132e4753a43d",
   "pins" : [
     {
       "identity" : "tailcat-rust",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/rcanoff/tailcat-rust.git",
       "state" : {
-        "revision" : "1170c9bcff425c1850c5d9bd8c64304bd4487e64",
-        "version" : "0.2.1"
+        "revision" : "718c9173399510d0f81e3fa915a4249360db3cd1",
+        "version" : "0.2.2"
       }
     }
   ],
