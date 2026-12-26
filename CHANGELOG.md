@@ -2,6 +2,11 @@
 
 What changed in each release of Noberro, newest first, written for the people who use it. Each release has a `## <version> - <YYYY-MM-DD>` heading, then one `- ` line for each change. A change may start with a short `**title.**` in bold; the rest is plain text. A release's section opens its notes on GitHub.
 
+## 0.11.2 - 2026-12-25
+
+- **"This agent" means the one in front in Herdr.** Voice and Chat check which agent is in front before sending work, even if you haven't switched projects. If the request could go to the wrong project, Noberro asks which one you mean.
+- If another agent was in front when you sent a message, Noberro asks which agent you meant before sending a correction. This applies even if Noberro automatically brought the recipient to the front.
+
 ## 0.11.1 - 2026-12-25
 
 - **Steadier Tailcat connections.** Chat and voice requests over Tailcat no longer stall at the end when a closing packet is lost. When your iPhone and Mac connect through a relay, large transfers are paced so fewer packets are lost. Top speed on fast relays can be lower. Update Noberro on both your Mac and iPhone to get the full fix.
