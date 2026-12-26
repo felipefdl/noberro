@@ -2,6 +2,13 @@
 
 What changed in each release of Noberro, newest first, written for the people who use it. Each release has a `## <version> - <YYYY-MM-DD>` heading, then one `- ` line for each change. A change may start with a short `**title.**` in bold; the rest is plain text. A release's section opens its notes on GitHub.
 
+## 0.11.3 - 2026-12-25
+
+- **Interrupt Grok as soon as you speak.** Noberro stops playback when it detects speech instead of waiting to decide who you're talking to. A nearby conversation can also cut off an answer.
+- **Hear replies sooner.** Grok can start answering while Noberro checks whether you were talking to it. If you meant someone else, you may hear the start of a reply before it stops. Actions still wait for the check, and side conversations stay out of Chat.
+- You can speak at the opening tone. Noberro keeps your first words while it connects, and the floating panel no longer mistakes the tone for a reply.
+- Captions follow the new answer when you interrupt, even if the previous answer hasn't finished.
+
 ## 0.11.2 - 2026-12-25
 
 - **"This agent" means the one in front in Herdr.** Voice and Chat check which agent is in front before sending work, even if you haven't switched projects. If the request could go to the wrong project, Noberro asks which one you mean.
