@@ -258,13 +258,6 @@ impl Actor {
   }
 
   pub(super) fn timer_event(&mut self, Event(message): Event) {
-    if matches!(message, Message::Resolved { .. })
-      && let Some(held) = self.work.admission.holding()
-    {
-      // Preserve the original ordering token and lookup result across the speech decision.
-      held.push(super::admission::Call::Timer(Event(message)));
-      return;
-    }
     match message {
       Message::Resolved {
         generation,
@@ -277,18 +270,7 @@ impl Actor {
         }
         let result = match result {
           Err(error) => CallResult::error(error),
-          Ok(target) => {
-            let name = if target.schedule.is_some() {
-              SET_TIMER
-            } else {
-              CANCEL_TIMER
-            };
-            if self.declined_after_correction(&call_id, name) {
-              self.tools.remove(&call_id);
-              return;
-            }
-            self.change_timer(token, target)
-          }
+          Ok(target) => self.change_timer(token, target),
         };
         self.complete_tool(&call_id, &result);
       }

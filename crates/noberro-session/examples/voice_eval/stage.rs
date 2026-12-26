@@ -471,16 +471,12 @@ impl Stage {
   async fn step(&mut self, step: Step, clips: &Clips) -> Result<(), String> {
     match step {
       Step::Say(name) => {
-        let playing = self.speaker.playing();
         let limit = self.begin(name, clips)? + Duration::from_secs(5);
         self
           .until(limit, "the session did not take the recording", |stage| {
             stage.microphone.idle()
           })
           .await?;
-        if playing && self.speaker.playing() {
-          self.evidence.spoken_over.push(name);
-        }
         Ok(())
       }
       Step::AwaitCall(kind) => {
@@ -586,12 +582,11 @@ impl Stage {
     self.moved = Instant::now();
   }
 
-  /// Everything observed, with the transcript and the model's context as they are now. Ends the session.
+  /// Everything observed, with the transcript as it is now. Ends the session.
   pub async fn finish(mut self) -> Evidence {
     // Before the shutdown, whose own flush is no interruption.
     self.evidence.begins.clone_from(&lock(&self.speaker.0).begins);
     self.evidence.cuts.clone_from(&lock(&self.speaker.0).cuts);
-    self.evidence.context = self.session.context().await;
     self.evidence.settled = self
       .session
       .chat_state()

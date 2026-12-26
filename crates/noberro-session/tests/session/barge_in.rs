@@ -1,0 +1,364 @@
+use super::*;
+
+const LIGHTS: &str = "home__lights";
+
+fn refused(provider: &FakeProvider, id: &str) -> bool {
+  output(provider, id).starts_with("Not run")
+}
+
+/// A change that first has to find its agent.
+fn set_timer(provider: &FakeProvider, id: &str, agent: &str) {
+  call(
+    provider,
+    id,
+    "set_timer",
+    &json!({"agent": agent, "minutes": 5, "reason": "Check the build."}),
+  );
+}
+
+// MARK: Changes
+
+#[tokio::test(start_paused = true)]
+async fn a_new_request_replaces_a_change_still_looking_for_its_agent_and_runs_its_own() {
+  for typed in [false, true] {
+    let mut h = harness(Options::default());
+    let voice = h.talk().await;
+    user_asks(&voice, "Check web in five minutes.");
+    // This lookup never ends by itself.
+    set_timer(&voice, "lookup", "t-stuck");
+    settle().await;
+    if typed {
+      h.session.send_text("Only turn on the lights.".to_owned()).await;
+    } else {
+      user_asks(&voice, "Only turn on the lights.");
+    }
+    settle().await;
+    call(&voice, "fresh", LIGHTS, &json!({}));
+    settle().await;
+    assert!(refused(&voice, "lookup"), "typed: {typed}");
+    assert!(output(&voice, "fresh").starts_with("on"), "typed: {typed}");
+    h.session.shutdown().await;
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_correction_of_delegated_work_stops_its_changes_before_the_words_arrive_and_frees_the_next_decision() {
+  let mut h = harness(Options::default());
+  let voice = h.talk().await;
+  user_asks(&voice, "Check web in five minutes.");
+  voice.emit(ProviderEvent::Working(true));
+  set_timer(&voice, "lookup", "t-stuck");
+  voice.emit(ProviderEvent::UserSpeechStarted);
+  settle().await;
+  assert!(refused(&voice, "lookup"));
+  voice.emit(ProviderEvent::UserSpeechStopped);
+  voice.emit(ProviderEvent::UserTranscript("No, turn on the lights.".to_owned()));
+  voice.emit(ProviderEvent::BackendResponseStarted);
+  call(&voice, "revised", LIGHTS, &json!({}));
+  settle().await;
+  assert!(output(&voice, "revised").starts_with("on"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn unanswered_speech_stays_in_the_chat_and_neither_holds_nor_refuses_a_change() {
+  for delegated in [false, true] {
+    let mut h = harness(Options::default());
+    let voice = h.talk().await;
+    user_asks(&voice, "Check web in five minutes and turn on the lights.");
+    if delegated {
+      voice.emit(ProviderEvent::Working(true));
+    }
+    set_timer(&voice, "lookup", "web");
+    voice.emit(ProviderEvent::SpeechOnset);
+    call(&voice, "during", LIGHTS, &json!({}));
+    settle().await;
+    assert!(
+      output(&voice, "during").starts_with("on"),
+      "it runs before the speech ends"
+    );
+    voice.emit(ProviderEvent::UserRecord("Pass the salt.".to_owned()));
+    voice.emit(ProviderEvent::SpeechIgnored);
+    call(&voice, "after", LIGHTS, &json!({}));
+    settle().await;
+    assert!(!refused(&voice, "lookup"), "delegated: {delegated}");
+    assert!(output(&voice, "after").starts_with("on"), "delegated: {delegated}");
+    if delegated {
+      assert_eq!(h.session.phase(), Phase::Thinking, "the work goes on");
+    }
+    assert_eq!(
+      lines(&h),
+      ["Check web in five minutes and turn on the lights.", "Pass the salt."]
+    );
+    h.session.shutdown().await;
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_lost_during_speech_leaves_the_next_request_free_to_act() {
+  let mut h = harness(Options::default());
+  let voice = h.talk().await;
+  user_asks(&voice, "Check web in five minutes.");
+  set_timer(&voice, "lookup", "t-stuck");
+  voice.emit(ProviderEvent::SpeechOnset);
+  voice.emit(ProviderEvent::Closed(None));
+  reconnected(&mut h).await;
+  user_asks(&voice, "Turn on the lights.");
+  call(&voice, "fresh", LIGHTS, &json!({}));
+  settle().await;
+  assert!(output(&voice, "fresh").starts_with("on"));
+}
+
+// MARK: Playback
+
+/// First samples that tell chunks apart: the answer being played, the start of a new answer, and the rest of it.
+const OLD: i16 = 1;
+const START: i16 = 2;
+const REST: i16 = 3;
+
+/// One second of audio starting with `first`.
+fn second(first: i16) -> Vec<i16> {
+  vec![first; 24_000]
+}
+
+/// The assistant answers the first question with four seconds of audio, `heard` samples of them played. With `done`
+/// its response has ended, as it does well before the audio has played.
+async fn answering(done: bool, heard: u64) -> (Harness, Arc<FakeAudio>, Arc<FakeProvider>) {
+  let (device, mic) = audio();
+  device.hear(0);
+  let mut h = harness(Options {
+    audio: Some((device.clone(), mic)),
+    ..Options::default()
+  });
+  let voice = h.talk().await;
+  user_asks(&voice, "How is web?");
+  voice.emit(ProviderEvent::AssistantDelta(ANSWER.to_owned()));
+  voice.emit(ProviderEvent::Audio(vec![OLD; 96_000]));
+  if done {
+    voice.emit(ProviderEvent::TurnDone);
+  }
+  settle().await;
+  device.hear(heard);
+  (h, device, voice)
+}
+
+fn lines(h: &Harness) -> Vec<String> {
+  h.session
+    .chat_state()
+    .borrow()
+    .lines
+    .iter()
+    .map(|line| line.text.clone())
+    .collect()
+}
+
+/// What the next connection is told was said, once everything played has been heard.
+async fn told_after_a_drop(h: &mut Harness, device: &FakeAudio, voice: &FakeProvider) -> Record {
+  device.hear_all();
+  voice.emit(ProviderEvent::Closed(None));
+  reconnected(h).await;
+  latest_record(voice)
+}
+
+/// Entry `at` of the record is `text`, marked as interrupted after `chars` characters: what had been heard of it.
+fn assert_cut_at(record: &Record, at: usize, text: &str, chars: usize) {
+  let (role, answer) = said(record)[at];
+  assert_eq!(role, Role::Assistant);
+  let (heard, _) = answer
+    .split_once(" [interrupted here")
+    .unwrap_or_else(|| panic!("no interruption: {answer}"));
+  assert!(chars > 0 && chars < text.chars().count());
+  assert_eq!(heard, text.chars().take(chars).collect::<String>().trim_end());
+}
+
+/// The last `Spoken` count of `line` within 300 ms, in which no other line is reported.
+async fn spoken_on(h: &mut Harness, line: u64) -> usize {
+  let deadline = Instant::now() + Duration::from_millis(300);
+  let mut last = None;
+  while let Ok(Ok(event)) = tokio::time::timeout_at(deadline, h.events.recv()).await {
+    if let SessionEvent::Spoken { line: on, chars } = event {
+      assert_eq!(on, line, "only the new answer advances");
+      last = Some(chars);
+    }
+  }
+  last.expect("the new answer advances")
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_replaces_an_open_one_is_followed_and_marked_on_its_own_line() {
+  const NEXT: &str = "The api agent merged its change this morning and now waits for a review before it is released.";
+  // The first answer never gets its turn end, and the provider sends no onset.
+  let (mut h, device, voice) = answering(false, 24_000).await;
+  let first = *spoken(&mut h, Duration::from_millis(300)).await.last().unwrap();
+  voice.emit(ProviderEvent::UserSpeechStarted);
+  voice.emit(ProviderEvent::UserSpeechStopped);
+  voice.emit(ProviderEvent::UserTranscript("And the api?".to_owned()));
+  voice.emit(ProviderEvent::AssistantDelta(NEXT.to_owned()));
+  let started = h
+    .until(
+      Duration::from_secs(1),
+      |event| matches!(event, SessionEvent::Transcript(line) if line.text == NEXT),
+    )
+    .await;
+  let SessionEvent::Transcript(line) = started else {
+    panic!("matched above");
+  };
+  voice.emit(ProviderEvent::Audio(vec![REST; 96_000]));
+  settle().await;
+
+  // The first answer's 96 000 samples count as passed: the next one starts there.
+  device.hear(96_000 + 24_000);
+  let early = spoken_on(&mut h, line.id).await;
+  device.hear(96_000 + 48_000);
+  let later = spoken_on(&mut h, line.id).await;
+  assert!(0 < early && early < later, "{early}, then {later}");
+
+  user_asks(&voice, "Stop there.");
+  settle().await;
+  assert_eq!(device.kept(), Vec::<i16>::new());
+  let record = told_after_a_drop(&mut h, &device, &voice).await;
+  assert_eq!(said(&record).len(), 5);
+  assert_cut_at(&record, 1, ANSWER, first);
+  assert_cut_at(&record, 3, NEXT, later);
+}
+
+#[tokio::test(start_paused = true)]
+async fn interrupting_an_answer_before_its_words_arrive_keeps_only_the_heard_part_in_memory() {
+  let (mut h, device, voice) = answering(true, 96_000).await;
+  voice.emit(ProviderEvent::SpeechOnset);
+  voice.emit(ProviderEvent::UserSpeechStarted);
+  voice.emit(ProviderEvent::UserSpeechStopped);
+  voice.emit(ProviderEvent::Audio(vec![START; 96_000]));
+  settle().await;
+  device.hear(96_000 + 24_000);
+  voice.emit(ProviderEvent::SpeechOnset);
+  voice.emit(ProviderEvent::UserTranscript("And the api?".to_owned()));
+  voice.emit(ProviderEvent::AssistantDelta(ANSWER.to_owned()));
+  voice.emit(ProviderEvent::TurnDone);
+  voice.emit(ProviderEvent::SpeechIgnored);
+  settle().await;
+  assert_eq!(device.kept(), Vec::<i16>::new());
+  let record = told_after_a_drop(&mut h, &device, &voice).await;
+  let (_, answer) = said(&record)[3];
+  let (heard, _) = answer.split_once(" [interrupted here").unwrap();
+  assert!(!heard.is_empty() && heard.len() < ANSWER.len() / 2, "{answer}");
+  assert!(ANSWER.starts_with(heard));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_onset_cuts_the_answer_at_once_and_ignored_speech_brings_nothing_back() {
+  for done in [false, true] {
+    let (mut h, device, voice) = answering(done, 24_000).await;
+    let heard = *spoken(&mut h, Duration::from_millis(300)).await.last().unwrap();
+    let flushes = *device.flushes.lock().unwrap();
+    voice.emit(ProviderEvent::SpeechOnset);
+    settle().await;
+    assert_eq!(*device.flushes.lock().unwrap(), flushes + 1, "done: {done}");
+    assert!(device.kept().is_empty(), "done: {done}");
+    assert_ne!(device.muted(), Some(true), "the person is still heard");
+
+    voice.emit(ProviderEvent::SpeechIgnored);
+    if !done {
+      voice.emit(ProviderEvent::TurnDone);
+    }
+    settle().await;
+    assert!(device.kept().is_empty(), "the answer stays cut; done: {done}");
+    assert_eq!(h.session.phase(), Phase::Listening, "done: {done}");
+    assert_eq!(lines(&h), ["How is web?", ANSWER]);
+
+    let record = told_after_a_drop(&mut h, &device, &voice).await;
+    assert_eq!(said(&record).len(), 2, "no turn for ignored speech");
+    assert_cut_at(&record, 1, ANSWER, heard);
+    h.session.shutdown().await;
+  }
+}
+
+/// When the words of a request arrive, against the answer to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Words {
+  First,
+  During,
+  AfterTheEnd,
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_over_an_answer_is_answered_at_once_and_comes_before_its_answer_however_late_its_words_are() {
+  const REPLY: &str = "The api is fine.";
+  for (done, arrive) in [false, true]
+    .into_iter()
+    .flat_map(|done| [Words::First, Words::During, Words::AfterTheEnd].map(|arrive| (done, arrive)))
+  {
+    let case = format!("done: {done}, words: {arrive:?}");
+    let (mut h, device, voice) = answering(done, 24_000).await;
+    let heard = *spoken(&mut h, Duration::from_millis(300)).await.last().unwrap();
+    let flushes = *device.flushes.lock().unwrap();
+    let words_at = |now: Words| {
+      if arrive == now {
+        voice.emit(ProviderEvent::UserTranscript("And the api?".to_owned()));
+      }
+    };
+    voice.emit(ProviderEvent::SpeechOnset);
+    voice.emit(ProviderEvent::UserSpeechStarted);
+    voice.emit(ProviderEvent::UserSpeechStopped);
+    words_at(Words::First);
+    voice.emit(ProviderEvent::Audio(second(START)));
+    settle().await;
+    assert_eq!(device.kept(), [START], "played at once; {case}");
+    assert_eq!(h.session.phase(), Phase::Speaking, "{case}");
+    voice.emit(ProviderEvent::AssistantDelta(REPLY.to_owned()));
+    settle().await;
+    assert!(lines(&h).iter().any(|line| line == REPLY), "captioned at once; {case}");
+    words_at(Words::During);
+    voice.emit(ProviderEvent::Audio(second(REST)));
+    voice.emit(ProviderEvent::TurnDone);
+    settle().await;
+    words_at(Words::AfterTheEnd);
+    settle().await;
+    assert_eq!(device.kept(), [START, REST], "{case}");
+    assert_eq!(
+      *device.flushes.lock().unwrap(),
+      flushes + 1,
+      "cut at the onset, not again; {case}"
+    );
+    device.hear_all();
+    assert_eq!(
+      spoken(&mut h, Duration::from_millis(300)).await.last(),
+      Some(&REPLY.len()),
+      "its text follows its audio to the end; {case}"
+    );
+    assert_eq!(lines(&h), ["How is web?", ANSWER, "And the api?", REPLY], "{case}");
+
+    let record = told_after_a_drop(&mut h, &device, &voice).await;
+    assert_cut_at(&record, 1, ANSWER, heard);
+    assert_eq!(
+      said(&record)[2..],
+      [(Role::User, "And the api?"), (Role::Assistant, REPLY)],
+      "{case}"
+    );
+    h.session.shutdown().await;
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn speech_that_never_ends_leaves_only_the_next_answer_audible() {
+  for typed in [false, true] {
+    let (mut h, device, voice) = answering(true, 24_000).await;
+    voice.emit(ProviderEvent::SpeechOnset);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(
+      device.kept(),
+      Vec::<i16>::new(),
+      "the old answer stays cut; typed: {typed}"
+    );
+    if typed {
+      h.session.send_text("And the api?".to_owned()).await;
+    } else {
+      voice.emit(ProviderEvent::Closed(None));
+      reconnected(&mut h).await;
+    }
+    settle().await;
+    voice.emit(ProviderEvent::Audio(second(REST)));
+    settle().await;
+    assert_eq!(device.kept(), [REST], "typed: {typed}");
+    h.session.shutdown().await;
+  }
+}

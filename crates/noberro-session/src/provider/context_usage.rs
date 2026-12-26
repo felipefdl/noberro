@@ -379,8 +379,6 @@ mod tests {
       prompts::COMPACT_INSTRUCTIONS,
       prompts::TIMER_INSTRUCTIONS,
       prompts::UNKEPT_PROMISE_JUDGE,
-      prompts::SPEECH_REVIEW,
-      prompts::VOICE_ADDRESS,
       prompts::SCREEN_REVIEW,
       prompts::VISION_INSTRUCTIONS,
     ] {

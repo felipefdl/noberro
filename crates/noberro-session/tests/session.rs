@@ -215,6 +215,7 @@ struct FakeText {
   digests: Arc<Mutex<Vec<String>>>,
   digest_answer: Option<TextMode>,
   update: TextMode,
+  /// What the check of a screen action's permission answers.
   review: TextMode,
   timers: Arc<Mutex<TimerReviews>>,
 }
@@ -265,6 +266,7 @@ struct FakeProviders {
   chat_opened: tokio::sync::Notify,
   text: Mutex<TextMode>,
   update: Mutex<TextMode>,
+  /// What the check of a screen action's permission answers.
   review: Mutex<TextMode>,
   timers: Arc<Mutex<TimerReviews>>,
   /// The input of every compaction asked for.
@@ -1194,61 +1196,73 @@ async fn backend_work_shows_as_thinking_while_the_voice_is_quiet_and_a_changing_
 }
 
 #[tokio::test(start_paused = true)]
-async fn only_a_confirmed_correction_reaches_history_and_room_speech_does_not_stop_a_write() {
-  for (answer, runs, recorded) in [
-    (
-      TextMode::Slow(Duration::from_secs(1), r#"{"addressed":false}"#.to_owned()),
-      true,
-      false,
-    ),
-    (TextMode::Answer(r#"{"addressed":true}"#.to_owned()), false, true),
-    (TextMode::Answer("yes".to_owned()), false, false),
-    (TextMode::Fail, false, false),
-    (
-      TextMode::Slow(Duration::from_secs(9), r#"{"addressed":false}"#.to_owned()),
-      false,
-      false,
-    ),
-  ] {
-    let mut h = harness(Options::default());
-    *h.providers.review.lock().unwrap() = answer;
+async fn a_spoken_request_answered_only_by_a_tool_runs_and_is_there_for_the_follow_up() {
+  const REQUEST: &str = "Turn on the lights in the studio.";
+  const FOLLOW_UP: &str = "What did I just ask you to do?";
+  const RECALL: &str = "You asked me to turn on the studio lights.";
+  for id in ["xai", "openai"] {
+    let mut config = base_config();
+    config.provider = id.to_owned();
+    let mut h = harness(Options {
+      config,
+      ..Options::default()
+    });
     let voice = h.talk().await;
-    user_asks(&voice, "Turn on the lights.");
-    voice.emit(ProviderEvent::Working(true));
-    voice.emit(ProviderEvent::ReviewSpeech("Wait for me.".to_owned()));
-    for id in ["one", "two"] {
-      call(&voice, id, "home__lights", &json!({}));
+    let delegates = id == "openai";
+    user_asks(&voice, REQUEST);
+    if delegates {
+      voice.emit(ProviderEvent::Working(true));
+      voice.emit(ProviderEvent::BackendResponseStarted);
     }
+    // No audio and no caption: the call is the whole response.
+    call(&voice, "lights", "home__lights", &json!({}));
     settle().await;
-    if runs {
-      assert!(!voice.sent().iter().any(|event| matches!(event, Sent::Output { .. })));
+    assert!(output(&voice, "lights").starts_with("on"), "{id}");
+    if delegates {
+      voice.emit(ProviderEvent::Working(false));
     }
-    tokio::time::sleep(Duration::from_secs(4)).await;
-    for id in ["one", "two"] {
-      let result = output(&voice, id);
-      assert_eq!(result.starts_with("on"), runs, "{result}");
-      assert_eq!(result.contains("Wait for me."), recorded, "{result}");
-    }
-    voice.emit(ProviderEvent::Working(false));
     voice.emit(ProviderEvent::TurnDone);
     settle().await;
-    assert_eq!(h.session.context().await.contains("Wait for me."), recorded);
-    assert_eq!(
-      h.session.chat_state().borrow().lines.len(),
-      if recorded { 2 } else { 1 }
-    );
-    h.session.chat("Is it done?".to_owned()).await.unwrap();
+    assert_eq!(h.session.phase(), Phase::Listening, "{id}");
+
+    user_asks(&voice, FOLLOW_UP);
+    assistant_says(&voice, RECALL);
     settle().await;
+    let lines: Vec<String> = h
+      .session
+      .chat_state()
+      .borrow()
+      .lines
+      .iter()
+      .map(|line| line.text.clone())
+      .collect();
+    assert_eq!(lines, [REQUEST, FOLLOW_UP, RECALL], "{id}");
+
+    voice.emit(ProviderEvent::Closed(None));
+    reconnected(&mut h).await;
+    let record = latest_record(&voice);
     assert_eq!(
-      latest_record(&h.providers.chat()).text.contains("Wait for me."),
-      recorded
+      said(&record),
+      [
+        (Role::User, REQUEST),
+        (Role::User, FOLLOW_UP),
+        (Role::Assistant, RECALL)
+      ],
+      "{id}"
+    );
+    let request = record.text.find(REQUEST).unwrap();
+    let action = record.text.find("Tool home__lights").expect("the action is remembered");
+    assert!(
+      request < action && action < record.text.find(FOLLOW_UP).unwrap(),
+      "{id}: {}",
+      record.text
     );
     h.session.shutdown().await;
   }
 }
 
-#[path = "session/speech_check.rs"]
-mod speech_check;
+#[path = "session/barge_in.rs"]
+mod barge_in;
 
 #[path = "session/startup.rs"]
 mod startup;
@@ -3494,8 +3508,12 @@ async fn a_live_voice_prompt_change_waits_for_the_tool_and_the_speaker_then_resu
   tokio::time::sleep(Duration::from_secs(6)).await;
   assert_eq!(h.providers.opened().len(), 1);
   assert_eq!(provider.connect_times().len(), 2);
+  // The person started speaking before the tool's result came, so the question goes first.
   assert!(provider.sent().iter().any(|sent| {
-    matches!(sent, Sent::History(record, _) if record.text.contains("User: How is web?\nAssistant: Web is working."))
+    matches!(sent, Sent::History(record, _) if record
+      .text
+      .split_once("User: How is web?\n")
+      .is_some_and(|(_, rest)| rest.contains("It finished.") && rest.contains("Assistant: Web is working.")))
   }));
   let report = "web: Ada finished. Should login support passkeys?";
   let decision = "web needs a decision on passkey support.";
@@ -4473,7 +4491,6 @@ fn mention(project: &str) -> Mention {
 #[cfg(unix)]
 mod herdr_window {
   use noberro_session::config::HerdrAppSettings;
-  use noberro_session::provider::SpeechCheck;
 
   use super::*;
 
@@ -5560,8 +5577,6 @@ mod herdr_window {
       "send_message",
       &json!({"agent": "api", "text": "Run the tests."}),
     );
-    provider.emit(ProviderEvent::SpeechCheck(SpeechCheck::Pending));
-    provider.emit(ProviderEvent::SpeechCheck(SpeechCheck::Directed));
     user_asks(&provider, "No, leave it.");
     h.until(
       Duration::from_secs(5),
@@ -5570,6 +5585,36 @@ mod herdr_window {
     .await;
     let old = output(&provider, "old");
     assert!(old.starts_with("Not run"), "{old}");
+  }
+
+  #[tokio::test]
+  async fn a_send_proposed_before_its_own_words_arrive_runs_and_newer_words_still_cancel_it() {
+    for corrected in [false, true] {
+      let window = FakeWindow::new();
+      let (mut h, _device, provider) = opened_with_web_in_front(&window, false).await;
+      // All of it is queued before the window answers.
+      provider.emit(ProviderEvent::UserSpeechStarted);
+      provider.emit(ProviderEvent::Working(true));
+      provider.emit(ProviderEvent::UserSpeechStopped);
+      super::call(
+        &provider,
+        "sent",
+        "send_message",
+        &json!({"agent": "api", "text": "Run the tests."}),
+      );
+      provider.emit(ProviderEvent::UserTranscript("Tell api to run the tests.".to_owned()));
+      if corrected {
+        user_asks(&provider, "No, leave it.");
+      }
+      h.until(
+        Duration::from_secs(5),
+        |event| matches!(event, SessionEvent::Tool { state: ToolState::Finished { id, .. }, .. } if id == "sent"),
+      )
+      .await;
+      let result = output(&provider, "sent");
+      assert_eq!(ran(&result), !corrected, "{result}");
+      h.session.shutdown().await;
+    }
   }
 
   #[tokio::test]

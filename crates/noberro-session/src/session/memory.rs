@@ -37,6 +37,8 @@ pub struct Log {
   last: ZonedDateTime,
   ended: Option<ZonedDateTime>,
   lines: VecDeque<Line>,
+  /// The accepted turn's ID and its place before any tools or answers that beat the transcript.
+  expected_user: Option<(u64, usize)>,
   chars: usize,
   /// The oldest lines of a conversation that went on, taken out of its running transcript.
   part: bool,
@@ -75,9 +77,15 @@ impl Log {
       started,
       ended: None,
       lines: VecDeque::new(),
+      expected_user: None,
       chars: 0,
       part: false,
     }
+  }
+
+  /// Reserve a position, not a line: a missing transcript leaves no empty entry.
+  pub fn expect_user(&mut self, id: u64) {
+    self.expected_user = Some((id, self.lines.len()));
   }
 
   /// Something the person said or typed.
@@ -138,9 +146,13 @@ impl Log {
   fn push(&mut self, text: String, kind: Kind) {
     self.last = ZonedDateTime::now();
     self.chars += text.len() + 1;
-    // A question can arrive while an earlier answer is still streaming.
     let mut at = self.lines.len();
-    if let Kind::Assistant(Some(id)) = kind {
+    if let Kind::User(id) = kind {
+      if let Some((_, position)) = self.expected_user.take_if(|(expected, _)| *expected == id) {
+        at = position;
+      }
+    } else if let Kind::Assistant(Some(id)) = kind {
+      // A question can arrive while an earlier answer is still streaming.
       for (index, line) in self.lines.iter().enumerate().rev() {
         match line.kind {
           Kind::User(later) if later > id => at = index,
@@ -160,6 +172,7 @@ impl Log {
       last: self.last.clone(),
       ended: Some(now),
       lines: VecDeque::new(),
+      expected_user: None,
       chars: 0,
       part: true,
     };
@@ -171,6 +184,9 @@ impl Log {
       self.chars = self.chars.saturating_sub(chars);
       part.chars += chars;
       part.lines.push_back(line);
+    }
+    if let Some((_, position)) = &mut self.expected_user {
+      *position = position.saturating_sub(part.lines.len());
     }
     part
   }
@@ -777,6 +793,23 @@ mod tests {
         .unwrap()
         .contains("older part of this conversation")
     );
+  }
+
+  #[test]
+  fn a_late_request_precedes_its_tool_result_even_after_the_log_rolls() {
+    let mut log = Log::new();
+    let filler = "é".repeat(WORDS_CHARS);
+    log.user(1, &filler);
+    log.assistant(2, &filler);
+    log.expect_user(3);
+    log.tool("read_agent", None, "Tests passed", false);
+    log.assistant(4, "All green.");
+    assert!(!log.split().lines.is_empty());
+    log.user(5, "Send the report.");
+    log.user(3, "How are the tests?");
+    assert!(log.history().ends_with(
+      "User: How are the tests?\nTool read_agent -> Tests passed\nAssistant: All green.\nUser: Send the report."
+    ));
   }
 
   #[test]

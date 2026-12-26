@@ -379,12 +379,10 @@ enum Report {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Timer {
-  /// The user has sent no words for [`turns::USER_PAUSE`], or for less while an answer waits on them.
+  /// The user has sent no words for [`turns::USER_PAUSE`].
   UserPause,
   /// Speech that ended unanswered was not answered for [`turns::ANSWER_WAIT`].
   Unanswered,
-  /// A function call has waited [`turns::CALL_HOLD`] for the user's utterance to end.
-  Calls,
   /// Speech that was due has not begun for [`RESULT_WAIT`].
   Result,
 }
@@ -495,16 +493,10 @@ struct Client {
   utterances: u64,
   /// When the voice model last began to answer the user.
   replied_at: Option<tokio::time::Instant>,
-  /// When speech last went to the session for review.
-  reviewed_at: Option<tokio::time::Instant>,
   /// When backend work last started that the voice model has not said a word about.
   work_started: Option<tokio::time::Instant>,
-  /// Function calls that wait for the user's utterance to end, with the backend reports after them.
-  held_calls: Vec<ProviderEvent>,
   /// The assistant's stretch of speech, from its first words or audio.
   stretch: Option<Stretch>,
-  /// The first words of an answer, held until the user's utterance before it has ended.
-  held: Vec<String>,
   /// The assistant spoke or the backend worked since the last [`ProviderEvent::TurnDone`].
   turn_open: bool,
   /// The output stream is in a stretch of speech.
@@ -574,11 +566,8 @@ impl Client {
       utterance: Utterance::default(),
       utterances: 0,
       replied_at: None,
-      reviewed_at: None,
       work_started: None,
-      held_calls: Vec::new(),
       stretch: None,
-      held: Vec::new(),
       turn_open: false,
       speaking: false,
       trailing: 0,
@@ -713,8 +702,6 @@ impl Client {
     if let Some(connection) = &self.connection {
       match &event {
         ProviderEvent::Audio(_) | ProviderEvent::Silence(_) => {}
-        // Nobody knows yet whether these words were meant for the assistant.
-        ProviderEvent::ReviewSpeech(_) => tracing::debug!("to the session: speech to review"),
         ProviderEvent::FunctionCall { name, .. } => {
           tracing::debug!(tool = %name, "to the session: a function call");
         }
@@ -874,10 +861,6 @@ impl Client {
         self.flush_user();
       }
       Timer::Unanswered => self.unanswered(),
-      Timer::Calls => {
-        tracing::debug!("a function call waited long enough: the user's utterance ends");
-        self.flush_user();
-      }
       Timer::Result => self.result_overdue(),
     }
   }
@@ -1001,7 +984,7 @@ impl Client {
         self.backend_answered = false;
         self.trace.response = Some(std::time::Instant::now());
         tracing::debug!("backend response started");
-        self.report_work(ProviderEvent::BackendResponseStarted);
+        self.emit(ProviderEvent::BackendResponseStarted);
         self.set_working(true);
       }
       "response.output_item.added" => {
@@ -1022,7 +1005,7 @@ impl Client {
         Some("function_call") => {
           if let (Some(call_id), Some(name)) = (item_text("call_id"), item_text("name")) {
             self.sequencer.function_called(call_id, name);
-            self.report_work(ProviderEvent::FunctionCall {
+            self.call_function(ProviderEvent::FunctionCall {
               call_id: call_id.to_owned(),
               name: name.to_owned(),
               arguments: item_text("arguments").unwrap_or("{}").to_owned(),
@@ -1871,11 +1854,8 @@ mod tests {
     assert_eq!(text["max_output_tokens"], TEXT_MAX_TOKENS);
     assert_eq!(text["input"][0]["content"][0]["text"], "Transcript");
     assert!(text.get("text").is_none(), "prose has no output format");
-    let decoded = text_request(TEXT_MODEL, prompts::SPEECH_REVIEW, "{}");
-    assert_eq!(
-      Some(&decoded["text"]),
-      responses::format_for(prompts::SPEECH_REVIEW).as_ref()
-    );
+    let decoded = text_request(TEXT_MODEL, prompts::SCREEN_REVIEW, "{}");
+    assert_eq!(decoded["text"]["format"]["schema"]["required"], json!(["allowed"]));
   }
 
   #[test]

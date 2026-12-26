@@ -50,11 +50,14 @@ struct Ticker: Sendable {
 }
 
 extension Array where Element == TranscriptLine {
+  /// Replaces the line with the same id or inserts it in id order, keeping the newest 200. A person's words can
+  /// arrive after the answer to them.
   mutating func record(_ line: TranscriptLine) {
-    if let index = lastIndex(where: { $0.id == line.id }) {
-      self[index] = line
+    let previous = lastIndex { $0.id <= line.id }
+    if let previous, self[previous].id == line.id {
+      self[previous] = line
     } else {
-      append(line)
+      insert(line, at: previous.map { $0 + 1 } ?? 0)
       if count > 200 { removeFirst() }
     }
   }

@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{Actor, Internal, Mention, Task, ToolRun, admission, prompts};
+use super::{Actor, Internal, Mention, Task, ToolRun, prompts};
 use crate::tools::screen::SHOW_SCREEN_TO_AGENT;
 
 const UNKNOWN_TARGET: &str =
@@ -58,11 +58,16 @@ struct Delivery {
 #[derive(Default)]
 pub(super) struct Recipients {
   deliveries: HashMap<String, Delivery>,
-  /// Neither retrying nor choosing the other agent answers a clarification question.
-  blocked: Option<u64>,
+  /// Neither retrying nor choosing the other agent answers a clarification question. Only the person does.
+  blocked: bool,
 }
 
 impl Recipients {
+  /// The person spoke or typed again.
+  pub(super) const fn person_answered(&mut self) {
+    self.blocked = false;
+  }
+
   pub(super) fn delivered(&mut self, agent: &Mention, run: &ToolRun, assigned: bool) {
     if assigned {
       self.deliveries.insert(
@@ -112,13 +117,12 @@ impl Actor {
     if !directs && !self.turns.front_moved {
       return Ok(());
     }
-    let line = self.turns.request_line;
-    if directs && self.recipients.blocked == Some(line) {
+    if directs && self.recipients.blocked {
       return Err(UNKNOWN_TARGET.to_owned());
     }
     let Some(agent) = agent else {
       if directs || self.changes(&run.name) {
-        self.recipients.blocked = Some(line);
+        self.recipients.blocked = true;
         return Err(UNKNOWN_TARGET.to_owned());
       }
       return Ok(());
@@ -134,7 +138,7 @@ impl Actor {
       return Ok(());
     }
     if let Err(output) = self.authorize_delivery(&run.name, &args, agent) {
-      self.recipients.blocked = Some(line);
+      self.recipients.blocked = true;
       if run.name == "send_message" {
         // "Take that back" after a declined send must not interrupt an earlier job on the same terminal.
         self.recipients.deliveries.remove(&agent.address);
@@ -253,16 +257,9 @@ impl Actor {
     if result.generation != self.generation {
       return;
     }
-    if let Some(held) = self.work.admission.holding() {
-      held.push(admission::Call::Screen(result));
-      return;
-    }
     let Some(run) = self.tools.remove(&result.call_id) else {
       return;
     };
-    if self.declined_after_correction(&result.call_id, &run.name) {
-      return;
-    }
     if !result.allowed || result.request_line != self.turns.request_line || self.turns.asked.is_empty() {
       self.decline(&result.call_id, &run.name, SCREEN_DECLINED.to_owned());
       return;

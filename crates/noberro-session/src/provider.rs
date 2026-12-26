@@ -155,21 +155,15 @@ pub enum ProviderEvent {
   SpeechOnset,
   /// Voice activity ended without an answer or an accepted turn.
   SpeechIgnored,
-  /// Proposed answer audio while the addressee is checked. Not repeated on acceptance.
-  PreviewAudio(Pcm),
-  /// Withdraw the proposed audio, independently of permission to resume held actions.
-  DiscardPreview,
-  /// The provider accepted an utterance addressed to the assistant.
+  /// The provider accepted an utterance.
   UserSpeechStarted,
   /// The user stopped speaking.
   UserSpeechStopped,
   /// The final words of an accepted utterance.
   UserTranscript(String),
-  /// Unanswered speech during delegated work: check for a correction before permitting further changes.
-  /// These words are provisional, not a transcript.
-  ReviewSpeech(String),
-  /// The provider's own check of whether an utterance was for the assistant, by a provider that decides it itself.
-  SpeechCheck(SpeechCheck),
+  /// Words the person said that begin no request: speech the model did not answer, or a transcript that came after a
+  /// newer request was accepted. They go in the chat and the record, and change nothing else.
+  UserRecord(String),
   /// A new backend decision, before any of its sibling calls.
   BackendResponseStarted,
   /// More of what the assistant is saying.
@@ -196,20 +190,6 @@ pub enum ProviderEvent {
   Error(String),
   /// The connection ended; the last event of its stream.
   Closed(Option<String>),
-}
-
-/// Where that check stands. It carries no words: only an accepted utterance is ever reported as speech.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SpeechCheck {
-  /// Undecided: changes wait. A repeat goes on with the same wait.
-  Pending,
-  /// It was not for the assistant.
-  Room,
-  /// It was, so changes from before it are out of date. Sent right before the speech events of an utterance that
-  /// got an answer, and alone for one that got none.
-  Directed,
-  /// The check failed or the connection ended first: changes are refused until the person speaks or types again.
-  Unclear,
 }
 
 /// The close reason of a connection task that panicked: reported like any other close, since a task that dies

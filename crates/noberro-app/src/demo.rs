@@ -340,7 +340,11 @@ impl Demo {
         self.sample(self.speech(), 0.0).await;
       }
       self.line += 1;
-      self.transcript(self.line, Role::User, question);
+      let request = self.line;
+      let late = !turn.is_multiple_of(2);
+      if !late {
+        self.transcript(request, Role::User, question);
+      }
       self.send(SessionEvent::Phase(Phase::Thinking));
       self.idle(25).await;
       self.line += 1;
@@ -349,6 +353,9 @@ impl Demo {
       self.send(SessionEvent::Spoken { line, chars: 0 });
       // The line as the provider streams it, leading space and all; the session counts its characters.
       self.transcript(line, Role::Assistant, &format!(" {answer}"));
+      if late {
+        self.transcript(request, Role::User, question);
+      }
       let total = answer.chars().count() + 1;
       let (mut voiced, mut heard) = (0, 0);
       while heard < total {

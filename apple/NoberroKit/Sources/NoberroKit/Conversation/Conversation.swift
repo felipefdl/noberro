@@ -370,7 +370,10 @@ public final class Conversation {
       let newLine = transcript.last?.id != line.id
       transcript.record(line)
       if line.role == .user {
-        stopCaption()
+        // Words that arrive after a later line belong only in the transcript.
+        guard transcript.last?.id == line.id else { break }
+        // Speech without words yet can be the answer to this line. Keep its start for the caption.
+        if speech?.line != nil { stopCaption() }
         caption = line
       } else if newLine || speech != nil {
         // The first words can arrive before the speaking phase. A final update to a cut line

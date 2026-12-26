@@ -302,12 +302,15 @@ impl AppState {
     let text = line.text.trim();
     match line.role {
       Role::User => {
-        if self.user_id != Some(line.id) {
-          // A new turn: the previous answer no longer goes with the line above it.
-          self.user_id = Some(line.id);
+        if self.user_id.is_some_and(|id| id > line.id) {
+          return;
+        }
+        // A reply can start before its question is transcribed.
+        if self.user_id != Some(line.id) && self.assistant_id.is_none_or(|id| id < line.id) {
           self.assistant_line.clear();
           self.orb = None;
         }
+        self.user_id = Some(line.id);
         text.clone_into(&mut self.user_line);
         if self.assistant_line.is_empty() {
           self.refresh_orb(now);
@@ -622,6 +625,19 @@ mod tests {
     state.apply(&line(3, Role::User, "and the tests"));
     assert_eq!(state.user_line, "and the tests");
     assert_eq!(state.assistant_line, "");
+  }
+
+  #[test]
+  fn a_late_question_keeps_the_answer_already_being_spoken() {
+    let mut state = AppState::new();
+    state.apply(&SessionEvent::Phase(Phase::Speaking));
+    state.apply(&line(2, Role::Assistant, "The build passed."));
+    state.apply(&line(1, Role::User, "How is the build?"));
+    assert_eq!(state.user_line, "How is the build?");
+    assert_eq!(state.assistant_line, "The build passed.");
+    state.apply(&line(3, Role::User, "Run the tests."));
+    state.apply(&line(1, Role::User, "How did the build go?"));
+    assert_eq!(state.user_line, "Run the tests.");
   }
 
   #[test]

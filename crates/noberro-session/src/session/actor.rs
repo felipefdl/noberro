@@ -23,8 +23,8 @@ use crate::config::Config;
 use crate::herdr_app::{self, Front, HerdrApp};
 use crate::prompts::{self, shorten};
 use crate::provider::{
-  Delegation, FunctionSpec, ProviderEvent, ProviderFactory, ProviderTool, SessionSetup, SpeechCheck, TextProvider,
-  ToolUpdate, VoiceProvider,
+  Delegation, FunctionSpec, ProviderEvent, ProviderFactory, ProviderTool, SessionSetup, TextProvider, ToolUpdate,
+  VoiceProvider,
 };
 use crate::secrets::{Secrets, keys};
 use crate::tools::{CallResult, Mention, Registry, SourceFactory, SourceStatus, ToolSource, Update, hosted_tools};
@@ -154,7 +154,6 @@ enum Internal {
   Timer(timers::Event),
   SpeechTick,
   WorkTick,
-  SpeechReviewed(admission::Reviewed),
   ScreenReviewed(permissions::Reviewed),
   /// Time to report what the open conversation has taken.
   UsageTick {
@@ -356,21 +355,8 @@ struct Held {
 /// What resolving a call's `agent` argument came to, for the call it belongs to. `None`: not in time.
 struct CallTarget {
   generation: u64,
-  request_line: u64,
   call_id: String,
   result: Option<Result<Mention, String>>,
-}
-
-/// Grok can stop playback and start the next answer before it admits the new turn.
-#[derive(Default)]
-enum EarlyPlayback {
-  #[default]
-  None,
-  Cut,
-  /// Samples already sent to the speaker. Never replay or flush them on admission.
-  Preview(u64),
-  /// A second onset cut this preview before the first verdict and transcript arrived.
-  CutPreview,
 }
 
 /// What the open session is for and what happened in it so far. Reset by every start and teardown.
@@ -415,7 +401,8 @@ struct Turns {
   end_fallback: Option<Task>,
   /// The provider has admitted an utterance and its end has not arrived.
   user_speaking: bool,
-  early_playback: EarlyPlayback,
+  /// Speech detection stopped the playback, and nothing has played since.
+  output_cut: bool,
   /// The assistant's response is streaming.
   assistant_turn_open: bool,
   /// Delivers held updates at the next pause.
@@ -445,7 +432,10 @@ struct Turns {
   base: String,
   /// The latest accepted request. App messages and prior turns do not authorize screen access.
   asked: String,
+  /// The transcript line of that request, set before its words arrive.
   request_line: u64,
+  /// The same line while an accepted utterance still owes its words. They can come after its answer or its calls.
+  awaited_line: Option<u64>,
   padding_checked: bool,
 }
 
@@ -475,10 +465,8 @@ struct Watch {
 struct BackendWork {
   /// It is at work.
   working: bool,
-  /// The user was mid-utterance when that work began: those words are the request it works on.
-  request_open: bool,
-  /// Provisional speech and the correction barrier across calls in the same response.
-  admission: admission::Admission,
+  /// What the person said since, until a new backend decision can take it into account.
+  correction: Option<admission::Correction>,
   /// Ticks while the work lasts, to show it once the voice goes quiet.
   tick: Option<Task>,
   /// Since when the output has been quiet during the work.
@@ -553,8 +541,6 @@ pub(super) struct Actor {
   speech_logged: Option<Instant>,
   /// The work of a model behind the voice model.
   work: BackendWork,
-  /// Incremented for every speech review. A result may outlive its connection.
-  review_token: u64,
   /// The memory of earlier conversations and the running session's transcript.
   memory: Memory,
   history: History,
@@ -625,7 +611,6 @@ impl Actor {
       speech_tick: None,
       speech_logged: None,
       work: BackendWork::default(),
-      review_token: 0,
       memory: Memory::default(),
       history,
       chat: None,
@@ -798,7 +783,6 @@ impl Actor {
       Internal::Compacted { token, result, covered } => self.compacted(token, result, covered),
       Internal::SpeechTick => self.speech_tick(),
       Internal::WorkTick => self.work_tick(),
-      Internal::SpeechReviewed(reviewed) => self.speech_reviewed(reviewed),
       Internal::ScreenReviewed(reviewed) => self.screen_reviewed(reviewed),
       Internal::ReopenCheck { generation } if generation == self.generation && self.reopen.take().is_some() => {
         self.reopen_when_quiet();
@@ -861,13 +845,29 @@ impl Actor {
     id
   }
 
+  /// The id of a transcript line about to begin.
+  const fn new_line(&mut self) -> u64 {
+    self.next_line += 1;
+    self.next_line
+  }
+
   /// Records a finished user line in the transcript and the log.
-  fn user_said(&mut self, text: String) {
-    self.new_words();
+  fn record_user(&mut self, line: u64, text: String) {
     tracing::info!(text, "user");
     if let Some(log) = self.memory.log() {
-      log.user(self.next_line + 1, &text);
+      log.user(line, &text);
     }
+    self.emit(SessionEvent::Transcript(TranscriptLine {
+      id: line,
+      role: Role::User,
+      text,
+      is_final: true,
+    }));
+  }
+
+  /// The person's request, spoken or typed: recorded as `line`, and what calls are checked against from now on.
+  fn user_said(&mut self, line: u64, text: String) {
+    self.recipients.person_answered();
     if std::mem::take(&mut self.turns.padding_checked) {
       self.turns.asked.clear();
     }
@@ -875,7 +875,8 @@ impl Actor {
       self.turns.asked.push(' ');
     }
     self.turns.asked.push_str(&text);
-    self.turns.request_line = self.line(Role::User, text, true);
+    self.turns.request_line = line;
+    self.record_user(line, text);
   }
 
   /// Finalizes the streaming assistant line (interrupted ones too), records it in the transcript, and returns its
@@ -910,7 +911,7 @@ impl Actor {
   }
 
   fn flush_playback(&mut self) {
-    self.turns.early_playback = EarlyPlayback::None;
+    self.turns.output_cut = false;
     let Some(device) = self.audio.as_ref().map(|audio| audio.device.clone()) else {
       return;
     };
@@ -1013,8 +1014,8 @@ impl Actor {
     let asked = &self.turns.asked;
     if self.chat.is_some()
       || self.delegates()
-      || std::mem::replace(&mut self.turns.padding_checked, true)
       || asked.is_empty()
+      || std::mem::replace(&mut self.turns.padding_checked, true)
       || text.chars().count() <= asked.chars().count() + PADDING_ALLOWED
     {
       return false;
@@ -1042,19 +1043,6 @@ impl Actor {
     self.close_open_line();
     tracing::info!(%name, arguments = prompts::compact_arguments(&arguments).as_deref().unwrap_or(""), "function call");
     tracing::debug!(%name, %call_id, %arguments, "function call in full");
-    if let Some(held) = self.hold_for_review(&name) {
-      tracing::info!(%name, "holding action for speech review");
-      held.push(admission::Call::New {
-        call_id,
-        name,
-        arguments,
-      });
-      return;
-    }
-    self.dispatch_call(call_id, name, arguments);
-  }
-
-  fn dispatch_call(&mut self, call_id: String, name: String, arguments: String) {
     if self.declined_after_correction(&call_id, &name)
       || self.screen_request_missing(&call_id, &name, &arguments)
       || self.declined_as_padded(&call_id, &name, &arguments)
@@ -1096,7 +1084,6 @@ impl Actor {
       return;
     };
     let generation = self.generation;
-    let request_line = self.turns.request_line;
     let registry = self.registry.clone();
     let internal = self.internal.clone();
     let task_id = call_id.clone();
@@ -1106,7 +1093,6 @@ impl Actor {
         .ok();
       let _ = internal.send(Internal::CallTarget(CallTarget {
         generation,
-        request_line,
         call_id: task_id,
         result,
       }));
@@ -1135,31 +1121,11 @@ impl Actor {
       self.turns.awaiting_front.push(target);
       return;
     }
-    if self
-      .tools
-      .get(&target.call_id)
-      .is_some_and(|run| self.changes(&run.name))
-      && let Some(held) = self.work.admission.holding()
-    {
-      held.push(admission::Call::Resolved(target));
-      return;
-    }
-    let CallTarget {
-      request_line,
-      call_id,
-      result,
-      ..
-    } = target;
+    let CallTarget { call_id, result, .. } = target;
     let Some(mut run) = self.tools.remove(&call_id) else {
       return;
     };
-    if self.declined_after_correction(&call_id, &run.name)
-      || self.screen_request_missing(&call_id, &run.name, &run.arguments)
-    {
-      return;
-    }
-    if request_line != self.turns.request_line && self.changes(&run.name) {
-      self.decline(&call_id, &run.name, admission::OUT_OF_DATE.to_owned());
+    if self.screen_request_missing(&call_id, &run.name, &run.arguments) {
       return;
     }
     let recipient = result.and_then(Result::ok);
@@ -1171,17 +1137,30 @@ impl Actor {
     self.run_function(call_id, run.name, run.arguments, recipient.as_ref());
   }
 
-  /// What the user said, once their utterance ended.
+  /// The words of an accepted utterance. They can arrive after its answer began or its calls were made: the first
+  /// words after [`Self::accepted_speech`] are that turn's own and replace nothing.
   fn user_transcript(&mut self, text: &str) {
     let text = text.trim();
     if text.is_empty() {
       return;
     }
+    let awaited = self.turns.awaited_line.take();
+    if let Some(line) = awaited
+      && line != self.turns.request_line
+    {
+      // The person typed another request before these words came. They belong to the record alone.
+      self.record_user(line, text.to_owned());
+      return;
+    }
     self.join_in();
     self.last_speech = Instant::now();
-    self.user_said(text.to_owned());
-    if self.work.working && !std::mem::take(&mut self.work.request_open) {
-      self.work.admission.correct(text);
+    if let Some(line) = awaited {
+      self.user_said(line, text.to_owned());
+      self.word_correction(text);
+    } else {
+      let line = self.new_line();
+      self.user_said(line, text.to_owned());
+      self.supersede(text);
     }
   }
 
@@ -1190,10 +1169,9 @@ impl Actor {
   fn backend_work(&mut self, working: bool) {
     self.work.working = working;
     self.work.quiet = None;
-    self.work.request_open = working && self.turns.user_speaking;
     tracing::debug!(working, phase = ?self.phase(), "backend work");
     if !working {
-      self.work.admission.end_work();
+      self.work.correction = None;
       self.work.tick = None;
       return;
     }
@@ -1679,10 +1657,7 @@ impl Actor {
     self.new_turn();
     self.generation += 1;
     self.tools.clear();
-    let admission = std::mem::take(&mut self.work).admission;
-    if restart {
-      self.work.admission = admission.carried();
-    }
+    self.work = BackendWork::default();
     let turns = std::mem::take(&mut self.turns);
     self.requeue(turns.announcing);
     self.reopen = None;
@@ -2074,10 +2049,9 @@ impl Actor {
     self.new_turn();
     self.join_in();
     self.last_speech = Instant::now();
-    self.user_said(text.to_owned());
-    if self.work.working {
-      self.work.admission.correct(text);
-    }
+    let line = self.new_line();
+    self.user_said(line, text.to_owned());
+    self.supersede(text);
     self.set_phase(Phase::Thinking);
     self.turns.front_moved = false;
     self.send_after_front_check(text.to_owned());
@@ -2695,7 +2669,7 @@ impl Actor {
   // MARK: Tools
 
   fn has_foreground_tools(&self) -> bool {
-    self.tools.values().any(|run| !run.background) || self.work.admission.holds_calls()
+    self.tools.values().any(|run| !run.background)
   }
 
   fn thinking(&self) {
@@ -2916,15 +2890,11 @@ impl Actor {
     self.turns.user_speaking = false;
     self.turns.assistant_turn_open = false;
     self.turns.asked.clear();
+    self.turns.awaited_line = None;
     self.turns.awaiting_front.clear();
     self.turns.front_again = false;
     self.tools.retain(|_, run| !run.unstarted());
-    if self.work.admission.checking() {
-      // The verdict was due on the connection that is gone.
-      self.speech_check(SpeechCheck::Unclear);
-    }
-    let admission = std::mem::take(&mut self.work).admission;
-    self.work.admission = admission.carried();
+    self.work = BackendWork::default();
     if was_ready {
       self.turns.speaking_alone = false;
       self.turns.catch_up = None;
@@ -3074,7 +3044,6 @@ impl Actor {
       || !turns.held_texts.is_empty()
       || !self.tools.is_empty()
       || self.work.working
-      || self.work.admission.checking()
       || self.playing()
   }
 
@@ -3088,10 +3057,7 @@ impl Actor {
       return;
     }
     if self.busy() {
-      if !self.work.admission.checking() {
-        // Speech still being checked may be the room's: it delays a rest and does not start the quiet over.
-        self.turns.rest.stirred = Some(Instant::now());
-      }
+      self.turns.rest.stirred = Some(Instant::now());
       self.schedule_rest_check(REST_POLL);
       return;
     }
@@ -3112,6 +3078,8 @@ impl Actor {
     self.turns.rest.state = RestState::Resting;
     // The turn the person moved in is over: the prompt read again on the way back names that agent.
     self.turns.front_moved = false;
+    // Words still due went with the connection.
+    self.turns.awaited_line = None;
     self.feed.send_modify(|feed| feed.hold = true);
     // The disconnect's `Closed` belongs to a connection no longer listened to: no reconnect follows.
     self.forwarder = None;
@@ -3411,7 +3379,7 @@ impl Actor {
   /// A response ended: an ending, or what the assistant says on its own, waits for its audio to play out once nothing
   /// else is running.
   fn turn_done(&mut self) {
-    let settled = self.tools.is_empty() && !self.work.admission.holds_calls();
+    let settled = self.tools.is_empty();
     if !self.work.working && settled {
       self.turns.asked.clear();
     }
@@ -3612,7 +3580,7 @@ impl Actor {
       line
     } else {
       self.next_line += 1;
-      // A preview may have been cut before its first word was admitted. Keep its frozen position.
+      // The audio may have been cut before its first word arrived. Keep its frozen position.
       if self.chat.is_none() && !continuing {
         self.next_speech();
       }
@@ -3665,82 +3633,48 @@ impl Actor {
     self.emit(SessionEvent::Tool { name, state });
   }
 
-  /// Stop at detection, not when transcription or a second model finishes. This does not admit
-  /// words, create a new request, or grant permission to use the current foreground agent.
+  /// Stop at detection, not when a transcript or an answer arrives. This does not admit words, create a new
+  /// request, or grant permission to use the current foreground agent.
   fn interrupt_output(&mut self) {
     tracing::debug!(playing = self.playing(), "speech detected: playback is flushed");
-    let cut_preview = matches!(
-      self.turns.early_playback,
-      EarlyPlayback::Preview(_) | EarlyPlayback::CutPreview
-    );
     self.flush_playback();
-    self.turns.early_playback = if cut_preview {
-      EarlyPlayback::CutPreview
-    } else {
-      EarlyPlayback::Cut
-    };
+    self.turns.output_cut = true;
     self.set_phase(Phase::Listening);
   }
 
-  fn preview_audio(&mut self, pcm: Pcm) {
-    let samples = u64::try_from(pcm.len()).unwrap_or(u64::MAX);
-    match &mut self.turns.early_playback {
-      EarlyPlayback::Preview(played) => *played += samples,
-      _ => self.turns.early_playback = EarlyPlayback::Preview(samples),
-    }
-    self.play(pcm);
-    self.set_phase(Phase::Speaking);
-  }
-
-  fn discard_preview(&mut self) {
-    if matches!(self.turns.early_playback, EarlyPlayback::Preview(_)) {
-      self.flush_playback();
-      self.turns.early_playback = EarlyPlayback::Cut;
-      self.set_phase(Phase::Thinking);
-    } else if matches!(self.turns.early_playback, EarlyPlayback::CutPreview) {
-      self.turns.early_playback = EarlyPlayback::Cut;
-    }
-  }
-
   fn ignored_speech(&mut self) {
-    self.discard_preview();
-    self.turns.early_playback = EarlyPlayback::None;
-    self.set_phase(
-      if self.work.admission.checking() || self.has_foreground_tools() || self.work.working {
-        Phase::Thinking
-      } else {
-        Phase::Listening
-      },
-    );
+    self.turns.output_cut = false;
+    self.set_phase(if self.has_foreground_tools() || self.work.working {
+      Phase::Thinking
+    } else {
+      Phase::Listening
+    });
   }
 
+  /// A new request begins. Its words, its answer and its calls follow in any order, so what is left of the earlier
+  /// request ends here.
   fn accepted_speech(&mut self) {
+    self.interrupt_work();
     self.new_turn();
     self.join_in();
     self.turns.user_speaking = true;
     self.last_speech = Instant::now();
-    // An interruption can start the next turn before the previous TurnDone. Only audio
-    // previewed for this request can already belong to the new answer.
-    self.turns.assistant_turn_open = match std::mem::take(&mut self.turns.early_playback) {
-      EarlyPlayback::None => {
-        self.flush_playback();
-        self.set_phase(Phase::Listening);
-        false
-      }
-      EarlyPlayback::Cut => false,
-      EarlyPlayback::CutPreview => {
-        self.turns.early_playback = EarlyPlayback::Cut;
-        true
-      }
-      EarlyPlayback::Preview(samples) => {
-        self.answer_samples += samples;
-        self.assistant_said();
-        true
-      }
-    };
+    if !std::mem::take(&mut self.turns.output_cut) {
+      self.flush_playback();
+      self.set_phase(Phase::Listening);
+    }
+    // An interruption can start the next turn before the previous TurnDone.
+    self.turns.assistant_turn_open = false;
     self.turns.front_moved = false;
     self.check_front(false);
     self.close_open_line();
+    let line = self.new_line();
+    self.turns.request_line = line;
+    self.turns.awaited_line = Some(line);
+    self.recipients.person_answered();
+    if let Some(log) = self.memory.log() {
+      log.expect_user(line);
+    }
   }
 
   fn provider_event(&mut self, event: ProviderEvent) {
@@ -3748,14 +3682,7 @@ impl Actor {
       self.chat_event(event);
       return;
     }
-    if !matches!(
-      event,
-      ProviderEvent::SpeechCheck(_)
-        | ProviderEvent::SpeechOnset
-        | ProviderEvent::SpeechIgnored
-        | ProviderEvent::PreviewAudio(_)
-        | ProviderEvent::DiscardPreview
-    ) {
+    if !matches!(event, ProviderEvent::SpeechOnset | ProviderEvent::SpeechIgnored) {
       self.stir();
     }
     match event {
@@ -3778,11 +3705,10 @@ impl Actor {
       }
       ProviderEvent::SpeechOnset => self.interrupt_output(),
       ProviderEvent::SpeechIgnored => self.ignored_speech(),
-      ProviderEvent::PreviewAudio(pcm) => self.preview_audio(pcm),
-      ProviderEvent::DiscardPreview => self.discard_preview(),
       ProviderEvent::Audio(pcm) => {
         self.answer_samples += u64::try_from(pcm.len()).unwrap_or(u64::MAX);
         self.assistant_said();
+        self.turns.output_cut = false;
         self.turns.assistant_turn_open = true;
         self.last_speech = Instant::now();
         self.play(pcm);
@@ -3795,16 +3721,11 @@ impl Actor {
         self.last_speech = Instant::now();
       }
       ProviderEvent::UserTranscript(text) => self.user_transcript(&text),
-      ProviderEvent::ReviewSpeech(text) => self.review_speech(text),
-      ProviderEvent::SpeechCheck(check) => {
-        self.speech_check(check);
-        match check {
-          SpeechCheck::Pending => self.set_phase(Phase::Thinking),
-          SpeechCheck::Room | SpeechCheck::Unclear => self.ignored_speech(),
-          SpeechCheck::Directed => {}
-        }
+      ProviderEvent::UserRecord(text) => {
+        let line = self.new_line();
+        self.record_user(line, text);
       }
-      ProviderEvent::BackendResponseStarted => self.work.admission.response_started(),
+      ProviderEvent::BackendResponseStarted => self.backend_response_started(),
       ProviderEvent::AssistantDelta(delta) => self.assistant_delta(delta),
       ProviderEvent::TurnDone => {
         self.log_answer_audio();

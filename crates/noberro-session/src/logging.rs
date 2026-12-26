@@ -2,8 +2,8 @@
 //!
 //! INFO includes voice admission decisions and their reasons, accepted exchanges and shortened tool calls.
 //! DEBUG adds timing, full tool results, prompts, and wire events. Providers strip provisional transcripts before
-//! wire logging. Speech reviews log only the decision, timing and pending call count. Audio is logged as sizes,
-//! never samples. `[app] debug_logs` turns DEBUG on for the workspace's crates ([`directives`]).
+//! wire logging. Audio is logged as sizes, never samples. `[app] debug_logs` turns DEBUG on for the workspace's
+//! crates ([`directives`]).
 //!
 //! Credentials are never logged at any level: API keys and the MCP bearer token are never formatted, and the wire
 //! events that carry MCP header values go through [`redacted`] first.

@@ -1,22 +1,21 @@
-//! Who is speaking to whom: which transcribed speech was meant for the assistant, and where an answer begins and
-//! ends.
+//! Which of the words heard an answer or a delegation belongs to, and where an answer begins and ends.
 //!
 //! Live transcribes everything the microphone picks up and decides by itself what to answer, without saying so.
-//! Transcribed words are therefore only a candidate until Live reacts to them. Two things admit them:
+//! Transcribed words begin a request once Live reacts to them. Two things admit them:
 //!
 //! - an answer of the voice model begins: the first words, or the first audio, of a new stretch of speech;
 //! - the voice model delegates work.
 //!
 //! The rest of what the assistant says proves nothing about the words heard meanwhile: the remainder of an answer,
 //! a result the backend returned (the app's news included), and the line that acknowledges work just started.
-//! A candidate nobody answers is dropped, never joined to later speech, and its words reach neither the session,
-//! the log, nor the judge of answers. The one exception is speech that ends while the backend works. It may take
-//! back a request that is about to change something, so the session gets it once for review
-//! ([`ProviderEvent::ReviewSpeech`]) and this side is done with it.
+//! Words nobody answers are never joined to later speech and never reach the judge of answers. They still go in the
+//! chat and the record ([`ProviderEvent::UserRecord`]). That holds while the backend works too: speech is a
+//! correction only when Live reacts to it.
 //!
 //! Transcription trails speech by about a second, so words that arrive just after an answer or a delegation began
-//! belong to what it reacted to. Function calls wait while an utterance is open: a call never overtakes the words
-//! that asked for it, nor words that may correct it.
+//! belong to what it reacted to. Neither the assistant's words nor function calls wait for them: an utterance starts
+//! when it is admitted ([`ProviderEvent::UserSpeechStarted`]) and its whole transcript follows once its words stop.
+//! Only a function call ends it early, so that the words heard so far go to the session right before the call.
 
 use std::time::Duration;
 
@@ -31,9 +30,6 @@ use crate::provider::ProviderEvent;
 /// No transcript fragment from the user for this long ends their utterance. Fragments of one sentence arrive up to
 /// half a second apart.
 pub(super) const USER_PAUSE: Duration = Duration::from_millis(900);
-/// How long the first words of an answer wait for the last fragments of what the user said, which arrive up to a
-/// quarter of a second after the answer begins.
-pub(super) const LATE_FRAGMENT: Duration = Duration::from_millis(400);
 /// How far transcription trails speech: words that arrive within this of the start of an answer were spoken before
 /// it.
 pub(super) const WORDS_LAG: Duration = Duration::from_secs(1);
@@ -42,8 +38,6 @@ pub(super) const ANSWER_WAIT: Duration = Duration::from_secs(5);
 /// A delegation this long before the first transcribed words of an utterance belongs to that utterance, and what
 /// the voice says for the first time this long after work started acknowledges that work.
 pub(super) const HANDOVER_LEADS: Duration = Duration::from_secs(3);
-/// Most a function call waits for an utterance to end.
-pub(super) const CALL_HOLD: Duration = Duration::from_secs(3);
 /// How long an answer stays open for speech that is due: the audio of words that arrived, or a result the backend
 /// just returned. It begins within a second or two.
 pub(super) const RESULT_WAIT: Duration = Duration::from_secs(4);
@@ -86,11 +80,6 @@ impl Utterance {
   /// There are words nothing has answered.
   const fn pending(&self) -> bool {
     !self.admitted() && !self.words.is_empty()
-  }
-
-  /// More of its words may come.
-  fn open(&self) -> bool {
-    self.admitted() || (self.pending() && self.standing == Standing::Candidate)
   }
 
   /// Admitted, and the session does not know yet.
@@ -138,12 +127,7 @@ impl Client {
       }
     }
     self.utterance.words.push_str(delta);
-    let pause = if self.held.is_empty() {
-      USER_PAUSE
-    } else {
-      LATE_FRAGMENT
-    };
-    self.timers.arm(Timer::UserPause, pause, &self.reports);
+    self.timers.arm(Timer::UserPause, USER_PAUSE, &self.reports);
   }
 
   fn next_utterance(&mut self) {
@@ -166,7 +150,7 @@ impl Client {
     );
   }
 
-  /// The utterance was meant for the assistant. `standing` is how the session learns of it.
+  /// The assistant reacted to the utterance. `standing` is how the session learns of it.
   fn admit(&mut self, standing: Standing, reason: &'static str) {
     self.timers.cancel(Timer::Unanswered);
     let late = standing == Standing::Answered;
@@ -201,12 +185,16 @@ impl Client {
     self.report_working();
   }
 
-  /// Drops words nobody answered.
+  /// Words nobody answered begin no request. The person said them, so the chat keeps them.
   fn forget_speech(&mut self, reason: &'static str) {
     self.timers.cancel(Timer::UserPause);
     self.timers.cancel(Timer::Unanswered);
-    self.log_admission("discard", reason);
-    self.utterance = Utterance::default();
+    self.log_admission("record", reason);
+    let words = std::mem::take(&mut self.utterance).words;
+    let words = words.trim();
+    if !words.is_empty() {
+      self.emit(ProviderEvent::UserRecord(words.to_owned()));
+    }
   }
 
   /// Nobody answered the utterance in time.
@@ -228,29 +216,19 @@ impl Client {
     } else {
       self.close_candidate();
     }
-    self.release_calls();
   }
 
   fn close_candidate(&mut self) {
-    let said = self.utterance.words.trim();
-    if said.is_empty() {
+    if self.utterance.words.trim().is_empty() {
       self.utterance = Utterance::default();
       self.recover();
-    } else if self.working || !self.held_calls.is_empty() {
-      let words = said.to_owned();
-      self.log_admission("review", "it ended unanswered while the backend works");
-      self.utterance = Utterance::default();
-      self.reviewed_at = Some(Instant::now());
-      self.void_recovery("later speech is under review");
-      self.emit(ProviderEvent::ReviewSpeech(words));
     } else if self.utterance.standing == Standing::Candidate {
       self.utterance.standing = Standing::Ended;
       self.timers.arm(Timer::Unanswered, ANSWER_WAIT, &self.reports);
     }
   }
 
-  /// Reports an admitted utterance, then what waited for it, in the order it belongs: the words, the work they
-  /// started, the answer.
+  /// Reports an admitted utterance, then the work it started.
   fn close_admitted(&mut self) {
     let utterance = std::mem::take(&mut self.utterance);
     if utterance.standing == Standing::Started {
@@ -267,40 +245,21 @@ impl Client {
       self.emit(ProviderEvent::UserTranscript(said.to_owned()));
     }
     self.report_working();
-    for delta in std::mem::take(&mut self.held) {
-      self.let_out(delta);
-    }
-    if !self.speaking && !self.awaiting_result {
-      self.stretch = None;
-    }
   }
 
-  /// Sends a report of the backend's work, unless it must wait: a function call for the open utterance to end, and
-  /// everything after that call for the call.
-  pub(super) fn report_work(&mut self, event: ProviderEvent) {
-    let call = matches!(event, ProviderEvent::FunctionCall { .. });
-    if self.held_calls.is_empty() {
-      if !call || !self.utterance.open() {
-        self.emit(event);
-        return;
-      }
-      tracing::debug!("a function call waits for the end of the user's utterance");
-      self.timers.arm(Timer::Calls, CALL_HOLD, &self.reports);
+  /// Sends a function call of the backend at once, after what was heard so far of the admitted request it may be for.
+  pub(super) fn call_function(&mut self, call: ProviderEvent) {
+    if self.utterance.admitted() && !self.utterance.words.is_empty() {
+      self.close_utterance();
+      // The rest of the same sentence is no correction of it: only a new reaction admits what follows.
+      self.replied_at = None;
     }
-    self.held_calls.push(event);
-  }
-
-  fn release_calls(&mut self) {
-    self.timers.cancel(Timer::Calls);
-    for event in std::mem::take(&mut self.held_calls) {
-      self.emit(event);
-    }
+    self.emit(call);
   }
 
   /// The voice model handed a request of the user's to the backend.
   pub(super) fn delegated_by_user(&mut self) {
     self.sequencer.person_took_over();
-    let reviewed = self.reviewed_at.take().is_some_and(|at| at.elapsed() < ANSWER_WAIT);
     let known = self.recovery.is_some() || (!self.asked.is_empty() && !self.handed_over);
     if self.utterance.pending() {
       let talked_over = self.speaking && self.trailing == 0;
@@ -310,7 +269,7 @@ impl Client {
         Standing::Started
       };
       self.admit(standing, "work was delegated for it");
-    } else if !self.utterance.admitted() && !known && !reviewed {
+    } else if !self.utterance.admitted() && !known {
       // A delegation can come just before the first words of a short utterance are transcribed.
       let heard = self.speaking || self.stretch.is_some_and(|stretch| stretch.let_out);
       let standing = if heard { Standing::Answered } else { Standing::Started };
@@ -327,12 +286,7 @@ impl Client {
   fn begin_stretch(&mut self) {
     let result = std::mem::take(&mut self.result_due);
     let acknowledges = self.work_started.take().is_some_and(|at| at.elapsed() < HANDOVER_LEADS);
-    let mut answers = !result && !acknowledges;
-    if answers {
-      let reviewed = self.reviewed_at.take().is_some_and(|at| at.elapsed() < ANSWER_WAIT);
-      // The session judges reviewed speech, so its answer counts for nothing here.
-      answers = !reviewed || self.utterance.pending();
-    }
+    let answers = !result && !acknowledges;
     self.stretch = Some(Stretch {
       answers,
       let_out: false,
@@ -346,7 +300,8 @@ impl Client {
     if self.utterance.pending() {
       self.replied_at = Some(Instant::now());
       self.admit(Standing::Started, "the assistant answered it");
-    } else if self.utterance.admitted() || self.asked.is_empty() {
+    } else if self.utterance.admitted() || self.asked.is_empty() || self.working {
+      // While the backend works, an answer may be to a correction whose words are still on the way.
       self.replied_at = Some(Instant::now());
     }
   }
@@ -397,9 +352,7 @@ impl Client {
           peak = self.trace.speech_peak,
           "speech gate closes: a second of silence"
         );
-        if self.held.is_empty() {
-          self.stretch = None;
-        }
+        self.stretch = None;
         if self.utterance.standing == Standing::Interrupting {
           self.user_starts();
         }
@@ -410,8 +363,7 @@ impl Client {
     }
   }
 
-  /// Words of the assistant. The first words of an answer wait until the utterance they answer has ended: its last
-  /// fragments arrive after the answer begins, and would otherwise read as a new utterance after it.
+  /// Words of the assistant, sent as they arrive.
   pub(super) fn assistant_words(&mut self, delta: &str) {
     self.turn_open = true;
     if !self.speaking && !self.awaiting_result {
@@ -425,32 +377,14 @@ impl Client {
     if self.stretch.is_none() || (paused && something_new) {
       self.begin_stretch();
     }
-    let first = self.stretch.is_some_and(|stretch| !stretch.let_out);
-    if !self.held.is_empty() || (first && self.utterance.admitted()) {
-      if self.held.is_empty() {
-        tracing::debug!("the answer's first words wait for the end of the user's utterance");
-        let wait = if self.utterance.words.is_empty() {
-          WORDS_LAG
-        } else {
-          LATE_FRAGMENT
-        };
-        self.timers.arm(Timer::UserPause, wait, &self.reports);
-      }
-      self.held.push(delta.to_owned());
-      return;
-    }
-    self.let_out(delta.to_owned());
-  }
-
-  fn let_out(&mut self, delta: String) {
     if let Some(stretch) = &mut self.stretch {
       stretch.let_out = true;
       if stretch.answers {
-        self.answer.push_str(&delta);
+        self.answer.push_str(delta);
       }
     }
     self.answered = true;
-    self.emit(ProviderEvent::AssistantDelta(delta));
+    self.emit(ProviderEvent::AssistantDelta(delta.to_owned()));
   }
 
   /// Speech that was due did not begin.
@@ -458,7 +392,7 @@ impl Client {
     tracing::debug!("speech that was due did not begin: the answer no longer waits for it");
     self.awaiting_result = false;
     self.result_due = false;
-    if !self.speaking && self.held.is_empty() {
+    if !self.speaking {
       self.stretch = None;
     }
     self.maybe_turn_done();
@@ -470,18 +404,11 @@ impl Client {
     if !self.turn_open {
       return;
     }
-    if self.speaking
-      || self.awaiting_result
-      || self.utterance.admitted()
-      || !self.held.is_empty()
-      || self.working
-      || !self.sequencer.is_idle()
-    {
+    if self.speaking || self.awaiting_result || self.utterance.admitted() || self.working || !self.sequencer.is_idle() {
       tracing::debug!(
         speaking = self.speaking,
         speech_due = self.awaiting_result,
         user_words_due = self.utterance.admitted(),
-        words_held = self.held.len(),
         working = self.working,
         backend = %self.sequencer.describe(),
         "the answer stays open"
@@ -570,8 +497,7 @@ impl Client {
     }
   }
 
-  /// The connection is ending. Admitted words still reach the session, with the calls that waited for them. Words
-  /// nobody answered are dropped, and so are calls that waited for them: they may be what those words take back.
+  /// The connection is ending. Admitted words still reach the session. Words nobody answered are dropped.
   pub(super) fn settle(&mut self) {
     self.timers = super::Timers::default();
     self.turn_open = false;
@@ -587,22 +513,6 @@ impl Client {
     } else if self.utterance.pending() {
       self.forget_speech("the connection ended");
     }
-    let mut dropped = 0;
-    for event in std::mem::take(&mut self.held_calls) {
-      if let ProviderEvent::FunctionCall { call_id, .. } = event {
-        self.sequencer.forget_call(&call_id);
-        dropped += 1;
-      }
-    }
-    if dropped > 0 {
-      tracing::info!(
-        provider = "openai",
-        decision = "drop",
-        reason = "the connection ended before the words said over these calls were settled",
-        calls = dropped,
-        "voice recovery"
-      );
-    }
     self.void_recovery("the connection ended");
     self.stretch = None;
     self.asked.clear();
@@ -610,7 +520,6 @@ impl Client {
     self.answered = false;
     self.handed_over = false;
     self.replied_at = None;
-    self.reviewed_at = None;
     self.work_started = None;
   }
 }

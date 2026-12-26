@@ -374,19 +374,15 @@ mod tests {
     let span = match check {
       Check::Calls { span, .. }
       | Check::NoChanges(span)
-      | Check::NoCalls(span)
       | Check::Answers(span, _)
       | Check::Avoids(span, _)
-      | Check::NoAnswer(span)
-      | Check::HearsNothing(span)
       | Check::CutOff(span) => span,
-      Check::CutDuring(clip) | Check::PlaysThrough(clip) => return vec![*clip],
-      Check::Hears(_) | Check::Ignores(_) | Check::Deferred => return Vec::new(),
+      Check::CutDuring(clip) => return vec![*clip],
+      Check::Hears(_) | Check::Deferred => return Vec::new(),
     };
     match span {
       Span::All => Vec::new(),
       Span::Before(name) | Span::After(name) => vec![*name],
-      Span::Between(from, to) => vec![*from, *to],
     }
   }
 

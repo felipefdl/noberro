@@ -1,7 +1,6 @@
 //! The xAI realtime voice API: `wss://api.x.ai/v1/realtime`, audio as raw PCM16 binary frames both ways, lifecycle
 //! events as JSON. Connecting again after a drop resumes the conversation by its id.
 
-mod address;
 mod sequencer;
 mod speech;
 #[cfg(test)]
@@ -19,13 +18,12 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
-use self::address::{Address, Decision, Frame};
 use self::sequencer::Sequencer;
 use self::speech::{Ended, Speech};
 use super::responses::{self, HTTP, api_message, output_text as response_text};
 use super::{
-  CatalogError, ProviderEvent, ProviderTool, Record, SampleText, SessionSetup, SpeechCheck, ToolUpdate, VoiceOption,
-  VoiceProvider, WireClock,
+  CatalogError, ProviderEvent, ProviderTool, Record, SampleText, SessionSetup, ToolUpdate, VoiceOption, VoiceProvider,
+  WireClock,
 };
 use crate::audio::{Pcm, SAMPLE_RATE};
 use crate::prompts::Offered;
@@ -53,9 +51,6 @@ const TEXT_MAX_TOKENS: u32 = 4_000;
 const MAX_MESSAGE: usize = 16 << 20;
 /// After the user stops speaking, how long to wait for the server's own answer before asking for an owed response.
 const SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
-/// The final transcript sometimes arrives after the server has started its answer.
-const WORDS_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-const SPEECH_STARTED: &str = "input_audio_buffer.speech_started";
 /// The transcription hints Grok Voice accepts.
 ///
 /// The reference also gives bare Arabic as an example. Spanish and Portuguese need a region.
@@ -160,7 +155,6 @@ enum Report {
   Binary(u64, Vec<u8>),
   Closed(u64, Option<String>),
   Settled(u64),
-  Reviewed(u64, Decision),
 }
 
 struct Connection {
@@ -179,13 +173,12 @@ struct Client {
   /// The conversation so far as text ([`VoiceProvider::send_history`]), in the instructions of later connections.
   history: Option<String>,
   sequencer: Sequencer,
-  /// Which speech was addressed to the model.
+  /// Which speech the model answered.
   speech: Speech,
   connection: Option<Connection>,
   next_id: u64,
   settle: Option<Task>,
   settle_token: u64,
-  address: Address,
   /// Times the wire events for the detailed log.
   clock: WireClock,
   reports: mpsc::UnboundedSender<Report>,
@@ -213,10 +206,6 @@ async fn run(mut client: Client, mut commands: mpsc::UnboundedReceiver<Command>)
 impl Client {
   fn new(setup: SessionSetup) -> Self {
     let (reports, report_receiver) = mpsc::unbounded_channel();
-    let address = Address::new(std::sync::Arc::new(XaiText::new(
-      setup.api_key.clone(),
-      TEXT_MODEL.to_owned(),
-    )));
     Self {
       setup,
       conversation_id: None,
@@ -228,7 +217,6 @@ impl Client {
       next_id: 0,
       settle: None,
       settle_token: 0,
-      address,
       clock: WireClock::default(),
       reports,
       report_receiver: Some(report_receiver),
@@ -242,8 +230,6 @@ impl Client {
       Command::Message { text, follow_up } => {
         if follow_up {
           tracing::info!("follow-up added to the conversation");
-        } else {
-          self.address.request(&text);
         }
         tracing::debug!(follow_up, text = %crate::logging::model_text(&text), "text for the model");
         let out = self.sequencer.queue_message(text);
@@ -270,11 +256,11 @@ impl Client {
         self.setup.instructions = text;
       }
       Command::FunctionOutput { call_id, output } => {
-        let out = self.sequencer.function_output(&call_id, output);
+        let out = self.sequencer.function_output(&call_id, &output);
         self.send_all(out);
       }
       Command::Acknowledge { call_id, output } => {
-        let out = self.sequencer.function_acknowledged(&call_id, output);
+        let out = self.sequencer.function_acknowledged(&call_id, &output);
         self.send_all(out);
       }
       Command::UpdateTools(update) => {
@@ -331,30 +317,45 @@ impl Client {
   /// Ends the open connection, if any: its stream gets [`ProviderEvent::Closed`] and the turn state resets. Queued
   /// messages, held items, and an owed response survive for the next connection.
   fn teardown(&mut self, reason: Option<String>) {
-    // Never resume a provider conversation with an unchecked turn still in it.
-    let abandon = self.speech.undecided() || self.address.blocked() || self.address.awaiting_next;
-    self.discard_preview();
-    if let Some(outcome) = self.address.interrupted() {
-      self.emit(ProviderEvent::SpeechCheck(outcome));
-    }
-    if abandon {
-      self.conversation_id = None;
-    }
-    self.address.reset();
+    self.speech.reset();
+    self.record_unanswered();
     if let Some(connection) = self.connection.take() {
       let _ = connection.events.send(ProviderEvent::Closed(reason));
     }
-    self.sequencer.reset(abandon);
-    self.speech.reset();
+    self.sequencer.reset();
     self.settle = None;
   }
 
   fn emit(&self, event: ProviderEvent) {
     if let Some(connection) = &self.connection {
-      if !matches!(event, ProviderEvent::Audio(_) | ProviderEvent::PreviewAudio(_)) {
+      if !matches!(event, ProviderEvent::Audio(_)) {
         tracing::debug!(?event, "to the session");
       }
       let _ = connection.events.send(event);
+    }
+  }
+
+  /// Response `id` produced `evidence`: the speech it answers becomes part of the conversation, before the effect.
+  fn answered(&mut self, id: Option<&str>, evidence: &'static str) {
+    if self.speech.answered(id, evidence) {
+      self.record_unanswered();
+      self.emit(ProviderEvent::UserSpeechStarted);
+      self.emit(ProviderEvent::UserSpeechStopped);
+      self.report_words();
+    }
+  }
+
+  /// Reports what the person said once its transcript is complete. Nothing waits for it.
+  fn report_words(&mut self) {
+    if let Some(words) = self.speech.take_words() {
+      self.emit(ProviderEvent::UserTranscript(words));
+    }
+  }
+
+  /// Reports what the person said that began no request.
+  fn record_unanswered(&mut self) {
+    for words in self.speech.take_unanswered() {
+      self.emit(ProviderEvent::UserRecord(words));
     }
   }
 
@@ -366,7 +367,7 @@ impl Client {
     } else if self.speech.undecided() {
       return;
     }
-    if !self.address.onset_queued() && !self.speech.interrupted() {
+    if !self.speech.interrupted() {
       self.emit(ProviderEvent::Audio(pcm));
     }
   }
@@ -378,7 +379,6 @@ impl Client {
     } else if self.speech.undecided() {
       return;
     }
-    self.address.answer(delta);
     self.emit(ProviderEvent::AssistantDelta(delta.to_owned()));
   }
 
@@ -402,10 +402,13 @@ impl Client {
       self.emit(ProviderEvent::TurnDone);
       return;
     }
-    let rejected = self.finish_address(event.get("response"));
-    let ended = self
-      .speech
-      .response_done(field("status") != Some("completed"), rejected);
+    // Newer speech has its own outcome to come.
+    let newer = self.speech.newer_unresolved();
+    let ended = self.speech.response_done(field("status") != Some("completed"));
+    self.record_unanswered();
+    if ended == Ended::Ignored && !newer {
+      self.emit(ProviderEvent::SpeechIgnored);
+    }
     let again = ended != Ended::Answered && self.sequencer.unanswered(ended == Ended::Ignored);
     if again {
       tracing::debug!("the response said nothing about a message or tool result: asking again");
@@ -457,39 +460,39 @@ impl Client {
           if !audio && WireClock::on() {
             self.clock.log("received", &without_user_words(&event));
           }
-          self.receive(Frame::Event(event, self.sequencer.result_cursor()), text.len());
+          self.handle(&event);
         }
       }
-      Report::Binary(id, bytes) if self.is_current(id) => {
-        let size = bytes.len();
-        self.receive(Frame::Audio(bytes), size);
-      }
+      Report::Binary(id, bytes) if self.is_current(id) => self.audio(None, pcm_from_bytes(&bytes)),
       Report::Closed(id, reason) if self.is_current(id) => self.teardown(reason),
       Report::Settled(token) if token == self.settle_token && self.settle.is_some() => {
         self.settle = None;
         let ignored = self.speech.has_newer_input();
         self.speech.settled();
-        if std::mem::take(&mut self.address.awaiting_next) {
-          // No response to the newer utterance means no verdict on a possible correction.
-          self.emit(ProviderEvent::SpeechCheck(SpeechCheck::Unclear));
-        } else if ignored {
-          // Its onset was reported, and no check will come to settle it.
+        if ignored {
+          // Its onset was reported, and no response has settled it.
           self.emit(ProviderEvent::SpeechIgnored);
         }
         let out = self.sequencer.settled();
         self.send_all(out);
       }
-      Report::Reviewed(token, result) => self.reviewed(token, result),
       _ => {}
     }
   }
 
-  fn handle(&mut self, event: &Map<String, Value>, result_cursor: u64) {
+  fn handle(&mut self, event: &Map<String, Value>) {
     let Some(kind) = event.get("type").and_then(Value::as_str) else {
       return;
     };
     tracing::trace!(kind, "realtime event");
     let text = |key: &str| event.get(key).and_then(Value::as_str);
+    // What is left of an earlier response is no part of the one in flight.
+    if kind.starts_with("response.")
+      && !matches!(kind, "response.created" | "response.done")
+      && !self.speech.is_current(text("response_id"))
+    {
+      return;
+    }
     match kind {
       "conversation.created" => {
         if let Some(id) = event
@@ -514,10 +517,13 @@ impl Client {
           self.send_json(&json!({"type": "pong", "timestamp": timestamp}));
         }
       }
-      SPEECH_STARTED => {
+      "input_audio_buffer.speech_started" => {
+        // Someone speaking cuts playback at once, whatever comes of the speech.
+        self.emit(ProviderEvent::SpeechOnset);
         self.sequencer.speech_started();
         self.settle = None;
         self.speech.started(text("item_id"));
+        self.record_unanswered();
       }
       "input_audio_buffer.speech_stopped" => self.speech_stopped(text("item_id")),
       "input_audio_buffer.committed" => self.speech.stopped(text("item_id"), true),
@@ -525,19 +531,13 @@ impl Client {
         self
           .speech
           .transcribed(text("item_id"), text("transcript").unwrap_or_default());
-        if self.address.waiting() {
-          self.check_address();
-        }
+        self.report_words();
+        self.record_unanswered();
       }
       "response.created" => {
         let id = event.get("response").and_then(|r| r.get("id")).and_then(Value::as_str);
-        let ours = self.sequencer.response_created_at(result_cursor);
+        let ours = self.sequencer.response_created();
         self.speech.response_created(id, ours);
-        self.address.begin_reply();
-        if self.speech.undecided() {
-          self.check_address();
-          self.start_preview();
-        }
       }
       // Only seen if the server falls back to JSON transport.
       "response.output_audio.delta" | "response.audio.delta" => {
@@ -555,7 +555,7 @@ impl Client {
       }
       "response.function_call_arguments.done" => {
         if let (Some(call_id), Some(name)) = (text("call_id"), text("name")) {
-          self.sequencer.function_called(call_id, name);
+          self.sequencer.function_called(call_id);
           self.answered(text("response_id"), "tool call");
           self.emit(ProviderEvent::FunctionCall {
             call_id: call_id.to_owned(),
@@ -577,8 +577,9 @@ impl Client {
   }
 }
 
-/// Until admission even an assistant delta or a proposed function argument can quote a bystander.
-/// Retain correlation and timing, not the payload. The session reports accepted turns separately.
+/// A received event as the detailed log may have it. Until the model answers, what the microphone picked up may not be
+/// for it, and an assistant delta or a function argument can quote it, so only the kind and the ids are kept. The
+/// session logs answered turns separately.
 fn without_user_words(event: &Map<String, Value>) -> Value {
   let kind = event.get("type").and_then(Value::as_str).unwrap_or_default();
   if kind.starts_with("conversation.item.") || kind.starts_with("response.") {

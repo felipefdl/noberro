@@ -1,6 +1,14 @@
-//! Server VAD may start several times for one audio item. Its transcript is provisional until both
-//! the address check and a nonempty response agree. App-initiated responses cannot admit speech.
-
+//! Which of the words heard a response belongs to. The server detects and transcribes everything the microphone picks
+//! up, and the model can answer with an empty response.
+//!
+//! An utterance begins a request once the server's response to it says something or calls a tool, and only once. A
+//! response the app asked for is no evidence about speech. Server VAD may start several times for one audio item.
+//!
+//! Nothing waits for a transcript. One that comes after its speech was admitted is matched by its item and told as
+//! that request's words only while no later speech was admitted: the session takes the words it gets for the latest
+//! turn. Every other transcript still goes in the chat and the record ([`Speech::take_unanswered`]).
+//!
+//! Decisions are logged with the utterance's number and age, never its words.
 use tokio::time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,17 +61,45 @@ pub(super) enum Ended {
 
 #[derive(Default)]
 pub(super) struct Speech {
+  /// Not admitted, oldest first. Only the last can still be going on.
   provisional: Vec<Utterance>,
+  /// The latest admitted turn, until its words are told.
+  admitted: Vec<Utterance>,
+  /// Words that begin no request, until they are told.
+  unanswered: Vec<String>,
+  /// Items left behind before their transcript came.
+  overdue: Vec<String>,
   response: Option<Response>,
   serial: u64,
 }
 
 impl Speech {
+  /// The connection ended. What was heard and not told stays for [`Self::take_unanswered`].
   pub(super) fn reset(&mut self) {
+    let mut left = std::mem::take(&mut self.admitted);
     for utterance in self.provisional.drain(..) {
-      utterance.decided("discard", "connection ended");
+      utterance.decided("record", "connection ended");
+      left.push(utterance);
     }
+    self.set_aside(left);
+    self.overdue.clear();
     self.response = None;
+  }
+
+  /// Keeps the words of `utterances`, which begin no request, or the items whose words are still to come.
+  fn set_aside(&mut self, utterances: Vec<Utterance>) {
+    for Utterance { words, item, .. } in utterances {
+      match (words, item) {
+        (Some(words), _) if !words.is_empty() => self.unanswered.push(words),
+        (None, Some(item)) => self.overdue.push(item),
+        _ => {}
+      }
+    }
+  }
+
+  /// What the person said that began no request, oldest first, given once.
+  pub(super) fn take_unanswered(&mut self) -> Vec<String> {
+    std::mem::take(&mut self.unanswered)
   }
 
   pub(super) fn started(&mut self, item: Option<&str>) {
@@ -79,17 +115,17 @@ impl Speech {
       last.stage = Stage::Speaking;
       return;
     }
-    let mut index = 0;
-    self.provisional.retain_mut(|utterance| {
-      let keep = index < covered || (utterance.stage != Stage::Settled && utterance.committed);
-      index += 1;
-      if keep {
+    let mut left = Vec::new();
+    for (index, mut utterance) in std::mem::take(&mut self.provisional).into_iter().enumerate() {
+      if index < covered || (utterance.stage != Stage::Settled && utterance.committed) {
         utterance.stage = Stage::Ended;
+        self.provisional.push(utterance);
       } else {
-        utterance.decided("discard", "no response");
+        utterance.decided("record", "no response");
+        left.push(utterance);
       }
-      keep
-    });
+    }
+    self.set_aside(left);
     self.serial += 1;
     self.provisional.push(Utterance {
       serial: self.serial,
@@ -123,23 +159,22 @@ impl Speech {
     }
   }
 
-  /// During a review, only the missing transcript for that response may overtake buffered events.
-  pub(super) fn missing(&self, item: Option<&str>) -> bool {
-    self
-      .provisional
-      .iter()
-      .take(self.covered())
-      .any(|u| u.words.is_none() && (item.is_none() || u.item.as_deref() == item))
-  }
-
+  /// The transcript of `item`. One that was told already is ignored.
   pub(super) fn transcribed(&mut self, item: Option<&str>, words: &str) {
+    let words = words.trim();
     if let Some(utterance) = self
-      .provisional
+      .admitted
       .iter_mut()
+      .chain(&mut self.provisional)
       .find(|u| u.words.is_none() && (item.is_none() || u.item.as_deref() == item))
     {
-      utterance.words = Some(words.trim().to_owned());
+      utterance.words = Some(words.to_owned());
       utterance.committed = true;
+    } else if let Some(at) = self.overdue.iter().position(|late| Some(late.as_str()) == item) {
+      self.overdue.swap_remove(at);
+      if !words.is_empty() {
+        self.unanswered.push(words.to_owned());
+      }
     }
   }
 
@@ -193,28 +228,23 @@ impl Speech {
     self.provisional.len() > self.covered()
   }
 
-  /// A pause can split a single request across two committed items. Wait for both, in order.
-  pub(super) fn words(&self) -> Option<String> {
+  /// The words of the latest admitted turn, given once. A pause can split one request across several items, and part of
+  /// a request can mean something else, so this is `None` until every item has its transcript.
+  pub(super) fn take_words(&mut self) -> Option<String> {
+    if self.admitted.iter().any(|u| u.words.is_none()) {
+      return None;
+    }
     let mut said = String::new();
-    for utterance in self.provisional.iter().take(self.covered()) {
-      let words = utterance.words.as_deref()?;
+    for words in self.admitted.drain(..).filter_map(|u| u.words) {
       if !said.is_empty() && !words.is_empty() {
         said.push(' ');
       }
-      said.push_str(words);
+      said.push_str(&words);
     }
-    Some(said)
+    (!said.is_empty()).then_some(said)
   }
 
-  pub(super) fn items(&self) -> impl DoubleEndedIterator<Item = &str> {
-    self
-      .provisional
-      .iter()
-      .take(self.covered())
-      .filter(|u| u.committed)
-      .filter_map(|u| u.item.as_deref())
-  }
-
+  /// Response `id` produced `evidence`. Returns whether that admits speech.
   pub(super) fn answered(&mut self, id: Option<&str>, evidence: &'static str) -> bool {
     if !self.is_current(id) {
       return false;
@@ -224,13 +254,22 @@ impl Speech {
     };
     response.answered = true;
     let covers = std::mem::take(&mut response.covers);
+    if covers == 0 {
+      return false;
+    }
+    let left = std::mem::take(&mut self.admitted);
+    for utterance in &left {
+      utterance.decided("late", "no transcript before the next turn");
+    }
+    self.set_aside(left);
     for utterance in self.provisional.drain(..covers) {
       utterance.decided("admit", evidence);
+      self.admitted.push(utterance);
     }
-    covers > 0
+    true
   }
 
-  pub(super) fn response_done(&mut self, cut: bool, rejected: Option<&'static str>) -> Ended {
+  pub(super) fn response_done(&mut self, cut: bool) -> Ended {
     let Some(response) = self.response.take() else {
       return Ended::Answered;
     };
@@ -240,13 +279,15 @@ impl Speech {
     if response.covers == 0 {
       return Ended::Silent;
     }
-    // A request cut off before any output may continue in the next item, but rejected speech never does.
-    if rejected.is_none() && cut && self.provisional.len() > response.covers {
+    // A request cut off before any output may continue in the next item.
+    if cut && self.provisional.len() > response.covers {
       return Ended::Ignored;
     }
-    for utterance in self.provisional.drain(..response.covers) {
-      utterance.decided("discard", rejected.unwrap_or("empty response"));
+    let left: Vec<_> = self.provisional.drain(..response.covers).collect();
+    for utterance in &left {
+      utterance.decided("record", if cut { "response cut off" } else { "empty response" });
     }
+    self.set_aside(left);
     Ended::Ignored
   }
 

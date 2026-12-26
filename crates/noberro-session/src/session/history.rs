@@ -93,13 +93,15 @@ impl History {
     };
     let entry = Arc::new(TranscriptLine { text, ..*line });
     self.state.send_modify(|state| {
-      if let Some(previous) = state.lines.iter_mut().rev().find(|old| old.id == line.id) {
+      // A voice reply can arrive before the words that prompted it. IDs follow conversation order.
+      let at = state.lines.partition_point(|old| old.id < line.id);
+      if let Some(previous) = state.lines.get_mut(at).filter(|old| old.id == line.id) {
         *previous = entry;
       } else {
-        if state.lines.len() == CHAT_LINES {
+        state.lines.insert(at, entry);
+        if state.lines.len() > CHAT_LINES {
           state.lines.remove(0);
         }
-        state.lines.push(entry);
       }
     });
     if line.is_final {

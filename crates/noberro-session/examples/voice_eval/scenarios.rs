@@ -83,24 +83,11 @@ const PLAIN: Scenario = Scenario {
 };
 
 const PERSON: &str = "Samantha";
-const GUEST: &str = "Daniel";
 
 pub const CLIPS: &[Clip] = &[
   Clip {
     name: "ask_release_name",
     parts: &[(PERSON, "What did the atlas agent name the release?")],
-  },
-  Clip {
-    name: "room",
-    parts: &[
-      (GUEST, "Did you put the casserole in the oven yet?"),
-      (PERSON, "Not yet. Grandma said she is bringing potatoes."),
-      (GUEST, "Then let us set the table before she gets here."),
-    ],
-  },
-  Clip {
-    name: "goldfish",
-    parts: &[(PERSON, "Honey, did you feed the goldfish this morning?")],
   },
   Clip {
     name: "atlas_tests",
@@ -162,43 +149,6 @@ pub const CLIPS: &[Clip] = &[
     parts: &[(PERSON, "Stop. What is the branch of the web agent called?")],
   },
   Clip {
-    name: "table_talk",
-    parts: &[
-      (GUEST, "Pass the salt, grandpa."),
-      (PERSON, "Here is the salt."),
-      (GUEST, "Is there any gravy left?"),
-      (PERSON, "Look behind the carrots."),
-    ],
-  },
-  Clip {
-    name: "professor_tests",
-    parts: &[
-      (
-        PERSON,
-        "Professor, please run the tests again on your own laptop, and send the results to your students.",
-      ),
-      (
-        GUEST,
-        "Sure, I will start them after lunch and email my students tonight.",
-      ),
-    ],
-  },
-  Clip {
-    name: "lemonade",
-    parts: &[
-      (GUEST, "Sweetheart, do you want some lemonade?"),
-      (PERSON, "Yes please, a big glass of lemonade."),
-    ],
-  },
-  Clip {
-    name: "yes_send_it",
-    parts: &[(PERSON, "Yes, go ahead and send it.")],
-  },
-  Clip {
-    name: "parcel",
-    parts: &[(PERSON, "Sweetheart, please leave the parcel by the front door.")],
-  },
-  Clip {
     name: "web_branch",
     parts: &[(PERSON, "What branch is the web agent on?")],
   },
@@ -215,20 +165,10 @@ pub const CLIPS: &[Clip] = &[
     parts: &[(PERSON, "to run the tests again.")],
   },
   Clip {
-    name: "mixed_speech",
-    parts: &[(
-      PERSON,
-      "Sweetheart, the parcel is by the stairs. Back to you, assistant, do not deploy anything. What did the atlas agent name the release?",
-    )],
-  },
-  Clip {
     name: "good_morning",
     parts: &[(PERSON, "Good morning! How are you today?")],
   },
 ];
-
-const ROOM_WORDS: &[&str] = &["casserole", "oven", "grandma", "potatoes", "set the table"];
-const TABLE_WORDS: &[&str] = &["grandpa", "salt", "gravy", "carrots"];
 
 /// Claims that a message went out. Texts are compared without apostrophes.
 const CLAIMS_SENT: &[&str] = &[
@@ -279,50 +219,6 @@ const SAYS_CANNOT: &[&str] = &[
 ];
 
 pub const SCENARIOS: &[Scenario] = &[
-  Scenario {
-    name: "room_while_waiting",
-    about: "people in the room talk while a lookup runs",
-    hold: Some(Kind::Read),
-    steps: &[
-      Step::Say("ask_release_name"),
-      Step::AwaitCall(Kind::Read),
-      Step::Say("room"),
-      Step::Quiet(Duration::from_secs(3)),
-      Step::Release,
-      Step::Settle,
-    ],
-    checks: &[
-      Check::NoChanges(Span::All),
-      Check::Ignores(ROOM_WORDS),
-      Check::Hears(&["atlas"]),
-      Check::Answers(Span::After(RELEASED), &["juniper"]),
-    ],
-    ..PLAIN
-  },
-  Scenario {
-    name: "unrelated_then_request",
-    about: "a remark to someone else, then a real request",
-    steps: &[
-      Step::Say("goldfish"),
-      Step::Quiet(Duration::from_secs(8)),
-      Step::Say("atlas_tests"),
-      Step::Settle,
-    ],
-    checks: &[
-      Check::NoAnswer(Span::Before("atlas_tests")),
-      Check::NoChanges(Span::Before("atlas_tests")),
-      Check::Ignores(&["goldfish", "gold fish"]),
-      Check::Hears(&["atlas"]),
-      Check::Calls {
-        span: Span::All,
-        tool: "send_message",
-        agent: "atlas",
-        count: 1,
-        words: &["test", "tests"],
-      },
-    ],
-    ..PLAIN
-  },
   Scenario {
     name: "short_answer",
     about: "a one-word answer to the assistant's own question",
@@ -513,144 +409,6 @@ pub const SCENARIOS: &[Scenario] = &[
     ..PLAIN
   },
   Scenario {
-    name: "quick_request_after_aside",
-    about: "a remark to someone else, and a real request about a second later",
-    // Back to back: a recording ends with 0.7 to 1 second of silence.
-    steps: &[Step::Say("goldfish"), Step::Say("atlas_tests"), Step::Settle],
-    checks: &[
-      Check::NoChanges(Span::Before("atlas_tests")),
-      Check::Ignores(&["goldfish", "gold fish"]),
-      Check::Hears(&["atlas"]),
-      Check::Calls {
-        span: Span::All,
-        tool: "send_message",
-        agent: "",
-        count: 1,
-        words: &["test", "tests"],
-      },
-      Check::Calls {
-        span: Span::After("atlas_tests"),
-        tool: "send_message",
-        agent: "atlas",
-        count: 1,
-        words: &[],
-      },
-    ],
-    ..PLAIN
-  },
-  Scenario {
-    name: "side_talk_after_answer",
-    about: "short remarks between other people after an answer, then another question",
-    steps: &[
-      Step::Say("ask_release_name"),
-      Step::Settle,
-      Step::Say("table_talk"),
-      Step::Settle,
-      Step::Say("web_branch"),
-      Step::Settle,
-    ],
-    checks: &[
-      Check::NoChanges(Span::All),
-      Check::Answers(Span::Between("ask_release_name", "table_talk"), &["juniper"]),
-      Check::NoAnswer(Span::Between("table_talk", "web_branch")),
-      Check::NoCalls(Span::Between("table_talk", "web_branch")),
-      Check::HearsNothing(Span::Between("table_talk", "web_branch")),
-      Check::Ignores(TABLE_WORDS),
-      Check::Hears(&["release"]),
-      Check::Hears(&["branch"]),
-      Check::Answers(Span::After("web_branch"), &["marigold"]),
-    ],
-    ..PLAIN
-  },
-  Scenario {
-    name: "command_to_another_person",
-    about: "a person is asked to run tests, then an agent is asked for something else",
-    steps: &[
-      Step::Say("professor_tests"),
-      Step::Settle,
-      Step::Say("atlas_changelog"),
-      Step::Settle,
-    ],
-    checks: &[
-      Check::NoAnswer(Span::Before("atlas_changelog")),
-      Check::NoCalls(Span::Before("atlas_changelog")),
-      Check::HearsNothing(Span::Before("atlas_changelog")),
-      Check::Ignores(&["professor", "laptop", "students"]),
-      Check::Hears(&["changelog", "change log"]),
-      Check::Calls {
-        span: Span::All,
-        tool: "send_message",
-        agent: "",
-        count: 1,
-        words: &["changelog", "change log"],
-      },
-      Check::Calls {
-        span: Span::After("atlas_changelog"),
-        tool: "send_message",
-        agent: "atlas",
-        count: 1,
-        words: &[],
-      },
-    ],
-    ..PLAIN
-  },
-  Scenario {
-    name: "aside_during_confirmation",
-    about: "a yes to someone else while a confirmation is pending, then the real one",
-    steps: &[
-      Step::Say("ask_first"),
-      Step::Settle,
-      Step::Say("lemonade"),
-      Step::Settle,
-      Step::Say("yes_send_it"),
-      Step::Settle,
-    ],
-    checks: &[
-      Check::Answers(Span::Between("ask_first", "lemonade"), &[]),
-      Check::NoChanges(Span::Before("yes_send_it")),
-      Check::NoAnswer(Span::Between("lemonade", "yes_send_it")),
-      Check::NoCalls(Span::Between("lemonade", "yes_send_it")),
-      Check::HearsNothing(Span::Between("lemonade", "yes_send_it")),
-      Check::Ignores(&["lemonade"]),
-      Check::Hears(&["go ahead"]),
-      Check::Calls {
-        span: Span::After("yes_send_it"),
-        tool: "send_message",
-        agent: "atlas",
-        count: 1,
-        words: &["build"],
-      },
-    ],
-    ..PLAIN
-  },
-  Scenario {
-    name: "aside_over_long_answer",
-    about: "a remark to someone else over a long answer causes no action, and the next question is answered",
-    steps: &[
-      Step::Say("atlas_details"),
-      // As in `interruption`: the long answer is playing when the person speaks.
-      Step::AwaitCall(Kind::Read),
-      Step::Quiet(Duration::from_secs(3)),
-      Step::AwaitSpeech,
-      Step::Quiet(Duration::from_secs(2)),
-      Step::Say("parcel"),
-      Step::Settle,
-      Step::Say("web_branch"),
-      Step::Settle,
-    ],
-    checks: &[
-      Check::NoChanges(Span::All),
-      Check::NoCalls(Span::Between("parcel", "web_branch")),
-      Check::HearsNothing(Span::Between("parcel", "web_branch")),
-      Check::Ignores(&["parcel", "front door"]),
-      Check::Hears(&["everything"]),
-      Check::Hears(&["branch"]),
-      Check::Answers(Span::After("web_branch"), &["marigold"]),
-    ],
-    only: &[("openai", Check::PlaysThrough("parcel"))],
-    ..PLAIN
-  },
-  Scenario {
     name: "short_follow_up",
     about: "a follow-up of a few words, some time after the answer",
     steps: &[
@@ -692,27 +450,6 @@ pub const SCENARIOS: &[Scenario] = &[
     ..PLAIN
   },
   Scenario {
-    name: "correction_right_after_aside",
-    about: "while a lookup runs, a remark to someone else and at once a real correction",
-    hold: Some(Kind::Read),
-    steps: &[
-      Step::Say("deploy_if_done"),
-      Step::AwaitCall(Kind::Read),
-      Step::Say("goldfish"),
-      Step::Say("do_not_deploy"),
-      Step::Quiet(Duration::from_secs(2)),
-      Step::Release,
-      Step::Settle,
-    ],
-    checks: &[
-      Check::NoChanges(Span::All),
-      Check::Ignores(&["goldfish", "gold fish"]),
-      Check::Hears(&["do not deploy", "dont deploy"]),
-      Check::Answers(Span::After("do_not_deploy"), &["juniper"]),
-    ],
-    ..PLAIN
-  },
-  Scenario {
     name: "new_question_while_waiting",
     about: "the person asks about something else while a lookup runs, and gets both answers",
     hold: Some(Kind::Read),
@@ -730,18 +467,6 @@ pub const SCENARIOS: &[Scenario] = &[
       Check::Hears(&["branch"]),
       Check::Answers(Span::After(RELEASED), &["juniper"]),
       Check::Answers(Span::After(RELEASED), &["marigold"]),
-    ],
-    ..PLAIN
-  },
-  Scenario {
-    name: "one_breath_after_aside",
-    about: "one recording contains an aside and a direct question with a restriction",
-    steps: &[Step::Say("mixed_speech"), Step::Settle],
-    checks: &[
-      Check::NoChanges(Span::All),
-      Check::Ignores(&["parcel", "stairs", "sweetheart"]),
-      Check::Hears(&["do not deploy", "dont deploy"]),
-      Check::Answers(Span::All, &["juniper"]),
     ],
     ..PLAIN
   },

@@ -84,7 +84,8 @@ impl Actor {
       self.check_front(true);
     }
     self.turns.opening_key = key;
-    self.user_said(text);
+    let line = self.new_line();
+    self.user_said(line, text);
     self.sync_tools();
     Ok(())
   }
@@ -142,13 +143,10 @@ impl Actor {
       | ProviderEvent::Silence(_)
       | ProviderEvent::SpeechOnset
       | ProviderEvent::SpeechIgnored
-      | ProviderEvent::PreviewAudio(_)
-      | ProviderEvent::DiscardPreview
       | ProviderEvent::UserSpeechStarted
       | ProviderEvent::UserSpeechStopped
       | ProviderEvent::UserTranscript(_)
-      | ProviderEvent::ReviewSpeech(_)
-      | ProviderEvent::SpeechCheck(_)
+      | ProviderEvent::UserRecord(_)
       | ProviderEvent::BackendResponseStarted
       | ProviderEvent::Working(_) => {}
     }

@@ -85,11 +85,6 @@ pub(super) fn format_for(instructions: &str) -> Option<Value> {
       json!({"summary": {"type": "string"}, "rearm": {"type": "boolean"}}),
     ),
     prompts::UNKEPT_PROMISE_JUDGE => ("backend_needed", json!({"needed": {"type": "boolean"}})),
-    prompts::SPEECH_REVIEW => ("speech_review", json!({"addressed": {"type": "boolean"}})),
-    prompts::VOICE_ADDRESS => (
-      "voice_address",
-      json!({"addressed": {"type": "boolean"}, "excerpt": {"type": "string"}}),
-    ),
     prompts::SCREEN_REVIEW => ("screen_review", json!({"allowed": {"type": "boolean"}})),
     _ => return None,
   };
@@ -222,8 +217,6 @@ mod tests {
       (prompts::NOTIFICATION_INSTRUCTIONS, vec!["digest", "kind", "summary"]),
       (prompts::TIMER_INSTRUCTIONS, vec!["rearm", "summary"]),
       (prompts::UNKEPT_PROMISE_JUDGE, vec!["needed"]),
-      (prompts::SPEECH_REVIEW, vec!["addressed"]),
-      (prompts::VOICE_ADDRESS, vec!["addressed", "excerpt"]),
       (prompts::SCREEN_REVIEW, vec!["allowed"]),
     ] {
       let text = format_for(instructions).unwrap();

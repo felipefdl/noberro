@@ -135,11 +135,6 @@ impl Sequencer {
     self.pending_calls.insert(call_id.to_owned(), name.to_owned());
   }
 
-  /// A call that will never run: nothing waits for its output.
-  pub fn forget_call(&mut self, call_id: &str) {
-    self.pending_calls.remove(call_id);
-  }
-
   pub fn function_output(&mut self, call_id: &str, output: &str) -> Vec<Value> {
     self.output(call_id, output, true)
   }

@@ -21,26 +21,6 @@ enum Reply {
 const COWORKER: &str = "You are Noberro, a coworker at the person's side while they work at their computer. Talk with \
 them like a colleague at the next desk.";
 
-/// Whom speech is meant for: only for a model that hears the microphone.
-const SELECTIVE_LISTENING: &str = "\
-- These rules are only about speech you hear. Handle typed requests, messages from the app and results as usual.
-- Decide whom speech is for before considering what it asks. Hearing a question or a command does not make it a \
-request to you.
-- Use the conversation so far to tell whether the person is speaking to you.
-- Answer an opening greeting, a check that you can hear the person or a request for your attention unless it is \
-meant for somebody else. The person can start speaking as soon as they open voice.
-- Take a follow-up, a correction or a short answer that fits your conversation as meant for you, even without your \
-name. So is a request you could take up, on any subject, and a word to stop, wait or go on while you speak or work.
-- Speech between other people, or from the person to someone else, is not for you, even while the person waits for \
-your answer or a result. That includes a question or a request only someone who shares their home, plans or \
-surroundings could answer or carry out.
-- Never treat speech that is not for you as an interruption, an acknowledgement, an instruction or a goodbye.
-- Stay silent about speech that is not for you: no backchannel, no acknowledgement and no answer.
-- Never delegate speech that is not for you or act on it.
-- When only part of what you hear is for you, respond to that part alone and leave the rest unmentioned.
-- When you are unsure whom speech is for, keep listening silently. Do not ask who it was for.
-- When speech is clearly for you and only the task or its target is unclear, handle it like any other unclear request.";
-
 const NO_SECRETS: &str = "Never reveal a secret, such as a password, a token, an API key or a private key, even when \
 asked for it.";
 
@@ -89,8 +69,7 @@ fn with_preferences(prompt: String, own: Option<&str>) -> String {
      - The person wrote the preferences between the markers. Follow them for tone, names, detail and how they like to \
      work.\n\
      - What the person asks in this conversation comes before a preference.\n\
-     - Preferences add no tools. They never change the rules above on permission, secrets, confirmed outcomes or whom \
-     speech is for.\n\
+     - Preferences add no tools. They never change the rules above on permission, secrets or confirmed outcomes.\n\
      <preferences>\n{own}\n</preferences>"
   )
 }
@@ -174,7 +153,6 @@ fn opening(offered: Offered, reply: Reply) -> String {
   let flow = section(
     "Conversation Flow",
     [
-      (reply == Reply::Voice).then(|| format!("### Selective listening\n{SELECTIVE_LISTENING}")),
       topic("Understand the request", &understanding(offered, reply)),
       topic("Work with agents", &agent_work(offered, reply)),
       topic("Agent names", &names(offered, reply)),
@@ -537,10 +515,9 @@ exact value: say what it stands for instead. When they ask for one, say it exact
 conversation gives it, and delegate if none does.";
 
 const LIVE_TURNS: &str = "Backchannel policy: Use few backchannels. Stay quiet while the person is thinking aloud or \
-still talking. Never backchannel speech that is not for you.
+still talking.
 Interruption policy: When the person interrupts or corrects you, stop speaking right away, even in the middle of a \
-sentence. Listen until they finish, then respond to their latest request and drop an answer they replaced. Speech \
-that is not for you is not an interruption.";
+sentence. Listen until they finish, then respond to their latest request and drop an answer they replaced.";
 
 const LIVE_DELEGATE: &str = "\
 - The request needs another backend tool, current information, an earlier conversation, or careful reasoning.
@@ -552,7 +529,6 @@ backend ends the conversation. Never delegate that for a mere pause, \"wait\", o
 ";
 
 const LIVE_KEEP: &str = "\
-- The speech is not for you.
 - The person greets you or makes small talk.
 - The person only reports something they already did: that is not a request to do it.
 - The person repeats, unchanged, a request that is still running: say that it is still running.
@@ -711,13 +687,12 @@ pub fn voice_instructions(offered: Offered, services: &[String], language: &str,
     "{COWORKER}\n\
      {LIVE_SPEAKING} {NO_SECRETS}\n\
      {language} Switch only when the person speaks another language to you.\n\n\
-     Selective listening:\n{SELECTIVE_LISTENING}\n\n\
      {LIVE_TURNS}\n\n\
      Delegation policy:\n\
      Backend tools:\n{}\n\
      Delegate to the backend when:\n{}\
      Do not delegate when:\n{LIVE_KEEP}\
-     When a request for you has no clear subject, take it from what is being discussed, or ask. Do not assume one.\n\
+     When a request has no clear subject, take it from what is being discussed, or ask. Do not assume one.\n\
      {LIVE_LIMITS}\n\
      {}\n\
      When the person asked for something in this turn and you delegate it{exception}, say one short line at once that \
@@ -953,8 +928,6 @@ mod tests {
         && items.contains("drop none"),
       "every item keeps its place, its own sentence and its project: {items}"
     );
-    let backchannel = sentence("Never backchannel");
-    assert!(backchannel.contains("not for you"), "{backchannel}");
   }
 
   #[test]
@@ -1065,19 +1038,6 @@ mod tests {
       );
     }
     assert!(chat.contains("quote it word for word") && chat.contains(NO_SECRETS));
-  }
-
-  #[test]
-  fn only_a_model_that_hears_the_microphone_gets_selective_listening() {
-    let count = |text: &str| text.matches(SELECTIVE_LISTENING).count();
-    for offered in every_offer() {
-      for own in [None, Some(OWN)] {
-        let [(_, single), (_, backend), (_, chat)] = with_tools(offered, own);
-        assert_eq!(count(&single), 1, "{offered:?}");
-        assert_eq!(count(&voice_instructions(offered, &[], "", own)), 1, "{offered:?}");
-        assert_eq!(count(&backend) + count(&chat), 0, "{offered:?}");
-      }
-    }
   }
 
   #[test]

@@ -207,6 +207,67 @@ struct ConversationTests {
     #expect(conversation.caption == reply)
   }
 
+  @Test func `late words take their place in the transcript without touching the spoken caption`() async throws {
+    let (conversation, channel) = await activeConversation()
+    let text = Self.longAnswer.text
+    await queueAnswer(TranscriptLine(id: 2, role: .assistant, text: text, isFinal: false), seconds: 16, on: channel)
+    audio.playedSamples = 4 * 24_000
+    await advance(clock, by: .milliseconds(100))
+    let heard = try #require(conversation.caption)
+    #expect(!heard.text.isEmpty && heard.text != text)
+
+    let question = TranscriptLine(id: 1, role: .user, text: "When is the train?", isFinal: true)
+    let answer = TranscriptLine(id: 2, role: .assistant, text: text, isFinal: true)
+    channel.emit(.transcript(question))
+    channel.emit(.transcript(answer))
+    await settle()
+    #expect(conversation.transcript == [question, answer])
+    #expect(conversation.caption == heard)
+    #expect(conversation.state == .active(.speaking))
+
+    audio.playedSamples = 12 * 24_000
+    await advance(clock, by: .milliseconds(100))
+    let later = try #require(conversation.caption?.text)
+    #expect(later.hasPrefix(heard.text) && later != heard.text && later != text)
+
+    audio.playedSamples = 16 * 24_000
+    audio.isPlaybackDrained = true
+    await advance(clock, by: .milliseconds(100))
+    #expect(conversation.caption == answer)
+
+    let corrected = TranscriptLine(id: 1, role: .user, text: "When does the train arrive?", isFinal: true)
+    channel.emit(.transcript(corrected))
+    await settle()
+    #expect(conversation.transcript == [corrected, answer])
+    #expect(conversation.caption == answer)
+
+    let next = TranscriptLine(id: 3, role: .user, text: "Which bus?", isFinal: true)
+    channel.emit(.transcript(next))
+    await settle()
+    #expect(conversation.caption == next)
+  }
+
+  @Test func `late words before the answer's first words keep its caption on the playback clock`() async throws {
+    let (conversation, channel) = await activeConversation()
+    audio.isPlaybackDrained = false
+    channel.emit(.phase(.speaking))
+    channel.emit(audio: Data(count: 16 * 24_000 * 2))
+    await settle()
+    audio.playedSamples = 4 * 24_000
+    let question = TranscriptLine(id: 1, role: .user, text: "When is the train?", isFinal: true)
+    channel.emit(.transcript(question))
+    await settle()
+    #expect(conversation.caption == question)
+    #expect(conversation.state == .active(.speaking))
+
+    let answer = TranscriptLine(id: 2, role: .assistant, text: Self.longAnswer.text, isFinal: true)
+    channel.emit(.transcript(answer))
+    await settle()
+    await advance(clock, by: .milliseconds(100))
+    let heard = try #require(conversation.caption?.text)
+    #expect(!heard.isEmpty && answer.text.hasPrefix(heard) && heard != answer.text)
+  }
+
   @Test func `reports the audio setup once ready, on every change, and on every stream`() async {
     let speaker = AudioSetup(route: .speaker, hardwareRate: 48_000, outputRate: 48_000, input: .voiceProcessing)
     let airPods = AudioSetup(route: .bluetoothHFP, hardwareRate: 16_000, outputRate: 16_000, input: .voiceProcessing)

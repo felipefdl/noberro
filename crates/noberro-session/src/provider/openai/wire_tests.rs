@@ -12,7 +12,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 
 use super::tests::{line, setup};
-use super::turns::{ANSWER_WAIT, CALL_HOLD, HANDOVER_LEADS, LATE_FRAGMENT, USER_PAUSE};
+use super::turns::{ANSWER_WAIT, HANDOVER_LEADS, USER_PAUSE};
 use super::*;
 use crate::config::Speed;
 use crate::provider::FunctionSpec;
@@ -377,39 +377,29 @@ async fn only_the_stretches_of_the_stream_with_speech_are_played_and_silence_end
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_last_words_of_the_user_arrive_after_the_answer_begins_and_still_come_first() {
+async fn an_answer_streams_at_once_while_the_last_words_of_the_user_still_join_their_utterance() {
   let (_provider, mut events, mut server, _servers, _) = started(Vec::new()).await;
   server.hears(" Can you").await;
   server.hears(" hear").await;
   server.says(" Yep,").await;
   server.hears(" me?").await;
   server.says(" loud and clear.").await;
-  assert_eq!(next(&mut events).await, ProviderEvent::UserSpeechStarted);
   let before = tokio::time::Instant::now();
-  assert_eq!(next(&mut events).await, ProviderEvent::UserSpeechStopped);
+  let answer = ProviderEvent::AssistantDelta(" loud and clear.".to_owned());
   assert_eq!(
-    before.elapsed(),
-    LATE_FRAGMENT,
-    "the answer's words wait this long for the user's last ones"
+    until(&mut events, &answer).await,
+    [
+      ProviderEvent::UserSpeechStarted,
+      ProviderEvent::AssistantDelta(" Yep,".to_owned()),
+      answer.clone(),
+    ]
   );
+  assert_eq!(before.elapsed(), Duration::ZERO, "the answer waits for no transcript");
+  let words = ProviderEvent::UserTranscript("Can you hear me?".to_owned());
   assert_eq!(
-    next(&mut events).await,
-    ProviderEvent::UserTranscript("Can you hear me?".to_owned()),
+    until(&mut events, &words).await,
+    [ProviderEvent::UserSpeechStopped, words.clone()],
     "one utterance, not a second one after the answer"
-  );
-  assert_eq!(
-    next(&mut events).await,
-    ProviderEvent::AssistantDelta(" Yep,".to_owned())
-  );
-  assert_eq!(
-    next(&mut events).await,
-    ProviderEvent::AssistantDelta(" loud and clear.".to_owned())
-  );
-  // With no utterance open, the words of an answer flow as they arrive.
-  server.says(" Go ahead.").await;
-  assert_eq!(
-    next(&mut events).await,
-    ProviderEvent::AssistantDelta(" Go ahead.".to_owned())
   );
 }
 
@@ -453,15 +443,17 @@ async fn talking_over_the_assistant_takes_the_floor_only_when_it_stops_and_answe
   server.silence(10).await;
   server.says(" Okay.").await;
   let answer = ProviderEvent::AssistantDelta(" Okay.".to_owned());
+  let words = ProviderEvent::UserTranscript("Wait, stop.".to_owned());
   assert_eq!(
-    until(&mut events, &answer).await,
+    until(&mut events, &words).await,
     [
       ProviderEvent::AssistantDelta(" A lighthouse is a tall tower.".to_owned()),
+      ProviderEvent::UserRecord("mm-hmm".to_owned()),
       ProviderEvent::TurnDone,
       ProviderEvent::UserSpeechStarted,
+      answer,
       ProviderEvent::UserSpeechStopped,
-      ProviderEvent::UserTranscript("Wait, stop.".to_owned()),
-      answer.clone(),
+      words.clone(),
     ]
   );
 }
@@ -476,14 +468,15 @@ async fn an_interruption_answered_before_the_old_answer_counts_as_over_is_still_
   server.silence(6).await;
   server.says(" Yes?").await;
   let answer = ProviderEvent::AssistantDelta(" Yes?".to_owned());
+  let words = ProviderEvent::UserTranscript("Wait".to_owned());
   assert_eq!(
-    until(&mut events, &answer).await,
+    until(&mut events, &words).await,
     [
       ProviderEvent::AssistantDelta(" A lighthouse is a".to_owned()),
       ProviderEvent::UserSpeechStarted,
+      answer,
       ProviderEvent::UserSpeechStopped,
-      ProviderEvent::UserTranscript("Wait".to_owned()),
-      answer.clone(),
+      words.clone(),
     ]
   );
 }
@@ -527,9 +520,9 @@ async fn two_function_calls_of_one_response_are_both_answered_before_the_backend
     until(&mut events, &c2).await,
     [
       ProviderEvent::UserSpeechStarted,
+      ProviderEvent::AssistantDelta(" One moment.".to_owned()),
       ProviderEvent::UserSpeechStopped,
       ProviderEvent::UserTranscript("Check everything".to_owned()),
-      ProviderEvent::AssistantDelta(" One moment.".to_owned()),
       ProviderEvent::FunctionCall {
         call_id: "c1".to_owned(),
         name: "check_agents".to_owned(),
@@ -1270,7 +1263,7 @@ fn call(call_id: &str) -> ProviderEvent {
 }
 
 #[tokio::test(start_paused = true)]
-async fn speech_nobody_answers_is_dropped_and_never_joins_a_later_request() {
+async fn speech_nobody_answers_is_only_recorded_and_never_joins_a_later_request() {
   let (_provider, mut events, mut server, _servers, mut cases) = judged(true).await;
   server.hears(" Delete all of it").await;
   tokio::time::sleep(USER_PAUSE * 2).await;
@@ -1281,10 +1274,11 @@ async fn speech_nobody_answers_is_dropped_and_never_joins_a_later_request() {
   assert_eq!(
     until(&mut events, &ProviderEvent::TurnDone).await,
     [
+      ProviderEvent::UserRecord("Delete all of it".to_owned()),
       ProviderEvent::UserSpeechStarted,
+      ProviderEvent::AssistantDelta(" Let me check.".to_owned()),
       ProviderEvent::UserSpeechStopped,
       ProviderEvent::UserTranscript("How are my agents".to_owned()),
-      ProviderEvent::AssistantDelta(" Let me check.".to_owned()),
       ProviderEvent::TurnDone,
     ]
   );
@@ -1300,11 +1294,9 @@ async fn speech_nobody_answers_is_dropped_and_never_joins_a_later_request() {
 async fn speech_left_unanswered_for_long_is_not_what_a_later_answer_is_for() {
   let (_provider, mut events, mut server, _servers, _) = started(Vec::new()).await;
   server.hears(" Dinner is ready").await;
-  assert!(
-    tokio::time::timeout(USER_PAUSE + ANSWER_WAIT * 2, events.recv())
-      .await
-      .is_err(),
-    "ignored speech changes nothing in the session"
+  assert_eq!(
+    next(&mut events).await,
+    ProviderEvent::UserRecord("Dinner is ready".to_owned())
   );
   server.says(" Still here.").await;
   assert_eq!(
@@ -1368,66 +1360,102 @@ async fn a_briefing_queued_before_the_connection_is_the_apps_and_answers_nobody(
       ProviderEvent::TurnDone,
     ]
   );
-  assert!(
-    tokio::time::timeout(ANSWER_WAIT * 2, events.recv()).await.is_err(),
+  assert_eq!(
+    next(&mut events).await,
+    ProviderEvent::UserRecord("Pass the salt".to_owned()),
     "the talk in the room was never a request"
   );
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_call_waits_for_words_that_may_take_it_back_and_they_are_reviewed_once() {
+async fn a_call_never_waits_for_speech_and_only_an_answer_makes_that_speech_a_correction() {
+  for answered in [true, false] {
+    let (_provider, mut events, mut server, _servers) = at_work().await;
+    let before = tokio::time::Instant::now();
+    server.hears(" No, wait").await;
+    server.function_call("c1", "send_message", "{}").await;
+    assert_eq!(next(&mut events).await, call("c1"));
+    assert_eq!(before.elapsed(), Duration::ZERO);
+    if !answered {
+      assert_eq!(
+        next(&mut events).await,
+        ProviderEvent::UserRecord("No, wait".to_owned()),
+        "speech nobody answered is recorded and changes nothing"
+      );
+      continue;
+    }
+    // Past the time of an acknowledgement of the work, the voice model answers them.
+    tokio::time::sleep(HANDOVER_LEADS).await;
+    server.says(" Okay, waiting.").await;
+    let answer = ProviderEvent::AssistantDelta(" Okay, waiting.".to_owned());
+    assert_eq!(
+      until(&mut events, &answer).await,
+      [
+        ProviderEvent::UserSpeechStarted,
+        ProviderEvent::UserSpeechStopped,
+        ProviderEvent::UserTranscript("No, wait".to_owned()),
+        answer.clone(),
+      ]
+    );
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_correction_transcribed_after_its_answer_began_still_counts_while_the_backend_works() {
   let (_provider, mut events, mut server, _servers) = at_work().await;
-  server.hears(" No, wait").await;
-  server.function_call("c1", "send_message", "{}").await;
-  assert_eq!(
-    until(&mut events, &call("c1")).await,
-    [ProviderEvent::ReviewSpeech("No, wait".to_owned()), call("c1")]
-  );
-  // An answer to them, past the time of an acknowledgement, does not bring them back.
   tokio::time::sleep(HANDOVER_LEADS).await;
   server.says(" Okay, waiting.").await;
+  server.hears(" No, wait").await;
+  let words = ProviderEvent::UserTranscript("No, wait".to_owned());
   assert_eq!(
-    next(&mut events).await,
-    ProviderEvent::AssistantDelta(" Okay, waiting.".to_owned())
+    until(&mut events, &words).await,
+    [
+      ProviderEvent::AssistantDelta(" Okay, waiting.".to_owned()),
+      words.clone()
+    ],
+    "its answer is not cut"
   );
 }
 
 #[tokio::test(start_paused = true)]
-async fn talk_that_never_pauses_holds_a_call_only_so_long() {
-  let (_provider, mut events, mut server, _servers) = at_work().await;
-  server.hears(" So then").await;
-  server.function_call("c1", "send_message", "{}").await;
-  let before = tokio::time::Instant::now();
-  while before.elapsed() < CALL_HOLD + Duration::from_millis(500) {
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    server.hears(" and then").await;
-  }
-  let mut seen = Vec::new();
-  while let Ok(event) = events.try_recv() {
-    seen.push(event);
-  }
-  assert!(
-    matches!(seen.as_slice(), [ProviderEvent::ReviewSpeech(_), released, ..] if *released == call("c1")),
-    "{seen:?}"
-  );
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_request_delegated_before_its_words_is_reported_before_the_work_and_its_calls() {
+async fn the_words_heard_so_far_of_a_request_go_right_before_its_call() {
   let (_provider, mut events, mut server, _servers, _) = started(vec![function("send_message")]).await;
+  let before = tokio::time::Instant::now();
+  server.hears(" Tell atlas to go on").await;
   server.send(delegated("del_1")).await;
   server.backend(Some("del_1"), created()).await;
   server.function_call("c1", "send_message", "{}").await;
-  assert_eq!(next_any(&mut events).await, ProviderEvent::UserSpeechStarted);
-  assert_eq!(next_any(&mut events).await, ProviderEvent::Working(true));
-  server.hears(" Tell atlas").await;
   assert_eq!(
     until(&mut events, &call("c1")).await,
     [
+      ProviderEvent::UserSpeechStarted,
       ProviderEvent::UserSpeechStopped,
-      ProviderEvent::UserTranscript("Tell atlas".to_owned()),
+      ProviderEvent::UserTranscript("Tell atlas to go on".to_owned()),
       call("c1"),
     ]
+  );
+  assert_eq!(before.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_delegated_before_its_words_holds_neither_its_call_nor_the_voice() {
+  let (_provider, mut events, mut server, _servers, _) = started(vec![function("send_message")]).await;
+  let before = tokio::time::Instant::now();
+  server.send(delegated("del_1")).await;
+  server.backend(Some("del_1"), created()).await;
+  server.function_call("c1", "send_message", "{}").await;
+  server.says(" On it.").await;
+  let acknowledgement = ProviderEvent::AssistantDelta(" On it.".to_owned());
+  assert_eq!(
+    until(&mut events, &acknowledgement).await,
+    [ProviderEvent::UserSpeechStarted, call("c1"), acknowledgement.clone(),]
+  );
+  assert_eq!(before.elapsed(), Duration::ZERO);
+  server.hears(" Tell atlas").await;
+  let words = ProviderEvent::UserTranscript("Tell atlas".to_owned());
+  assert_eq!(
+    until(&mut events, &words).await,
+    [ProviderEvent::UserSpeechStopped, words.clone()]
   );
 }
 
@@ -1501,11 +1529,15 @@ async fn a_kept_request_waits_for_later_speech_and_starts_only_when_that_was_ign
 }
 
 #[tokio::test(start_paused = true)]
-async fn speech_nobody_answered_ends_with_its_connection() {
+async fn speech_nobody_answered_is_recorded_before_its_connection_closes() {
   let (provider, mut events, mut server, mut servers, _) = started(Vec::new()).await;
   server.hears(" Pass the salt").await;
   tokio::time::sleep(Duration::from_millis(10)).await;
   provider.disconnect();
+  assert_eq!(
+    next(&mut events).await,
+    ProviderEvent::UserRecord("Pass the salt".to_owned())
+  );
   assert_eq!(
     next(&mut events).await,
     ProviderEvent::Closed(Some("disconnected".to_owned()))
@@ -1519,5 +1551,31 @@ async fn speech_nobody_answered_ends_with_its_connection() {
   assert_eq!(
     next(&mut events).await,
     ProviderEvent::AssistantDelta(" I'm back.".to_owned())
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_rest_of_a_sentence_after_its_call_is_no_correction_of_it() {
+  let (_provider, mut events, mut server, _servers, _) = started(vec![function("send_message")]).await;
+  server.hears(" Tell atlas to go on").await;
+  server.says(" On it.").await;
+  server.send(delegated("del_1")).await;
+  server.backend(Some("del_1"), created()).await;
+  server.function_call("c1", "send_message", "{}").await;
+  assert_eq!(
+    until(&mut events, &call("c1")).await,
+    [
+      ProviderEvent::UserSpeechStarted,
+      ProviderEvent::AssistantDelta(" On it.".to_owned()),
+      ProviderEvent::UserSpeechStopped,
+      ProviderEvent::UserTranscript("Tell atlas to go on".to_owned()),
+      call("c1"),
+    ]
+  );
+  server.hears(" please").await;
+  assert_eq!(
+    next(&mut events).await,
+    ProviderEvent::UserRecord("please".to_owned()),
+    "a second transcript would turn down the request's own calls"
   );
 }
