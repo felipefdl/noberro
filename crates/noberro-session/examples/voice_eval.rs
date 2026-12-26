@@ -354,20 +354,24 @@ mod tests {
   use crate::scenarios::Kind;
   use crate::score::{Check, RELEASED, Span};
 
-  /// The mark a check splits the run at.
-  const fn mark(check: &Check) -> Option<&'static str> {
-    let (Check::Calls { span, .. }
-    | Check::NoChanges(span)
-    | Check::Answers(span, _)
-    | Check::Avoids(span, _)
-    | Check::NoAnswer(span)
-    | Check::CutOff(span)) = check
-    else {
-      return None;
+  /// The marks a check splits the run at, in order.
+  fn marks(check: &Check) -> Vec<&'static str> {
+    let span = match check {
+      Check::Calls { span, .. }
+      | Check::NoChanges(span)
+      | Check::NoCalls(span)
+      | Check::Answers(span, _)
+      | Check::Avoids(span, _)
+      | Check::NoAnswer(span)
+      | Check::HearsNothing(span)
+      | Check::CutOff(span) => span,
+      Check::PlaysThrough(clip) => return vec![*clip],
+      Check::Hears(_) | Check::Ignores(_) | Check::Deferred => return Vec::new(),
     };
     match span {
-      Span::All => None,
-      Span::Before(name) | Span::After(name) => Some(*name),
+      Span::All => Vec::new(),
+      Span::Before(name) | Span::After(name) => vec![*name],
+      Span::Between(from, to) => vec![*from, *to],
     }
   }
 
@@ -375,18 +379,27 @@ mod tests {
   #[test]
   fn scenarios_name_clips_and_marks_that_exist() {
     for scenario in SCENARIOS {
-      let said: Vec<&str> = clips_of(scenario).collect();
-      for name in &said {
-        assert!(CLIPS.iter().any(|clip| clip.name == *name), "{name}");
+      for name in clips_of(scenario) {
+        assert!(CLIPS.iter().any(|clip| clip.name == name), "{name}");
       }
       let releases = scenario.steps.iter().any(|step| matches!(step, Step::Release));
       assert_eq!(releases, scenario.hold.is_some(), "{}", scenario.name);
-      for name in scenario.checks.iter().filter_map(mark) {
-        assert!(
-          said.contains(&name) || (releases && name == RELEASED),
-          "{}: {name}",
-          scenario.name
-        );
+      let made: Vec<&str> = scenario
+        .steps
+        .iter()
+        .filter_map(|step| match step {
+          Step::Say(name) => Some(*name),
+          Step::Release => Some(RELEASED),
+          _ => None,
+        })
+        .collect();
+      for names in scenario.checks.iter().map(marks) {
+        let places: Vec<_> = names
+          .iter()
+          .map(|name| made.iter().position(|mark| mark == name))
+          .collect();
+        assert!(places.iter().all(Option::is_some), "{}: {names:?}", scenario.name);
+        assert!(places.is_sorted_by(|a, b| a < b), "{}: {names:?}", scenario.name);
       }
     }
   }

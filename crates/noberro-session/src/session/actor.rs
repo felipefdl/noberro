@@ -22,8 +22,8 @@ use crate::config::Config;
 use crate::herdr_app::{self, HerdrApp};
 use crate::prompts::{self, shorten};
 use crate::provider::{
-  Delegation, FunctionSpec, ProviderEvent, ProviderFactory, ProviderTool, SessionSetup, TextProvider, ToolUpdate,
-  VoiceProvider,
+  Delegation, FunctionSpec, ProviderEvent, ProviderFactory, ProviderTool, SessionSetup, SpeechCheck, TextProvider,
+  ToolUpdate, VoiceProvider,
 };
 use crate::secrets::{Secrets, keys};
 use crate::tools::{CallResult, Mention, Registry, SourceFactory, SourceStatus, ToolSource, Update, hosted_tools};
@@ -256,6 +256,14 @@ struct ToolRun {
   background: bool,
   _task: Task,
   deadline: Option<Task>,
+}
+
+impl ToolRun {
+  /// Its target or permission is still being resolved. In a voice conversation a call that runs has a deadline until
+  /// it is answered with the placeholder.
+  const fn unstarted(&self) -> bool {
+    !self.background && self.deadline.is_none()
+  }
 }
 
 /// The provider connection resting while nobody speaks ([`crate::provider::ProviderInfo::rests`]).
@@ -811,6 +819,7 @@ impl Actor {
 
   /// Records a finished user line in the transcript and the log.
   fn user_said(&mut self, text: String) {
+    self.new_words();
     tracing::info!(text, "user");
     if let Some(log) = self.memory.log() {
       log.user(self.next_line + 1, &text);
@@ -1161,7 +1170,7 @@ impl Actor {
     self.work.request_open = working && self.turns.user_speaking;
     tracing::debug!(working, phase = ?self.phase(), "backend work");
     if !working {
-      self.work.admission = admission::Admission::default();
+      self.work.admission.end_work();
       self.work.tick = None;
       return;
     }
@@ -1638,7 +1647,10 @@ impl Actor {
     self.new_turn();
     self.generation += 1;
     self.tools.clear();
-    self.work = BackendWork::default();
+    let admission = std::mem::take(&mut self.work).admission;
+    if restart {
+      self.work.admission = admission.carried();
+    }
     let turns = std::mem::take(&mut self.turns);
     self.requeue(turns.announcing);
     self.reopen = None;
@@ -2689,7 +2701,7 @@ impl Actor {
   // MARK: Tools
 
   fn has_foreground_tools(&self) -> bool {
-    self.tools.values().any(|run| !run.background)
+    self.tools.values().any(|run| !run.background) || self.work.admission.holds_calls()
   }
 
   fn thinking(&self) {
@@ -2910,7 +2922,12 @@ impl Actor {
     self.turns.user_speaking = false;
     self.turns.assistant_turn_open = false;
     self.turns.asked.clear();
-    self.work = BackendWork::default();
+    if self.work.admission.checking() {
+      // The verdict was due on the connection that is gone.
+      self.speech_check(SpeechCheck::Unclear);
+    }
+    let admission = std::mem::take(&mut self.work).admission;
+    self.work.admission = admission.carried();
     if was_ready {
       self.turns.speaking_alone = false;
       self.turns.catch_up = None;
@@ -3060,6 +3077,7 @@ impl Actor {
       || !turns.held_texts.is_empty()
       || !self.tools.is_empty()
       || self.work.working
+      || self.work.admission.checking()
       || self.playing()
   }
 
@@ -3073,7 +3091,10 @@ impl Actor {
       return;
     }
     if self.busy() {
-      self.turns.rest.stirred = Some(Instant::now());
+      if !self.work.admission.checking() {
+        // Speech still being checked may be the room's: it delays a rest and does not start the quiet over.
+        self.turns.rest.stirred = Some(Instant::now());
+      }
       self.schedule_rest_check(REST_POLL);
       return;
     }
@@ -3388,14 +3409,15 @@ impl Actor {
   /// A response ended: an ending, or what the assistant says on its own, waits for its audio to play out once nothing
   /// else is running.
   fn turn_done(&mut self) {
-    if !self.work.working && self.tools.is_empty() {
+    let settled = self.tools.is_empty() && !self.work.admission.holds_calls();
+    if !self.work.working && settled {
       self.turns.asked.clear();
     }
     if self.turns.assistant_spoke {
       // Watch's announcement has been told.
       self.turns.announcing.clear();
     }
-    if self.turns.finish.is_some() || !self.tools.is_empty() {
+    if self.turns.finish.is_some() || !settled {
       return;
     }
     if self.turns.catch_up == Some(CatchUp::InSession) {
@@ -3645,7 +3667,9 @@ impl Actor {
       self.chat_event(event);
       return;
     }
-    self.stir();
+    if !matches!(event, ProviderEvent::SpeechCheck(_)) {
+      self.stir();
+    }
     match event {
       ProviderEvent::Ready => {
         self.turns.meter.up();
@@ -3691,6 +3715,7 @@ impl Actor {
       }
       ProviderEvent::UserTranscript(text) => self.user_transcript(&text),
       ProviderEvent::ReviewSpeech(text) => self.review_speech(text),
+      ProviderEvent::SpeechCheck(check) => self.speech_check(check),
       ProviderEvent::BackendResponseStarted => self.work.admission.response_started(),
       ProviderEvent::AssistantDelta(delta) => self.assistant_delta(delta),
       ProviderEvent::TurnDone => {

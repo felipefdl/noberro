@@ -159,6 +159,8 @@ pub enum ProviderEvent {
   /// Unanswered speech during delegated work: check for a correction before permitting further changes.
   /// These words are provisional, not a transcript.
   ReviewSpeech(String),
+  /// The provider's own check of whether an utterance was for the assistant, by a provider that decides it itself.
+  SpeechCheck(SpeechCheck),
   /// A new backend decision, before any of its sibling calls.
   BackendResponseStarted,
   /// More of what the assistant is saying.
@@ -185,6 +187,20 @@ pub enum ProviderEvent {
   Error(String),
   /// The connection ended; the last event of its stream.
   Closed(Option<String>),
+}
+
+/// Where that check stands. It carries no words: only an accepted utterance is ever reported as speech.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeechCheck {
+  /// Undecided: changes wait. A repeat goes on with the same wait.
+  Pending,
+  /// It was not for the assistant.
+  Room,
+  /// It was, so changes from before it are out of date. Sent right before the speech events of an utterance that
+  /// got an answer, and alone for one that got none.
+  Directed,
+  /// The check failed or the connection ended first: changes are refused until the person speaks or types again.
+  Unclear,
 }
 
 /// The close reason of a connection task that panicked: reported like any other close, since a task that dies

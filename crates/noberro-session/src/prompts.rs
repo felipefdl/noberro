@@ -19,7 +19,7 @@ pub use conversation::{
   voice_instructions,
 };
 pub(crate) use conversation::{backend_with_preferences, chat_instructions, paced_voice_instructions};
-pub(crate) use speech::{SCREEN_REVIEW, SPEECH_REVIEW};
+pub(crate) use speech::{SCREEN_REVIEW, SPEECH_REVIEW, VOICE_ADDRESS};
 
 /// The tools a session model is offered, as far as a prompt names them. [`Offered::of`] reads them from the list the
 /// model gets, so the prompt and that list cannot disagree.

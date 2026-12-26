@@ -143,6 +143,7 @@ impl Actor {
       | ProviderEvent::UserSpeechStopped
       | ProviderEvent::UserTranscript(_)
       | ProviderEvent::ReviewSpeech(_)
+      | ProviderEvent::SpeechCheck(_)
       | ProviderEvent::BackendResponseStarted
       | ProviderEvent::Working(_) => {}
     }

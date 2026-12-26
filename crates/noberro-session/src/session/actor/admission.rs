@@ -5,13 +5,20 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use super::{Actor, CallTarget, Internal, Task, prompts, timers};
+use crate::provider::SpeechCheck;
 use crate::tools::screen;
 
 const REVIEW_WAIT: Duration = Duration::from_secs(3);
+const CHECK_FAILED: &str = "The speech check failed. If you were speaking to Noberro, please say it again.";
+const UNVERIFIED: &str =
+  "Not run: a possible correction could not be verified. Ask the person to confirm the action before trying again.";
+const OUT_OF_DATE: &str = "Not run: the person spoke or typed again before this ran. Follow their latest words, and make the call again only if they still want it.";
 
 #[derive(Default)]
 pub(super) struct Admission {
   review: Option<Review>,
+  /// The changes held while the provider decides whether an utterance was for the assistant.
+  check: Option<Vec<Call>>,
   block: Option<Block>,
 }
 
@@ -33,8 +40,14 @@ pub(super) enum Call {
 }
 
 enum Block {
-  Correction { words: String, reported: bool },
-  Unclear,
+  Correction {
+    words: String,
+    reported: bool,
+  },
+  Unclear {
+    /// It outlives the work and the connection: only words the person is known to have said or typed end it.
+    until_words: bool,
+  },
 }
 
 pub(super) struct Reviewed {
@@ -55,8 +68,39 @@ struct Verdict {
 }
 
 impl Admission {
-  pub(super) fn holding(&mut self) -> Option<&mut Vec<Call>> {
-    self.review.as_mut().map(|review| &mut review.held)
+  pub(super) const fn holding(&mut self) -> Option<&mut Vec<Call>> {
+    match &mut self.review {
+      Some(review) => Some(&mut review.held),
+      None => self.check.as_mut(),
+    }
+  }
+
+  /// The provider is deciding whether an utterance was for the assistant.
+  pub(super) const fn checking(&self) -> bool {
+    self.check.is_some()
+  }
+
+  /// Calls wait for that decision.
+  pub(super) fn holds_calls(&self) -> bool {
+    self.check.as_ref().is_some_and(|held| !held.is_empty())
+  }
+
+  const fn until_words(&self) -> bool {
+    matches!(self.block, Some(Block::Unclear { until_words: true }))
+  }
+
+  pub(super) fn end_work(&mut self) {
+    self.review = None;
+    if !self.until_words() {
+      self.block = None;
+    }
+  }
+
+  /// What still holds on the next connection.
+  pub(super) fn carried(mut self) -> Self {
+    self.end_work();
+    self.check = None;
+    self
   }
 
   pub(super) fn correct(&mut self, text: &str) {
@@ -98,7 +142,7 @@ impl Actor {
   }
 
   pub(super) fn hold_for_review(&mut self, name: &str) -> Option<&mut Vec<Call>> {
-    if self.work.admission.review.is_some() && self.changes(name) {
+    if self.work.admission.holding().is_some() && self.changes(name) {
       self.work.admission.holding()
     } else {
       None
@@ -114,7 +158,7 @@ impl Actor {
         *reported = true;
         prompts::unconfirmed_call(words)
       }
-      Some(Block::Unclear) => "Not run: a possible correction could not be verified. Ask the person to confirm the action before trying again.".to_owned(),
+      Some(Block::Unclear { .. }) => UNVERIFIED.to_owned(),
       None => return false,
     };
     tracing::info!(%name, reason = "pending correction", "action declined");
@@ -191,7 +235,7 @@ impl Actor {
       }
       Decision::Room => "room speech",
       Decision::Unclear(reason) => {
-        self.work.admission.block = Some(Block::Unclear);
+        self.work.admission.block = Some(Block::Unclear { until_words: false });
         reason
       }
     };
@@ -201,7 +245,72 @@ impl Actor {
       self.work.admission.review = Some(review);
       return;
     }
-    for call in review.held {
+    self.resume(review.held);
+  }
+
+  /// The provider decides whether an utterance was for the assistant. None of this is the person speaking: it neither
+  /// interrupts nor counts as activity.
+  pub(super) fn speech_check(&mut self, check: SpeechCheck) {
+    tracing::info!(?check, "speech check");
+    match check {
+      SpeechCheck::Pending => {
+        self.work.admission.check.get_or_insert_default();
+      }
+      SpeechCheck::Room => {
+        if let Some(held) = self.work.admission.check.take() {
+          self.resume(held);
+        }
+      }
+      // Until the words arrive, later calls of the earlier work are out of date too.
+      SpeechCheck::Directed => self.refuse_changes(OUT_OF_DATE),
+      SpeechCheck::Unclear => {
+        self.refuse_changes(UNVERIFIED);
+        self.notice(CHECK_FAILED);
+      }
+    }
+  }
+
+  fn refuse_changes(&mut self, output: &str) {
+    self.decline_unstarted(output);
+    self.work.admission.check = None;
+    self.work.admission.block = Some(Block::Unclear { until_words: true });
+  }
+
+  /// The person is known to have said or typed something: their words replace an unverified utterance.
+  pub(super) fn new_words(&mut self) {
+    if self.work.admission.checking() {
+      self.decline_unstarted(OUT_OF_DATE);
+    }
+    if self.work.admission.until_words() {
+      self.work.admission.block = None;
+    }
+  }
+
+  /// Declines the changes that wait for the provider's check, or for their target or permission. Left to finish, a
+  /// lookup could run its change after a later request lifted the refusal.
+  fn decline_unstarted(&mut self, output: &str) {
+    let resolving: Vec<String> = self
+      .tools
+      .iter()
+      .filter(|(_, run)| run.unstarted() && self.changes(&run.name))
+      .map(|(call_id, _)| call_id.clone())
+      .collect();
+    for call_id in resolving {
+      if let Some(run) = self.tools.remove(&call_id) {
+        self.decline(&call_id, &run.name, output.to_owned());
+      }
+    }
+    let held = self.work.admission.check.as_mut().map_or_default(std::mem::take);
+    for call in held {
+      // The others were resolving, and are declined above.
+      if let Call::New { call_id, name, .. } = call {
+        self.decline(&call_id, &name, output.to_owned());
+      }
+    }
+  }
+
+  fn resume(&mut self, held: Vec<Call>) {
+    for call in held {
       match call {
         Call::New {
           call_id,

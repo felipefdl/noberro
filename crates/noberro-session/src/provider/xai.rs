@@ -1,6 +1,7 @@
 //! The xAI realtime voice API: `wss://api.x.ai/v1/realtime`, audio as raw PCM16 binary frames both ways, lifecycle
 //! events as JSON. Connecting again after a drop resumes the conversation by its id.
 
+mod address;
 mod sequencer;
 mod speech;
 #[cfg(test)]
@@ -18,12 +19,13 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
+use self::address::{Address, Decision, Frame};
 use self::sequencer::Sequencer;
 use self::speech::{Ended, Speech};
 use super::responses::{self, HTTP, api_message, output_text as response_text};
 use super::{
-  CatalogError, ProviderEvent, ProviderTool, Record, SampleText, SessionSetup, ToolUpdate, VoiceOption, VoiceProvider,
-  WireClock,
+  CatalogError, ProviderEvent, ProviderTool, Record, SampleText, SessionSetup, SpeechCheck, ToolUpdate, VoiceOption,
+  VoiceProvider, WireClock,
 };
 use crate::audio::{Pcm, SAMPLE_RATE};
 use crate::prompts::Offered;
@@ -51,8 +53,7 @@ const TEXT_MAX_TOKENS: u32 = 4_000;
 const MAX_MESSAGE: usize = 16 << 20;
 /// After the user stops speaking, how long to wait for the server's own answer before asking for an owed response.
 const SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
-/// How long a function call waits for the transcript of the speech that asked for it. What a call may do is checked
-/// against the person's words, and the service can finish the transcript after the call.
+/// The final transcript sometimes arrives after the server has started its answer.
 const WORDS_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// The transcription hints Grok Voice accepts.
 ///
@@ -158,7 +159,7 @@ enum Report {
   Binary(u64, Vec<u8>),
   Closed(u64, Option<String>),
   Settled(u64),
-  WordsDue(u64),
+  Reviewed(u64, Decision),
 }
 
 struct Connection {
@@ -183,10 +184,7 @@ struct Client {
   next_id: u64,
   settle: Option<Task>,
   settle_token: u64,
-  /// A function call that waits for the words that asked for it, and every event after it.
-  held: Option<Vec<ProviderEvent>>,
-  words_wait: Option<Task>,
-  words_token: u64,
+  address: Address,
   /// Times the wire events for the detailed log.
   clock: WireClock,
   reports: mpsc::UnboundedSender<Report>,
@@ -214,6 +212,10 @@ async fn run(mut client: Client, mut commands: mpsc::UnboundedReceiver<Command>)
 impl Client {
   fn new(setup: SessionSetup) -> Self {
     let (reports, report_receiver) = mpsc::unbounded_channel();
+    let address = Address::new(std::sync::Arc::new(XaiText::new(
+      setup.api_key.clone(),
+      TEXT_MODEL.to_owned(),
+    )));
     Self {
       setup,
       conversation_id: None,
@@ -225,9 +227,7 @@ impl Client {
       next_id: 0,
       settle: None,
       settle_token: 0,
-      held: None,
-      words_wait: None,
-      words_token: 0,
+      address,
       clock: WireClock::default(),
       reports,
       report_receiver: Some(report_receiver),
@@ -241,6 +241,8 @@ impl Client {
       Command::Message { text, follow_up } => {
         if follow_up {
           tracing::info!("follow-up added to the conversation");
+        } else {
+          self.address.request(&text);
         }
         tracing::debug!(follow_up, %text, "text for the model");
         let out = self.sequencer.queue_message(text);
@@ -267,11 +269,11 @@ impl Client {
         self.setup.instructions = text;
       }
       Command::FunctionOutput { call_id, output } => {
-        let out = self.sequencer.function_output(&call_id, &output);
+        let out = self.sequencer.function_output(&call_id, output);
         self.send_all(out);
       }
       Command::Acknowledge { call_id, output } => {
-        let out = self.sequencer.function_acknowledged(&call_id, &output);
+        let out = self.sequencer.function_acknowledged(&call_id, output);
         self.send_all(out);
       }
       Command::UpdateTools(update) => {
@@ -328,76 +330,29 @@ impl Client {
   /// Ends the open connection, if any: its stream gets [`ProviderEvent::Closed`] and the turn state resets. Queued
   /// messages, held items, and an owed response survive for the next connection.
   fn teardown(&mut self, reason: Option<String>) {
-    self.release();
+    // Never resume a provider conversation with an unchecked turn still in it.
+    let abandon = self.speech.undecided() || self.address.blocked() || self.address.awaiting_next;
+    if let Some(outcome) = self.address.interrupted() {
+      self.emit(ProviderEvent::SpeechCheck(outcome));
+    }
+    if abandon {
+      self.conversation_id = None;
+    }
+    self.address.reset();
     if let Some(connection) = self.connection.take() {
       let _ = connection.events.send(ProviderEvent::Closed(reason));
     }
-    self.sequencer.reset();
+    self.sequencer.reset(abandon);
     self.speech.reset();
     self.settle = None;
   }
 
-  /// Reports `event`, after any held before it.
-  fn emit(&mut self, event: ProviderEvent) {
-    if let Some(held) = &mut self.held {
-      held.push(event);
-    } else {
-      self.emit_now(event);
-    }
-  }
-
-  fn emit_now(&self, event: ProviderEvent) {
+  fn emit(&self, event: ProviderEvent) {
     if let Some(connection) = &self.connection {
       if !matches!(event, ProviderEvent::Audio(_)) {
         tracing::debug!(?event, "to the session");
       }
       let _ = connection.events.send(event);
-    }
-  }
-
-  /// Holds events until the transcripts of admitted speech are in, for at most [`WORDS_WAIT`].
-  fn hold_for_words(&mut self) {
-    self.held = Some(Vec::new());
-    self.words_token += 1;
-    let token = self.words_token;
-    let reports = self.reports.clone();
-    self.words_wait = Some(Task::spawn(async move {
-      tokio::time::sleep(WORDS_WAIT).await;
-      let _ = reports.send(Report::WordsDue(token));
-    }));
-  }
-
-  /// Reports what was held, with or without the transcripts.
-  fn release(&mut self) {
-    self.words_wait = None;
-    if let Some(held) = self.held.take() {
-      self.speech.words_overdue();
-      for event in held {
-        self.emit_now(event);
-      }
-    }
-  }
-
-  /// Response `id` produced `evidence`: the speech it answers becomes part of the conversation, before the effect.
-  fn answered(&mut self, id: Option<&str>, evidence: &'static str) {
-    if self.speech.undecided() && self.speech.is_current(id) {
-      // A call still held belongs to the turn before this one.
-      self.release();
-    }
-    if self.speech.answered(id, evidence) {
-      self.emit(ProviderEvent::UserSpeechStarted);
-      self.emit(ProviderEvent::UserSpeechStopped);
-      self.report_words();
-    }
-  }
-
-  /// Reports the transcripts of admitted speech, ahead of a call that waits for them.
-  fn report_words(&mut self) {
-    if let Some(words) = self.speech.take_words() {
-      self.emit_now(ProviderEvent::UserTranscript(words));
-    }
-    if !self.speech.awaits_words() {
-      self.release();
     }
   }
 
@@ -418,12 +373,13 @@ impl Client {
     } else if self.speech.undecided() {
       return;
     }
+    self.address.answer(delta);
     self.emit(ProviderEvent::AssistantDelta(delta.to_owned()));
   }
 
   fn speech_stopped(&mut self, item: Option<&str>) {
     self.sequencer.speech_stopped();
-    self.speech.stopped(item);
+    self.speech.stopped(item, false);
     // Server VAD normally answers the turn, including any function outputs. If it does not (noise, an empty
     // turn), release queued messages and any owed response after a short pause.
     self.settle_token += 1;
@@ -441,7 +397,10 @@ impl Client {
       self.emit(ProviderEvent::TurnDone);
       return;
     }
-    let ended = self.speech.response_done(field("status") != Some("completed"));
+    let rejected = self.finish_address(event.get("response"));
+    let ended = self
+      .speech
+      .response_done(field("status") != Some("completed"), rejected);
     let again = ended != Ended::Answered && self.sequencer.unanswered(ended == Ended::Ignored);
     if again {
       tracing::debug!("the response said nothing about a message or tool result: asking again");
@@ -493,23 +452,30 @@ impl Client {
           if !audio && WireClock::on() {
             self.clock.log("received", &without_user_words(&event));
           }
-          self.handle(&event);
+          self.receive(Frame::Event(event, self.sequencer.result_cursor()), text.len());
         }
       }
-      Report::Binary(id, bytes) if self.is_current(id) => self.audio(None, pcm_from_bytes(&bytes)),
+      Report::Binary(id, bytes) if self.is_current(id) => {
+        let size = bytes.len();
+        self.receive(Frame::Audio(bytes), size);
+      }
       Report::Closed(id, reason) if self.is_current(id) => self.teardown(reason),
-      Report::Settled(token) if token == self.settle_token => {
+      Report::Settled(token) if token == self.settle_token && self.settle.is_some() => {
         self.settle = None;
         self.speech.settled();
+        if std::mem::take(&mut self.address.awaiting_next) {
+          // No response to the newer utterance means no verdict on a possible correction.
+          self.emit(ProviderEvent::SpeechCheck(SpeechCheck::Unclear));
+        }
         let out = self.sequencer.settled();
         self.send_all(out);
       }
-      Report::WordsDue(token) if token == self.words_token => self.release(),
+      Report::Reviewed(token, result) => self.reviewed(token, result),
       _ => {}
     }
   }
 
-  fn handle(&mut self, event: &Map<String, Value>) {
+  fn handle(&mut self, event: &Map<String, Value>, result_cursor: u64) {
     let Some(kind) = event.get("type").and_then(Value::as_str) else {
       return;
     };
@@ -545,17 +511,23 @@ impl Client {
         self.speech.started(text("item_id"));
       }
       "input_audio_buffer.speech_stopped" => self.speech_stopped(text("item_id")),
-      "input_audio_buffer.committed" => self.speech.stopped(text("item_id")),
+      "input_audio_buffer.committed" => self.speech.stopped(text("item_id"), true),
       "conversation.item.input_audio_transcription.completed" => {
         self
           .speech
           .transcribed(text("item_id"), text("transcript").unwrap_or_default());
-        self.report_words();
+        if self.address.waiting() {
+          self.check_address();
+        }
       }
       "response.created" => {
         let id = event.get("response").and_then(|r| r.get("id")).and_then(Value::as_str);
-        let ours = self.sequencer.response_created();
+        let ours = self.sequencer.response_created_at(result_cursor);
         self.speech.response_created(id, ours);
+        self.address.begin_reply();
+        if self.speech.undecided() {
+          self.check_address();
+        }
       }
       // Only seen if the server falls back to JSON transport.
       "response.output_audio.delta" | "response.audio.delta" => {
@@ -575,11 +547,8 @@ impl Client {
       }
       "response.function_call_arguments.done" => {
         if let (Some(call_id), Some(name)) = (text("call_id"), text("name")) {
-          self.sequencer.function_called(call_id);
+          self.sequencer.function_called(call_id, name);
           self.answered(text("response_id"), "tool call");
-          if self.held.is_none() && self.speech.awaits_words() {
-            self.hold_for_words();
-          }
           self.emit(ProviderEvent::FunctionCall {
             call_id: call_id.to_owned(),
             name: name.to_owned(),
@@ -600,24 +569,17 @@ impl Client {
   }
 }
 
-/// A received event as the detailed log may have it. What the microphone picked up is left out: it may not have been
-/// addressed to the assistant. Admitted words are logged as the event the session gets.
+/// Until admission even an assistant delta or a proposed function argument can quote a bystander.
+/// Retain correlation and timing, not the payload. The session reports accepted turns separately.
 fn without_user_words(event: &Map<String, Value>) -> Value {
-  let mut event = event.clone();
-  let about_item = event
-    .get("type")
-    .and_then(Value::as_str)
-    .is_some_and(|kind| kind.starts_with("conversation.item."));
-  if about_item {
-    event.remove("transcript");
-    let content = event.get_mut("item").and_then(|item| item.get_mut("content"));
-    for part in content.and_then(Value::as_array_mut).into_iter().flatten() {
-      if let Some(part) = part.as_object_mut() {
-        part.remove("transcript");
-      }
-    }
+  let kind = event.get("type").and_then(Value::as_str).unwrap_or_default();
+  if kind.starts_with("conversation.item.") || kind.starts_with("response.") {
+    let id = event.get("response_id").or_else(|| event.get("response")?.get("id"));
+    let item = event.get("item_id").or_else(|| event.get("item")?.get("id"));
+    json!({"type": kind, "response_id": id, "item_id": item})
+  } else {
+    Value::Object(event.clone())
   }
-  Value::Object(event)
 }
 
 /// The events for provider-run tools and errors.

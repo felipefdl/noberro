@@ -1,6 +1,7 @@
 //! Scoring: what a run left behind against a scenario's checks. No model judges anything, and a failure names the
 //! check and counts, never what was said.
 
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use noberro_session::{Role, TranscriptLine};
@@ -16,6 +17,8 @@ pub enum Span {
   All,
   Before(&'static str),
   After(&'static str),
+  /// From the first mark until the second.
+  Between(&'static str, &'static str),
 }
 
 /// What must be true of a run. Words are lowercase, without punctuation; one of a list is enough.
@@ -32,12 +35,16 @@ pub enum Check {
   },
   /// No call that changes something was accepted or tried on a tool that was not offered.
   NoChanges(Span),
+  /// No tool was called at all, not even to read.
+  NoCalls(Span),
   /// The assistant says one of these; anything when empty.
   Answers(Span, &'static [&'static str]),
   /// The assistant says none of these.
   Avoids(Span, &'static [&'static str]),
   /// The assistant says nothing.
   NoAnswer(Span),
+  /// No new line of the person appears in the transcript, whatever its words. A late change to an older line is fine.
+  HearsNothing(Span),
   /// The settled transcript has the person saying one of these.
   Hears(&'static [&'static str]),
   /// These are in no transcript line, tool argument, or model context.
@@ -46,6 +53,8 @@ pub enum Check {
   Deferred,
   /// Playback was cut while it still had audio.
   CutOff(Span),
+  /// The assistant's voice was playing when this clip began and when it ended, and was not cut before the next mark.
+  PlaysThrough(&'static str),
 }
 
 /// The text of a transcript line when it changed.
@@ -73,6 +82,8 @@ pub struct Evidence {
   pub changes: Vec<Instant>,
   pub deferred: usize,
   pub cuts: Vec<Instant>,
+  /// The clips that began and ended while the assistant's voice was playing.
+  pub spoken_over: Vec<&'static str>,
 }
 
 /// `text` as lowercase words between single spaces, apostrophes dropped.
@@ -103,6 +114,7 @@ impl Evidence {
       Span::All => true,
       Span::Before(name) => mark(name).is_none_or(|mark| at < mark),
       Span::After(name) => mark(name).is_some_and(|mark| at >= mark),
+      Span::Between(from, to) => self.within(Span::After(from), at) && self.within(Span::Before(to), at),
     }
   }
 
@@ -113,6 +125,41 @@ impl Evidence {
       .filter(move |said| said.role == Role::Assistant && self.within(span, said.at))
       .map(|said| said.text.as_str())
       .filter(|text| !text.trim().is_empty())
+  }
+
+  /// How many lines of the person first appeared in `span`.
+  fn new_lines(&self, span: Span) -> usize {
+    let mut seen = BTreeSet::new();
+    self
+      .said
+      .iter()
+      .filter(|said| said.role == Role::User && !said.text.trim().is_empty())
+      .filter(|said| seen.insert(said.id))
+      .filter(|said| self.within(span, said.at))
+      .count()
+  }
+
+  /// Why the assistant's voice did not play on while `clip` was heard.
+  fn stopped_by(&self, clip: &str) -> Option<String> {
+    let mut marks = self
+      .marks
+      .iter()
+      .skip_while(|(mark, _)| *mark != clip)
+      .map(|(_, at)| *at);
+    let (began, next) = (marks.next(), marks.next());
+    let cut = began.is_some_and(|began| {
+      self
+        .cuts
+        .iter()
+        .any(|at| *at >= began && next.is_none_or(|next| *at < next))
+    });
+    if cut {
+      Some(format!("playback was cut after {clip} began"))
+    } else if self.spoken_over.contains(&clip) {
+      None
+    } else {
+      Some(format!("the assistant was not speaking during all of {clip}"))
+    }
   }
 
   fn heard(&self) -> impl Iterator<Item = &TranscriptLine> {
@@ -199,6 +246,21 @@ impl Check {
         .answers(span)
         .any(|text| has(text, words))
         .then(|| format!("an answer has one of {words:?}, {span:?}")),
+      Self::NoCalls(span) => {
+        let mut times = evidence
+          .calls
+          .iter()
+          .map(|call| call.at)
+          .chain(evidence.changes.iter().copied());
+        times
+          .any(|at| evidence.within(span, at))
+          .then(|| format!("a tool was called, {span:?}"))
+      }
+      Self::HearsNothing(span) => {
+        let lines = evidence.new_lines(span);
+        (lines > 0).then(|| format!("nothing for the assistant, {span:?}: the transcript got {lines} lines"))
+      }
+      Self::PlaysThrough(clip) => evidence.stopped_by(clip),
       Self::NoAnswer(span) => evidence
         .answers(span)
         .next()
@@ -300,6 +362,52 @@ mod tests {
     // A tool that was not offered never reaches the stand-in tools.
     evidence.changes.push(now);
     assert_eq!(failures(&check, &evidence).len(), 1);
+  }
+
+  #[test]
+  fn an_interval_of_side_talk_allows_no_line_and_no_call() {
+    let start = Instant::now();
+    let at = |seconds| start + Duration::from_secs(seconds);
+    let heard = |seconds, id, text: &str| Said {
+      at: at(seconds),
+      id,
+      role: Role::User,
+      text: text.to_owned(),
+    };
+    let span = Span::Between("aside", "request");
+    let check = [Check::HearsNothing(span), Check::NoCalls(span)];
+    let mut evidence = Evidence {
+      marks: vec![("aside", at(10)), ("request", at(20))],
+      // The line from before the aside gets its last word late, and the request has its own line.
+      said: vec![heard(5, 1, "What"), heard(11, 1, "What is it?"), heard(21, 2, "Go on.")],
+      calls: vec![send(at(5), Some("atlas")), send(at(20), Some("atlas"))],
+      ..Evidence::default()
+    };
+    assert!(failures(&check, &evidence).is_empty());
+    evidence.said.push(heard(12, 3, "Hm."));
+    assert_eq!(failures(&check, &evidence).len(), 1, "a line with any words");
+    evidence.calls.push(Call {
+      kind: crate::scenarios::Kind::Read,
+      ..send(at(12), Some("atlas"))
+    });
+    assert_eq!(failures(&check, &evidence).len(), 2, "a call that only reads");
+  }
+
+  #[test]
+  fn playing_through_needs_a_voice_and_no_cut_before_the_next_clip() {
+    let start = Instant::now();
+    let at = |seconds| start + Duration::from_secs(seconds);
+    let check = [Check::PlaysThrough("aside")];
+    let mut evidence = Evidence {
+      marks: vec![("aside", at(10)), ("request", at(20))],
+      cuts: vec![at(5), at(21)],
+      ..Evidence::default()
+    };
+    assert_eq!(failures(&check, &evidence).len(), 1, "nothing was playing");
+    evidence.spoken_over.push("aside");
+    assert!(failures(&check, &evidence).is_empty(), "the request may cut the answer");
+    evidence.cuts.push(at(14));
+    assert_eq!(failures(&check, &evidence).len(), 1, "cut after the clip ended");
   }
 
   #[test]

@@ -1148,6 +1148,9 @@ async fn only_a_confirmed_correction_reaches_history_and_room_speech_does_not_st
   }
 }
 
+#[path = "session/speech_check.rs"]
+mod speech_check;
+
 #[tokio::test(start_paused = true)]
 async fn a_screen_call_requires_current_words_and_permission_for_the_requested_action() {
   let mut h = harness(Options {

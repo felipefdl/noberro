@@ -431,6 +431,7 @@ impl Stage {
         let clip = clips.get(name).ok_or_else(|| format!("there is no clip {name}"))?;
         let samples = u64::try_from(clip.len()).unwrap_or(u64::MAX);
         let length = Duration::from_millis(samples / u64::from(SAMPLE_RATE / 1_000));
+        let playing = self.speaker.playing();
         self.evidence.marks.push((name, Instant::now()));
         self.microphone.say(clip);
         let limit = length + Duration::from_secs(5);
@@ -438,7 +439,11 @@ impl Stage {
           .until(limit, "the session did not take the recording", |stage| {
             stage.microphone.idle()
           })
-          .await
+          .await?;
+        if playing && self.speaker.playing() {
+          self.evidence.spoken_over.push(name);
+        }
+        Ok(())
       }
       Step::AwaitCall(kind) => {
         let missing = match kind {
