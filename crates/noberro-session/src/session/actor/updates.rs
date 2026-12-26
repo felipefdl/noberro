@@ -175,6 +175,7 @@ mod tests {
       name: name.to_owned(),
       arguments: arguments.to_owned(),
       background: false,
+      launched: 0,
       _task: Task::spawn(async {}),
       deadline: None,
     })

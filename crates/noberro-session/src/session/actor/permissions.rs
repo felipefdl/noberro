@@ -108,6 +108,7 @@ impl Actor {
         name,
         arguments,
         background: false,
+        launched: self.background.now(),
         _task: task,
         deadline: None,
       },

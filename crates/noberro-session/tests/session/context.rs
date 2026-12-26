@@ -109,26 +109,85 @@ async fn a_new_task_refreshes_the_context_without_waiting_for_a_sweep_or_announc
   assert_eq!(h.providers.digests().len(), inputs.len());
 }
 
+/// Web works, and a message to it takes a second to send.
+fn slow_send() -> Harness {
+  harness(Options {
+    agents: vec![agent("web", "working")],
+    tools: vec![FakeTool {
+      name: "send_message",
+      delay: Duration::from_secs(1),
+      output: "Sent.",
+    }],
+    ..Options::default()
+  })
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_start_seen_before_the_send_returns_still_refreshes_the_new_task() {
-  let mut h = crew("openai").await;
-  let voice = h.talk().await;
-  {
-    let mut agents = h.agents.lock().unwrap();
-    agents.read_delay = Duration::from_millis(500);
-    agents.started.push(agent("web", "working"));
+  // The first summary has finished, its read still runs, or a report about the previous task is being read.
+  for (read_delay, reported) in [(0, false), (500, false), (500, true)] {
+    let mut h = slow_send();
+    settle().await;
+    let voice = h.talk().await;
+    user_asks(&voice, "Ask web to fix the login.");
+    call(
+      &voice,
+      "s1",
+      "send_message",
+      &json!({"agent": "web", "text": REQUEST, "about": ["web"]}),
+    );
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    h.agents.lock().unwrap().read_delay = Duration::from_millis(read_delay);
+    if reported {
+      h.updates.send(vec![REPORT.to_owned()]).unwrap();
+      settle().await;
+    }
+    h.show("t-web", "Starting.");
+    h.agents.lock().unwrap().started.push(agent("web", "working"));
+    h.updates.send(Vec::new()).unwrap();
+    settle().await;
+    assert!(!output_sent(&voice), "the send still runs");
+    let summarized = h.providers.digests().last().unwrap().contains("Starting.");
+    assert_eq!(summarized, read_delay == 0, "{read_delay} {reported}");
+    h.show("t-web", "Investigating the login redirect.");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(output_sent(&voice));
+    let asked = h.providers.digests();
+    assert!(
+      asked.last().unwrap().contains("Investigating the login redirect."),
+      "{read_delay} {reported}: {asked:?}"
+    );
+    assistant_says(&voice, "Sent to web.");
+    prompted(&voice, &format!("Digest {}.", asked.len())).await;
   }
-  h.updates.send(Vec::new()).unwrap();
-  settle().await;
-  h.show("t-web", "Investigating the login redirect.");
-  send_to_web(&voice).await;
-  assert!(
-    h.providers
-      .digests()
-      .last()
-      .unwrap()
-      .contains("Investigating the login redirect.")
-  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_from_before_the_send_does_not_bring_back_the_previous_answer() {
+  for read_delay in [0, 1_500] {
+    let mut h = slow_send();
+    settle().await;
+    let voice = h.talk().await;
+    h.show("t-web", RESULT);
+    {
+      let mut agents = h.agents.lock().unwrap();
+      agents.read_delay = Duration::from_millis(read_delay);
+      agents.started.push(agent("web", "working"));
+    }
+    h.updates.send(Vec::new()).unwrap();
+    settle().await;
+    let asked = h.providers.digests().len();
+    send_to_web(&voice).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(h.providers.digests().len(), asked, "{read_delay}");
+  }
+}
+
+fn output_sent(provider: &FakeProvider) -> bool {
+  provider
+    .sent()
+    .iter()
+    .any(|sent| matches!(sent, Sent::Output { call_id, .. } if call_id == "s1"))
 }
 
 #[tokio::test(start_paused = true)]

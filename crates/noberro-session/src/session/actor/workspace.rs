@@ -25,7 +25,6 @@ struct Monitor {
 #[derive(Clone, Copy)]
 pub(super) enum Read {
   Refresh,
-  Started,
   Report { review: bool },
 }
 
@@ -61,6 +60,8 @@ pub(super) struct Background {
   monitor: Option<Monitor>,
   jobs: HashMap<String, Job>,
   token: u64,
+  /// When each agent last started work while a tool call ran, as a token.
+  starts: HashMap<String, u64>,
   sweep: Lane,
   reviews: Lane,
 }
@@ -72,14 +73,26 @@ impl Background {
 
   pub(super) fn reset(&mut self) {
     self.jobs.clear();
+    self.starts.clear();
   }
 
-  /// Watch can see a task start before the tool that sent it returns.
-  pub(super) fn cancel(&mut self, address: &str) -> bool {
-    self
-      .jobs
-      .remove(address)
-      .is_some_and(|job| matches!(job.kind, Read::Started))
+  pub(super) fn cancel(&mut self, address: &str) {
+    self.jobs.remove(address);
+  }
+
+  /// What a tool call records at launch, to compare with later starts.
+  pub(super) const fn now(&self) -> u64 {
+    self.token
+  }
+
+  fn started(&mut self, address: &str) {
+    self.token += 1;
+    self.starts.insert(address.to_owned(), self.token);
+  }
+
+  /// Watch can see a task start, and even finish summarizing it, before the tool that sent it returns.
+  pub(super) fn started_since(&self, address: &str, launched: u64) -> bool {
+    self.starts.get(address).is_some_and(|start| *start > launched)
   }
 
   const fn lane(&self, review: bool) -> &Lane {
@@ -193,13 +206,20 @@ impl Actor {
           .as_ref()
           .is_some_and(|monitor| monitor.source == source)
         {
+          if self.tools.is_empty() {
+            self.background.starts.clear();
+          } else {
+            for agent in &agents {
+              self.background.started(&agent.address);
+            }
+          }
           for agent in agents.into_iter().take(MAX_REFRESH) {
             if self.background.jobs.get(&agent.address).is_some_and(Job::report) {
               continue;
             }
             self.digests.invalidate(&agent.address);
             self.digests.answer(&agent, None);
-            self.read_for_context(agent, Read::Started);
+            self.read_for_context(agent, Read::Refresh);
           }
         }
       }

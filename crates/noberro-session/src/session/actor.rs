@@ -255,6 +255,8 @@ struct ToolRun {
   arguments: String,
   /// Answered with the placeholder; the result goes out as a follow-up.
   background: bool,
+  /// [`workspace::Background::now`] when the call was made.
+  launched: u64,
   _task: Task,
   deadline: Option<Task>,
 }
@@ -1079,6 +1081,7 @@ impl Actor {
         name,
         arguments,
         background: false,
+        launched: self.background.now(),
         _task: task,
         deadline: None,
       },
@@ -1888,10 +1891,13 @@ impl Actor {
             updates::Assignment::Withdraw => None,
           };
         }
-        let restart = replaced && self.background.cancel(&agent.address) && request.is_some();
+        if replaced {
+          self.background.cancel(&agent.address);
+        }
         self.digests.discuss(&agent, request.as_deref(), replaced);
-        if restart {
-          self.read_for_context(agent.clone(), workspace::Read::Started);
+        // The screen already shows the new task. Without a start it can still show the previous answer.
+        if replaced && request.is_some() && self.background.started_since(&agent.address, run.launched) {
+          self.read_for_context(agent.clone(), workspace::Read::Refresh);
         }
         if tool == "read_agent" {
           self.digests.answer(
@@ -2703,6 +2709,7 @@ impl Actor {
         name,
         arguments,
         background: false,
+        launched: self.background.now(),
         _task: task,
         deadline,
       },
