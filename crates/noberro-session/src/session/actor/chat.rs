@@ -85,7 +85,7 @@ impl Actor {
     }
     self.turns.opening_key = key;
     let line = self.new_line();
-    self.user_said(line, text);
+    self.record_user(line, text);
     self.sync_tools();
     Ok(())
   }
@@ -123,7 +123,10 @@ impl Actor {
         let Some(text) = self.chat.as_mut().and_then(|chat| chat.request.take()) else {
           return;
         };
-        self.send_after_front_check(text);
+        self.check_front(false);
+        if let Some(provider) = &self.provider {
+          provider.send_text(text);
+        }
       }
       ProviderEvent::AssistantDelta(delta) => self.assistant_delta(delta),
       ProviderEvent::FunctionCall {
@@ -147,7 +150,6 @@ impl Actor {
       | ProviderEvent::UserSpeechStopped
       | ProviderEvent::UserTranscript(_)
       | ProviderEvent::UserRecord(_)
-      | ProviderEvent::BackendResponseStarted
       | ProviderEvent::Working(_) => {}
     }
   }
@@ -161,8 +163,6 @@ impl Actor {
     self.tools.clear();
     self.turns.front_check = None;
     self.turns.front_again = false;
-    self.turns.awaiting_front.clear();
-    self.turns.held_texts.clear();
     let answer = self.close_open_line();
     if let Some(provider) = self.provider.take() {
       provider.close();

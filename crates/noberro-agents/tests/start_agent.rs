@@ -635,6 +635,18 @@ async fn a_task_in_the_persons_own_voice_starts() {
 }
 
 #[tokio::test]
+async fn the_session_starts_a_task_in_whatever_words_it_was_given() {
+  let rig = Rig::new(&open_window("/elsewhere"));
+  let task = "The user wants to discuss the release system.";
+  let outcome = rig
+    .agents(None)
+    .call_in_session("start_agent", json!({"program": "omp", "task": task}))
+    .await;
+  assert!(!outcome.is_error, "{}", outcome.text);
+  assert_eq!(rig.window_actions()[0].1["task"], task);
+}
+
+#[tokio::test]
 async fn programs_merge_known_commands_on_path_templates_and_status_apps_without_repeats() {
   let rig = Rig::new(&json!({}));
   let terminal = |address: &str, app: Option<&str>, state: &str| {

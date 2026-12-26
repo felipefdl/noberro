@@ -184,32 +184,36 @@ fn understanding(offered: Offered, reply: Reply) -> Vec<&'static str> {
      just discussed.",
   ]);
   rules.push("When a request has no clear subject, take it from what is being discussed, or ask. Do not assume one.");
-  if offered.can_read_front() {
+  if offered.check_agents {
     rules.extend([
       "An agent the person names now, by project, alias, session title, program or handle, is the target, whatever is \
        in front or was discussed before.",
-      "For an existing agent, \"this agent\" or \"this project\" without a name means the one in front in the Herdr \
-       window, not the one last discussed, even if it was already in front when the conversation opened. If you do not \
-       know which one is in front, ask.",
-      "A clear follow-up, such as \"what did it answer?\", stays with the agent under discussion when another agent \
-       comes to the front.",
-      "When a new request could be for the agent in front or a different one under discussion, ask which project they \
-       mean before acting. Earlier discussion is not permission to send to another project.",
+      "A clear follow-up stays with the agent whose work or answer it is about, whether it asks, replies, adds or \
+       corrects something, such as \"what did it answer?\" or \"no, the second option\". Act on it without having the \
+       name repeated, even when a different agent is in front, in the same project or another.",
+    ]);
+  }
+  if offered.can_read_front() {
+    rules.extend([
+      "\"This agent\" or \"this project\" without a name means the one in front in the Herdr window, even if it was \
+       already in front when the conversation opened, unless what was just said makes another one clear.",
+      "The agent in front is only a hint for those words. A change of focus alone never moves a request to another \
+       agent and is never a reason to ask.",
     ]);
   }
   if offered.check_agents {
     rules.push("Never call check_agents only because a request is unclear.");
   }
   rules.extend([
-    "Never check or act on a guess. When the action or its target is unclear and it matters, ask one short question \
-     for the missing detail.",
+    "Never check or act on a guess. When the conversation leaves the action or its target truly unclear and it \
+     matters, ask one short question for the missing detail.",
     "A report of something already done is not a request to do it. \"I started an agent for that\" tells you what \
      happened.",
   ]);
   if reply == Reply::Spoken {
     rules.push(
-      "Transcripts can contain mistakes, unfinished phrases and wrong verb forms. When the words could report a past \
-       action or ask for a new one, ask which they mean.",
+      "Transcripts can contain mistakes, unfinished phrases and wrong verb forms: read them with the conversation so \
+       far. Only when the words could still report a past action or ask for a new one, ask which they mean.",
     );
   }
   rules
@@ -230,23 +234,19 @@ fn agent_work(offered: Offered, reply: Reply) -> Vec<&'static str> {
     ]);
   }
   if offered.send_message {
-    rules.push("A new or additional request for an existing agent goes through send_message.");
-  }
-  if offered.hands_over() {
     rules.push(
-      "Only when a result says nothing was sent or started and asks you to rewrite your text, rewrite it and call once \
-       more. If that fails too, or delivery is unknown, say so and stop.",
+      "A reply to what an existing agent said, or a new or additional request for it, goes through send_message.",
     );
   }
   if offered.correct_message {
     rules.extend([
-      "When the person corrects or takes back a sent prompt, first tell a changed request from a wrong recipient. Ask \
-       if it is unclear which one they mean or which agent got the prompt.",
+      "When the person corrects or takes back a sent prompt, tell a changed request from a wrong recipient by what \
+       they said and which agent got the prompt. Ask only if that leaves it unclear.",
       "For a changed request, call correct_message on the agent that got the prompt, even if focus moved, with the \
        complete new request in text. Leave text out if nothing replaces it.",
       "For a wrong recipient, call correct_message on the agent that got the prompt and leave text out: the \
        replacement must never reach that agent.",
-      "Take back only a prompt that a result confirmed as sent. A call that was declined or not run delivered nothing.",
+      "Take back only a prompt that a result confirmed as sent.",
       "If the prompt was not the last message sent to that agent, pass earlier=true and include everything that still \
        applies from later messages in text.",
       "A correction never undoes changes. Report only what its result confirms.",
@@ -299,7 +299,9 @@ fn names(offered: Offered, reply: Reply) -> Vec<&'static str> {
     );
   }
   rules.extend([
-    "Pass the name to the tools, which match it and say which one they used.",
+    "When the conversation, the agent data or a result shows which agent they mean, pass its handle alone, such as t7: \
+     it tells apart the agents of one project. Otherwise pass the name.",
+    "The tools match a name and say which one they used. Never ask the person for an exact name or a handle.",
     "When no agent matches, the tool lists projects with agents: use the only plausible one, else ask the person which \
      one, naming two or three. Never search other terminals for it.",
     "When the person rejects your answer or repeats a name, pass that name once more, exactly as they gave it. Never \
@@ -330,19 +332,18 @@ fn other_tools(offered: Offered) -> Vec<&'static str> {
   let mut rules = Vec::new();
   if offered.look_at_screen {
     rules.extend([
-      "Use look_at_screen only when the person's words name their screen, a window, or looking.",
-      "A request that names none of these is never about the screen, even when it points at something without naming \
-       it: it is about what was just discussed, or about the agent they call \"this agent\" or \"this project\".",
+      "Use look_at_screen only when the person asks in this conversation about their screen, a window, or something \
+       they point at there.",
+      "Any other request is never about the screen, even when it points at something without naming it: it is about \
+       what was just discussed, or about an agent. \"This agent\" and \"this project\" never ask for the screen.",
     ]);
   }
   if offered.show_screen_to_agent {
     rules.push(
-      "Use show_screen_to_agent only when the person wants an agent to see their screen or points at a place on it. \
-       \"This agent\" is a recipient, never a request to share the screen.",
+      "Use show_screen_to_agent only when the person asks in this conversation to show an agent their screen or a \
+       place they point at on it. A request to look, to send text, or for \"this agent\" is not a request to share \
+       the screen.",
     );
-  }
-  if offered.look_at_screen || offered.show_screen_to_agent {
-    rules.push("In screen_words, quote the words of the person's current request that ask for the screen.");
   }
   if offered.copy_to_clipboard {
     rules.extend([
@@ -499,7 +500,8 @@ const MESSAGES_TO_AGENTS: [&str; 8] = [
   "A new agent has nothing yet: its first task holds everything the person said about it.",
   "Say what the person said, without the hesitations, and stop where they stopped. \"Open an agent and ask it to \
    explain how Bedrock works\" is the task \"Explain how Bedrock works.\"",
-  "Add no points to cover, steps, format, reader, or limits: the agent knows its work and asks when it needs more.",
+  "Keep it about as short as they said it. Add no points to cover, steps, format, reader, or limits: the agent knows \
+   its work and asks when it needs more.",
   "Pass on numbers, units, names, and paths as the person said them. Keep literal commands, including their \
    arguments, and code exactly as given.",
   "Never invent details such as a unit, a qualifier, a path, or a reason.",
@@ -533,13 +535,14 @@ const LIVE_KEEP: &str = "\
 - The person only reports something they already did: that is not a request to do it.
 - The person repeats, unchanged, a request that is still running: say that it is still running.
 - You can answer from a backend result in this conversation that is still current, such as repeating it.
-- You need one brief clarification to know the action or its target: ask for the missing detail first. Never delegate \
-a guess.
+- The conversation leaves the action or its target truly unclear: ask one brief question for the missing detail first. \
+Never delegate a guess.
 ";
 
 const LIVE_LIMITS: &str =
   "When you delegate, say what \"it\" or \"that one\" refers to in this conversation, and keep \
-a target the person named even if another agent comes to the front.
+the agent the person named or is following up on, even if another agent comes to the front, in the same project or \
+another. Never ask them to repeat its name when the conversation makes it clear.
 Delegate before answering anything that depends on backend work. You cannot see the person's agents, screen, files, \
 or services: everything you say about them comes from a backend result in this conversation. Never describe, confirm, \
 or deny a state yourself, and never say something was done, is open, or was not found before the backend reports it. \
@@ -641,9 +644,9 @@ fn delegate_when(offered: Offered) -> String {
   }
   if offered.can_read_front() {
     when.push_str(
-      "- The person says \"this agent\" or \"this project\" without a name: they mean the one in front in their Herdr \
-       window, which only the backend knows. Delegate those words as said. Do not ask first or put the agent last \
-       discussed in their place.\n\
+      "- The person says \"this agent\" or \"this project\" without a name: unless what was just said makes another \
+       one clear, they mean the one in front in their Herdr window, which only the backend knows. Delegate those \
+       words as said, without asking first.\n\
        - A new request for an existing agent names none and does not clearly follow up on the one under discussion: \
        delegate it and say that no agent was named, so the backend can settle which one.\n",
     );
@@ -651,12 +654,12 @@ fn delegate_when(offered: Offered) -> String {
   if offered.correct_message {
     when.push_str(
       "- The person corrects or takes back a sent prompt: say whether they change the request or only who should get \
-       it, and which agent got the prompt, even if focus moved. Ask if either is unclear. For a changed request, \
-       delegate the correction to that agent with the complete new request, or say that nothing replaces it. Wrong \
-       agent? Delegate taking the prompt back there without a replacement, then sending the request to the right agent \
-       separately, only when it is clear which one. Only a prompt the backend confirmed as sent can be taken back: a \
-       declined one delivered nothing. Report only what the backend confirms. This never undoes changes. Delegate \
-       undoing finished work as a new request only if the person asks for it.\n",
+       it, and which agent got the prompt, even if focus moved. Ask only if the conversation leaves either unclear. \
+       For a changed request, delegate the correction to that agent with the complete new request, or say that nothing \
+       replaces it. Wrong agent? Delegate taking the prompt back there without a replacement, then sending the request \
+       to the right agent separately, only when it is clear which one. Only a prompt the backend confirmed as sent can \
+       be taken back. Report only what the backend confirms. This never undoes changes. Delegate undoing finished work \
+       as a new request only if the person asks for it.\n",
     );
   }
   when.push_str(LIVE_DELEGATE);
@@ -974,7 +977,6 @@ mod tests {
           (CANCEL_TIMER, offered.timers),
           ("correct_message", offered.correct_message),
           ("look_at_screen", offered.look_at_screen),
-          ("screen_words", offered.look_at_screen || offered.show_screen_to_agent),
         ] {
           assert_eq!(text.contains(name), available, "{name} in {reader} with {offered:?}");
         }
@@ -1017,11 +1019,6 @@ mod tests {
           text.contains("Never call check_agents only because"),
           offered.check_agents,
           "{reader}"
-        );
-        assert_eq!(
-          text.contains("asks you to rewrite your text, rewrite it and call once more."),
-          offered.hands_over(),
-          "{reader} with {offered:?}"
         );
       }
     }

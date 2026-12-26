@@ -232,7 +232,7 @@ async fn started(tools: Vec<ProviderTool>) -> (OpenAiProvider, Events, Server, S
 async fn next(events: &mut Events) -> ProviderEvent {
   loop {
     let event = next_any(events).await;
-    if !matches!(event, ProviderEvent::Working(_) | ProviderEvent::BackendResponseStarted) {
+    if !matches!(event, ProviderEvent::Working(_)) {
       return event;
     }
   }
@@ -651,8 +651,9 @@ async fn a_request_of_the_user_is_delegated_as_before_and_only_the_apps_own_answ
   // The user's request: the voice delegates it and nothing is added for it.
   server.send(delegated("del_1")).await;
   server.backend(Some("del_1"), created()).await;
-  while next_any(&mut events).await != ProviderEvent::BackendResponseStarted {}
   server.hears(" How is atlas doing").await;
+  // Its words come after the response began, so by now the backend is known to be busy.
+  while next_any(&mut events).await != ProviderEvent::UserTranscript("How is atlas doing".to_owned()) {}
   // News of the app arrives while the user's work runs: all of it waits.
   provider.send_follow_up("[app] An agent finished.".to_owned());
   server
@@ -731,7 +732,6 @@ async fn typed_text_goes_to_the_backend_as_typed_and_the_voice_is_told() {
     assert_eq!(next_any(&mut events).await, ProviderEvent::Working(true));
     server.backend(None, created()).await;
     server.backend(None, completed()).await;
-    assert_eq!(next_any(&mut events).await, ProviderEvent::BackendResponseStarted);
     assert_eq!(next_any(&mut events).await, ProviderEvent::Working(false));
     assert_eq!(next_any(&mut events).await, ProviderEvent::TurnDone);
   }
@@ -1013,7 +1013,6 @@ async fn backend_work_is_reported_from_its_delegation_to_its_end_with_the_tools_
   );
   assert_eq!(next_any(&mut events).await, ProviderEvent::Working(true));
   server.backend(Some("del_1"), created()).await;
-  assert_eq!(next_any(&mut events).await, ProviderEvent::BackendResponseStarted);
   let search = |status: &str| json!({"type": "web_search_call", "id": "ws_1", "status": status});
   server
     .backend(

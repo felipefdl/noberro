@@ -655,16 +655,6 @@ impl Registry {
       .collect()
   }
 
-  /// Whether the function `name` changes something outside the conversation ([`ToolSource::changes`]). An unknown
-  /// name does not: its call fails.
-  pub fn changes(&self, name: &str) -> bool {
-    self
-      .lock()
-      .routes
-      .get(name)
-      .is_some_and(|route| route.source.changes(&route.tool))
-  }
-
   /// Calls the function `name` with JSON `arguments` text.
   pub async fn call(&self, name: &str, arguments: &str) -> CallResult {
     let route = self

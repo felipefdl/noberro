@@ -413,6 +413,13 @@ mod tests {
         assert!(places.iter().all(Option::is_some), "{}: {names:?}", scenario.name);
         assert!(places.is_sorted_by(|a, b| a < b), "{}: {names:?}", scenario.name);
       }
+      let known = |name: &str| scenario.agents.iter().any(|agent| agent.name == name);
+      assert!(scenario.in_front.is_none_or(known), "{}", scenario.name);
+      for check in scenario.checks {
+        if let Check::Calls { agent, .. } = check {
+          assert!(agent.is_empty() || known(agent), "{}: {agent}", scenario.name);
+        }
+      }
     }
   }
 
@@ -469,5 +476,27 @@ mod tests {
       .call("send_message".to_owned(), json!({"agent": "the agent", "text": "Hi."}))
       .await;
     assert!(refused.is_error);
+  }
+
+  #[tokio::test]
+  async fn agents_that_share_a_project_are_told_apart() {
+    use noberro_session::tools::ToolSource as _;
+    use serde_json::json;
+
+    let desk = Desk::new(scenario("follow_up_with_another_in_front").unwrap());
+    let context = desk.context().await.unwrap();
+    assert!(context.contains("(session \"Billing export\") [handle t-billing]"));
+    let read = desk
+      .call("read_agent".to_owned(), json!({"agent": "[handle t-search]"}))
+      .await;
+    assert!(read.text.contains("Lantern") && !read.text.contains("invoices"));
+    let refused = desk
+      .call("send_message".to_owned(), json!({"agent": "orchard", "text": "Hi."}))
+      .await;
+    assert!(refused.is_error && refused.text.contains("t-search") && refused.text.contains("t-billing"));
+    let sent = desk
+      .call("send_message".to_owned(), json!({"agent": "t-search", "text": "Hi."}))
+      .await;
+    assert!(!sent.is_error && sent.text.contains("Search page"));
   }
 }

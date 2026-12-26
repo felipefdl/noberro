@@ -1,8 +1,8 @@
 //! Whether text meant for an agent is written in the person's own voice.
 //!
 //! `send_message` and `start_agent` type text into an agent as if the person had typed it. A model sometimes writes
-//! a report about the person instead ("The user wants…"), and once it does, its later messages copy the slip, so the
-//! tools refuse such text.
+//! a report about the person instead ("The user wants…"), and once it does, its later messages copy the slip, so
+//! `Agents::call` refuses such text from external clients. Noberro's own session is never refused for its wording.
 
 /// Words after "The user" or "The person" that make the sentence a report about them.
 const REPORTING: [&str; 23] = [

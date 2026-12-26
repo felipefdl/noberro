@@ -1,10 +1,8 @@
 //! The session task. Every state change happens here, one message at a time; timers and slow work run as tasks
 //! that report back with the generation they belong to, so late reports from an ended session are dropped.
 
-mod admission;
 mod chat;
 mod notifications;
-mod permissions;
 mod timers;
 mod updates;
 mod workspace;
@@ -20,7 +18,7 @@ use tokio::time::Instant;
 use super::{Command, Phase, Role, SessionBuilder, SessionEvent, ToolState, TranscriptLine, Usage};
 use crate::audio::{AudioDevice, AudioOpener, Pcm};
 use crate::config::Config;
-use crate::herdr_app::{self, Front, HerdrApp};
+use crate::herdr_app::{self, HerdrApp};
 use crate::prompts::{self, shorten};
 use crate::provider::{
   Delegation, FunctionSpec, ProviderEvent, ProviderFactory, ProviderTool, SessionSetup, TextProvider, ToolUpdate,
@@ -98,9 +96,6 @@ const LIVE_AGENTS_WAIT: Duration = Duration::from_secs(2);
 /// Longest wait for the agent in front to resolve when a turn starts; past it nothing changes and the next turn tries
 /// again.
 const FRONT_RESOLVE_WAIT: Duration = Duration::from_secs(1);
-/// How many characters longer than what the person said a text for an agent may be before it is sent back once. In 130
-/// logged handovers by voice, 63 of the 68 texts past it asked for things the person never named.
-const PADDING_ALLOWED: usize = 40;
 /// How long an open conversation must have been quiet before its connection rests.
 const REST_AFTER: Duration = Duration::from_secs(20);
 /// How often a conversation that is busy is looked at again before its connection rests.
@@ -154,7 +149,6 @@ enum Internal {
   Timer(timers::Event),
   SpeechTick,
   WorkTick,
-  ScreenReviewed(permissions::Reviewed),
   /// Time to report what the open conversation has taken.
   UsageTick {
     generation: u64,
@@ -181,8 +175,6 @@ enum Internal {
   },
   /// The window focused this agent for the app (`auto_focus`).
   Focused(String),
-  /// The proposed recipient resolved, possibly before the window answered.
-  CallTarget(CallTarget),
   /// What the prompt states as current was read again, for the tool list of `revision`.
   Refreshed {
     generation: u64,
@@ -199,30 +191,12 @@ enum Internal {
 /// A step of the check of the agent in front.
 enum FrontStep {
   /// A baseline is already in the prompt or is the agent the model just started.
-  Read { front: Front, baseline: bool },
+  Read { front: Option<String>, baseline: bool },
   /// The agent in front resolved, or `None` when it took longer than [`FRONT_RESOLVE_WAIT`].
   Resolved {
     handle: String,
     result: Option<Result<Mention, String>>,
   },
-}
-
-/// A closed window leaves the conversation as the only context. A timeout proves no such thing.
-#[derive(Default)]
-enum Foreground {
-  #[default]
-  Unknown,
-  Absent,
-  Agent(Arc<Mention>),
-}
-
-impl Foreground {
-  const fn agent(&self) -> Option<&Arc<Mention>> {
-    match self {
-      Self::Agent(agent) => Some(agent),
-      Self::Absent | Self::Unknown => None,
-    }
-  }
 }
 
 struct Prepared {
@@ -273,18 +247,8 @@ struct ToolRun {
   background: bool,
   /// [`workspace::Background::now`] when the call was made.
   launched: u64,
-  /// The window at dispatch, before a reply can focus the recipient.
-  front: Option<Arc<Mention>>,
   _task: Task,
   deadline: Option<Task>,
-}
-
-impl ToolRun {
-  /// Its target or permission is still being resolved. In a voice conversation a call that runs has a deadline until
-  /// it is answered with the placeholder.
-  const fn unstarted(&self) -> bool {
-    !self.background && self.deadline.is_none()
-  }
 }
 
 /// The provider connection resting while nobody speaks ([`crate::provider::ProviderInfo::rests`]).
@@ -352,13 +316,6 @@ struct Held {
   detail: Option<digests::Evidence>,
 }
 
-/// What resolving a call's `agent` argument came to, for the call it belongs to. `None`: not in time.
-struct CallTarget {
-  generation: u64,
-  call_id: String,
-  result: Option<Result<Mention, String>>,
-}
-
 /// What the open session is for and what happened in it so far. Reset by every start and teardown.
 #[derive(Default)]
 #[expect(
@@ -409,34 +366,22 @@ struct Turns {
   update_timer: Option<Task>,
   /// The handle of the agent the model was last told is in front in the Herdr window, or that Noberro put in front.
   front_told: Option<String>,
-  /// The actual front agent for this request, including an unchanged opening baseline.
-  front: Foreground,
   /// Only a change the person made warrants a note to the model.
   front_moved: bool,
   /// The check of the agent in front in flight (reading it, then resolving it), if any.
   front_check: Option<Task>,
-  /// A new request arrived during an earlier read. Sample again before releasing its calls.
+  /// A new request arrived during an earlier read. Refresh the hint when that read finishes.
   front_again: bool,
-  /// Resolved calls still in `tools` so an interruption can cancel them before dispatch.
-  awaiting_front: Vec<CallTarget>,
   /// Reading the prompt's facts again after the connection came back ([`Actor::refresh_facts`]).
   refresh: Option<Task>,
-  /// Typed texts held until that check is over, in order, so a note about the agent in front reaches the provider
-  /// first.
-  held_texts: Vec<String>,
   /// The connection resting while nobody speaks.
   rest: Rest,
   /// What the conversation has taken so far.
   meter: Meter,
   /// The session's instructions without the memory sections.
   base: String,
-  /// The latest accepted request. App messages and prior turns do not authorize screen access.
-  asked: String,
-  /// The transcript line of that request, set before its words arrive.
-  request_line: u64,
-  /// The same line while an accepted utterance still owes its words. They can come after its answer or its calls.
+  /// Line reserved for speech whose words can arrive after the answer or its calls.
   awaited_line: Option<u64>,
-  padding_checked: bool,
 }
 
 /// What the Herdr window shows for an answer line.
@@ -465,8 +410,6 @@ struct Watch {
 struct BackendWork {
   /// It is at work.
   working: bool,
-  /// What the person said since, until a new backend decision can take it into account.
-  correction: Option<admission::Correction>,
   /// Ticks while the work lasts, to show it once the voice goes quiet.
   tick: Option<Task>,
   /// Since when the output has been quiet during the work.
@@ -515,7 +458,6 @@ pub(super) struct Actor {
   pending: Vec<Held>,
   /// Agents this conversation worked with and the outstanding request, if it sent one.
   touched: HashMap<String, Option<String>>,
-  recipients: permissions::Recipients,
   /// Include all agents in announcements and idle alerts. Never saved.
   watch: bool,
   /// Returns an error shown while watching to the watching phase.
@@ -597,7 +539,6 @@ impl Actor {
       timers: timers::Timers::default(),
       pending: Vec::new(),
       touched: HashMap::new(),
-      recipients: permissions::Recipients::default(),
       watch: false,
       error_hold: None,
       reopen: None,
@@ -778,12 +719,10 @@ impl Actor {
         }
       }
       Internal::Focused(address) => self.turns.front_told = Some(address),
-      Internal::CallTarget(target) => self.call_target(target),
       Internal::Workspace(event) => self.workspace_event(event),
       Internal::Compacted { token, result, covered } => self.compacted(token, result, covered),
       Internal::SpeechTick => self.speech_tick(),
       Internal::WorkTick => self.work_tick(),
-      Internal::ScreenReviewed(reviewed) => self.screen_reviewed(reviewed),
       Internal::ReopenCheck { generation } if generation == self.generation && self.reopen.take().is_some() => {
         self.reopen_when_quiet();
       }
@@ -863,20 +802,6 @@ impl Actor {
       text,
       is_final: true,
     }));
-  }
-
-  /// The person's request, spoken or typed: recorded as `line`, and what calls are checked against from now on.
-  fn user_said(&mut self, line: u64, text: String) {
-    self.recipients.person_answered();
-    if std::mem::take(&mut self.turns.padding_checked) {
-      self.turns.asked.clear();
-    }
-    if !self.turns.asked.is_empty() {
-      self.turns.asked.push(' ');
-    }
-    self.turns.asked.push_str(&text);
-    self.turns.request_line = line;
-    self.record_user(line, text);
   }
 
   /// Finalizes the streaming assistant line (interrupted ones too), records it in the transcript, and returns its
@@ -1005,50 +930,11 @@ impl Actor {
     }
   }
 
-  /// A single voice model pads what it passes on with points, steps, and limits of its own, whatever its prompt says.
-  /// A text much longer than the current request is sent back once; the next call goes through.
-  fn declined_as_padded(&mut self, call_id: &str, name: &str, arguments: &str) -> bool {
-    let Some(text) = updates::assigned_text(name, arguments) else {
-      return false;
-    };
-    let asked = &self.turns.asked;
-    if self.chat.is_some()
-      || self.delegates()
-      || asked.is_empty()
-      || std::mem::replace(&mut self.turns.padding_checked, true)
-      || text.chars().count() <= asked.chars().count() + PADDING_ALLOWED
-    {
-      return false;
-    }
-    tracing::info!(%name, "function call not run: its text asks for much more than the person did");
-    self.decline(call_id, name, prompts::more_than_asked(asked));
-    true
-  }
-
-  /// Answers a call that is not run with `output`.
-  fn decline(&mut self, call_id: &str, name: &str, output: String) {
-    self.emit(SessionEvent::Tool {
-      name: name.to_owned(),
-      state: ToolState::Finished {
-        id: call_id.to_owned(),
-        output: output.clone(),
-        is_error: false,
-      },
-    });
-    self.send_output(call_id.to_owned(), output);
-  }
-
   /// The backend, or the model itself, calls a function.
   fn function_call(&mut self, call_id: String, name: String, arguments: String) {
     self.close_open_line();
     tracing::info!(%name, arguments = prompts::compact_arguments(&arguments).as_deref().unwrap_or(""), "function call");
     tracing::debug!(%name, %call_id, %arguments, "function call in full");
-    if self.declined_after_correction(&call_id, &name)
-      || self.screen_request_missing(&call_id, &name, &arguments)
-      || self.declined_as_padded(&call_id, &name, &arguments)
-    {
-      return;
-    }
     if name == prompts::END_CONVERSATION && self.chat.is_some() {
       self.send_output(call_id, format!("Error: unknown tool {name}."));
     } else if name == prompts::END_CONVERSATION {
@@ -1067,101 +953,25 @@ impl Actor {
       self.watch_tool(call_id, &arguments, true);
     } else if name == prompts::TURN_OFF_WATCH {
       self.watch_tool(call_id, &arguments, false);
-    } else if self.check_recipient(&name) {
-      self.check_call_target(call_id, name, arguments);
+    } else if matches!(name.as_str(), prompts::SET_TIMER | prompts::CANCEL_TIMER) {
+      self.timer_tool(call_id, name, arguments);
     } else {
-      self.run_function(call_id, name, arguments, None);
+      self.execute_function(call_id, name, arguments);
     }
   }
 
-  /// Resolve in parallel with the window read. Neither result alone authorizes a send.
-  fn check_call_target(&mut self, call_id: String, name: String, arguments: String) {
-    let target = serde_json::from_str::<serde_json::Value>(&arguments)
-      .ok()
-      .and_then(|value| value.get("agent")?.as_str().map(str::to_owned));
-    let Some(target) = target else {
-      self.run_function(call_id, name, arguments, None);
-      return;
-    };
-    let generation = self.generation;
-    let registry = self.registry.clone();
-    let internal = self.internal.clone();
-    let task_id = call_id.clone();
-    let task = Task::spawn(async move {
-      let result = tokio::time::timeout(FRONT_RESOLVE_WAIT, registry.resolve(&target))
-        .await
-        .ok();
-      let _ = internal.send(Internal::CallTarget(CallTarget {
-        generation,
-        call_id: task_id,
-        result,
-      }));
-    });
-    self.thinking();
-    self.tools.insert(
-      call_id,
-      ToolRun {
-        name,
-        arguments,
-        background: false,
-        launched: self.background.now(),
-        front: None,
-        _task: task,
-        deadline: None,
-      },
-    );
-  }
-
-  /// A voice provider can propose a tool in the same batch as the speech that starts the front check.
-  fn call_target(&mut self, target: CallTarget) {
-    if target.generation != self.generation || !self.tools.contains_key(&target.call_id) {
-      return;
-    }
-    if self.turns.front_check.is_some() {
-      self.turns.awaiting_front.push(target);
-      return;
-    }
-    let CallTarget { call_id, result, .. } = target;
-    let Some(mut run) = self.tools.remove(&call_id) else {
-      return;
-    };
-    if self.screen_request_missing(&call_id, &run.name, &run.arguments) {
-      return;
-    }
-    let recipient = result.and_then(Result::ok);
-    if let Err(output) = self.confirm_recipient(&mut run, recipient.as_ref()) {
-      tracing::info!(tool = %run.name, "function call not run: unconfirmed agent");
-      self.decline(&call_id, &run.name, output);
-      return;
-    }
-    self.run_function(call_id, run.name, run.arguments, recipient.as_ref());
-  }
-
-  /// The words of an accepted utterance. They can arrive after its answer began or its calls were made: the first
-  /// words after [`Self::accepted_speech`] are that turn's own and replace nothing.
+  /// A late transcript fills the line reserved at speech onset without starting another turn.
   fn user_transcript(&mut self, text: &str) {
     let text = text.trim();
     if text.is_empty() {
       return;
     }
-    let awaited = self.turns.awaited_line.take();
-    if let Some(line) = awaited
-      && line != self.turns.request_line
-    {
-      // The person typed another request before these words came. They belong to the record alone.
-      self.record_user(line, text.to_owned());
-      return;
-    }
-    self.join_in();
-    self.last_speech = Instant::now();
-    if let Some(line) = awaited {
-      self.user_said(line, text.to_owned());
-      self.word_correction(text);
-    } else {
-      let line = self.new_line();
-      self.user_said(line, text.to_owned());
-      self.supersede(text);
-    }
+    let line = self.turns.awaited_line.take().unwrap_or_else(|| {
+      self.join_in();
+      self.last_speech = Instant::now();
+      self.new_line()
+    });
+    self.record_user(line, text.to_owned());
   }
 
   /// The backend started or finished work. While it works and the voice is quiet the session shows it as
@@ -1171,7 +981,6 @@ impl Actor {
     self.work.quiet = None;
     tracing::debug!(working, phase = ?self.phase(), "backend work");
     if !working {
-      self.work.correction = None;
       self.work.tick = None;
       return;
     }
@@ -1254,7 +1063,6 @@ impl Actor {
     }
     tracing::info!("the conversation was quiet for long; its old lines leave the prompt");
     self.digests.forget_conversation();
-    self.recipients = permissions::Recipients::default();
     if self.memory.end() && self.compaction.is_none() {
       self.compact();
     }
@@ -1464,7 +1272,6 @@ impl Actor {
     self.turns.offered = offered;
     if !offered.can_read_front() {
       self.turns.front_moved = false;
-      self.turns.front = Foreground::Unknown;
       self.turns.front_told = None;
       self.drop_front_note();
     }
@@ -1802,7 +1609,6 @@ impl Actor {
 
   /// A new turn: the person spoke or typed, or an announcement starts.
   fn new_turn(&mut self) {
-    self.turns.asked.clear();
     self.turn_about.clear();
     self.turn_overview = false;
   }
@@ -1825,7 +1631,6 @@ impl Actor {
 
   /// App context the model answers: a turn of its own.
   fn send_follow_up(&mut self, text: String) {
-    self.turns.asked.clear();
     self.wake("a message from the app");
     self.stir();
     if let Some(provider) = &self.provider {
@@ -1877,7 +1682,7 @@ impl Actor {
     if overview {
       self.turn_overview = true;
     }
-    let mut assignment = updates::assignment(run);
+    let mut assignment = updates::assignment(tool, &run.arguments);
     for agent in result.about.clone() {
       if !overview && !matches!(tool, "ignore_agents" | "unignore_agents") {
         let request = self.touched.entry(agent.address.clone()).or_default();
@@ -1887,9 +1692,6 @@ impl Actor {
             updates::Assignment::Request(text) => Some(text),
             updates::Assignment::Withdraw => None,
           };
-        }
-        if replaced {
-          self.recipients.delivered(&agent, run, request.is_some());
           self.background.cancel(&agent.address);
         }
         self.digests.discuss(&agent, request.as_deref(), replaced);
@@ -2050,21 +1852,14 @@ impl Actor {
     self.join_in();
     self.last_speech = Instant::now();
     let line = self.new_line();
-    self.user_said(line, text.to_owned());
-    self.supersede(text);
+    self.record_user(line, text.to_owned());
     self.set_phase(Phase::Thinking);
     self.turns.front_moved = false;
-    self.send_after_front_check(text.to_owned());
-    self.turns.meter.text();
-  }
-
-  fn send_after_front_check(&mut self, text: String) {
     self.check_front(false);
-    if self.turns.front_check.is_some() {
-      self.turns.held_texts.push(text);
-    } else if let Some(provider) = &self.provider {
-      provider.send_text(text);
+    if let Some(provider) = &self.provider {
+      provider.send_text(text.to_owned());
     }
+    self.turns.meter.text();
   }
 
   // MARK: The agent in front
@@ -2086,7 +1881,7 @@ impl Actor {
     let generation = self.generation;
     let internal = self.internal.clone();
     self.turns.front_check = Some(Task::spawn(async move {
-      let front = reading.await.unwrap_or(Front::Unknown);
+      let front = reading.await.ok().flatten();
       let _ = internal.send(Internal::Front {
         generation,
         step: FrontStep::Read { front, baseline },
@@ -2112,19 +1907,13 @@ impl Actor {
     }
   }
 
-  /// Resolve even an unchanged handle once. Only a move needs a note, but every send needs the identity.
-  fn in_front(&mut self, front: Front, baseline: bool) {
+  /// A change of focus is context for the model. Neither the request nor its tools wait for it.
+  fn in_front(&mut self, front: Option<String>, baseline: bool) {
     tracing::debug!(?front, baseline, "read the agent in front");
-    match front {
-      Front::Terminal(handle) if baseline => {
+    if let Some(handle) = front {
+      if baseline {
         self.turns.front_told = Some(handle);
-        self.turns.front = Foreground::Unknown;
-      }
-      Front::Terminal(handle)
-        if self.turns.front_told.as_ref() != Some(&handle)
-          || self.turns.front.agent().is_none_or(|front| front.address != handle) =>
-      {
-        self.turns.front = Foreground::Unknown;
+      } else if self.turns.front_told.as_ref() != Some(&handle) {
         let registry = self.registry.clone();
         let internal = self.internal.clone();
         let generation = self.generation;
@@ -2140,21 +1929,14 @@ impl Actor {
         }));
         return;
       }
-      Front::Terminal(_) => {}
-      Front::Absent => self.turns.front = Foreground::Absent,
-      Front::Unknown => self.turns.front = Foreground::Unknown,
     }
     self.front_checked();
   }
 
-  /// The agent in front resolved: tell the model it changed, or remember a terminal that is no agent.
+  /// Tell the model about an agent, not a shell. The same shell can start an agent later.
   fn front_resolved(&mut self, handle: String, result: Option<Result<Mention, String>>) {
     match result {
-      // A handle can resolve to a plain terminal. Only programs reporting status are agents.
-      Some(Ok(terminal)) if terminal.state.is_empty() => {
-        self.turns.front_told = Some(handle);
-        self.turns.front = Foreground::Absent;
-      }
+      Some(Ok(terminal)) if terminal.state.is_empty() => self.turns.front_told = None,
       Some(Ok(agent)) => {
         if self.turns.front_told.as_ref() != Some(&handle)
           && let Some(provider) = &self.provider
@@ -2169,7 +1951,6 @@ impl Actor {
           self.turns.front_told = Some(handle);
           self.turns.front_moved = true;
         }
-        self.turns.front = Foreground::Agent(Arc::new(agent));
       }
       Some(Err(error)) => {
         tracing::debug!(handle, %error, "could not identify the terminal in front");
@@ -2182,23 +1963,10 @@ impl Actor {
     self.front_checked();
   }
 
-  /// Typed input waits for the note. Voice can already have a call waiting for the same information.
   fn front_checked(&mut self) {
     self.turns.front_check = None;
     if std::mem::take(&mut self.turns.front_again) {
       self.check_front(false);
-      if self.turns.front_check.is_some() {
-        return;
-      }
-    }
-    for target in std::mem::take(&mut self.turns.awaiting_front) {
-      self.call_target(target);
-    }
-    let held = std::mem::take(&mut self.turns.held_texts);
-    if let Some(provider) = &self.provider {
-      for text in held {
-        provider.send_text(text);
-      }
     }
   }
 
@@ -2678,21 +2446,6 @@ impl Actor {
     }
   }
 
-  fn run_function(&mut self, call_id: String, name: String, arguments: String, recipient: Option<&Mention>) {
-    if matches!(name.as_str(), prompts::SET_TIMER | prompts::CANCEL_TIMER) {
-      self.timer_tool(call_id, name, arguments);
-      return;
-    }
-    if matches!(
-      name.as_str(),
-      crate::tools::screen::LOOK_AT_SCREEN | crate::tools::screen::SHOW_SCREEN_TO_AGENT
-    ) {
-      self.review_screen(call_id, name, arguments, recipient);
-      return;
-    }
-    self.execute_function(call_id, name, arguments);
-  }
-
   fn execute_function(&mut self, call_id: String, name: String, arguments: String) {
     let generation = self.generation;
     self.emit(SessionEvent::Tool {
@@ -2738,7 +2491,6 @@ impl Actor {
         arguments,
         background: false,
         launched: self.background.now(),
-        front: self.turns.front.agent().cloned(),
         _task: task,
         deadline,
       },
@@ -2889,11 +2641,8 @@ impl Actor {
   fn drop_turn(&mut self, was_ready: bool) {
     self.turns.user_speaking = false;
     self.turns.assistant_turn_open = false;
-    self.turns.asked.clear();
     self.turns.awaited_line = None;
-    self.turns.awaiting_front.clear();
     self.turns.front_again = false;
-    self.tools.retain(|_, run| !run.unstarted());
     self.work = BackendWork::default();
     if was_ready {
       self.turns.speaking_alone = false;
@@ -3040,8 +2789,6 @@ impl Actor {
       || turns.ending
       || turns.catch_up.is_some()
       || turns.finish.is_some()
-      || turns.front_check.is_some()
-      || !turns.held_texts.is_empty()
       || !self.tools.is_empty()
       || self.work.working
       || self.playing()
@@ -3219,7 +2966,6 @@ impl Actor {
     self.memory.forget();
     self.history.clear();
     self.touched.clear();
-    self.recipients = permissions::Recipients::default();
     self.digests.forget_conversation();
     self.background.reset();
     self.pending.clear();
@@ -3379,15 +3125,11 @@ impl Actor {
   /// A response ended: an ending, or what the assistant says on its own, waits for its audio to play out once nothing
   /// else is running.
   fn turn_done(&mut self) {
-    let settled = self.tools.is_empty();
-    if !self.work.working && settled {
-      self.turns.asked.clear();
-    }
     if self.turns.assistant_spoke {
       // Watch's announcement has been told.
       self.turns.announcing.clear();
     }
-    if self.turns.finish.is_some() || !settled {
+    if self.turns.finish.is_some() || !self.tools.is_empty() {
       return;
     }
     if self.turns.catch_up == Some(CatchUp::InSession) {
@@ -3654,7 +3396,6 @@ impl Actor {
   /// A new request begins. Its words, its answer and its calls follow in any order, so what is left of the earlier
   /// request ends here.
   fn accepted_speech(&mut self) {
-    self.interrupt_work();
     self.new_turn();
     self.join_in();
     self.turns.user_speaking = true;
@@ -3669,9 +3410,7 @@ impl Actor {
     self.check_front(false);
     self.close_open_line();
     let line = self.new_line();
-    self.turns.request_line = line;
     self.turns.awaited_line = Some(line);
-    self.recipients.person_answered();
     if let Some(log) = self.memory.log() {
       log.expect_user(line);
     }
@@ -3725,7 +3464,6 @@ impl Actor {
         let line = self.new_line();
         self.record_user(line, text);
       }
-      ProviderEvent::BackendResponseStarted => self.backend_response_started(),
       ProviderEvent::AssistantDelta(delta) => self.assistant_delta(delta),
       ProviderEvent::TurnDone => {
         self.log_answer_audio();

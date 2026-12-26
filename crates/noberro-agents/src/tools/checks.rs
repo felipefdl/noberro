@@ -482,8 +482,13 @@ fn resolve<'a>(agents: &'a [Terminal], queries: &[String]) -> Result<(Vec<&'a Te
 /// the only project whose name contains it, else the project or agent clearly closest as heard. The error asks which
 /// one when several fit, so that a name never covers more projects than the person named.
 fn named<'a>(agents: &'a [Terminal], query: &str) -> Result<(Vec<&'a Terminal>, Option<String>), String> {
-  if let Some(agent) = agents.iter().find(|agent| agent.address == query) {
+  let shown = overview::shown_address(query);
+  let address = shown.unwrap_or(query);
+  if let Some(agent) = agents.iter().find(|agent| agent.address == address) {
     return Ok((vec![agent], None));
+  }
+  if shown.is_some() {
+    return Ok((Vec::new(), None));
   }
   let projects: Vec<String> = agents.iter().map(overview::project_of).collect();
   let mut known: Vec<&str> = agents.iter().filter_map(|agent| agent.name.as_deref()).collect();
@@ -527,8 +532,8 @@ fn named<'a>(agents: &'a [Terminal], query: &str) -> Result<(Vec<&'a Terminal>, 
     .collect::<Vec<_>>()
     .join(" or ");
   Err(format!(
-    "\"{query}\" could mean {choices}. Ask the person which one they mean, and pass its full name; for several, pass \
-     each."
+    "\"{query}\" could mean {choices}. If the conversation already tells which one the person means, pass that name; \
+     otherwise ask them which one. For several, pass each."
   ))
 }
 
@@ -542,8 +547,8 @@ fn project_or_agent<'a>(agents: &'a [Terminal], name: &str) -> Result<Vec<&'a Te
     (true, _) => Ok(other),
     (false, true) => Ok(project),
     (false, false) => Err(format!(
-      "\"{name}\" is a project and also the name of an agent in another project: {}. Ask the person which one they \
-       mean, then pass handles.",
+      "\"{name}\" is a project and also the name of an agent in another project: {}. If the conversation already \
+       tells which one the person means, pass its handle; otherwise ask them which one.",
       names(&[project, other].concat())
     )),
   }
@@ -578,7 +583,8 @@ fn project_filter(agents: &[Terminal], project: Option<&str>) -> Result<(Option<
       Some(format!("Matched the project \"{name}\" for \"{project}\".")),
     )),
     NameMatch::Several(candidates) => Err(format!(
-      "No project is called \"{project}\"; it could be {}. Ask the person which one they mean.",
+      "No project is called \"{project}\"; it could be {}. If the conversation already tells which one the person \
+       means, pass that name; otherwise ask them which one.",
       candidates.join(" or ")
     )),
     NameMatch::Nothing => Err(super::unknown_name(project, &known)),

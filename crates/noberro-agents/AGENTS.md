@@ -6,7 +6,7 @@ The herdr-core agent tools with no transport. `Agents` (`src/tools.rs`) is the w
 
 - `hc/`: the `HcClient` pool of `hc connect` children (`client.rs`, `conn.rs`), `HcError`, and the typed methods' params and results (`types.rs`).
 - `tools.rs` and `tools/`: `Agents`, its `dispatch`, the catalog of names, descriptions, schemas, and hints (`tools/catalog.rs`), the overview tools (`tools/checks.rs`), `watch_agents` (`tools/watch.rs`), and what the session's digests read (`tools/digests.rs`).
-- `shape.rs`: tool output, capped at `shape::MAX_CHARS`. `overview.rs`: `check_agents` text. `memory.rs`: the check and ignore state file. `names.rs`: misheard names to known ones. `voice.rs`: the refusal of text that reports on the person.
+- `shape.rs`: tool output, capped at `shape::MAX_CHARS`. `overview.rs`: `check_agents` text. `memory.rs`: the check and ignore state file. `names.rs`: misheard names to known ones. `voice.rs`: the wording check for direct MCP calls.
 - `window.rs`: `Window`, the only code that runs `herdr-app`.
 
 ## Conventions
@@ -37,4 +37,4 @@ just t noberro-agents 'binary(start_agent)'
 
 ## Rules (from actual mistakes)
 
-1. Text a tool types into an agent (`send_message`'s `text`, `start_agent`'s `task`) is in the person's own voice. Both tools refuse a report about the person ("The user wants ...") before touching hc or the window; `voice::reports_on_person` is the check, kept narrow so text about a product's users passes.
+1. Text for an agent is in the person's own voice. For direct MCP calls, `Agents::call` refuses a report about the person ("The user wants ...") before touching hc or the window. Keep `voice::reports_on_person` narrow so text about a product's users passes. `Agents::call_in_session` leaves wording to the conversation model's instructions.

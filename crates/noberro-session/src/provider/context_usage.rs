@@ -379,7 +379,6 @@ mod tests {
       prompts::COMPACT_INSTRUCTIONS,
       prompts::TIMER_INSTRUCTIONS,
       prompts::UNKEPT_PROMISE_JUDGE,
-      prompts::SCREEN_REVIEW,
       prompts::VISION_INSTRUCTIONS,
     ] {
       assert!(Meter::start("xAI", &request("grok-4.5", instructions)).is_none());

@@ -73,6 +73,11 @@ pub fn handle(address: &str) -> String {
   format!("[handle {address}]")
 }
 
+/// The address in `text` when it is exactly a handle as [`handle`] shows it, copied whole into a tool call.
+pub fn shown_address(text: &str) -> Option<&str> {
+  text.trim().strip_prefix("[handle ")?.strip_suffix(']').map(str::trim)
+}
+
 /// Whether an agent in `state` is waiting on the person: blocked, or stopped on an error.
 pub fn needs_person(state: &str) -> bool {
   matches!(state, "blocked" | "error")

@@ -139,10 +139,7 @@ async fn look_at_screen_names_the_window_and_where_the_pointer_is() {
     Some(cache.clone()),
   );
   let result = source
-    .call(
-      "look_at_screen".to_owned(),
-      json!({"screen_words": "my screen", "question": "What is this button?"}),
-    )
+    .call("look_at_screen".to_owned(), json!({"question": "What is this button?"}))
     .await;
   assert!(!result.is_error, "{}", result.text);
   let (boundary, data) = result.text.split_once('\n').unwrap();
@@ -189,12 +186,7 @@ async fn looks_within_two_seconds_share_one_capture() {
     None,
   );
   for _ in 0..2 {
-    let result = source
-      .call(
-        "look_at_screen".to_owned(),
-        json!({"screen_words": "my screen", "question": "?"}),
-      )
-      .await;
+    let result = source.call("look_at_screen".to_owned(), json!({"question": "?"})).await;
     assert!(!result.is_error, "{}", result.text);
   }
   assert_eq!(screen.captures.load(Ordering::SeqCst), 1);
@@ -212,12 +204,7 @@ async fn without_permission_or_an_image_model_the_person_hears_why() {
     }),
     None,
   );
-  let result = denied
-    .call(
-      "look_at_screen".to_owned(),
-      json!({"screen_words": "my screen", "question": "?"}),
-    )
-    .await;
+  let result = denied.call("look_at_screen".to_owned(), json!({"question": "?"})).await;
   assert!(result.is_error);
   assert_eq!(result.text, PERMISSION_MESSAGE);
   let blind = ScreenSource::new(
@@ -232,10 +219,7 @@ async fn without_permission_or_an_image_model_the_person_hears_why() {
   );
   assert!(
     blind
-      .call(
-        "look_at_screen".to_owned(),
-        json!({"screen_words": "my screen", "question": "?"})
-      )
+      .call("look_at_screen".to_owned(), json!({"question": "?"}))
       .await
       .is_error
   );
@@ -243,7 +227,7 @@ async fn without_permission_or_an_image_model_the_person_hears_why() {
     blind
       .call(
         "show_screen_to_agent".to_owned(),
-        json!({"screen_words": "my screen", "agent": "t1", "message": "x"})
+        json!({"agent": "t1", "message": "x"})
       )
       .await
       .is_error
@@ -267,7 +251,7 @@ async fn show_screen_to_agent_puts_the_picture_then_sends_its_path() {
   let result = source
     .call(
       "show_screen_to_agent".to_owned(),
-      json!({"screen_words": "the button here", "agent": "t1", "message": "Put the button here instead."}),
+      json!({"agent": "t1", "message": "Put the button here instead."}),
     )
     .await;
   assert!(!result.is_error, "{}", result.text);
@@ -314,9 +298,20 @@ async fn a_call_without_every_argument_never_captures_the_screen() {
     screen.clone(),
     None,
   );
-  for tool in source.list().await.unwrap().tools {
+  let tools = source.list().await.unwrap().tools;
+  let contract: Vec<(&str, Value)> = tools
+    .iter()
+    .map(|tool| (tool.name.as_str(), tool.parameters["required"].clone()))
+    .collect();
+  assert_eq!(
+    contract,
+    [
+      ("look_at_screen", json!(["question"])),
+      ("show_screen_to_agent", json!(["agent", "message"])),
+    ]
+  );
+  for tool in &tools {
     let required: Vec<String> = serde_json::from_value(tool.parameters["required"].clone()).unwrap();
-    assert!(required.iter().any(|name| name == "screen_words"), "{}", tool.name);
     for name in &required {
       let mut arguments: Value = required.iter().map(|name| (name.clone(), json!("x"))).collect();
       arguments[name] = json!(" ");

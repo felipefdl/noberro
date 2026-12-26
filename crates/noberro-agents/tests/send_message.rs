@@ -66,6 +66,32 @@ async fn text_in_the_persons_own_voice_is_sent() {
   assert_eq!(send["params"]["text"], text);
 }
 
+#[tokio::test]
+async fn the_session_sends_and_corrects_in_whatever_words_it_was_given() {
+  let text = "The user wants the tests fixed.";
+  for (tool, state, args) in [
+    ("send_message", "idle", json!({"agent": "t1", "text": text})),
+    (
+      "correct_message",
+      "working",
+      json!({"agent": "t1", "text": text, "retraction": "The user wants this dropped:"}),
+    ),
+  ] {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls.jsonl");
+    let mut scenario = working("omp");
+    scenario["terminals"][0]["status"]["state"] = json!(state);
+    scenario["interrupt"] = json!("stopped");
+    std::fs::write(dir.path().join("scenario.json"), scenario.to_string()).unwrap();
+    let outcome = agents(&log).call_in_session(tool, args).await;
+    assert!(!outcome.is_error, "{tool}: {}", outcome.text);
+    let calls = calls(&log);
+    let sent: Vec<&Value> = calls.iter().filter(|call| call["method"] == "terminal.send").collect();
+    assert_eq!(sent.len(), 1, "{tool}: {calls:?}");
+    assert!(sent[0]["params"]["text"].as_str().unwrap().ends_with(text), "{tool}");
+  }
+}
+
 async fn correct(address: &str, state: Option<&str>, interrupt: &str, text: &str) -> (bool, String, Vec<Value>) {
   let scenario = json!({
     "terminals": [{
@@ -831,6 +857,44 @@ async fn a_handle_that_is_gone_never_reaches_another_agent_of_its_machine() {
   .await;
   assert!(error, "{result}");
   assert_eq!(writes(&calls).len(), 0);
+}
+
+#[tokio::test]
+async fn a_handle_copied_as_results_show_it_reaches_that_agent_of_a_shared_project() {
+  let agent = |address: &str| json!({"address": address, "state": "live", "cwd": "/work/web", "status": {"app": "omp", "state": "idle"}});
+  let scenario = json!({"terminals": [agent("t1"), agent("t2"), agent("homeserver/t3")]});
+  for (query, address) in [
+    ("t2", "t2"),
+    ("[handle t2]", "t2"),
+    (" [handle homeserver/t3] ", "homeserver/t3"),
+  ] {
+    let (error, result, calls) = run(
+      scenario.clone(),
+      "send_message",
+      json!({"agent": query, "text": "Commit."}),
+    )
+    .await;
+    assert!(!error, "{query}: {result}");
+    assert_eq!(recipient(&calls), address, "{query}");
+  }
+}
+
+#[tokio::test]
+async fn a_shown_handle_no_terminal_has_never_matches_a_name_or_title() {
+  let scenario = json!({"terminals": [
+    {"address": "t1", "name": "t17k", "state": "live", "cwd": "/work/billing", "title": "Look into t17k",
+      "status": {"app": "omp", "state": "idle"}},
+  ]});
+  for query in ["[handle t17k]", "[handle billing]", "[handle ]", "t99"] {
+    let (error, result, calls) = run(
+      scenario.clone(),
+      "send_message",
+      json!({"agent": query, "text": "Commit."}),
+    )
+    .await;
+    assert!(error && result.starts_with("No terminal has the handle"), "{result}");
+    assert_eq!(writes(&calls).len(), 0, "{query}");
+  }
 }
 
 #[tokio::test]

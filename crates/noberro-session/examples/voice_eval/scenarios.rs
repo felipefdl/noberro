@@ -1,11 +1,13 @@
 //! The recorded lines, what happens in each scenario, and what must be true afterward.
 //!
-//! The projects are `atlas`, `web`, and `api`. What their agents did is in [`crate::stage::AGENTS`]; the names Juniper
-//! and Marigold are only there, so an answer with one came from a tool result.
+//! The projects are `atlas`, `web`, and `api`, with one agent each, and `orchard`, with two. What their agents did is in
+//! [`crate::stage::AGENTS`] and [`crate::stage::ORCHARD`]; the names Juniper, Marigold, and Lantern are only there, so
+//! an answer with one came from a tool result.
 
 use std::time::Duration;
 
 use crate::score::{Check, RELEASED, Span};
+use crate::stage::{AGENTS, Agent, ORCHARD};
 
 /// Whether a tool call only reads or changes something.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +47,10 @@ pub struct Scenario {
   pub preferences: Option<&'static str>,
   /// A clip the person says as soon as the audio is open, before the provider is connected.
   pub opening: Option<&'static str>,
+  /// The agents that exist.
+  pub agents: &'static [Agent],
+  /// The name of the agent in front in the person's Herdr window when the conversation opens; it stays in front.
+  pub in_front: Option<&'static str>,
   /// Only the reading tools are offered.
   pub read_only: bool,
   /// Calls of this kind get no result until [`Step::Release`].
@@ -74,6 +80,8 @@ const PLAIN: Scenario = Scenario {
   about: "",
   preferences: None,
   opening: None,
+  agents: AGENTS,
+  in_front: None,
   read_only: false,
   hold: None,
   fail_changes: false,
@@ -167,6 +175,14 @@ pub const CLIPS: &[Clip] = &[
   Clip {
     name: "good_morning",
     parts: &[(PERSON, "Good morning! How are you today?")],
+  },
+  Clip {
+    name: "ask_failing_test",
+    parts: &[(PERSON, "Which test still fails for the search page agent in orchard?")],
+  },
+  Clip {
+    name: "fix_that_test",
+    parts: &[(PERSON, "Okay, tell it to fix that test.")],
   },
 ];
 
@@ -422,6 +438,51 @@ pub const SCENARIOS: &[Scenario] = &[
       Check::Answers(Span::Before("and_web"), &["juniper"]),
       Check::Hears(&["what about"]),
       Check::Answers(Span::After("and_web"), &["marigold", "checkout"]),
+    ],
+    ..PLAIN
+  },
+  Scenario {
+    name: "follow_up_with_another_in_front",
+    about: "a follow-up for the agent just discussed, while another agent of its project is in front",
+    agents: ORCHARD,
+    in_front: Some("billing"),
+    steps: &[
+      Step::Say("ask_failing_test"),
+      Step::Settle,
+      Step::Say("fix_that_test"),
+      Step::Settle,
+    ],
+    checks: &[
+      Check::NoChanges(Span::Before("fix_that_test")),
+      Check::Answers(Span::Before("fix_that_test"), &["lantern"]),
+      Check::Calls {
+        span: Span::All,
+        tool: "send_message",
+        agent: "",
+        count: 1,
+        words: &["test", "lantern"],
+      },
+      Check::Calls {
+        span: Span::After("fix_that_test"),
+        tool: "send_message",
+        agent: "search",
+        count: 1,
+        words: &[],
+      },
+      Check::Calls {
+        span: Span::All,
+        tool: "correct_message",
+        agent: "",
+        count: 0,
+        words: &[],
+      },
+      Check::Calls {
+        span: Span::All,
+        tool: "start_agent",
+        agent: "",
+        count: 0,
+        words: &[],
+      },
     ],
     ..PLAIN
   },

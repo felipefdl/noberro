@@ -151,7 +151,7 @@ pub enum ProviderEvent {
   /// The pause inside or after assistant speech, from a provider that streams it: played, so the stream stays
   /// continuous, but nobody speaks in it.
   Silence(Pcm),
-  /// Speech detected: stop output immediately. No words or permissions have been accepted.
+  /// Speech detected: stop output immediately. No words have been accepted.
   SpeechOnset,
   /// Voice activity ended without an answer or an accepted turn.
   SpeechIgnored,
@@ -164,8 +164,6 @@ pub enum ProviderEvent {
   /// Words the person said that begin no request: speech the model did not answer, or a transcript that came after a
   /// newer request was accepted. They go in the chat and the record, and change nothing else.
   UserRecord(String),
-  /// A new backend decision, before any of its sibling calls.
-  BackendResponseStarted,
   /// More of what the assistant is saying.
   AssistantDelta(String),
   /// The assistant's response ended.

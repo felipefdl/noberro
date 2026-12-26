@@ -3,22 +3,8 @@
 
 use serde::Deserialize;
 
-use super::{Actor, Held, Mention, ToolRun};
+use super::{Actor, Held, Mention};
 use crate::prompts;
-
-/// The text a call gives an agent as work, unlike looking at an agent or asking for a status report. A correction is
-/// not one: it repeats what still holds of an earlier text, so its length says nothing about padding.
-pub(super) fn assigned_text(tool: &str, arguments: &str) -> Option<String> {
-  let key = match tool {
-    "send_message" => "text",
-    "start_agent" => "task",
-    crate::tools::screen::SHOW_SCREEN_TO_AGENT => "message",
-    _ => return None,
-  };
-  let args: serde_json::Value = serde_json::from_str(arguments).ok()?;
-  let text = args.get(key)?.as_str()?.trim();
-  (!text.is_empty()).then(|| text.to_owned())
-}
 
 /// How a successful call changes the request used to review the agent's reports.
 #[derive(Debug, PartialEq, Eq)]
@@ -27,21 +13,19 @@ pub(super) enum Assignment {
   Withdraw,
 }
 
-pub(super) fn assignment(run: &ToolRun) -> Option<Assignment> {
-  let text = if run.name == "correct_message" {
-    let args: serde_json::Value = serde_json::from_str(&run.arguments).ok()?;
-    args
-      .get("text")
-      .and_then(serde_json::Value::as_str)
-      .map(str::trim)
-      .filter(|text| !text.is_empty())
-      .map(str::to_owned)
-  } else {
-    Some(assigned_text(&run.name, &run.arguments)?)
+pub(super) fn assignment(tool: &str, arguments: &str) -> Option<Assignment> {
+  let key = match tool {
+    "send_message" | "correct_message" => "text",
+    "start_agent" => "task",
+    crate::tools::screen::SHOW_SCREEN_TO_AGENT => "message",
+    _ => return None,
   };
-  Some(text.map_or(Assignment::Withdraw, |text| {
-    Assignment::Request(prompts::shorten(&text, 2_000))
-  }))
+  let args: serde_json::Value = serde_json::from_str(arguments).ok()?;
+  match args.get(key).and_then(serde_json::Value::as_str).map(str::trim) {
+    Some(text) if !text.is_empty() => Some(Assignment::Request(prompts::shorten(text, 2_000))),
+    _ if tool == "correct_message" => Some(Assignment::Withdraw),
+    _ => None,
+  }
 }
 
 pub(super) enum News {
@@ -168,42 +152,28 @@ impl Actor {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::util::Task;
 
-  fn assigned(name: &str, arguments: &str) -> Option<Assignment> {
-    assignment(&ToolRun {
-      name: name.to_owned(),
-      arguments: arguments.to_owned(),
-      background: false,
-      launched: 0,
-      front: None,
-      _task: Task::spawn(async {}),
-      deadline: None,
-    })
-  }
-
-  #[tokio::test]
-  async fn a_correction_replaces_or_retracts_the_request_but_is_not_checked_for_padding() {
+  #[test]
+  fn a_correction_replaces_or_retracts_the_request() {
     let replaced = r#"{"agent":"web","text":" Fix the logout instead. "}"#;
     assert_eq!(
-      assigned("correct_message", replaced),
+      assignment("correct_message", replaced),
       Some(Assignment::Request("Fix the logout instead.".to_owned()))
     );
-    assert_eq!(assigned_text("correct_message", replaced), None);
     for retracted in [
       r#"{"agent":"web"}"#,
       r#"{"agent":"web","text":null}"#,
       r#"{"agent":"web","text":"  "}"#,
     ] {
       assert_eq!(
-        assigned("correct_message", retracted),
+        assignment("correct_message", retracted),
         Some(Assignment::Withdraw),
         "{retracted}"
       );
     }
-    assert_eq!(assigned("check_agents", r#"{"project":"web"}"#), None);
+    assert_eq!(assignment("check_agents", r#"{"project":"web"}"#), None);
     assert_eq!(
-      assigned("send_message", r#"{"agent":"web","text":"Fix the login."}"#),
+      assignment("send_message", r#"{"agent":"web","text":"Fix the login."}"#),
       Some(Assignment::Request("Fix the login.".to_owned()))
     );
   }

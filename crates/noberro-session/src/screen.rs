@@ -6,7 +6,6 @@
 //! [`SystemCapturer`] captures through `xcap` and reads the pointer with [`pointer::position`]; [`process`] does the
 //! rest on plain pixels so it can be tested without a screen. Capturing blocks: run it on a blocking thread.
 
-pub(crate) mod evidence;
 pub mod pointer;
 
 use std::io::{Cursor, Write as _};

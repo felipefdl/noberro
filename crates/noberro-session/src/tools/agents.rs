@@ -305,7 +305,7 @@ impl ToolSource for AgentsSource {
       if let Some(arguments) = arguments.as_object_mut() {
         arguments.remove(WAIT_ARGUMENT);
       }
-      CallResult::of_agents(self.agents.call(&tool, arguments).await)
+      CallResult::of_agents(self.agents.call_in_session(&tool, arguments).await)
     })
   }
 
@@ -361,6 +361,8 @@ impl ToolSource for AgentsSource {
 
 #[cfg(test)]
 mod tests {
+  use noberro_agents::Window;
+  use noberro_agents::hc::{HcClient, HcConfig};
   use serde_json::json;
 
   use super::*;
@@ -371,6 +373,24 @@ mod tests {
       description: description.to_owned(),
       parameters,
     }
+  }
+
+  #[tokio::test]
+  async fn only_external_clients_are_refused_for_how_a_message_is_worded() {
+    let agents = Agents::new(
+      HcClient::new(HcConfig::new("/nonexistent/hc")),
+      Window::new("/nonexistent/herdr-app", None),
+      false,
+    );
+    let arguments = json!({"agent": "t1", "text": "The user wants the tests fixed."});
+    let refusal = "report about the person";
+    let direct = agents.call("send_message", arguments.clone()).await;
+    assert!(direct.is_error && direct.text.contains(refusal), "{}", direct.text);
+    // Past the wording, the session's call only fails because there is no herdr-core here.
+    let session = AgentsSource::new(agents)
+      .call("send_message".to_owned(), arguments)
+      .await;
+    assert!(session.is_error && !session.text.contains(refusal), "{}", session.text);
   }
 
   #[test]

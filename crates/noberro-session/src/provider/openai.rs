@@ -984,7 +984,6 @@ impl Client {
         self.backend_answered = false;
         self.trace.response = Some(std::time::Instant::now());
         tracing::debug!("backend response started");
-        self.emit(ProviderEvent::BackendResponseStarted);
         self.set_working(true);
       }
       "response.output_item.added" => {
@@ -1854,8 +1853,8 @@ mod tests {
     assert_eq!(text["max_output_tokens"], TEXT_MAX_TOKENS);
     assert_eq!(text["input"][0]["content"][0]["text"], "Transcript");
     assert!(text.get("text").is_none(), "prose has no output format");
-    let decoded = text_request(TEXT_MODEL, prompts::SCREEN_REVIEW, "{}");
-    assert_eq!(decoded["text"]["format"]["schema"]["required"], json!(["allowed"]));
+    let decoded = text_request(TEXT_MODEL, prompts::UNKEPT_PROMISE_JUDGE, "{}");
+    assert_eq!(decoded["text"]["format"]["schema"]["required"], json!(["needed"]));
   }
 
   #[test]

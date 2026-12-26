@@ -168,7 +168,7 @@ whatever language the person uses with you. Translate what they want unless they
 Keep names, paths, code, and commands (including their arguments) exactly as given.\n\n\
 A handover means delivered: tell the person that the agent started on the work or finished it only when a result \
 says so. When a call fails or its outcome is unknown, tell the person and stop: repeat it only when they ask. The \
-one exception is a result that says nothing was sent or started and asks you to rewrite the text: do that once.";
+one exception is a result that says nothing was sent, started, or done and tells you how to call again: do that once.";
 
 const FOLLOW_UP: &str = "### Follow up and stop\n\
 When the person corrects or takes back a sent prompt (\"no, I meant ...\"), first tell a changed request from a \
@@ -193,7 +193,9 @@ Wherever a tool asks for `agent`, pass the project (enough when it has one agent
 session title, or the [handle …] a tool result gave it. A terminal that is not an agent has only its handle: pass it \
 when the person asks for that terminal. A name may reach you misspelled or misheard: pass it \
 anyway, and the tools use the one name clearly closest and say which one they matched; when they list \
-candidates, ask the person which one they mean. Never tell the person that a name was not found without trying it. \
+candidates, call again with the one the conversation or an earlier result already points to, and ask one short \
+question only when nothing tells which one the person means. Never demand an exact name. Never tell the person that \
+a name was not found without trying it. \
 When a name matches nothing, the result lists the projects and agents that exist, closest first: use the only \
 plausible one without asking, or ask the person which one, naming two or three. Never look for a name the person \
 gave among terminals that are not agents. When the person rejects an answer or repeats a name, pass that name once \
@@ -224,6 +226,21 @@ request itself), and call the tool again.";
 const NOT_STARTED_REPORT: &str = "Not started, and nothing was opened: the task reads as a report about the person \
 (\"The user wants…\"). Rewrite it once in their own voice, as they would type it themselves (\"I want…\", or the \
 request itself), and call the tool again.";
+
+/// What [`Agents::call`] answers when the text `tool` would type into an agent reports on the person.
+fn report_refusal(tool: &str, arguments: &Value) -> Option<&'static str> {
+  let (fields, refusal): (&[&str], &'static str) = match tool {
+    "start_agent" => (&["task"], NOT_STARTED_REPORT),
+    "send_message" => (&["text"], NOT_SENT_REPORT),
+    "correct_message" => (&["text", "retraction"], NOT_SENT_REPORT),
+    _ => return None,
+  };
+  fields
+    .iter()
+    .filter_map(|field| arguments.get(field)?.as_str())
+    .any(voice::reports_on_person)
+    .then_some(refusal)
+}
 
 /// The paragraph about starting agents, naming the default program when there is one.
 fn starting_guide(default_program: Option<&str>) -> String {
@@ -689,18 +706,34 @@ impl Agents {
     Programs { names, error }
   }
 
-  /// Calls the tool `name` with JSON `arguments`. Unknown tools, tools left out by read-only, bad arguments, and
-  /// failures all come back as an outcome with `is_error`.
+  /// Calls the tool `name` with JSON `arguments` for an external client. Unknown tools, tools left out by read-only,
+  /// bad arguments, and failures all come back as an outcome with `is_error`, and so does text for an agent that
+  /// reports on the person instead of speaking as them.
   pub async fn call(&self, name: &str, arguments: Value) -> ToolOutcome {
+    if self.offers(name)
+      && let Some(refusal) = report_refusal(name, &arguments)
+    {
+      return ToolOutcome::error(refusal.to_owned());
+    }
+    self.call_in_session(name, arguments).await
+  }
+
+  /// [`Agents::call`] for Noberro's own session, which never has a request refused for how its text is worded.
+  pub async fn call_in_session(&self, name: &str, arguments: Value) -> ToolOutcome {
     match self.dispatch(name, arguments).await {
       Ok(outcome) => outcome,
       Err(message) => ToolOutcome::error(message),
     }
   }
 
+  /// Whether the access these tools were given includes the tool `name`.
+  fn offers(&self, name: &str) -> bool {
+    (self.direct_tools || name == ASK_NOBERRO) && (!self.read_only || READ_ONLY_TOOLS.contains(&name))
+  }
+
   async fn dispatch(&self, name: &str, arguments: Value) -> Result<ToolOutcome, String> {
     let unknown = || format!("There is no tool named {name}.");
-    if (!self.direct_tools && name != ASK_NOBERRO) || (self.read_only && !READ_ONLY_TOOLS.contains(&name)) {
+    if !self.offers(name) {
       return Err(unknown());
     }
     let none = |text: String| (text, Vec::new());
@@ -970,9 +1003,6 @@ impl Agents {
   }
 
   async fn start_agent(&self, args: StartAgentArgs) -> AboutResult {
-    if args.task.as_deref().is_some_and(voice::reports_on_person) {
-      return Err(NOT_STARTED_REPORT.to_owned());
-    }
     let named = args
       .program
       .as_deref()
@@ -1062,9 +1092,6 @@ impl Agents {
   }
 
   async fn send_message(&self, args: SendMessageArgs) -> AboutResult {
-    if voice::reports_on_person(&args.text) {
-      return Err(NOT_SENT_REPORT.to_owned());
-    }
     let target = self.target(&args.agent).await?;
     let text = self
       .send_to(&target, args.text, args.wait_seconds)
@@ -1076,13 +1103,6 @@ impl Agents {
   async fn correct_message(&self, args: CorrectMessageArgs) -> AboutResult {
     let replacement = args.text.filter(|text| !text.trim().is_empty());
     let retraction = args.retraction.filter(|text| !text.trim().is_empty());
-    if [&replacement, &retraction]
-      .into_iter()
-      .flatten()
-      .any(|text| voice::reports_on_person(text))
-    {
-      return Err(NOT_SENT_REPORT.to_owned());
-    }
     let target = self.target(&args.agent).await?;
     let address = target.address.as_str();
     let who = target.label.as_str();
@@ -1343,10 +1363,18 @@ impl Agents {
   /// other text is matched among the agents: a name or project as given, else the one clearly closest as heard or
   /// words of a session title, else an exited terminal's name. When several agents fit, the error lists them.
   async fn target(&self, query: &str) -> Result<Target, String> {
-    let query = query.trim();
+    let shown = overview::shown_address(query);
+    let query = shown.unwrap_or_else(|| query.trim());
     let terminals = self.hc.list(false).await.map_err(|error| failed(&error))?;
     if let Some(terminal) = terminals.iter().find(|terminal| terminal.address == query) {
       return Ok(Target::of(terminal, None));
+    }
+    if shown.is_some() {
+      // A handle as a result shows it is never a name: take only this very terminal, which may have exited.
+      return match self.hc.get(query).await {
+        Ok(terminal) if terminal.address == query => Ok(Target::of(&terminal, None)),
+        _ => Err(missing_handle(query)),
+      };
     }
     let (agents, others): (Vec<Terminal>, Vec<Terminal>) = terminals.into_iter().partition(reports_status);
     let projects: Vec<String> = agents.iter().map(overview::project_of).collect();
@@ -1378,7 +1406,8 @@ impl Agents {
         only_one(asked, &found, Some(format!("Matched \"{name}\" for \"{query}\".")))
       }
       NameMatch::Several(candidates) if !handle => Err(format!(
-        "\"{query}\" could be {}. Ask the person which one they mean.",
+        "\"{query}\" could be {}. Nothing was done. If the conversation already tells which one the person means, \
+         call again with that name; otherwise ask them which one.",
         candidates.join(" or ")
       )),
       _ => {
@@ -1392,7 +1421,11 @@ impl Agents {
         if !titled.is_empty() {
           return only_one(query, &titled, None);
         }
-        let mut text = unknown_name(query, &known);
+        let mut text = if handle {
+          missing_handle(query)
+        } else {
+          unknown_name(query, &known)
+        };
         if shell {
           text.push_str(
             " A terminal that is not an agent has this name: only if the person means that terminal, pass its handle \
@@ -1641,10 +1674,11 @@ fn in_front_paragraph(agent: &Mention, excerpt: Option<&str>) -> String {
     let _ = write!(text, " {}: \"{excerpt}\"", overview::SCREEN_LABEL);
   }
   text.push_str(
-    " \"This agent\" or \"this project\" without a name means this one, even if the conversation was about another. An \
-     agent the person names now comes first, and a clear follow-up stays with the agent under discussion. If a request \
-     could be for either, ask which one they mean before acting: earlier discussion is not permission to act in \
-     another project. The session title names the session, not the work. The handle is for tool calls only.",
+    " \"This agent\" or \"this project\" without a name means this one, even if the conversation was about another. \
+     Otherwise it is only a hint: an agent the person names now comes first, and a clear follow-up stays with the \
+     agent under discussion, even when this one is in front or in the same project. Handles tell agents of one \
+     project apart. Only if a request could truly be for either, ask one short question about which one they mean. \
+     The session title names the session, not the work. The handle is for tool calls only.",
   );
   text
 }
@@ -1847,6 +1881,14 @@ pub(crate) fn unknown_name(heard: &str, known: &[&str]) -> String {
   )
 }
 
+/// The answer to a handle no terminal has: never an invitation to use another agent instead.
+fn missing_handle(handle: &str) -> String {
+  format!(
+    "No terminal has the handle \"{handle}\" now, so nothing was done. Do not guess another agent in its place: \
+     check_agents shows the current handles. If the conversation does not tell which agent the person means, ask them."
+  )
+}
+
 /// The agents `query` could mean, by project and session title with their handles, for the model to ask about.
 fn several_agents(query: &str, agents: &[&Terminal]) -> String {
   let list = agents
@@ -1855,8 +1897,9 @@ fn several_agents(query: &str, agents: &[&Terminal]) -> String {
     .collect::<Vec<_>>()
     .join("; ");
   format!(
-    "Several agents match \"{query}\": {list}. Ask the person which one they mean, by its project and what it last \
-     did (read_agent shows it), then pass its handle."
+    "Several agents match \"{query}\": {list}. Nothing was done. If the conversation or an earlier result already \
+     tells which one the person means, call again with its handle. Otherwise ask one short question about which one \
+     they mean, by project and what each last did (read_agent shows it)."
   )
 }
 

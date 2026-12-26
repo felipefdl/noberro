@@ -52,7 +52,7 @@ enum Op {
   Reached(usize),
   End,
   Shown,
-  Front(oneshot::Sender<Front>),
+  Front(oneshot::Sender<Option<String>>),
 }
 
 impl HerdrApp {
@@ -106,35 +106,10 @@ impl HerdrApp {
 
   /// What is in front, read through `status` after the calls queued before it (so a peek this module opened is
   /// closed by then when an `end` was queued).
-  pub fn in_front(&self) -> oneshot::Receiver<Front> {
+  pub fn in_front(&self) -> oneshot::Receiver<Option<String>> {
     let (tx, rx) = oneshot::channel();
     let _ = self.ops.send(Op::Front(tx));
     rx
-  }
-}
-
-/// What [`HerdrApp::in_front`] read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Front {
-  /// The handle of the terminal in front. It may be a plain shell rather than an agent.
-  Terminal(String),
-  /// Nothing is in front: the window shows no terminal there, is closed, or `herdr-app` is not installed.
-  Absent,
-  /// The window did not say: it took too long, failed, or answered something unreadable.
-  Unknown,
-}
-
-impl Front {
-  /// What a window's `status` names as in front.
-  fn of(status: &Value) -> Self {
-    let Some(fields) = status.as_object() else {
-      return Self::Unknown;
-    };
-    match fields.get("agent") {
-      None | Some(Value::Null) => Self::Absent,
-      Some(Value::String(handle)) if !handle.trim().is_empty() => Self::Terminal(handle.clone()),
-      Some(_) => Self::Unknown,
-    }
   }
 }
 
@@ -149,7 +124,11 @@ pub async fn agent_in_front(settings: &HerdrAppSettings) -> Option<String> {
 
 /// The `agent` a window's `status` names as in front.
 fn front_agent(status: &Value) -> Option<String> {
-  status.get("agent")?.as_str().map(str::to_owned)
+  status
+    .get("agent")?
+    .as_str()
+    .filter(|handle| !handle.trim().is_empty())
+    .map(str::to_owned)
 }
 
 /// Shows the terminal `address` in the Herdr window of `settings`.
@@ -303,7 +282,7 @@ impl Worker {
       Op::End => self.end().await,
       Op::Shown => self.close_peek().await,
       Op::Front(reply) => {
-        let _ = reply.send(self.cli.front().await);
+        let _ = reply.send(self.cli.status().await.as_ref().and_then(front_agent));
       }
     }
   }
@@ -502,18 +481,6 @@ impl Cli {
   /// The window's status, or `None` when no window answers.
   async fn status(&self) -> Option<Value> {
     self.quiet(self.run(&["status"]).await)
-  }
-
-  /// What the window has in front.
-  async fn front(&self) -> Front {
-    match self.window.status(CALL_TIMEOUT).await {
-      Ok(Some(status)) => Front::of(&status),
-      Ok(None) => Front::Absent,
-      Err(error) => {
-        self.log_failure(&error);
-        Front::Unknown
-      }
-    }
   }
 
   /// Runs app command `command` with `args`; `None` when it failed.

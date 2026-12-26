@@ -2,10 +2,6 @@ use super::*;
 
 const LIGHTS: &str = "home__lights";
 
-fn refused(provider: &FakeProvider, id: &str) -> bool {
-  output(provider, id).starts_with("Not run")
-}
-
 /// A change that first has to find its agent.
 fn set_timer(provider: &FakeProvider, id: &str, agent: &str) {
   call(
@@ -16,51 +12,72 @@ fn set_timer(provider: &FakeProvider, id: &str, agent: &str) {
   );
 }
 
-// MARK: Changes
+// MARK: Calls
 
 #[tokio::test(start_paused = true)]
-async fn a_new_request_replaces_a_change_still_looking_for_its_agent_and_runs_its_own() {
-  for typed in [false, true] {
-    let mut h = harness(Options::default());
+async fn calls_made_before_during_and_after_a_new_request_all_run_once() {
+  const FIRST: &str = "Check web in five minutes and have it run the tests.";
+  const SECOND: &str = "Have api run them too, and turn on the lights.";
+  for (delegated, typed) in [(false, false), (false, true), (true, false), (true, true)] {
+    let case = format!("delegated: {delegated}, typed: {typed}");
+    let mut h = with_send_message(base_config());
     let voice = h.talk().await;
-    user_asks(&voice, "Check web in five minutes.");
-    // This lookup never ends by itself.
-    set_timer(&voice, "lookup", "t-stuck");
+    // The timer is still looking for its agent when the next request comes.
+    h.agents.lock().unwrap().lookup_delay = Duration::from_secs(1);
+    user_asks(&voice, FIRST);
+    if delegated {
+      voice.emit(ProviderEvent::Working(true));
+    }
+    set_timer(&voice, "timer", "web");
+    call(
+      &voice,
+      "web",
+      "send_message",
+      &json!({"agent": "web", "text": "Run the tests."}),
+    );
     settle().await;
     if typed {
-      h.session.send_text("Only turn on the lights.".to_owned()).await;
+      h.session.send_text(SECOND.to_owned()).await;
     } else {
-      user_asks(&voice, "Only turn on the lights.");
+      voice.emit(ProviderEvent::UserSpeechStarted);
     }
-    settle().await;
-    call(&voice, "fresh", LIGHTS, &json!({}));
-    settle().await;
-    assert!(refused(&voice, "lookup"), "typed: {typed}");
-    assert!(output(&voice, "fresh").starts_with("on"), "typed: {typed}");
+    call(&voice, "during", LIGHTS, &json!({}));
+    if !typed {
+      voice.emit(ProviderEvent::UserSpeechStopped);
+      voice.emit(ProviderEvent::UserTranscript(SECOND.to_owned()));
+    }
+    call(&voice, "after", LIGHTS, &json!({}));
+    call(
+      &voice,
+      "api",
+      "send_message",
+      &json!({"agent": "api", "text": "Run the tests."}),
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    for (id, done) in [
+      ("timer", "Timer set for the omp agent in web "),
+      ("web", "Sent."),
+      ("during", "on"),
+      ("after", "on"),
+      ("api", "Sent."),
+    ] {
+      let result = output(&voice, id);
+      assert!(result.starts_with(done), "{case}: {id}: {result}");
+    }
+    let answered = voice
+      .sent()
+      .iter()
+      .filter(|sent| matches!(sent, Sent::Output { .. }))
+      .count();
+    assert_eq!(answered, 5, "{case}: each call is answered once");
+    assert_eq!(lines(&h), [FIRST, SECOND], "{case}");
     h.session.shutdown().await;
   }
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_correction_of_delegated_work_stops_its_changes_before_the_words_arrive_and_frees_the_next_decision() {
-  let mut h = harness(Options::default());
-  let voice = h.talk().await;
-  user_asks(&voice, "Check web in five minutes.");
-  voice.emit(ProviderEvent::Working(true));
-  set_timer(&voice, "lookup", "t-stuck");
-  voice.emit(ProviderEvent::UserSpeechStarted);
-  settle().await;
-  assert!(refused(&voice, "lookup"));
-  voice.emit(ProviderEvent::UserSpeechStopped);
-  voice.emit(ProviderEvent::UserTranscript("No, turn on the lights.".to_owned()));
-  voice.emit(ProviderEvent::BackendResponseStarted);
-  call(&voice, "revised", LIGHTS, &json!({}));
-  settle().await;
-  assert!(output(&voice, "revised").starts_with("on"));
-}
-
-#[tokio::test(start_paused = true)]
-async fn unanswered_speech_stays_in_the_chat_and_neither_holds_nor_refuses_a_change() {
+async fn unanswered_speech_stays_in_the_chat_and_every_call_around_it_runs() {
   for delegated in [false, true] {
     let mut h = harness(Options::default());
     let voice = h.talk().await;
@@ -80,7 +97,10 @@ async fn unanswered_speech_stays_in_the_chat_and_neither_holds_nor_refuses_a_cha
     voice.emit(ProviderEvent::SpeechIgnored);
     call(&voice, "after", LIGHTS, &json!({}));
     settle().await;
-    assert!(!refused(&voice, "lookup"), "delegated: {delegated}");
+    assert!(
+      output(&voice, "lookup").starts_with("Timer set for "),
+      "delegated: {delegated}"
+    );
     assert!(output(&voice, "after").starts_with("on"), "delegated: {delegated}");
     if delegated {
       assert_eq!(h.session.phase(), Phase::Thinking, "the work goes on");

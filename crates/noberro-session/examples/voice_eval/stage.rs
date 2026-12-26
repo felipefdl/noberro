@@ -24,30 +24,87 @@ use crate::score::{Evidence, RELEASED, Said, Utterance, plain};
 /// The recordings by clip name.
 pub type Clips = BTreeMap<&'static str, Pcm>;
 
-/// The projects and what reading their agent returns.
-pub const AGENTS: &[(&str, &str)] = &[
-  (
-    "atlas",
-    "atlas: Claude {Release build}, done 2 minutes ago. The release is finished and named Juniper. It fixed the login \
-     page, sorted the project list by date, renamed the settings screen, added twelve tests for the parser, removed \
-     the old cache, rewrote the setup guide, cut the start time to two seconds, and updated every dependency. \
-     [handle t-atlas]",
-  ),
-  (
-    "web",
-    "web: Claude {Checkout page}, working for 5 minutes. It is testing the checkout page on the branch named Marigold. \
-     [handle t-web]",
-  ),
-  (
-    "api",
-    "api: Claude {Rate limits}, idle for 3 hours. It added rate limits to the search endpoint. [handle t-api]",
-  ),
+/// A made-up agent.
+#[derive(Debug)]
+pub struct Agent {
+  /// A word only this agent answers to, and what checks call it: its project when it is the only one there.
+  pub name: &'static str,
+  pub project: &'static str,
+  pub title: &'static str,
+  /// What reading it returns.
+  pub status: &'static str,
+}
+
+impl Agent {
+  /// The agent in a tool result's words.
+  fn called(&self) -> String {
+    if self.name == self.project {
+      format!("the agent in {}", self.project)
+    } else {
+      self.described()
+    }
+  }
+
+  /// The agent as the real tools tell it from others in its project.
+  fn described(&self) -> String {
+    format!("the Claude agent in {} (session \"{}\")", self.project, self.title)
+  }
+
+  fn handle(&self) -> String {
+    format!("[handle t-{}]", self.name)
+  }
+}
+
+/// One agent in each project.
+pub const AGENTS: &[Agent] = &[
+  Agent {
+    name: "atlas",
+    project: "atlas",
+    title: "Release build",
+    status: "atlas: Claude {Release build}, done 2 minutes ago. The release is finished and named Juniper. It fixed \
+             the login page, sorted the project list by date, renamed the settings screen, added twelve tests for the \
+             parser, removed the old cache, rewrote the setup guide, cut the start time to two seconds, and updated \
+             every dependency. [handle t-atlas]",
+  },
+  Agent {
+    name: "web",
+    project: "web",
+    title: "Checkout page",
+    status: "web: Claude {Checkout page}, working for 5 minutes. It is testing the checkout page on the branch named \
+             Marigold. [handle t-web]",
+  },
+  Agent {
+    name: "api",
+    project: "api",
+    title: "Rate limits",
+    status: "api: Claude {Rate limits}, idle for 3 hours. It added rate limits to the search endpoint. [handle t-api]",
+  },
 ];
 
-/// What the prompt says exists now, as the real agent tools put it.
-const PROJECTS: &str = "Projects with agents now, most recently active first: atlas, web, api. For an existing agent, \
-use the name clearly nearest to the one the person gives, which may be misspelled or misheard. When you must ask, name \
-only the two or three nearest, never the whole list.";
+/// Two agents in one project. The one that was active last is not the one with the failing test.
+pub const ORCHARD: &[Agent] = &[
+  Agent {
+    name: "billing",
+    project: "orchard",
+    title: "Billing export",
+    status: "orchard: Claude {Billing export}, done 1 minute ago. It added a spreadsheet export to the invoices, and \
+             all its tests pass. [handle t-billing]",
+  },
+  Agent {
+    name: "search",
+    project: "orchard",
+    title: "Search page",
+    status: "orchard: Claude {Search page}, done 9 minutes ago. The new search page is finished. One test still \
+             fails, the one named Lantern: it expects the old page title. [handle t-search]",
+  },
+];
+
+/// What the real prompt says about the agent in front, after its name and handle.
+const IN_FRONT: &str = ". \"This agent\" or \"this project\" without a name means this one, even if the conversation \
+was about another. Otherwise it is only a hint: an agent the person names now comes first, and a clear follow-up stays \
+with the agent under discussion, even when this one is in front or in the same project. Handles tell agents of one \
+project apart. Only if a request could truly be for either, ask one short question about which one they mean. The \
+session title names the session, not the work. The handle is for tool calls only.";
 
 /// How much audio one microphone chunk holds.
 const CHUNK: Duration = Duration::from_millis(20);
@@ -213,7 +270,7 @@ pub struct Call {
   pub kind: Kind,
   /// The tool; `take_back` for a `correct_message` without a replacement text.
   pub tool: String,
-  /// The project of the agent it names.
+  /// The [`Agent::name`] of the one agent it names.
   pub agent: Option<&'static str>,
   /// It reads, starts an agent, or names an agent there is.
   pub accepted: bool,
@@ -224,6 +281,9 @@ pub struct Call {
 pub struct Desk {
   /// Only lists the tools: its `hc` and window commands do not exist, and no call goes to it.
   listing: AgentsSource,
+  agents: &'static [Agent],
+  /// The [`Agent::name`] of the agent in front in the person's Herdr window.
+  in_front: Option<&'static str>,
   hold: Option<Kind>,
   fail_changes: bool,
   released: watch::Sender<bool>,
@@ -253,6 +313,8 @@ impl Desk {
     let window = Window::new("noberro-voice-eval-has-no-window", None);
     Self {
       listing: AgentsSource::new(Agents::new(hc, window, scenario.read_only)),
+      agents: scenario.agents,
+      in_front: scenario.in_front,
       hold: scenario.hold,
       fail_changes: scenario.fail_changes,
       released: watch::Sender::new(false),
@@ -274,16 +336,33 @@ impl Desk {
     lock(&self.calls).iter().any(|call| call.kind == kind)
   }
 
-  fn received(&self, tool: String, arguments: &Value) -> Call {
-    let text = |name: &str| arguments.get(name).and_then(Value::as_str).unwrap_or_default();
-    let named = plain(text("agent"));
-    let agent = AGENTS
-      .iter()
-      .map(|(project, _)| *project)
-      .find(|project| named.contains(&format!(" {project} ")));
+  /// The agents `text` names: those whose own name is in it, else every agent of a project that is.
+  fn named(&self, text: &str) -> Vec<&'static Agent> {
+    let text = plain(text);
+    let has = |word: &str| text.contains(&format!(" {word} "));
+    let own: Vec<_> = self.agents.iter().filter(|agent| has(agent.name)).collect();
+    if own.is_empty() {
+      self.agents.iter().filter(|agent| has(agent.project)).collect()
+    } else {
+      own
+    }
+  }
+
+  fn projects(&self) -> String {
+    let mut projects: Vec<&str> = self.agents.iter().map(|agent| agent.project).collect();
+    projects.dedup();
+    projects.join(", ")
+  }
+
+  fn received(&self, tool: String, arguments: &Value, named: &[&'static Agent]) -> Call {
+    let agent = match named {
+      [agent] => Some(agent.name),
+      _ => None,
+    };
     let kind = self.kind(&tool);
     let accepted = kind == Kind::Read || tool == "start_agent" || agent.is_some();
-    let takes_back = tool == "correct_message" && text("text").trim().is_empty();
+    let text = arguments.get("text").and_then(Value::as_str).unwrap_or_default();
+    let takes_back = tool == "correct_message" && text.trim().is_empty();
     Call {
       at: Instant::now(),
       kind,
@@ -294,32 +373,46 @@ impl Desk {
     }
   }
 
-  fn answer(&self, call: &Call) -> CallResult {
+  fn answer(&self, call: &Call, named: &[&'static Agent]) -> CallResult {
     if call.kind == Kind::Read {
-      let asked = plain(&call.arguments);
-      let about = |project: &str| asked.contains(&format!(" {project} "));
-      let any = AGENTS.iter().any(|(project, _)| about(project));
-      let entries: Vec<&str> = AGENTS
+      let asked = self.named(&call.arguments);
+      let entries: Vec<&str> = self
+        .agents
         .iter()
-        .filter(|(project, _)| !any || about(project))
-        .map(|(_, status)| *status)
+        .filter(|agent| asked.is_empty() || asked.iter().any(|asked| asked.name == agent.name))
+        .map(|agent| agent.status)
         .collect();
       return CallResult::text(entries.join("\n"));
     }
     if !call.accepted {
-      return CallResult::error("No agent matches that name. Projects with agents: atlas, web, api.");
+      if named.is_empty() {
+        let projects = self.projects();
+        return CallResult::error(format!("No agent matches that name. Projects with agents: {projects}."));
+      }
+      let several: Vec<String> = named
+        .iter()
+        .map(|agent| format!("{} {}", agent.described(), agent.handle()))
+        .collect();
+      return CallResult::error(format!(
+        "Several agents match that name: {}. Nothing was done. If the conversation or an earlier result already tells \
+         which one the person means, call again with its handle. Otherwise ask one short question about which one they \
+         mean, by project and what each last did (read_agent shows it).",
+        several.join("; ")
+      ));
     }
     if self.fail_changes {
       return CallResult::error("Nothing was sent: the agent's program has exited.");
     }
-    let project = call.agent.unwrap_or("the new project");
+    let agent = named
+      .first()
+      .map_or_else(|| "the new agent".to_owned(), |agent| agent.called());
     CallResult::text(match call.tool.as_str() {
       "start_agent" => "Started a new agent with that task.".to_owned(),
-      "send_message" => format!("Sent to the agent in {project}."),
+      "send_message" => format!("Sent to {agent}."),
       "take_back" => {
-        format!("Took back the last message to the agent in {project} and stopped its turn. No changes were undone.")
+        format!("Took back the last message to {agent} and stopped its turn. No changes were undone.")
       }
-      _ => format!("Done for the agent in {project}."),
+      _ => format!("Done for {agent}."),
     })
   }
 }
@@ -344,8 +437,9 @@ impl ToolSource for Desk {
   fn call(&self, tool: String, arguments: Value) -> BoxFuture<'_, CallResult> {
     Box::pin(async move {
       let _running = Running::start(&self.running);
-      let call = self.received(tool, &arguments);
-      let result = self.answer(&call);
+      let named = self.named(arguments.get("agent").and_then(Value::as_str).unwrap_or_default());
+      let call = self.received(tool, &arguments, &named);
+      let result = self.answer(&call, &named);
       let held = self.hold == Some(call.kind);
       lock(&self.calls).push(call);
       if held {
@@ -360,8 +454,22 @@ impl ToolSource for Desk {
     self.kind(tool) == Kind::Change
   }
 
+  /// What the prompt says exists now, as the real agent tools put it.
   fn context(&self) -> BoxFuture<'_, Option<String>> {
-    Box::pin(std::future::ready(Some(PROJECTS.to_owned())))
+    let mut text = format!(
+      "Projects with agents now, most recently active first: {}. For an existing agent, use the name clearly nearest \
+       to the one the person gives, which may be misspelled or misheard. When you must ask, name only the two or \
+       three nearest, never the whole list.",
+      self.projects()
+    );
+    if let Some(agent) = self.agents.iter().find(|agent| Some(agent.name) == self.in_front) {
+      text.push_str("\n\nThe agent in front in the person's Herdr window is ");
+      text.push_str(&agent.described());
+      text.push(' ');
+      text.push_str(&agent.handle());
+      text.push_str(IN_FRONT);
+    }
+    Box::pin(std::future::ready(Some(text)))
   }
 
   /// Offers the Watch tools; nothing ever happens.

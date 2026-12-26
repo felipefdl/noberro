@@ -107,8 +107,7 @@ fn terminal_tools() -> Vec<ToolDef> {
     paths, code, and commands (including their arguments) exactly as given. Write it in \
     the person's own voice, as if they typed it themselves: a direct request, never a report of what the person \
     asked or wants, and never a mention of the person in the third person or of yourself. Not \"The user wants the \
-    tests fixed.\" but \"Fix the tests.\" or \"I want the tests fixed.\" A task that reports on the person is refused \
-    and nothing starts.",
+    tests fixed.\" but \"Fix the tests.\" or \"I want the tests fixed.\"",
       input_schema: input_schema::<StartAgentArgs>(),
       output_schema: None,
       read_only: false,
@@ -126,10 +125,10 @@ fn terminal_tools() -> Vec<ToolDef> {
     Send their own words only when the agent's conversation is in their language or they ask for their exact wording. \
     Write it in the person's own voice, as if they typed it themselves: a direct request or question, never a report \
     of what the person asked or wants, and never a mention of the person in the third person or of yourself. Not \
-    \"The user wants the tests fixed.\" but \"Fix the tests.\" or \"I want the tests fixed.\" A text that reports on \
-    the person is refused and nothing is sent. Send only what the agent does not already have: to accept, reject, \
+    \"The user wants the tests fixed.\" but \"Fix the tests.\" or \"I want the tests fixed.\" \
+    Send only what the agent does not already have: to accept, reject, \
     or pick something it proposed, reply in a few words rather than describing it back, and spell out only what is \
-    new from the person. Keep numbers, units, names, and paths as the person gave them, adding none. Refused too \
+    new from the person. Keep numbers, units, names, and paths as the person gave them, adding none. Refused \
     while the agent is blocked on a question or permission prompt. With wait_seconds, also wait for the agent to \
     finish the turn and return its status and the end of its screen; without it, the call returns at once and \
     wait_agent waits later.",

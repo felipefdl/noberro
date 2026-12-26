@@ -85,7 +85,6 @@ pub(super) fn format_for(instructions: &str) -> Option<Value> {
       json!({"summary": {"type": "string"}, "rearm": {"type": "boolean"}}),
     ),
     prompts::UNKEPT_PROMISE_JUDGE => ("backend_needed", json!({"needed": {"type": "boolean"}})),
-    prompts::SCREEN_REVIEW => ("screen_review", json!({"allowed": {"type": "boolean"}})),
     _ => return None,
   };
   // Strict formats require every property to be listed.
@@ -217,7 +216,6 @@ mod tests {
       (prompts::NOTIFICATION_INSTRUCTIONS, vec!["digest", "kind", "summary"]),
       (prompts::TIMER_INSTRUCTIONS, vec!["rearm", "summary"]),
       (prompts::UNKEPT_PROMISE_JUDGE, vec!["needed"]),
-      (prompts::SCREEN_REVIEW, vec!["allowed"]),
     ] {
       let text = format_for(instructions).unwrap();
       let format = &text["format"];
