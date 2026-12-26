@@ -2,6 +2,20 @@
 
 What changed in each release of Noberro, newest first, written for the people who use it. Each release has a `## <version> - <YYYY-MM-DD>` heading, then one `- ` line for each change. A change may start with a short `**title.**` in bold; the rest is plain text. A release's section opens its notes on GitHub.
 
+## 0.11.0 - 2026-12-25
+
+- **Grok ignores side conversations more reliably.** Before Grok speaks or acts, Noberro checks whether you were talking to it. Talk to someone else in the room and nothing is said, done or added to Chat. The check sends the transcript and short excerpts of the last exchange to xAI's text model, which can add a small charge.
+- **Say "wait, don't" while Noberro is working.** Pending actions hold until it knows whether you were correcting it. If it can't tell, it doesn't act and asks you to say it again.
+- **Hear the actual result.** When an agent you're working with replies, Noberro explains what it found, what's still open and which option it recommends. News about other agents stays short.
+- **Noberro is up to date when you start talking.** It checks active agents about every two minutes, even with notifications off, and summarizes only what changed. Summaries use your provider's text model and can incur charges.
+- **Review your saved instructions.** **Settings > Instructions > Conversation** now adds your preferences to Noberro's built-in rules instead of replacing them. If you edited a copy of the old built-in prompt, it's kept for review but not used. Replace it with just your preferences.
+- **Review connectors that use Voice provider.** **All tools** no longer gives the provider access. In **Settings > Connectors**, turn on each tool it may run by itself. Tools that can change things ask you to confirm.
+- Looking at your screen no longer allows Noberro to send the picture. Ask it to share the screen with an agent.
+- If you switch agents in Herdr and a request could mean either one, Noberro asks which you meant.
+- Timed checks repeat only when you ask them to.
+- For Grok, Portuguese and Spanish need a region in **Language**, such as `pt-BR` or `es-MX`. Settings tells you when a code isn't supported.
+- Noberro no longer repeats a connector action when it can't tell whether the first one went through.
+
 ## 0.10.0 - 2026-12-25
 
 - **Fewer replies to side conversations.** Noberro asks both voice providers to ignore speech meant for someone else and keep listening when unsure. You can still ask a follow-up without saying Noberro's name.
