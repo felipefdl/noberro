@@ -2,6 +2,13 @@
 
 What changed in each release of Noberro, newest first, written for the people who use it. Each release has a `## <version> - <YYYY-MM-DD>` heading, then one `- ` line for each change. A change may start with a short `**title.**` in bold; the rest is plain text. A release's section opens its notes on GitHub.
 
+## 0.11.5 - 2026-12-26
+
+- **Follow up without repeating the agent's name.** A clear follow-up goes to the agent you were discussing, even if another one is in front. If it isn't clear which agent you mean, Noberro asks. When you do give a name, it doesn't have to match exactly.
+- **Messages go out sooner.** Voice and Chat no longer wait for window or wording checks before sending work to an agent.
+- **Speaking again stops the reply, not the action.** Noberro stops talking when you interrupt, but it no longer automatically holds or cancels a pending action. If you change your mind, say what to correct.
+- **Screen requests no longer get a second review.** The model you're talking to decides whether you asked it to look at or share your screen. Asking it to look is not a request to share. Your screen setting and macOS permission still apply.
+
 ## 0.11.4 - 2026-12-26
 
 - **Noberro no longer tries to ignore other people.** The check that decided whether you were talking to Noberro is gone. It slowed replies and could lose your request, leaving the panel on **Thinking** with no answer.
