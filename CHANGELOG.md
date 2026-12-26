@@ -2,6 +2,13 @@
 
 What changed in each release of Noberro, newest first, written for the people who use it. Each release has a `## <version> - <YYYY-MM-DD>` heading, then one `- ` line for each change. A change may start with a short `**title.**` in bold; the rest is plain text. A release's section opens its notes on GitHub.
 
+## 0.11.4 - 2026-12-26
+
+- **Noberro no longer tries to ignore other people.** The check that decided whether you were talking to Noberro is gone. It slowed replies and could lose your request, leaving the panel on **Thinking** with no answer.
+- **Mute when you talk to someone else.** Noberro takes whatever the microphone hears as meant for it. Other people's speech can get an answer or start an action.
+- **Everything heard appears in Chat.** If the voice model misses something you said, your words are still there and Noberro remembers them.
+- Grok's replies and actions start as soon as they're ready, without waiting for the transcript of what you said.
+
 ## 0.11.3 - 2026-12-25
 
 - **Interrupt Grok as soon as you speak.** Noberro stops playback when it detects speech instead of waiting to decide who you're talking to. A nearby conversation can also cut off an answer.
