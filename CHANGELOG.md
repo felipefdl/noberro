@@ -2,6 +2,10 @@
 
 What changed in each release of Noberro, newest first, written for the people who use it. Each release has a `## <version> - <YYYY-MM-DD>` heading, then one `- ` line for each change. A change may start with a short `**title.**` in bold; the rest is plain text. A release's section opens its notes on GitHub.
 
+## 0.11.1 - 2026-12-25
+
+- **Steadier Tailcat connections.** Chat and voice requests over Tailcat no longer stall at the end when a closing packet is lost. When your iPhone and Mac connect through a relay, large transfers are paced so fewer packets are lost. Top speed on fast relays can be lower. Update Noberro on both your Mac and iPhone to get the full fix.
+
 ## 0.11.0 - 2026-12-25
 
 - **Grok ignores side conversations more reliably.** Before Grok speaks or acts, Noberro checks whether you were talking to it. Talk to someone else in the room and nothing is said, done or added to Chat. The check sends the transcript and short excerpts of the last exchange to xAI's text model, which can add a small charge.
