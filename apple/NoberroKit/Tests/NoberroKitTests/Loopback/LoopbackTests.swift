@@ -171,7 +171,8 @@ struct LoopbackTests {
     let conversation = Conversation(transport: transport, audio: ScriptedAudio())
     conversation.start(.brief, with: link)
     try await eventually("the tone") { transport.audioSamples == 24_000 }
-    #expect(transport.messages.contains(.phase(.speaking)))
+    // Audio and messages travel separately, in either order.
+    try await eventually("the speaking phase") { transport.messages.contains(.phase(.speaking)) }
     try await eventually("listening") { conversation.state == .active(.listening) }
   }
 
