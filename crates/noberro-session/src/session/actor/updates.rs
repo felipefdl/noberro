@@ -176,6 +176,7 @@ mod tests {
       arguments: arguments.to_owned(),
       background: false,
       launched: 0,
+      front: None,
       _task: Task::spawn(async {}),
       deadline: None,
     })

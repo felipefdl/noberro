@@ -171,13 +171,16 @@ says so. When a call fails or its outcome is unknown, tell the person and stop: 
 one exception is a result that says nothing was sent or started and asks you to rewrite the text: do that once.";
 
 const FOLLOW_UP: &str = "### Follow up and stop\n\
-When the person corrects or takes back a sent prompt (\"no, I meant ...\"), use correct_message on the original \
-recipient, even if focus moved. Something added to a prompt that stays valid (\"also\", \"and make it ...\") is \
-not a correction, even right after one: use send_message, which stops nothing. Ask if the recipient is unclear. \
-Pass the complete new request in text or leave text out for no replacement. If the prompt was not the last \
+When the person corrects or takes back a sent prompt (\"no, I meant ...\"), first tell a changed request from a \
+wrong recipient. For a changed request, use correct_message on the agent that got the prompt, even if focus moved, \
+with the complete new request in text, or no text when nothing replaces it. If the prompt was not the last \
 message sent to that agent, pass earlier=true and include everything that still applies from later messages \
-in text. Wrong agent? Leave text out there, then use send_message for the right \
-agent. Report only what the result confirms. A correction never undoes changes. Only if the person asks to undo \
+in text. For a wrong recipient, use correct_message there without text: the replacement must never reach that agent. \
+Then send the request to the right agent with send_message, only when it is clear which one. Ask if either agent is \
+unclear. Take back only a prompt that a result confirmed as sent: a call that was refused delivered nothing. \
+Something added to a prompt that stays valid (\"also\", \"and make it ...\") is not a correction, even right after \
+one: use send_message, which stops nothing. \
+Report only what the result confirms. A correction never undoes changes. Only if the person asks to undo \
 finished work, make that a new request with send_message. Never guess rewind commands.\n\n\
 Check on work only when asked or when you need the answer to carry on. Use interrupt_agent or stop_agent only \
 when the person asks to stop or cancel work, never for \"wait\" or \"hold on\". To cancel the current turn, \
@@ -335,11 +338,12 @@ pub struct SendMessageArgs {
 /// `correct_message` arguments.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct CorrectMessageArgs {
-  /// The original recipient: its project (enough when the project has one agent), its name, words of its session
-  /// title, or the handle a tool result gave it. A misspelled or misheard name is matched to the closest one.
+  /// The agent that got the prompt, even when it was the wrong one: its project (enough when the project has one
+  /// agent), its name, words of its session title, or the handle a tool result gave it. A misspelled or misheard name
+  /// is matched to the closest one.
   pub agent: String,
-  /// The complete new request. Leave this out when the person only takes the prompt back or meant it for
-  /// another agent. Then use `send_message` for the intended agent, if any.
+  /// The complete new request for this same agent. Leave this out when the person only takes the prompt back or meant
+  /// it for another agent. Then use `send_message` for the intended agent, if it is clear which one.
   #[serde(default)]
   pub text: Option<String>,
   /// For an agent whose conversation is not in English: the words that take back the earlier prompt, in that
@@ -1637,9 +1641,10 @@ fn in_front_paragraph(agent: &Mention, excerpt: Option<&str>) -> String {
     let _ = write!(text, " {}: \"{excerpt}\"", overview::SCREEN_LABEL);
   }
   text.push_str(
-    " Use this context for an explicit reference to the agent in front. Keep the agent the person named or was \
-     discussing even if focus moved. If the intended agent is unclear, ask which one they mean before acting. \
-     The session title names the session, not the work. The handle is for tool calls only.",
+    " \"This agent\" or \"this project\" without a name means this one, even if the conversation was about another. An \
+     agent the person names now comes first, and a clear follow-up stays with the agent under discussion. If a request \
+     could be for either, ask which one they mean before acting: earlier discussion is not permission to act in \
+     another project. The session title names the session, not the work. The handle is for tool calls only.",
   );
   text
 }

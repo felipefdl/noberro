@@ -144,9 +144,10 @@ fn terminal_tools() -> Vec<ToolDef> {
       name: "correct_message",
       summary: Some("take back or replace a sent prompt."),
       description: "Take back or replace a prompt the person already sent. Not for adding to a prompt that stays \
-    valid (\"also\", \"and make it ...\"): use send_message. Pass the complete new request in text \
-    or leave text out for no replacement. Wrong agent? Leave text out there, then use send_message for the right \
-    agent. If the prompt was not the last message sent to that agent, pass earlier=true and include everything \
+    valid (\"also\", \"and make it ...\"): use send_message. For a changed request, pass the complete new request in \
+    text, or leave text out for no replacement. If the wrong agent got the prompt, leave text out: the replacement \
+    must never reach that agent. When it is clear which agent is right, send the request there with send_message. \
+    If the prompt was not the last message sent to that agent, pass earlier=true and include everything \
     that still applies from later messages in text. This removes the last message if queued, then stops the \
     running turn. For a correction to the last message, removing it from the queue leaves the running turn \
     alone. With no queue, either mode stops a running turn. The tool refuses if it cannot identify the queued message. \

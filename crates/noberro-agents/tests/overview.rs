@@ -936,7 +936,8 @@ async fn the_known_names_add_the_agent_in_front_in_the_herdr_window() {
   );
   assert!(paragraph.contains("a draft the person typed"), "{paragraph}");
   assert!(
-    paragraph.contains("Keep the agent the person named or was discussing")
+    paragraph.contains("\"This agent\" or \"this project\" without a name means this one")
+      && paragraph.contains("a clear follow-up stays with the agent under discussion")
       && paragraph.contains("ask which one they mean before acting")
       && paragraph.contains("The handle is for tool calls only."),
     "{paragraph}"

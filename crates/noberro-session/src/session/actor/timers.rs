@@ -243,6 +243,7 @@ impl Actor {
         arguments,
         background: false,
         launched: self.background.now(),
+        front: None,
         _task: task,
         deadline: None,
       },
@@ -323,8 +324,10 @@ impl Actor {
     {
       return CallResult::error("A later timer request for this agent superseded this one.");
     }
-    if let Some(front) = self.turns.front_moved.take_if(|front| front.address != agent.address) {
-      return CallResult::text(prompts::other_agent_call(&front, &agent));
+    if self.turns.front_moved
+      && let Some(front) = self.turns.front.agent().filter(|front| front.address != agent.address)
+    {
+      return CallResult::text(prompts::other_agent_call(front, &agent));
     }
     let address = agent.address.clone();
     let output = if let Some(schedule) = schedule {

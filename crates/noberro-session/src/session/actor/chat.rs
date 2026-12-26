@@ -78,7 +78,7 @@ impl Actor {
     self.history.status(true, None);
     self.sync_herdr_app();
     self.new_turn();
-    self.turns.front_moved = None;
+    self.turns.front_moved = false;
     if self.turns.front_told.is_none() {
       // As voice opens: the prompt names the agent in front, and nobody just moved.
       self.check_front(true);
@@ -157,6 +157,8 @@ impl Actor {
     self.forwarder = None;
     self.tools.clear();
     self.turns.front_check = None;
+    self.turns.front_again = false;
+    self.turns.awaiting_front.clear();
     self.turns.held_texts.clear();
     let answer = self.close_open_line();
     if let Some(provider) = self.provider.take() {
@@ -191,7 +193,7 @@ impl Actor {
       Voice::Resume(provider) => {
         self.provider = Some(provider.clone());
         // The typed turn took the news of a move, and its prompt named the agent in front.
-        self.turns.front_moved = None;
+        self.turns.front_moved = false;
         self.drop_front_note();
         self.turns.assistant_turn_open = false;
         self.turns.assistant_spoke = false;

@@ -408,6 +408,8 @@ struct Agents {
   screens: HashMap<String, Option<String>>,
   /// How long reading a screen takes.
   read_delay: Duration,
+  /// More lookups that resolve: a terminal name, or a project as heard. Matched exactly.
+  lookups: HashMap<String, Mention>,
 }
 
 impl ToolSource for FakeSource {
@@ -540,10 +542,24 @@ impl ToolSource for FakeSource {
     })
   }
 
-  /// The agents source knows one working agent per project of `KNOWN`, by project or handle.
+  /// The agents source knows one working agent per project of `KNOWN`, by project or handle, and what a test adds to
+  /// [`Agents::lookups`]. `t-scratch` is a plain shell, which resolves with no state; `t-stuck` never resolves.
   fn resolve(&self, agent: String) -> Option<BoxFuture<'_, Result<Mention, String>>> {
     (self.key == "agents").then(|| -> BoxFuture<'_, Result<Mention, String>> {
       Box::pin(async move {
+        let added = self.agents.lock().unwrap().lookups.get(&agent).cloned();
+        if let Some(found) = added {
+          return Ok(found);
+        }
+        if agent == "t-scratch" {
+          return Ok(Mention {
+            state: String::new(),
+            ..mention("scratch")
+          });
+        }
+        if agent == "t-stuck" {
+          return std::future::pending().await;
+        }
         let project = agent.strip_prefix("t-").unwrap_or(&agent);
         if KNOWN.contains(&project) {
           Ok(Mention {
@@ -4426,6 +4442,7 @@ fn mention(project: &str) -> Mention {
 #[cfg(unix)]
 mod herdr_window {
   use noberro_session::config::HerdrAppSettings;
+  use noberro_session::provider::SpeechCheck;
 
   use super::*;
 
@@ -4602,6 +4619,11 @@ mod herdr_window {
           name: "send_message",
           delay: Duration::ZERO,
           output: "Sent.",
+        },
+        FakeTool {
+          name: "correct_message",
+          delay: Duration::ZERO,
+          output: "Corrected.",
         },
       ],
       ..Options::default()
@@ -5044,7 +5066,7 @@ mod herdr_window {
     let window = FakeWindow::new();
     window.front("t-web");
     let (mut h, _device) = window_harness(&window, false);
-    h.session.chat("What did it find?".to_owned()).await.unwrap();
+    h.session.chat("Tell api to go ahead.".to_owned()).await.unwrap();
     let first = h.providers.chat();
     eventually("the typed text", || !texts(&first).is_empty()).await;
     assert_eq!(contexts(&first), Vec::<String>::new(), "nobody moved");
@@ -5187,7 +5209,31 @@ mod herdr_window {
   }
 
   fn ran(output: &str) -> bool {
-    output.starts_with("Sent.") || output.starts_with("Its screen.")
+    ["Sent.", "Corrected.", "Its screen."]
+      .iter()
+      .any(|done| output.starts_with(done))
+  }
+
+  /// The model makes a change; returns whether it ran. One that did not run must say so.
+  async fn attempt(h: &mut Harness, provider: &FakeProvider, id: &str, name: &str, arguments: Value) -> bool {
+    let output = call_as(h, provider, id, name, arguments).await;
+    let ran = ran(&output);
+    assert!(ran || output.starts_with("Not run"), "{id}: {output}");
+    ran
+  }
+
+  async fn send(h: &mut Harness, provider: &FakeProvider, id: &str, agent: &str) -> bool {
+    let arguments = json!({"agent": agent, "text": "Run the tests.", "about": [agent]});
+    attempt(h, provider, id, "send_message", arguments).await
+  }
+
+  /// Replaces the message sent to `agent` with `text`, or only takes it back.
+  async fn correct(h: &mut Harness, provider: &FakeProvider, id: &str, agent: &str, text: Option<&str>) -> bool {
+    let mut arguments = json!({"agent": agent, "about": [agent]});
+    if let Some(text) = text {
+      arguments["text"] = json!(text);
+    }
+    attempt(h, provider, id, "correct_message", arguments).await
   }
 
   #[tokio::test]
@@ -5294,32 +5340,284 @@ mod herdr_window {
   }
 
   #[tokio::test]
-  async fn a_call_in_the_next_turn_or_without_a_change_of_front_runs() {
-    let window = FakeWindow::new();
-    let (mut h, provider) = api_put_in_front(&window).await;
-    speak(&window, &provider).await;
-    let next = call_as(
-      &mut h,
-      &provider,
-      "s1",
-      "send_message",
-      json!({"agent": "web", "text": "Go."}),
-    )
-    .await;
-    assert!(ran(&next), "a new turn with no new change of front: {next}");
-
+  async fn the_last_project_discussed_does_not_receive_what_was_asked_of_this_agent() {
     let window = FakeWindow::new();
     let (mut h, _device, provider) = opened_with_web_in_front(&window, false).await;
     speak(&window, &provider).await;
-    let call = call_as(
-      &mut h,
+    provider.emit(ProviderEvent::UserTranscript("How is api doing?".to_owned()));
+    assistant_says(&provider, "The api agent finished its review.");
+
+    // The call follows the words at once, before the window can say which agent is in front.
+    user_asks(&provider, "Tell this agent to run the tests for this project.");
+    assert!(!send(&mut h, &provider, "first", "api").await, "web is in front");
+    assert!(!send(&mut h, &provider, "again", "api").await, "a retry is no answer");
+    assert!(
+      !send(&mut h, &provider, "switched", "web").await,
+      "neither is another recipient"
+    );
+
+    window.front("t-api");
+    user_asks(&provider, "No, that was the wrong project. Only run the unit tests.");
+    let replaced = correct(&mut h, &provider, "replaced", "api", Some("Run the unit tests.")).await;
+    assert!(!replaced, "nothing was delivered to api");
+
+    user_asks(&provider, "Tell web to run the tests.");
+    assert!(
+      send(&mut h, &provider, "named", "web").await,
+      "a name wins over the agent in front"
+    );
+  }
+
+  #[tokio::test]
+  async fn a_typed_request_for_this_agent_is_not_sent_to_another_one() {
+    let window = FakeWindow::new();
+    window.front("t-web");
+    let (mut h, _device) = window_harness(&window, false);
+    let mut view = h.session.chat_state();
+    h.session
+      .chat("Have this agent run the tests.".to_owned())
+      .await
+      .unwrap();
+    let first = h.providers.chat();
+    eventually("the typed text", || !texts(&first).is_empty()).await;
+    assert!(!send(&mut h, &first, "unnamed", "api").await, "web is in front");
+    assistant_says(&first, "Do you mean web or api?");
+    view.wait_for(|state| !state.busy).await.unwrap();
+
+    h.session.chat("I mean api.".to_owned()).await.unwrap();
+    let second = h.providers.chat();
+    eventually("the typed text", || !texts(&second).is_empty()).await;
+    assert!(send(&mut h, &second, "named", "api").await, "the answer names it");
+  }
+
+  #[tokio::test]
+  async fn a_send_right_after_a_move_waits_to_learn_which_agent_is_in_front() {
+    for (agent, runs) in [("web", false), ("api", true)] {
+      let window = FakeWindow::new();
+      let (mut h, _device, provider) = opened_with_web_in_front(&window, false).await;
+      window.front("t-api");
+      user_asks(&provider, "Have this agent run the tests.");
+      assert_eq!(send(&mut h, &provider, "s1", agent).await, runs, "{agent}");
+    }
+  }
+
+  type WindowCase = (&'static str, fn(&FakeWindow));
+
+  #[tokio::test]
+  async fn a_failed_front_read_does_not_authorize_the_previous_agent() {
+    let failures: [WindowCase; 3] = [
+      ("the status times out", |window| window.set("slow")),
+      ("the lookup times out", |window| window.front("t-stuck")),
+      ("the lookup fails", |window| window.front("t-gone")),
+    ];
+    for (failure, fail) in failures {
+      let window = FakeWindow::new();
+      let (mut h, _device, provider) = opened_with_web_in_front(&window, false).await;
+      user_asks(&provider, "Have this agent run the tests.");
+      assert!(send(&mut h, &provider, "first", "web").await, "{failure}");
+      fail(&window);
+      user_asks(&provider, "Have this agent check the logs.");
+      assert!(!send(&mut h, &provider, "stale", "web").await, "{failure}");
+      user_asks(&provider, "Tell api to check the logs.");
+      assert!(send(&mut h, &provider, "named", "api").await, "{failure}");
+    }
+  }
+
+  #[tokio::test]
+  async fn with_no_agent_in_front_an_unnamed_follow_up_reaches_only_the_current_agent() {
+    let absences: [WindowCase; 4] = [
+      ("closed window", |window| window.set("closed")),
+      ("missing program", |window| {
+        std::fs::remove_file(window.dir.path().join("herdr-app")).unwrap();
+      }),
+      ("no active agent", |window| window.front("")),
+      ("plain shell", |window| window.front("t-scratch")),
+    ];
+    for (absence, leave) in absences {
+      let window = FakeWindow::new();
+      let (mut h, _device, provider) = opened_with_web_in_front(&window, false).await;
+      user_asks(&provider, "Have this agent run the tests.");
+      assert!(send(&mut h, &provider, "first", "web").await, "{absence}");
+      leave(&window);
+      user_asks(&provider, "Have it run them again.");
+      assert!(send(&mut h, &provider, "follow-up", "web").await, "{absence}");
+      let sent = output(&provider, "follow-up");
+      assert!(sent.contains(r#""agent":"t-web""#), "{absence}: {sent}");
+      user_asks(&provider, "Have it run them once more.");
+      assert!(!send(&mut h, &provider, "unrelated", "api").await, "{absence}");
+    }
+  }
+
+  #[tokio::test]
+  async fn the_current_agent_does_not_win_over_another_one_in_front() {
+    let window = FakeWindow::new();
+    let (mut h, _device, provider) = opened_with_web_in_front(&window, false).await;
+    user_asks(&provider, "Have this agent run the tests.");
+    assert!(send(&mut h, &provider, "first", "web").await);
+    window.front("t-api");
+    user_asks(&provider, "Have it run them again.");
+    assert!(!send(&mut h, &provider, "follow-up", "web").await, "api is in front");
+  }
+
+  /// Two agents whose project is not what the person calls them: `server-rs`, heard as "server rs", and the terminal
+  /// named `builder` in the project `tools`.
+  fn add_lookups(h: &Harness) {
+    let working = |project: &str| Mention {
+      state: "working".to_owned(),
+      ..mention(project)
+    };
+    h.agents.lock().unwrap().lookups.extend([
+      ("server rs".to_owned(), working("server-rs")),
+      ("builder".to_owned(), working("tools")),
+    ]);
+  }
+
+  /// Sends to the agent the model looks up as `lookup`; returns the output.
+  async fn send_by_lookup(h: &mut Harness, provider: &FakeProvider, id: &str, lookup: &str) -> String {
+    let arguments = json!({"agent": lookup, "text": "Run the tests."});
+    call_as(h, provider, id, "send_message", arguments).await
+  }
+
+  #[tokio::test]
+  async fn a_spoken_variant_or_terminal_name_the_person_said_reaches_its_own_terminal() {
+    for (words, lookup, pinned) in [
+      (
+        "Ask Server RS to run the tests.",
+        "server rs",
+        r#""agent":"t-server-rs""#,
+      ),
+      ("Tell builder to run the tests.", "builder", r#""agent":"t-tools""#),
+    ] {
+      let window = FakeWindow::new();
+      let (mut h, _device, provider) = opened_with_web_in_front(&window, false).await;
+      add_lookups(&h);
+      user_asks(&provider, words);
+      let sent = send_by_lookup(&mut h, &provider, "named", lookup).await;
+      assert!(ran(&sent) && sent.contains(pinned), "{lookup}: {sent}");
+    }
+  }
+
+  #[tokio::test]
+  async fn a_lookup_the_person_did_not_say_in_this_request_does_not_name_an_agent() {
+    let window = FakeWindow::new();
+    let (mut h, _device, provider) = opened_with_web_in_front(&window, false).await;
+    add_lookups(&h);
+    user_asks(&provider, "How is server rs doing?");
+    assistant_says(&provider, "It finished its review.");
+    for (id, words, lookup) in [
+      ("earlier", "Have this agent run the tests.", "server rs"),
+      ("never", "Have this agent run them again.", "builder"),
+      ("part-of-a-word", "Tell observer rs to run the tests.", "server rs"),
+      ("unknown", "Tell zebra to run the tests.", "zebra"),
+    ] {
+      user_asks(&provider, words);
+      let declined = send_by_lookup(&mut h, &provider, id, lookup).await;
+      assert!(declined.starts_with("Not run"), "{id}: {declined}");
+    }
+  }
+
+  #[tokio::test]
+  async fn new_words_cancel_a_send_that_waits_for_the_agent_in_front() {
+    let window = FakeWindow::new();
+    let (mut h, _device, provider) = opened_with_web_in_front(&window, false).await;
+    window.front("t-api");
+    // All of it is queued before the window answers.
+    user_asks(&provider, "Have this agent run the tests.");
+    super::call(
       &provider,
-      "s1",
+      "old",
       "send_message",
-      json!({"agent": "api", "text": "Go."}),
+      &json!({"agent": "api", "text": "Run the tests."}),
+    );
+    provider.emit(ProviderEvent::SpeechCheck(SpeechCheck::Pending));
+    provider.emit(ProviderEvent::SpeechCheck(SpeechCheck::Directed));
+    user_asks(&provider, "No, leave it.");
+    h.until(
+      Duration::from_secs(5),
+      |event| matches!(event, SessionEvent::Tool { state: ToolState::Finished { id, .. }, .. } if id == "old"),
     )
     .await;
-    assert!(ran(&call), "no change of front: {call}");
+    let old = output(&provider, "old");
+    assert!(old.starts_with("Not run"), "{old}");
+  }
+
+  #[tokio::test]
+  async fn a_replacement_does_not_follow_auto_focus_to_the_agent_messaged_before() {
+    let window = FakeWindow::new();
+    let (mut h, device, provider) = opened_with_web_in_front(&window, true).await;
+    user_asks(&provider, "Tell api to run the tests.");
+    assert!(
+      send(&mut h, &provider, "sent", "api").await,
+      "named, though web is in front"
+    );
+    answer(&provider, "I told the api agent.", 1);
+    window
+      .wait_for(|commands| {
+        commands
+          .iter()
+          .any(|command| command == r#"agent.focus {"terminal":"t-api"}"#)
+      })
+      .await;
+    device.hear(24_000);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    user_asks(&provider, "No, this project needs the docs instead.");
+    let replaced = correct(&mut h, &provider, "replaced", "api", Some("Write the docs.")).await;
+    assert!(!replaced, "Noberro put api in front, not the person");
+
+    user_asks(&provider, "Take it back from api and tell web to run the tests.");
+    assert!(correct(&mut h, &provider, "retracted", "api", None).await);
+    assert!(send(&mut h, &provider, "redirected", "web").await);
+  }
+
+  #[tokio::test]
+  async fn naming_the_wrong_project_in_a_correction_does_not_authorize_a_replacement() {
+    let window = FakeWindow::new();
+    let (mut h, _device, provider) = opened_with_web_in_front(&window, false).await;
+    user_asks(&provider, "Tell api to run the tests.");
+    assert!(send(&mut h, &provider, "sent", "api").await);
+    window.front("t-api");
+    user_asks(&provider, "No, not api. I meant the project that was on screen.");
+    assert!(!correct(&mut h, &provider, "wrong", "api", Some("Run the tests.")).await);
+    let question = output(&provider, "wrong");
+    assert!(
+      question.contains("the omp agent in web") && question.contains("the omp agent in api"),
+      "{question}"
+    );
+    assert!(!send(&mut h, &provider, "retry", "api").await);
+    user_asks(&provider, "Actually keep it on api, just run unit tests.");
+    assert!(correct(&mut h, &provider, "confirmed", "api", Some("Run unit tests.")).await);
+  }
+
+  #[tokio::test]
+  async fn only_a_delivered_message_is_taken_back_from_an_agent_that_is_not_in_front() {
+    let window = FakeWindow::new();
+    let (mut h, _device, provider) = opened_with_web_in_front(&window, false).await;
+    user_asks(&provider, "Have this agent run the tests.");
+    assert!(!send(&mut h, &provider, "declined", "api").await);
+    user_asks(&provider, "Take that back.");
+    assert!(
+      !correct(&mut h, &provider, "nothing", "api", None).await,
+      "a declined send is no delivery"
+    );
+
+    user_asks(&provider, "Tell api to run the tests.");
+    assert!(send(&mut h, &provider, "delivered", "api").await);
+    user_asks(&provider, "Take that back.");
+    assert!(
+      correct(&mut h, &provider, "retracted", "api", None).await,
+      "it goes to the agent that got the message"
+    );
+  }
+
+  #[tokio::test]
+  async fn an_unnamed_send_past_the_agent_in_front_stays_unclear_in_the_turn_after_the_move() {
+    let window = FakeWindow::new();
+    let (mut h, provider) = api_put_in_front(&window).await;
+    speak(&window, &provider).await;
+    assert!(!send(&mut h, &provider, "unnamed", "web").await);
+    user_asks(&provider, "Tell web to run the tests.");
+    assert!(send(&mut h, &provider, "named", "web").await);
   }
 
   #[tokio::test]

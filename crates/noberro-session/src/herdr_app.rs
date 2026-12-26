@@ -52,7 +52,7 @@ enum Op {
   Reached(usize),
   End,
   Shown,
-  Front(oneshot::Sender<Option<String>>),
+  Front(oneshot::Sender<Front>),
 }
 
 impl HerdrApp {
@@ -104,12 +104,37 @@ impl HerdrApp {
     let _ = self.ops.send(Op::Shown);
   }
 
-  /// The handle of the terminal in front, read through `status` after the calls queued before it (so a peek this
-  /// module opened is closed by then when an `end` was queued); `None` when no window answers.
-  pub fn in_front(&self) -> oneshot::Receiver<Option<String>> {
+  /// What is in front, read through `status` after the calls queued before it (so a peek this module opened is
+  /// closed by then when an `end` was queued).
+  pub fn in_front(&self) -> oneshot::Receiver<Front> {
     let (tx, rx) = oneshot::channel();
     let _ = self.ops.send(Op::Front(tx));
     rx
+  }
+}
+
+/// What [`HerdrApp::in_front`] read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Front {
+  /// The handle of the terminal in front. It may be a plain shell rather than an agent.
+  Terminal(String),
+  /// Nothing is in front: the window shows no terminal there, is closed, or `herdr-app` is not installed.
+  Absent,
+  /// The window did not say: it took too long, failed, or answered something unreadable.
+  Unknown,
+}
+
+impl Front {
+  /// What a window's `status` names as in front.
+  fn of(status: &Value) -> Self {
+    let Some(fields) = status.as_object() else {
+      return Self::Unknown;
+    };
+    match fields.get("agent") {
+      None | Some(Value::Null) => Self::Absent,
+      Some(Value::String(handle)) if !handle.trim().is_empty() => Self::Terminal(handle.clone()),
+      Some(_) => Self::Unknown,
+    }
   }
 }
 
@@ -278,8 +303,7 @@ impl Worker {
       Op::End => self.end().await,
       Op::Shown => self.close_peek().await,
       Op::Front(reply) => {
-        let agent = self.cli.status().await.as_ref().and_then(front_agent);
-        let _ = reply.send(agent);
+        let _ = reply.send(self.cli.front().await);
       }
     }
   }
@@ -480,6 +504,18 @@ impl Cli {
     self.quiet(self.run(&["status"]).await)
   }
 
+  /// What the window has in front.
+  async fn front(&self) -> Front {
+    match self.window.status(CALL_TIMEOUT).await {
+      Ok(Some(status)) => Front::of(&status),
+      Ok(None) => Front::Absent,
+      Err(error) => {
+        self.log_failure(&error);
+        Front::Unknown
+      }
+    }
+  }
+
   /// Runs app command `command` with `args`; `None` when it failed.
   async fn act(&self, command: &str, args: &Value) -> Option<Value> {
     self.quiet(self.try_act(command, args).await)
@@ -492,9 +528,11 @@ impl Cli {
 
   /// A failure as a debug line only.
   fn quiet(&self, result: Result<Value, String>) -> Option<Value> {
-    result
-      .inspect_err(|error| tracing::debug!(program = %self.window.program(), %error, "herdr-app call failed"))
-      .ok()
+    result.inspect_err(|error| self.log_failure(error)).ok()
+  }
+
+  fn log_failure(&self, error: &str) {
+    tracing::debug!(program = %self.window.program(), %error, "herdr-app call failed");
   }
 
   /// Runs `herdr-app args…` with [`CALL_TIMEOUT`]; see [`Window::run`].

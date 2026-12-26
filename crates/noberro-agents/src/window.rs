@@ -6,6 +6,7 @@
 //! person's login shell, with their `PATH`. When no window is open, [`Window::start`] opens one (`herdr-app` with no
 //! arguments) and waits for it to answer.
 
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -78,9 +79,12 @@ pub enum StartError {
 
 /// Why a `herdr-app` call failed.
 struct Failure {
+  /// What went wrong, as a sentence.
   text: String,
   /// The command never ran, or the window answered with an error: it did nothing.
   refused: bool,
+  /// There is no window to ask: the command is not installed, or it found no window open.
+  absent: bool,
 }
 
 /// A space the window lists on this computer.
@@ -122,14 +126,36 @@ impl Window {
     self.request(args, timeout).await.map_err(|failure| failure.text)
   }
 
+  /// The current window status. A missing app or closed window is `Ok(None)`, not a read timeout.
+  pub async fn status(&self, timeout: Duration) -> Result<Option<Value>, String> {
+    match self.request(&["status"], timeout).await {
+      Ok(status) => Ok(Some(status)),
+      Err(failure) if failure.absent => {
+        tracing::debug!(program = %self.program, error = %failure.text, "herdr-app call failed");
+        Ok(None)
+      }
+      Err(failure) => Err(failure.text),
+    }
+  }
+
   async fn request(&self, args: &[&str], timeout: Duration) -> Result<Value, Failure> {
-    let failure = |refused: bool, text: String| Failure { text, refused };
+    let failure = |refused: bool, text: String| Failure {
+      text,
+      refused,
+      absent: false,
+    };
     let mut command = self.command();
     command.args(args).stdout(Stdio::piped()).kill_on_drop(true);
     let what = args.get(..2).unwrap_or(args).join(" ");
     let output = match tokio::time::timeout(timeout, command.output()).await {
       Ok(Ok(output)) => output,
-      Ok(Err(error)) => return Err(failure(true, format!("{} is not available: {error}", self.program))),
+      Ok(Err(error)) => {
+        return Err(Failure {
+          text: format!("{} is not available: {error}", self.program),
+          refused: true,
+          absent: error.kind() == ErrorKind::NotFound,
+        });
+      }
       Err(_) => {
         return Err(failure(
           false,
@@ -144,7 +170,11 @@ impl Window {
     }
     if !output.status.success() {
       let stderr = String::from_utf8_lossy(&output.stderr);
-      return Err(failure(false, format!("`{what}` failed: {}", stderr.trim())));
+      return Err(Failure {
+        text: format!("`{what}` failed: {}", stderr.trim()),
+        refused: false,
+        absent: no_window(&stderr),
+      });
     }
     Ok(reply.unwrap_or(Value::Null))
   }
@@ -261,6 +291,24 @@ impl Window {
     }
     command
   }
+}
+
+/// Whether `stderr` is what `herdr-app` prints when no window is open: `no Herdr window at <socket>: <I/O error>`, with
+/// no such socket or nobody listening on it. Any other I/O error leaves open whether a window is there.
+fn no_window(stderr: &str) -> bool {
+  stderr
+    .lines()
+    .filter_map(|line| line.split_once("no Herdr window at "))
+    .filter_map(|(_, detail)| {
+      let (_, code) = detail.trim_end().strip_suffix(')')?.rsplit_once("(os error ")?;
+      code.parse().ok()
+    })
+    .any(|code| {
+      matches!(
+        io::Error::from_raw_os_error(code).kind(),
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused
+      )
+    })
 }
 
 /// The spaces of `listing` (the window's `ls`) on this computer.

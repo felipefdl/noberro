@@ -12,7 +12,7 @@ const REVIEW_WAIT: Duration = Duration::from_secs(3);
 const CHECK_FAILED: &str = "The speech check failed. If you were speaking to Noberro, please say it again.";
 const UNVERIFIED: &str =
   "Not run: a possible correction could not be verified. Ask the person to confirm the action before trying again.";
-const OUT_OF_DATE: &str = "Not run: the person spoke or typed again before this ran. Follow their latest words, and make the call again only if they still want it.";
+pub(super) const OUT_OF_DATE: &str = "Not run: the person spoke or typed again before this ran. Follow their latest words, and make the call again only if they still want it.";
 
 #[derive(Default)]
 pub(super) struct Admission {

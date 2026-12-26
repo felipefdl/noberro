@@ -203,13 +203,20 @@ fn understanding(offered: Offered, reply: Reply) -> Vec<&'static str> {
     "Keep the conversation so far in mind, spoken and typed. Read \"it\", \"that one\" and \"the same\" as what was \
      just discussed.",
   ]);
-  if offered.can_read_front() {
-    rules.push(
-      "An agent the person named by project, alias, session title, program or handle, or the one under discussion, \
-       stays the target when another agent comes to the front.",
-    );
-  }
   rules.push("When a request has no clear subject, take it from what is being discussed, or ask. Do not assume one.");
+  if offered.can_read_front() {
+    rules.extend([
+      "An agent the person names now, by project, alias, session title, program or handle, is the target, whatever is \
+       in front or was discussed before.",
+      "For an existing agent, \"this agent\" or \"this project\" without a name means the one in front in the Herdr \
+       window, not the one last discussed, even if it was already in front when the conversation opened. If you do not \
+       know which one is in front, ask.",
+      "A clear follow-up, such as \"what did it answer?\", stays with the agent under discussion when another agent \
+       comes to the front.",
+      "When a new request could be for the agent in front or a different one under discussion, ask which project they \
+       mean before acting. Earlier discussion is not permission to send to another project.",
+    ]);
+  }
   if offered.check_agents {
     rules.push("Never call check_agents only because a request is unclear.");
   }
@@ -253,10 +260,13 @@ fn agent_work(offered: Offered, reply: Reply) -> Vec<&'static str> {
   }
   if offered.correct_message {
     rules.extend([
-      "When the person corrects or takes back a sent prompt, call correct_message on the original recipient, even if \
-       focus moved. Ask if the recipient is unclear.",
-      "Give correct_message the complete new request in text. Leave text out if there is no replacement or the prompt \
-       went to the wrong agent.",
+      "When the person corrects or takes back a sent prompt, first tell a changed request from a wrong recipient. Ask \
+       if it is unclear which one they mean or which agent got the prompt.",
+      "For a changed request, call correct_message on the agent that got the prompt, even if focus moved, with the \
+       complete new request in text. Leave text out if nothing replaces it.",
+      "For a wrong recipient, call correct_message on the agent that got the prompt and leave text out: the \
+       replacement must never reach that agent.",
+      "Take back only a prompt that a result confirmed as sent. A call that was declined or not run delivered nothing.",
       "If the prompt was not the last message sent to that agent, pass earlier=true and include everything that still \
        applies from later messages in text.",
       "A correction never undoes changes. Report only what its result confirms.",
@@ -265,7 +275,8 @@ fn agent_work(offered: Offered, reply: Reply) -> Vec<&'static str> {
       rules.extend([
         "Something added to a prompt that stays valid (\"also\", \"and make it ...\") is not a correction, even right \
          after one: it goes through send_message, which stops nothing.",
-        "After taking a prompt back from the wrong agent, use send_message for the right agent.",
+        "After taking a prompt back from the wrong agent, use send_message for the right agent, only when it is clear \
+         which one. Otherwise ask.",
       ]);
     }
   }
@@ -341,12 +352,13 @@ fn other_tools(offered: Offered) -> Vec<&'static str> {
     rules.extend([
       "Use look_at_screen only when the person's words name their screen, a window, or looking.",
       "A request that names none of these is never about the screen, even when it points at something without naming \
-       it: it is about what was just discussed.",
+       it: it is about what was just discussed, or about the agent they call \"this agent\" or \"this project\".",
     ]);
   }
   if offered.show_screen_to_agent {
     rules.push(
-      "Use show_screen_to_agent only when the person wants an agent to see their screen or points at a place on it.",
+      "Use show_screen_to_agent only when the person wants an agent to see their screen or points at a place on it. \
+       \"This agent\" is a recipient, never a request to share the screen.",
     );
   }
   if offered.look_at_screen || offered.show_screen_to_agent {
@@ -649,13 +661,24 @@ fn delegate_when(offered: Offered) -> String {
   {
     when.push_str("- The person asks for any of the coding agent actions listed above.\n");
   }
+  if offered.can_read_front() {
+    when.push_str(
+      "- The person says \"this agent\" or \"this project\" without a name: they mean the one in front in their Herdr \
+       window, which only the backend knows. Delegate those words as said. Do not ask first or put the agent last \
+       discussed in their place.\n\
+       - A new request for an existing agent names none and does not clearly follow up on the one under discussion: \
+       delegate it and say that no agent was named, so the backend can settle which one.\n",
+    );
+  }
   if offered.correct_message {
     when.push_str(
-      "- The person corrects or takes back a sent prompt: delegate taking it back from the original recipient even if \
-       focus moved. Ask if the recipient is unclear. Include the complete new request only if there is a replacement. \
-       Wrong agent? Delegate taking it back without a replacement, then sending it to the right agent. Report only what \
-       the backend confirms. This never undoes changes. Delegate undoing finished work as a new request only if the \
-       person asks for it.\n",
+      "- The person corrects or takes back a sent prompt: say whether they change the request or only who should get \
+       it, and which agent got the prompt, even if focus moved. Ask if either is unclear. For a changed request, \
+       delegate the correction to that agent with the complete new request, or say that nothing replaces it. Wrong \
+       agent? Delegate taking the prompt back there without a replacement, then sending the request to the right agent \
+       separately, only when it is clear which one. Only a prompt the backend confirmed as sent can be taken back: a \
+       declined one delivered nothing. Report only what the backend confirms. This never undoes changes. Delegate \
+       undoing finished work as a new request only if the person asks for it.\n",
     );
   }
   when.push_str(LIVE_DELEGATE);

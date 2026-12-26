@@ -156,6 +156,7 @@ impl Actor {
       self.background.reset();
       self.digests = super::Digests::default();
       self.touched.clear();
+      self.recipients = super::permissions::Recipients::default();
     }
     let Some(source) = source else { return };
     if self.text_model().is_none() {
