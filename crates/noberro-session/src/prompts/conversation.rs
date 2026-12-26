@@ -523,6 +523,8 @@ sentence. Listen until they finish, then respond to their latest request and dro
 
 const LIVE_DELEGATE: &str = "\
 - The request needs another backend tool, current information, an earlier conversation, or careful reasoning.
+- You asked for confirmation before starting a specific action and the person clearly agrees, even with one word. \
+Delegate that pending request now. Acknowledging their answer does not start the work.
 - The person corrects, confirms, or adds a detail to work already requested, while the backend works on it or after it \
 finished: they say no, or name a different agent, project, or target. Delegate their actual words and any confirmed \
 delivery. Distinguish an undo, a stop, and an additional request.

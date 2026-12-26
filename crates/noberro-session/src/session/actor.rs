@@ -336,6 +336,8 @@ struct Turns {
   pending_voice: Option<String>,
   /// A settings change needs a new provider, even if a reconnect picks up the pending voice prompt first.
   reopen_settings: bool,
+  /// The memory was compacted since the provider's instructions last carried it.
+  memory_changed: bool,
   /// The assistant said something.
   assistant_spoke: bool,
   /// The catch-up waiting for its end, if any.
@@ -1316,6 +1318,7 @@ impl Actor {
     self.turns.base = instructions;
     self.digests.published();
     let instructions = self.with_memory(&self.turns.base);
+    self.turns.memory_changed = false;
     self.turns.meter.instructions(&instructions);
     if voice_instructions == self.turns.connected_voice {
       self.turns.pending_voice = None;
@@ -2302,6 +2305,7 @@ impl Actor {
     match result {
       Ok(text) if !text.trim().is_empty() => {
         self.memory.compacted(&text, covered);
+        self.turns.memory_changed = self.memory.rewritten();
         tracing::info!(memory = %text.trim(), "memory compacted");
         if self.memory.queued() {
           // The record rolled again while this one was answered.
@@ -2996,11 +3000,17 @@ impl Actor {
   /// not have kept it, and the memory is dated as of now. What the prompt says about the agents is read again
   /// meanwhile and follows as soon as it is known.
   fn renew_prompt(&mut self, provider: &Arc<dyn VoiceProvider>) {
-    let instructions = self.with_memory(&self.turns.base);
-    self.turns.meter.instructions(&instructions);
-    provider.send_instructions(instructions);
+    self.renew_instructions(provider);
     provider.send_history(self.memory.running_history().unwrap_or_default());
     self.refresh_facts();
+  }
+
+  /// Gives the provider the session's instructions with the memory as it is now.
+  fn renew_instructions(&mut self, provider: &Arc<dyn VoiceProvider>) {
+    let instructions = self.with_memory(&self.turns.base);
+    self.turns.memory_changed = false;
+    self.turns.meter.instructions(&instructions);
+    provider.send_instructions(instructions);
   }
 
   /// Reads again what the prompt states as current: it dates from when the conversation opened or its tools last
@@ -3414,7 +3424,10 @@ impl Actor {
       self.chat_event(event);
       return;
     }
-    if !matches!(event, ProviderEvent::SpeechOnset | ProviderEvent::SpeechIgnored) {
+    if !matches!(
+      event,
+      ProviderEvent::SpeechOnset | ProviderEvent::SpeechIgnored | ProviderEvent::RefreshHistory
+    ) {
       self.stir();
     }
     match event {
@@ -3481,6 +3494,15 @@ impl Actor {
         arguments,
       } => self.function_call(call_id, name, arguments),
       ProviderEvent::Working(working) => self.backend_work(working),
+      ProviderEvent::RefreshHistory => {
+        if let Some(provider) = self.provider.clone() {
+          if self.turns.memory_changed {
+            // The lines that left the record are only in the memory now.
+            self.renew_instructions(&provider);
+          }
+          provider.send_history(self.memory.running_history().unwrap_or_default());
+        }
+      }
       ProviderEvent::HostedToolDone(name) => self.hosted_tool(name, ToolState::HostedDone),
       ProviderEvent::HostedTool(name) => {
         tracing::debug!(tool = %name, "the provider runs a tool of its own");

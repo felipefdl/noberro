@@ -3,7 +3,7 @@
 //!
 //! - [`session`]: the [`Session`] handle and the task behind it (phases, transcript, tool calls, reconnects, updates,
 //!   Watch).
-//! - [`provider`]: the provider seam ([`provider::VoiceProvider`]) and the xAI realtime implementation.
+//! - [`provider`]: the provider seam ([`provider::VoiceProvider`]) and the built-in providers.
 //! - [`tools`]: the tool registry over the built-in agent tools and MCP servers, and MCP JSON import.
 //! - [`config`] and [`secrets`]: the settings file and the API keys and header values kept in the OS keychain.
 //! - [`audio`]: the audio seam the session drives.

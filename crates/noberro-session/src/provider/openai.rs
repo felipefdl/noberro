@@ -143,13 +143,6 @@ fn received_for_log(event: &Map<String, Value>) -> Value {
 /// How long the judge of an answer may take.
 const JUDGE_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// What the judge of an answer says; anything else is no verdict.
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Verdict {
-  needed: bool,
-}
-
 /// Asks the text model whether an answer given with no backend work needed some. Only a well-formed yes counts: a
 /// failed request or any other text is a no, and the conversation goes on as it would have.
 async fn needs_backend(api_key: String, exchange: Exchange) -> bool {
@@ -161,7 +154,7 @@ async fn needs_backend(api_key: String, exchange: Exchange) -> bool {
       None
     }
   };
-  let verdict = answer.and_then(|text| verdict(&text));
+  let verdict = answer.and_then(|text| responses::promise_verdict(&text));
   if verdict.is_none() {
     tracing::info!(
       provider = "openai",
@@ -171,10 +164,6 @@ async fn needs_backend(api_key: String, exchange: Exchange) -> bool {
     );
   }
   verdict.unwrap_or(false)
-}
-
-fn verdict(text: &str) -> Option<bool> {
-  serde_json::from_str::<Verdict>(text).ok().map(|verdict| verdict.needed)
 }
 
 fn judge_request(exchange: &Exchange) -> Value {
@@ -1882,8 +1871,8 @@ mod tests {
     for part in [&exchange.said, &exchange.answer, &exchange.confirmed] {
       assert!(case.contains(part.as_str()), "{case}");
     }
-    assert_eq!(verdict(r#"{"needed":true}"#), Some(true));
-    assert_eq!(verdict(r#"{"needed":false}"#), Some(false));
+    assert_eq!(responses::promise_verdict(r#"{"needed":true}"#), Some(true));
+    assert_eq!(responses::promise_verdict(r#"{"needed":false}"#), Some(false));
     for other in [
       "yes",
       "true",
@@ -1892,7 +1881,7 @@ mod tests {
       r#"{"needed":true,"why":"x"}"#,
       r#"Yes: {"needed":true}"#,
     ] {
-      assert_eq!(verdict(other), None, "{other}");
+      assert_eq!(responses::promise_verdict(other), None, "{other}");
     }
   }
 

@@ -353,6 +353,8 @@ mod tests {
     assert!(Cli::try_parse_from(["noberro", "key", "set", "xai"]).is_ok());
     assert!(Cli::try_parse_from(["noberro", "key", "set", "openai"]).is_ok());
     assert!(Cli::try_parse_from(["noberro", "key", "clear", "openai"]).is_ok());
+    assert!(Cli::try_parse_from(["noberro", "key", "set", "meta"]).is_ok());
+    assert!(Cli::try_parse_from(["noberro", "key", "clear", "meta"]).is_ok());
     assert!(Cli::try_parse_from(["noberro", "key", "set", "other"]).is_err());
   }
 

@@ -10,7 +10,7 @@ The prebuilt app and CLI require Apple silicon and macOS 13 or later. Put `hc` f
 - [Full README in Markdown](https://raw.githubusercontent.com/felipefdl/noberro/main/README.md): Setup, configuration and source builds.
 - [Install with Homebrew](https://github.com/felipefdl/noberro#install): Run `brew install --cask felipefdl/tap/noberro`.
 - [GitHub releases](https://github.com/felipefdl/noberro/releases): Download the signed Mac app (.dmg) or CLI (.tar.gz).
-- [First run](https://github.com/felipefdl/noberro#first-run): Add an xAI or OpenAI API key in Settings > Voice for voice and chat.
+- [First run](https://github.com/felipefdl/noberro#first-run): In Settings > Voice, add an API key from xAI, OpenAI, or Meta (Muse) for voice and chat.
 - [Pair an iPhone or Apple Watch](https://github.com/felipefdl/noberro#paired-devices): Use Settings > Devices or `noberro pair`. Keep the menu bar app or `noberro talk` running on the local network or VPN.
 
 ## CLI and MCP

@@ -6,6 +6,7 @@
 
 mod chat;
 mod context_usage;
+pub mod meta;
 pub mod openai;
 mod responses;
 mod sample;
@@ -184,6 +185,8 @@ pub enum ProviderEvent {
   /// A model behind the voice model started work on a request (`true`), or all the work it had is done (`false`).
   /// Sent by a provider whose voice model delegates ([`Delegation`]): the voice may say nothing while it lasts.
   Working(bool),
+  /// Refresh the snapshot for a stateless backend from the actor's running record, including tool results.
+  RefreshHistory,
   /// A provider error that did not end the connection.
   Error(String),
   /// The connection ended; the last event of its stream.
@@ -322,6 +325,8 @@ pub struct ProviderInfo {
   pub x_search: bool,
   /// It can change how fast its voice speaks ([`crate::config::ProviderSettings::speed`]).
   pub speed: bool,
+  /// It connects to remote MCP servers from its own cloud ([`ProviderTool::RemoteMcp`]).
+  remote_mcp: bool,
   /// Its best image model, for screen captures ([`crate::config::ProviderSettings::vision_model`]).
   pub vision_model: &'static str,
   /// Its text model for compacting memory and for chat when there is no configured backend model.
@@ -338,10 +343,18 @@ pub struct ProviderInfo {
   pub rests: bool,
   /// The published prices of its voice sessions, when known, for the session's cost estimate
   /// ([`crate::SessionEvent::Usage`]): the time its connections were up at the per-minute price, plus the per-text
-  /// price for each text item the session had it create. xAI's are from <https://docs.x.ai/developers/pricing>, where
-  /// a session under server turn detection is billed for its whole duration. The estimate leaves out the provider's
-  /// own search tools, voice samples, and the text and vision models.
+  /// price for each text item the session had it create. Each entry of [`PROVIDERS`] cites its source. The estimate
+  /// leaves out the provider's own search tools, voice samples, the text and vision models, and the backend model.
   pub voice_prices: Option<VoicePrices>,
+}
+
+impl ProviderInfo {
+  /// Whether it can run a connector on the provider route itself ([`crate::config::McpRoute::Provider`]). When it
+  /// cannot, such a connector is left out; it never moves to the local route on its own.
+  #[must_use]
+  pub const fn supports_remote_mcp(&self) -> bool {
+    self.remote_mcp
+  }
 }
 
 /// What a provider charges for a voice session, in millionths of a US dollar.
@@ -362,6 +375,7 @@ pub const PROVIDERS: &[ProviderInfo] = &[
     web_search: true,
     x_search: true,
     speed: true,
+    remote_mcp: true,
     vision_model: xai::VISION_MODEL,
     text_model: xai::TEXT_MODEL,
     backend_models: &[],
@@ -381,12 +395,33 @@ pub const PROVIDERS: &[ProviderInfo] = &[
     web_search: true,
     x_search: false,
     speed: true,
+    remote_mcp: true,
     vision_model: openai::VISION_MODEL,
     text_model: openai::TEXT_MODEL,
     backend_models: openai::BACKEND_MODELS,
     playout_lead: openai::PLAYOUT_LEAD,
     rests: false,
     voice_prices: None,
+  },
+  ProviderInfo {
+    id: "meta",
+    name: "Muse",
+    voice_models: meta::VOICE_MODELS,
+    web_search: true,
+    x_search: false,
+    speed: true,
+    remote_mcp: false,
+    vision_model: meta::VISION_MODEL,
+    text_model: meta::TEXT_MODEL,
+    backend_models: meta::BACKEND_MODELS,
+    playout_lead: meta::PLAYOUT_LEAD,
+    rests: true,
+    // https://dev.meta.ai/docs/muse-realtime-voice#pricing: $0.02 per minute a session is connected, silence
+    // included, and nothing per text item. Delegated work is billed apart, by the backend model's tokens.
+    voice_prices: Some(VoicePrices {
+      minute_micro_usd: 20_000,
+      text_micro_usd: 0,
+    }),
   },
 ];
 
@@ -416,6 +451,7 @@ pub async fn voices(provider: &str, api_key: &str) -> Result<Vec<VoiceOption>, C
   match provider {
     "xai" => xai::voices(api_key).await,
     "openai" => openai::voices(api_key).await,
+    "meta" => meta::voices(api_key).await,
     other => Err(CatalogError(format!("unknown voice provider {other}"))),
   }
 }
@@ -426,11 +462,12 @@ pub async fn voice_sample(provider: &str, api_key: &str, voice: &str, text: &Sam
   match provider {
     "xai" => xai::voice_sample(api_key, voice, text).await,
     "openai" => openai::voice_sample(api_key, voice, text).await,
+    "meta" => meta::voice_sample(api_key, voice, text).await,
     other => Err(CatalogError(format!("unknown voice provider {other}"))),
   }
 }
 
-/// The providers built in: `xai` and `openai`.
+/// The providers built in: every one in [`PROVIDERS`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct BuiltinProviders;
 
@@ -439,6 +476,7 @@ impl ProviderFactory for BuiltinProviders {
     match provider {
       "xai" => Ok(Arc::new(xai::XaiProvider::new(setup))),
       "openai" => Ok(Arc::new(openai::OpenAiProvider::new(setup)?)),
+      "meta" => Ok(Arc::new(meta::MetaProvider::new(setup)?)),
       other => Err(format!("unknown voice provider {other}")),
     }
   }
@@ -447,6 +485,7 @@ impl ProviderFactory for BuiltinProviders {
     let api = match provider {
       "xai" => chat::Api::Xai,
       "openai" => chat::Api::OpenAi,
+      "meta" => chat::Api::Meta,
       other => return Err(format!("unknown chat provider {other}")),
     };
     Ok(Arc::new(chat::Chat::new(api, setup)))
@@ -456,6 +495,7 @@ impl ProviderFactory for BuiltinProviders {
     match provider {
       "xai" => Some(Arc::new(xai::XaiVision::new(api_key, model))),
       "openai" => Some(Arc::new(openai::OpenAiVision::new(api_key, model))),
+      "meta" => Some(Arc::new(meta::MetaVision::new(api_key, model))),
       _ => None,
     }
   }
@@ -467,6 +507,7 @@ impl ProviderFactory for BuiltinProviders {
         api_key,
         openai::TEXT_MODEL.to_owned(),
       ))),
+      "meta" => Some(Arc::new(meta::MetaText::new(api_key, meta::TEXT_MODEL.to_owned()))),
       _ => None,
     }
   }

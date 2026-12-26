@@ -210,7 +210,10 @@ line() {
 
 /// The provider and models to test, with nothing from the person's own settings.
 fn config(args: &Args) -> Result<Config, String> {
-  let id = args.provider.as_deref().ok_or("--provider is needed: xai or openai")?;
+  let id = args
+    .provider
+    .as_deref()
+    .ok_or("--provider is needed: xai, openai, or meta")?;
   let info = provider::info(id).ok_or_else(|| format!("unknown voice provider {id}"))?;
   let mut settings = ProviderSettings {
     web_search: false,

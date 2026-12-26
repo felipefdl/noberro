@@ -6,6 +6,11 @@ use serde_json::{Value, json};
 use super::context_usage::Meter;
 use crate::prompts::{self, shorten};
 
+/// Meta's API, for every Muse text model.
+pub(super) const META_API_BASE: &str = "https://api.meta.ai/v1";
+/// The most [`fetch`] reads of an answer.
+const MAX_ANSWER_BYTES: usize = 16 << 20;
+
 /// One HTTP client for every REST call, so connections are kept alive and reused.
 pub(super) static HTTP: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
   reqwest::Client::builder()
@@ -17,7 +22,7 @@ pub(super) static HTTP: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLo
 
 /// Send a serialized Responses request. The caller chooses whether to read an error body: one for a chat
 /// request can echo a tool credential or the person's message.
-pub(super) async fn post(
+async fn post(
   base: &str,
   api_key: &str,
   body: Vec<u8>,
@@ -31,6 +36,51 @@ pub(super) async fn post(
     .timeout(timeout)
     .send()
     .await
+}
+
+/// The answer's bytes, or a failure in the app's own words that names `provider` and the `task` (`chat`): an error
+/// body is never read, and an answer over [`MAX_ANSWER_BYTES`] is refused.
+pub(super) async fn fetch(
+  base: &str,
+  provider: &str,
+  task: &str,
+  api_key: &str,
+  body: Vec<u8>,
+  timeout: std::time::Duration,
+) -> Result<Vec<u8>, String> {
+  let mut response = post(base, api_key, body, timeout).await.map_err(|error| {
+    if error.is_timeout() {
+      format!("The {task} request to {provider} timed out.")
+    } else {
+      format!("Could not reach {provider} for {task}.")
+    }
+  })?;
+  let status = response.status();
+  if !status.is_success() {
+    return Err(format!(
+      "{provider} rejected the {task} request (HTTP {}).",
+      status.as_u16()
+    ));
+  }
+  let too_large = || format!("The {task} response from {provider} was too large.");
+  if response
+    .content_length()
+    .is_some_and(|length| usize::try_from(length).map_or(true, |length| length > MAX_ANSWER_BYTES))
+  {
+    return Err(too_large());
+  }
+  let mut bytes = Vec::new();
+  while let Some(chunk) = response
+    .chunk()
+    .await
+    .map_err(|_| format!("The {task} model returned an unreadable response."))?
+  {
+    if chunk.len() > MAX_ANSWER_BYTES - bytes.len() {
+      return Err(too_large());
+    }
+    bytes.extend_from_slice(&chunk);
+  }
+  Ok(bytes)
 }
 
 /// The answer's bytes or why the request failed, naming `provider`. A background context request logs its usage
@@ -108,6 +158,16 @@ pub(super) fn format_for(instructions: &str) -> Option<Value> {
   }))
 }
 
+/// Only an explicit, well-formed verdict can start work the speaker did not hand over.
+pub(super) fn promise_verdict(text: &str) -> Option<bool> {
+  #[derive(serde::Deserialize)]
+  #[serde(deny_unknown_fields)]
+  struct Verdict {
+    needed: bool,
+  }
+  serde_json::from_str::<Verdict>(text).ok().map(|verdict| verdict.needed)
+}
+
 /// The `output_text` of every `message` in a Responses API answer, joined, and empty when a complete answer has none.
 /// `None` when the answer was cut short or refused: part of one must not replace the memory or pass for a whole report.
 pub(super) fn output_text(body: &[u8]) -> Option<String> {
@@ -144,18 +204,23 @@ fn refuses(message: &Value) -> bool {
   })
 }
 
-/// The visible answer, excluding reasoning and tool items.
+/// The visible answer, excluding reasoning and tool items. Commentary, such as a line said before a web search,
+/// counts only when there is nothing else.
 pub(super) fn text_from_output(output: &[Value]) -> Option<String> {
-  let text: String = output
-    .iter()
-    .filter(|item| item.get("type").and_then(Value::as_str) == Some("message"))
-    .filter_map(|item| item.get("content").and_then(Value::as_array))
-    .flatten()
-    .filter(|part| part.get("type").and_then(Value::as_str) == Some("output_text"))
-    .filter_map(|part| part.get("text").and_then(Value::as_str))
-    .collect();
-  let text = text.trim();
-  (!text.is_empty()).then(|| text.to_owned())
+  let said = |commentary: bool| {
+    let text: String = output
+      .iter()
+      .filter(|item| item.get("type").and_then(Value::as_str) == Some("message"))
+      .filter(|item| (item.get("phase").and_then(Value::as_str) == Some("commentary")) == commentary)
+      .filter_map(|item| item.get("content").and_then(Value::as_array))
+      .flatten()
+      .filter(|part| part.get("type").and_then(Value::as_str) == Some("output_text"))
+      .filter_map(|part| part.get("text").and_then(Value::as_str))
+      .collect();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+  };
+  said(false).or_else(|| said(true))
 }
 
 /// The `error.message`, `error`, or `message` of an API error body, else the start of the body.
@@ -233,5 +298,18 @@ mod tests {
     }
     assert_eq!(format_for(prompts::COMPACT_INSTRUCTIONS), None);
     assert_eq!(format_for(prompts::DIGEST_INSTRUCTIONS), None);
+  }
+
+  #[test]
+  fn commentary_is_dropped_once_there_is_an_answer() {
+    let message = |phase: Value, text: &str| json!({"type": "message", "phase": phase, "content": [{"type": "output_text", "text": text}]});
+    let search = json!({"type": "web_search_call", "status": "completed"});
+    let preamble = message(json!("commentary"), "Let me look.");
+    let answer = message(Value::Null, "Leclerc won.");
+    assert_eq!(
+      text_from_output(&[preamble.clone(), search.clone(), answer]).as_deref(),
+      Some("Leclerc won.")
+    );
+    assert_eq!(text_from_output(&[preamble, search]).as_deref(), Some("Let me look."));
   }
 }

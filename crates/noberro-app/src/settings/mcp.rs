@@ -10,7 +10,9 @@ use gpui_kit::{
   AnyElement, App, AppContext as _, Context, Div, Entity, IntoElement as _, ParentElement as _, SharedString,
   Styled as _, Subscription, Task, WeakEntity, Window, div, px,
 };
+use noberro_session::Config;
 use noberro_session::config::{McpKind, McpRoute, McpServerConfig};
+use noberro_session::provider::{self, ProviderInfo};
 use noberro_session::secrets::{Secrets, keys};
 use noberro_session::tools::ToolSource as _;
 use noberro_session::tools::import::{self, Skipped, header_problem};
@@ -692,7 +694,7 @@ Mac, set Connects from to This Mac.",
 
   pub(super) fn mcp_page(&self, this: &WeakEntity<Self>, cx: &App) -> Vec<Div> {
     if let Some(editor) = &self.mcp.editor {
-      return editor_page(editor, this, cx);
+      return editor_page(editor, &self.model.read(cx).config().provider, this, cx);
     }
     let servers = &self.model.read(cx).config().mcp_servers;
     let mut rows: Vec<AnyElement> = servers.iter().map(|server| self.server_row(server, this, cx)).collect();
@@ -749,13 +751,9 @@ Mac, set Connects from to This Mac.",
     let mut summary = String::new();
     let mut tone = Tone::Muted;
     if server.kind == McpKind::Http && server.route == McpRoute::Provider {
-      summary.push_str("Voice provider: ");
-      if let Some(review) = server.hosted_review() {
-        tone = Tone::Bad;
-        summary.push_str(review);
-      } else {
-        summary.push_str(&count_line(server.hosted_tools().len()));
-      }
+      let (text, hosted_tone) = hosted_summary(server, &self.model.read(cx).config().provider);
+      summary.push_str(&text);
+      tone = hosted_tone;
     } else if server.all_tools {
       summary.push_str(if server.watch_tool.is_some() {
         "All tools except the watch tool"
@@ -821,7 +819,7 @@ Mac, set Connects from to This Mac.",
   }
 }
 
-fn editor_page(editor: &Editor, this: &WeakEntity<SettingsView>, cx: &App) -> Vec<Div> {
+fn editor_page(editor: &Editor, provider: &str, this: &WeakEntity<SettingsView>, cx: &App) -> Vec<Div> {
   let title = match (&editor.original, editor.kind) {
     (Some(label), _) => format!("Edit {label}"),
     (None, McpKind::Http) => "New HTTP connector".to_owned(),
@@ -836,7 +834,7 @@ fn editor_page(editor: &Editor, this: &WeakEntity<SettingsView>, cx: &App) -> Ve
         &editor.url,
         cx,
       ));
-      rows.push(route_row(editor.route, this, cx));
+      rows.push(route_row(editor.route, provider, this, cx));
       rows.push(pairs_block(
         "Headers",
         "Sent with every request. Values are kept in the keychain.",
@@ -949,17 +947,60 @@ fn field_row(title: &'static str, hint: &'static str, input: &Entity<InputState>
   )
 }
 
-fn route_row(route: McpRoute, this: &WeakEntity<SettingsView>, cx: &App) -> AnyElement {
+/// The provider `id` when it cannot connect to MCP servers itself.
+fn without_remote_mcp(id: &str) -> Option<&'static ProviderInfo> {
+  provider::info(id).filter(|info| !info.supports_remote_mcp())
+}
+
+/// The line for connectors that are on but go through a voice provider that cannot use them. They stay unused: they
+/// never move to this Mac on their own.
+pub(super) fn unusable_connectors(config: &Config) -> Option<String> {
+  let info = without_remote_mcp(&config.provider)?;
+  let count = config
+    .mcp_servers
+    .iter()
+    .filter(|server| server.enabled && server.kind == McpKind::Http && server.route == McpRoute::Provider)
+    .count();
+  match count {
+    0 => None,
+    1 => Some(format!("{} can't use 1 connector. See Connectors.", info.name)),
+    count => Some(format!("{} can't use {count} connectors. See Connectors.", info.name)),
+  }
+}
+
+/// What the list says about a connector on the provider route while `provider` is in use.
+fn hosted_summary(server: &McpServerConfig, provider: &str) -> (String, Tone) {
+  if let Some(info) = without_remote_mcp(provider) {
+    let tone = if server.enabled { Tone::Bad } else { Tone::Muted };
+    return (format!("Voice provider: not available with {}", info.name), tone);
+  }
+  server.hosted_review().map_or_else(
+    || {
+      let count = count_line(server.hosted_tools().len());
+      (format!("Voice provider: {count}"), Tone::Muted)
+    },
+    |review| (format!("Voice provider: {review}"), Tone::Bad),
+  )
+}
+
+/// Who connects on `route`, and that the provider in use cannot when that is so.
+fn route_help(route: McpRoute, provider: &str) -> SharedString {
+  match (route, without_remote_mcp(provider)) {
+    (McpRoute::Local, _) => "Local or network server. Choose which tools to share.".into(),
+    (McpRoute::Provider, None) => "Public server. The provider calls the tools you turn on from its own cloud.".into(),
+    (McpRoute::Provider, Some(info)) => format!(
+      "Not available with {}. Choose This Mac to use this connector with it.",
+      info.name
+    )
+    .into(),
+  }
+}
+
+fn route_row(route: McpRoute, provider: &str, this: &WeakEntity<SettingsView>, cx: &App) -> AnyElement {
   let this = this.clone();
   ui::row(
     "Connects from",
-    Some(ui::help(
-      match route {
-        McpRoute::Local => "Local or network server. Choose which tools to share.",
-        McpRoute::Provider => "Public server. The provider calls the tools you turn on from its own cloud.",
-      },
-      cx,
-    )),
+    Some(ui::help(route_help(route, provider), cx)),
     ui::segmented(
       "route",
       &[("This Mac", McpRoute::Local), ("Voice provider", McpRoute::Provider)],
@@ -1423,5 +1464,60 @@ trait MaskToggleIf {
 impl MaskToggleIf for Input {
   fn mask_toggle_if(self, on: bool) -> Self {
     if on { self.mask_toggle() } else { self }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn hosted(enabled: bool) -> McpServerConfig {
+    McpServerConfig {
+      label: "home".to_owned(),
+      kind: McpKind::Http,
+      url: Some("https://example.com/mcp".to_owned()),
+      route: McpRoute::Provider,
+      enabled_tools: vec!["read".to_owned()],
+      hosted_approved: vec!["read".to_owned()],
+      enabled,
+      ..McpServerConfig::default()
+    }
+  }
+
+  #[test]
+  fn an_approved_provider_connector_says_muse_cannot_use_it() {
+    let unavailable = "Voice provider: not available with Muse".to_owned();
+    assert_eq!(hosted_summary(&hosted(true), "meta"), (unavailable.clone(), Tone::Bad));
+    assert_eq!(hosted_summary(&hosted(false), "meta"), (unavailable, Tone::Muted));
+    for provider in ["xai", "openai"] {
+      assert_eq!(
+        hosted_summary(&hosted(true), provider),
+        ("Voice provider: 1 tool selected".to_owned(), Tone::Muted),
+        "{provider}"
+      );
+    }
+  }
+
+  #[test]
+  fn only_connectors_in_use_through_the_provider_count_against_muse() {
+    let mut config = Config {
+      provider: "meta".to_owned(),
+      mcp_servers: vec![
+        hosted(false),
+        McpServerConfig {
+          route: McpRoute::Local,
+          ..hosted(true)
+        },
+      ],
+      ..Config::default()
+    };
+    assert_eq!(unusable_connectors(&config), None);
+    config.mcp_servers.push(hosted(true));
+    assert_eq!(
+      unusable_connectors(&config).as_deref(),
+      Some("Muse can't use 1 connector. See Connectors.")
+    );
+    "xai".clone_into(&mut config.provider);
+    assert_eq!(unusable_connectors(&config), None);
   }
 }

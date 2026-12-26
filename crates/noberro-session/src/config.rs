@@ -20,6 +20,12 @@
 //! voice = "marin"
 //! web_search = true
 //!
+//! [providers.meta]           # used when provider = "meta" (Muse)
+//! model = "muse-realtime-voice-1.0"
+//! backend_model = "muse-spark-1.3"
+//! voice = "jade"
+//! web_search = true
+//!
 //! [audio]
 //! keep_ready = false          # keep the microphone open between sessions so Talk starts at once
 //! start_tone = "blip"         # the chirp when you open a conversation: off, blip, pip, rise, step, double, climb, lift
@@ -380,6 +386,17 @@ impl ProviderSettings {
         x_search: false,
         speed: Speed::NORMAL,
         backend_model: first(crate::provider::openai::BACKEND_MODELS),
+        vision_model: None,
+      },
+      "meta" => Self {
+        model: first(crate::provider::meta::VOICE_MODELS),
+        voice: crate::provider::meta::DEFAULT_VOICE.to_owned(),
+        language_hint: None,
+        reasoning: Some(false),
+        web_search: true,
+        x_search: false,
+        speed: Speed::NORMAL,
+        backend_model: first(crate::provider::meta::BACKEND_MODELS),
         vision_model: None,
       },
       _ => Self {
@@ -899,6 +916,21 @@ mod tests {
     assert_eq!(only_xai.provider, "xai", "a file that names no provider still uses xAI");
     assert_eq!(only_xai.provider_settings().model, "grok-voice-latest");
     assert!(!only_xai.providers.contains_key("openai"));
+  }
+
+  #[test]
+  fn a_muse_block_takes_muse_defaults_and_survives_a_save() {
+    let config = Config::parse("provider = \"meta\"\n[providers.meta]\nreasoning = true").unwrap();
+    let muse = config.provider_settings();
+    assert_eq!(
+      (muse.model.as_str(), muse.backend_model.as_str(), muse.voice.as_str()),
+      ("muse-realtime-voice-1.0", "muse-spark-1.3", "jade")
+    );
+    assert!(muse.web_search && !muse.x_search, "Muse has no X search");
+    assert_eq!(muse.reasoning, Some(true));
+    assert_eq!(config.vision_model().as_deref(), Some("muse-spark-1.3"));
+    let saved = toml::to_string_pretty(&config).unwrap();
+    assert_eq!(Config::parse(&saved).unwrap(), config);
   }
 
   #[test]

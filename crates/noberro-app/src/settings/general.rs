@@ -590,9 +590,14 @@ impl SettingsView {
     let config = self.model.read(cx).config();
     let info = provider::info(&config.provider);
     let settings = config.provider_settings();
-    let openai = config.provider == "openai";
+    let connectors = super::mcp::unusable_connectors(config);
     let model = &self.model;
-    let provider_name = info.map_or("the provider", |info| info.name);
+    // Meta issues Muse's key under its own name.
+    let key_name = if config.provider == "meta" {
+      "Meta Model"
+    } else {
+      info.map_or("the provider", |info| info.name)
+    };
     let providers = PROVIDERS
       .iter()
       .map(|provider| (provider.id.into(), provider.name.into()))
@@ -603,7 +608,10 @@ impl SettingsView {
       vec![
         ui::row(
           "Provider",
-          Some(ui::help("Each provider has its own API key in Keychain.", cx)),
+          Some(connectors.map_or_else(
+            || ui::status("Each provider has its own API key in Keychain.", Tone::Muted, cx),
+            |problem| ui::status(problem, Tone::Bad, cx),
+          )),
           ui::menu("provider", "Provider", providers, &config.provider, {
             let model = model.clone();
             move |id, _, cx| {
@@ -613,7 +621,7 @@ impl SettingsView {
             }
           }),
         ),
-        self.key_row(this, provider_name, cx),
+        self.key_row(this, key_name, cx),
       ],
       cx,
     );
@@ -625,7 +633,7 @@ impl SettingsView {
     let language = &self.general.language_input;
     let mut speech = vec![self.voice_row(this, &settings.voice, cx)];
     if info.is_some_and(|info| info.speed) {
-      let pace = if openai { "GPT-Live may not speed up." } else { "" };
+      let pace = speed_note(&config.provider);
       speech.push(speed_row(model, settings.speed, ui::status(pace, Tone::Muted, cx)));
     }
     speech.extend([
@@ -646,11 +654,7 @@ impl SettingsView {
     )];
     models.extend(backend_row(model, info, &settings, cx));
     let models_title = settings.reasoning.map_or("Models", |reasoning| {
-      let levels = if provider::openai::backend_effort(false, &settings.backend_model) == "none" {
-        "On: high. Off: none."
-      } else {
-        "On: high. Off: low."
-      };
+      let levels = reasoning_levels(&config.provider, &settings.backend_model);
       models.push(ui::row(
         "Backend reasoning effort",
         Some(ui::status(levels, Tone::Muted, cx)),
@@ -1109,6 +1113,29 @@ fn search_group(
   })
 }
 
+/// What to expect of the speed from a provider that takes it as an instruction to the voice, not a playback rate.
+fn speed_note(provider: &str) -> &'static str {
+  match provider {
+    "openai" => "GPT-Live may not speed up.",
+    "meta" => "Muse may not match it exactly.",
+    _ => "",
+  }
+}
+
+/// The efforts the reasoning switch stands for on `provider`'s backend model.
+fn reasoning_levels(provider: &str, backend_model: &str) -> &'static str {
+  let off = if provider == "meta" {
+    provider::meta::backend_effort(false)
+  } else {
+    provider::openai::backend_effort(false, backend_model)
+  };
+  if off == "none" {
+    "On: high. Off: none."
+  } else {
+    "On: high. Off: low."
+  }
+}
+
 /// The speaking speed menu: the presets, and a speed set in the config file that is not one of them.
 fn speed_row(model: &Entity<AppModel>, current: Speed, detail: Div) -> AnyElement {
   let mut options: Vec<(SharedString, SharedString)> = Speed::PRESETS
@@ -1284,9 +1311,9 @@ mod tests {
 
   use super::*;
 
-  fn both_providers(current: &str) -> Config {
+  fn every_provider(current: &str) -> Config {
     let mut config = Config::default();
-    for id in ["xai", "openai"] {
+    for id in ["xai", "openai", "meta"] {
       config
         .providers
         .insert(id.to_owned(), ProviderSettings::default_for(id));
@@ -1297,8 +1324,13 @@ mod tests {
 
   #[test]
   fn editing_one_provider_leaves_the_other_block_alone() {
-    for (current, other) in [("openai", "xai"), ("xai", "openai")] {
-      let mut config = both_providers(current);
+    for (current, other) in [
+      ("openai", "xai"),
+      ("xai", "openai"),
+      ("meta", "openai"),
+      ("openai", "meta"),
+    ] {
+      let mut config = every_provider(current);
       let untouched = config.providers[other].clone();
       let block = provider_block(&mut config);
       block.voice = "changed".to_owned();
@@ -1323,7 +1355,12 @@ mod tests {
 
   #[test]
   fn saving_or_removing_one_providers_key_keeps_the_others() {
-    for (current, other) in [("openai", "xai"), ("xai", "openai")] {
+    for (current, other) in [
+      ("openai", "xai"),
+      ("xai", "openai"),
+      ("meta", "openai"),
+      ("openai", "meta"),
+    ] {
       let secrets = MemorySecrets::new();
       save_key(&secrets, other, Some("other-key")).unwrap();
       save_key(&secrets, current, Some("new-key")).unwrap();
@@ -1333,6 +1370,12 @@ mod tests {
       assert_eq!(secrets.get(&keys::api_key(current)), None);
       assert_eq!(secrets.get(&keys::api_key(other)).as_deref(), Some("other-key"));
     }
+  }
+
+  #[test]
+  fn the_reasoning_line_names_the_effort_each_provider_uses_when_off() {
+    assert_eq!(reasoning_levels("openai", "gpt-6-luna"), "On: high. Off: none.");
+    assert_eq!(reasoning_levels("meta", "muse-spark-1.3"), "On: high. Off: low.");
   }
 
   #[test]

@@ -323,7 +323,7 @@ impl FakeProviders {
   }
 
   fn make_provider(&self, provider: &str, setup: SessionSetup) -> Arc<FakeProvider> {
-    assert!(["xai", "openai"].contains(&provider), "{provider}");
+    assert!(["xai", "openai", "meta"].contains(&provider), "{provider}");
     let (tool_updates, updates) = mpsc::unbounded_channel();
     Arc::new(FakeProvider {
       setup,
@@ -353,7 +353,7 @@ impl ProviderFactory for FakeProviders {
   }
 
   fn text(&self, provider: &str, api_key: String) -> Option<Arc<dyn TextProvider>> {
-    assert!(["xai", "openai"].contains(&provider), "{provider}");
+    assert!(["xai", "openai", "meta"].contains(&provider), "{provider}");
     assert_eq!(api_key, "test-key");
     if self.no_text.load(Ordering::SeqCst) {
       return None;
@@ -834,7 +834,11 @@ fn harness(options: Options) -> Harness {
     context: Arc::default(),
   });
   let secrets: Arc<dyn Secrets> = Arc::new(if options.key {
-    MemorySecrets::with([("api-key/xai", "test-key"), ("api-key/openai", "test-key")])
+    MemorySecrets::with([
+      ("api-key/xai", "test-key"),
+      ("api-key/openai", "test-key"),
+      ("api-key/meta", "test-key"),
+    ])
   } else {
     MemorySecrets::new()
   });
@@ -1311,7 +1315,7 @@ async fn typed_turns_and_the_streamed_reply_make_transcript_lines() {
 
 #[tokio::test(start_paused = true)]
 async fn chat_waits_for_ready_and_never_opens_voice_or_audio() {
-  for id in ["xai", "openai"] {
+  for id in ["xai", "openai", "meta"] {
     let mut config = base_config();
     config.provider = id.to_owned();
     config.audio.start_tone = StartTone::Climb;
@@ -2964,6 +2968,7 @@ fn settings_harness(config: Config, clipboard: bool) -> Harness {
   let secrets: Arc<dyn Secrets> = Arc::new(MemorySecrets::with([
     ("api-key/xai", "test-key"),
     ("api-key/openai", "test-key"),
+    ("api-key/meta", "test-key"),
   ]));
   let sources = SettingsSources {
     built: noberro_session::tools::DefaultSources::new(providers.clone())
@@ -3091,7 +3096,7 @@ fn assert_model_tools(known: &[&str], tools: &[ProviderTool], instructions: &str
 #[tokio::test]
 async fn a_prompt_names_only_the_tools_its_model_is_offered() {
   let known = known_tools();
-  for provider_id in ["xai", "openai"] {
+  for provider_id in ["xai", "openai", "meta"] {
     for case in &offer_cases() {
       let mut config = settings_config(provider_id);
       (case.set)(&mut config);
@@ -3133,7 +3138,7 @@ async fn a_prompt_names_only_the_tools_its_model_is_offered() {
         .delegation
         .as_ref()
         .map(|delegation| delegation.voice_instructions.as_str());
-      assert_eq!(voice.is_some(), provider_id == "openai", "{what}");
+      assert_eq!(voice.is_some(), provider_id != "xai", "{what}");
       assert_model_tools(&known, &setup.tools, &setup.instructions, voice, &what);
       if !has("check_agents") {
         assert!(!setup.instructions.contains("## agents tools"), "{what}");
@@ -3151,7 +3156,7 @@ async fn a_prompt_names_only_the_tools_its_model_is_offered() {
 #[tokio::test]
 async fn read_only_changes_the_tools_and_both_prompts_in_the_open_conversation() {
   let known = known_tools();
-  for provider_id in ["xai", "openai"] {
+  for provider_id in ["xai", "openai", "meta"] {
     let mut config = settings_config(provider_id);
     let mut h = settings_harness(config.clone(), true);
     let provider = h.talk().await;
@@ -3161,7 +3166,7 @@ async fn read_only_changes_the_tools_and_both_prompts_in_the_open_conversation()
       h.session.reload(config.clone()).await;
       let update = provider.next_tool_update().await;
       let voice = update.voice_instructions.as_deref();
-      assert_eq!(voice.is_some(), provider_id == "openai");
+      assert_eq!(voice.is_some(), provider_id != "xai");
       assert_model_tools(&known, &update.tools, &update.instructions, voice, provider_id);
       assert!(update.instructions.contains("check_agents"));
       let names = tool_names(&update.tools);
@@ -3325,6 +3330,54 @@ async fn the_voice_lists_only_services_that_reach_the_backend() {
   );
   let voice = update.voice_instructions.unwrap();
   assert!(!voice.contains("calendar") && !voice.contains("weather"), "{voice}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn muse_neither_gets_nor_names_a_connector_only_a_provider_could_run() {
+  let mut config = base_config();
+  config.provider = "meta".to_owned();
+  config.mcp_servers = vec![
+    ping_connector("calendar"),
+    McpServerConfig {
+      route: McpRoute::Provider,
+      hosted_approved: vec!["ping".to_owned()],
+      ..ping_connector("almanac")
+    },
+  ];
+  let mut h = harness(Options {
+    config: config.clone(),
+    ..Options::default()
+  });
+  h.session.chat("How is web?".to_owned()).await.unwrap();
+  settle().await;
+  let chat = h.providers.chat();
+  assert_without_almanac(&chat.setup.tools, &chat.setup.instructions);
+  assistant_says(&chat, "It is working.");
+  settle().await;
+
+  let voice = h.talk().await;
+  let speaker = &voice.setup.delegation.as_ref().unwrap().voice_instructions;
+  assert!(speaker.contains("calendar"), "{speaker}");
+  assert_without_almanac(&voice.setup.tools, &format!("{speaker}\n{}", voice.setup.instructions));
+
+  config.mcp_servers.push(ping_connector("extra"));
+  h.session.reload(config).await;
+  let update = voice.next_tool_update().await;
+  assert_without_almanac(
+    &update.tools,
+    &format!("{}\n{}", update.voice_instructions.unwrap(), update.instructions),
+  );
+}
+
+/// The local connector and web search are offered; the hosted `almanac` is in no form, tool or text.
+#[track_caller]
+fn assert_without_almanac(tools: &[ProviderTool], prompts: &str) {
+  let names = tool_names(tools);
+  for name in ["calendar__ping", "web_search"] {
+    assert!(names.iter().any(|tool| tool == name), "{name}: {names:?}");
+  }
+  assert!(!names.iter().any(|name| name.contains("almanac")), "{names:?}");
+  assert!(!prompts.contains("almanac"), "{prompts}");
 }
 
 async fn live_conversation() -> (Harness, Arc<FakeProvider>) {
@@ -5266,7 +5319,7 @@ async fn with_the_herdr_window_off_typed_text_goes_at_once_without_a_note() {
 
 #[tokio::test(start_paused = true)]
 async fn the_speaking_speed_opens_with_the_session_and_a_change_waits_for_a_quiet_moment() {
-  for id in ["xai", "openai"] {
+  for id in ["xai", "openai", "meta"] {
     let mut config = base_config();
     id.clone_into(&mut config.provider);
     let mut settings = noberro_session::config::ProviderSettings::default_for(id);
@@ -5856,8 +5909,8 @@ async fn a_question_during_an_answer_follows_that_answer_in_the_resumed_transcri
   assert_eq!(record.text, "Assistant: Web is working.\nUser: And billing?");
 }
 
-/// Exchanges enough to push the running record past its cap, then a reconnect: the history it was given.
-async fn history_after_a_long_talk(h: &mut Harness, provider: &FakeProvider) -> String {
+/// Exchanges enough to push the running record past its cap, waited on until the memory has the oldest of them.
+async fn long_talk(h: &mut Harness, provider: &FakeProvider) {
   let pad = "x".repeat(480);
   for n in 0..26 {
     exchange(
@@ -5870,6 +5923,11 @@ async fn history_after_a_long_talk(h: &mut Harness, provider: &FakeProvider) -> 
   }
   settle().await;
   assert_eq!(h.session.phase(), Phase::Listening, "the conversation stays open");
+}
+
+/// A long talk, then a reconnect: the history it was given.
+async fn history_after_a_long_talk(h: &mut Harness, provider: &FakeProvider) -> String {
+  long_talk(h, provider).await;
   provider.emit(ProviderEvent::Closed(None));
   h.until(Duration::from_secs(5), |event| {
     *event == SessionEvent::Notice("Reconnected.".to_owned())
@@ -5969,6 +6027,114 @@ async fn without_a_text_model_a_long_conversation_only_loses_its_oldest_lines() 
   assert!(history.contains("Answer 25: ") && !history.contains("Question 0: "));
 }
 
+/// Asks for the record as a stateless backend does before a request, and gives what of the prompt and the record came
+/// back, in order.
+async fn refreshed(provider: &FakeProvider) -> Vec<Sent> {
+  let before = provider.sent().len();
+  provider.emit(ProviderEvent::RefreshHistory);
+  settle().await;
+  let mut sent = provider.sent().split_off(before);
+  sent.retain(|sent| matches!(sent, Sent::Instructions(_) | Sent::History(..)));
+  sent
+}
+
+fn muse_config() -> Config {
+  let mut config = base_config();
+  "meta".clone_into(&mut config.provider);
+  config
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refreshed_record_follows_the_memory_that_took_its_oldest_lines() {
+  let mut h = harness(Options {
+    config: muse_config(),
+    ..Options::default()
+  });
+  h.providers
+    .answer_compactions(TextMode::Answer("Last conversation: many questions.".to_owned()));
+  let provider = h.talk().await;
+  exchange(&mut h, &provider, "Hello?", "Hello.").await;
+  let short = refreshed(&provider).await;
+  assert!(matches!(short.as_slice(), [Sent::History(..)]), "{short:?}");
+
+  long_talk(&mut h, &provider).await;
+  let rolled = refreshed(&provider).await;
+  let [Sent::Instructions(prompt), Sent::History(record, 1)] = rolled.as_slice() else {
+    panic!("the memory, then the record: {rolled:?}");
+  };
+  assert_eq!(prompt.matches(MEMORY).count(), 1, "{prompt}");
+  assert!(prompt.contains("many questions."), "{prompt}");
+  assert!(record.text.contains("Answer 25: ") && !record.text.contains("Question 0: "));
+
+  let again = refreshed(&provider).await;
+  assert!(
+    matches!(again.as_slice(), [Sent::History(..)]),
+    "the memory goes once: {again:?}"
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_record_refreshed_right_after_a_barge_in_has_the_cut_answer_and_the_tool_result() {
+  for done in [false, true] {
+    let (device, mic) = audio();
+    device.hear(0);
+    let mut h = harness(Options {
+      config: muse_config(),
+      audio: Some((device.clone(), mic)),
+      ..Options::default()
+    });
+    let provider = h.talk().await;
+    provider.emit(ProviderEvent::UserTranscript("How are my agents?".to_owned()));
+    call(&provider, "c1", "check_agents", &json!({}));
+    h.until(
+      Duration::from_secs(5),
+      |event| matches!(event, SessionEvent::Tool { state: ToolState::Finished { id, .. }, .. } if id == "c1"),
+    )
+    .await;
+    provider.emit(ProviderEvent::AssistantDelta(ANSWER.to_owned()));
+    provider.emit(ProviderEvent::Audio(vec![0; 96_000]));
+    if done {
+      provider.emit(ProviderEvent::TurnDone);
+    }
+    settle().await;
+    device.hear(24_000);
+    let chars = *spoken(&mut h, Duration::from_millis(300)).await.last().unwrap();
+    assert!(chars > 0 && chars < ANSWER.len());
+
+    // The provider admits an interruption with all of these at once.
+    provider.emit(ProviderEvent::UserSpeechStarted);
+    provider.emit(ProviderEvent::UserSpeechStopped);
+    provider.emit(ProviderEvent::UserTranscript("Only billing.".to_owned()));
+    provider.emit(ProviderEvent::RefreshHistory);
+    settle().await;
+
+    let record = latest_record(&provider);
+    let words = said(&record);
+    let [
+      (Role::User, "How are my agents?"),
+      (Role::Assistant, answer),
+      (Role::User, "Only billing."),
+    ] = words.as_slice()
+    else {
+      panic!("{words:?}");
+    };
+    let (heard, unheard) = ANSWER.split_at(chars);
+    assert_ne!(*answer, ANSWER, "the cut is marked");
+    assert!(
+      answer.starts_with(heard.trim_end()) && answer.contains(unheard.trim_start()),
+      "{answer}"
+    );
+    assert_eq!(
+      record.text,
+      format!(
+        "User: How are my agents?\nTool check_agents -> Two agents are working. {{}}\nAssistant: {answer}\n\
+         User: Only billing."
+      )
+    );
+    h.session.shutdown().await;
+  }
+}
+
 // MARK: Usage
 
 /// The next usage report from now on.
@@ -6064,6 +6230,37 @@ async fn openai_reports_no_cost_and_no_context() {
   assert_eq!(usage.context_chars, None);
   assert_eq!(usage.context_window, None);
   assert!(!usage.resting);
+}
+
+#[tokio::test(start_paused = true)]
+async fn muse_rests_and_costs_its_connected_time() {
+  let mut config = base_config();
+  config.provider = "meta".to_owned();
+  let mut h = harness(Options {
+    config,
+    ..Options::default()
+  });
+  let provider = h.talk().await;
+  h.session.send_text("How is web?".to_owned()).await;
+  settle().await;
+  assistant_says(&provider, "It is working.");
+  tokio::time::sleep(Duration::from_secs(15)).await;
+  assert!(!rested(&provider));
+  provider.emit(ProviderEvent::RefreshHistory);
+  tokio::time::sleep(Duration::from_secs(10)).await;
+  assert!(rested(&provider), "a request for the record is not activity");
+
+  let usage = next_usage(&h.session).await;
+  assert!(usage.resting);
+  assert_eq!(usage.context_chars, None, "the backend holds the conversation");
+  let connected = usage.connected.as_secs_f64() / 60.0 * 0.02;
+  let cost = usage.cost_usd.expect("a cost");
+  assert!((cost - connected).abs() < 1e-9, "{cost} against {connected}");
+
+  h.session.send_text("And api?".to_owned()).await;
+  settle().await;
+  assert_eq!(provider.connect_times().len(), 2, "typed text wakes it");
+  assert!(texts(&provider).contains(&"And api?".to_owned()));
 }
 
 // MARK: The context and its reset

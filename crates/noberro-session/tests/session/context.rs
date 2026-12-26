@@ -261,7 +261,7 @@ async fn the_start_digests_working_agents_first_within_twelve() {
 
 #[tokio::test(start_paused = true)]
 async fn an_open_conversation_learns_of_new_work_silently_and_reuses_it_when_it_reconnects() {
-  for id in ["xai", "openai"] {
+  for id in ["xai", "openai", "meta"] {
     let mut config = base_config();
     id.clone_into(&mut config.provider);
     let mut h = harness(Options {
@@ -371,7 +371,7 @@ async fn agents_with_nothing_on_screen_do_not_crowd_out_the_others() {
 
 #[tokio::test(start_paused = true)]
 async fn an_open_conversation_is_told_silently_what_a_held_report_found() {
-  for id in ["xai", "openai"] {
+  for id in ["xai", "openai", "meta"] {
     let mut config = base_config();
     id.clone_into(&mut config.provider);
     let mut h = harness(Options {
@@ -587,7 +587,14 @@ async fn a_background_digest_does_not_replace_a_report_under_review() {
 
 #[tokio::test(start_paused = true)]
 async fn a_watch_follow_up_explains_the_result_of_requested_work_in_and_out_of_a_conversation() {
-  for (id, open) in [("xai", true), ("xai", false), ("openai", true), ("openai", false)] {
+  for (id, open) in [
+    ("xai", true),
+    ("xai", false),
+    ("openai", true),
+    ("openai", false),
+    ("meta", true),
+    ("meta", false),
+  ] {
     let mut h = crew(id).await;
     let voice = h.talk().await;
     send_to_web(&voice).await;

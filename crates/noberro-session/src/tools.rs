@@ -339,14 +339,25 @@ pub fn header_values(server: &McpServerConfig, secrets: &dyn Secrets) -> BTreeMa
     .collect()
 }
 
-/// What the provider runs itself: its searches, and MCP servers with the tools the person approved by name
-/// ([`McpServerConfig::hosted_tools`]). A server without an approved tool is left out.
+/// Searches and approved MCP tools the provider can run itself.
+///
+/// Skip servers with no [`McpServerConfig::hosted_tools`] and capabilities the provider lacks.
 pub fn hosted_tools(config: &Config, secrets: &dyn Secrets) -> Vec<ProviderTool> {
   let settings = config.provider_settings();
+  let info = crate::provider::info(&config.provider);
+  let runs_servers = info.is_none_or(crate::provider::ProviderInfo::supports_remote_mcp);
   let mut tools: Vec<ProviderTool> = config
     .enabled_servers()
     .filter(|server| server.route == McpRoute::Provider && server.kind == McpKind::Http)
     .filter_map(|server| {
+      if !runs_servers {
+        tracing::warn!(
+          server = %server.label,
+          provider = %config.provider,
+          "the voice provider cannot run connectors; this one is not offered"
+        );
+        return None;
+      }
       if let Some(review) = server.hosted_review() {
         tracing::warn!(server = %server.label, review, "connector tools are not shared with the voice provider");
       }
@@ -375,7 +386,7 @@ pub fn hosted_tools(config: &Config, secrets: &dyn Secrets) -> Vec<ProviderTool>
   if settings.web_search {
     tools.push(ProviderTool::WebSearch);
   }
-  if settings.x_search {
+  if settings.x_search && info.is_none_or(|info| info.x_search) {
     tools.push(ProviderTool::XSearch);
   }
   tools
@@ -1082,6 +1093,38 @@ mod tests {
         ProviderTool::WebSearch,
         ProviderTool::XSearch,
       ]
+    );
+  }
+
+  #[test]
+  fn muse_gets_no_hosted_connector_and_no_x_search_even_when_the_settings_ask() {
+    let mut config = Config::parse("provider = \"meta\"\n[providers.meta]\nx_search = true").unwrap();
+    config.agents.enabled = false;
+    config.screen.enabled = false;
+    config.mcp_servers.push(McpServerConfig {
+      label: "docs".to_owned(),
+      url: Some("https://docs.example.com/mcp".to_owned()),
+      route: McpRoute::Provider,
+      enabled: true,
+      enabled_tools: vec!["search".to_owned()],
+      hosted_approved: vec!["search".to_owned()],
+      ..McpServerConfig::default()
+    });
+    let secrets = MemorySecrets::new();
+    assert_eq!(hosted_tools(&config, &secrets), [ProviderTool::WebSearch]);
+    let sources = DefaultSources::new(Arc::new(crate::provider::BuiltinProviders)).build(&config, &secrets);
+    assert!(
+      !sources.iter().any(|source| source.prefixed()),
+      "the connector does not move to the local route"
+    );
+
+    "openai".clone_into(&mut config.provider);
+    assert!(
+      matches!(
+        hosted_tools(&config, &secrets).as_slice(),
+        [ProviderTool::RemoteMcp { .. }, ProviderTool::WebSearch]
+      ),
+      "the entry works again with a provider that runs connectors"
     );
   }
 }

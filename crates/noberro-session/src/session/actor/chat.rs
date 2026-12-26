@@ -150,7 +150,8 @@ impl Actor {
       | ProviderEvent::UserSpeechStopped
       | ProviderEvent::UserTranscript(_)
       | ProviderEvent::UserRecord(_)
-      | ProviderEvent::Working(_) => {}
+      | ProviderEvent::Working(_)
+      | ProviderEvent::RefreshHistory => {}
     }
   }
 

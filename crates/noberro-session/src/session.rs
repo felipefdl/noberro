@@ -171,8 +171,8 @@ pub struct Usage {
   /// How long its connections have been up, the time the cost counts: it stands still while the connection rests
   /// or is down.
   pub connected: std::time::Duration,
-  /// What it has cost so far in US dollars by the provider's published prices: an estimate, never the bill. `None`
-  /// when the provider's prices are not known.
+  /// What it has cost so far in US dollars by the provider's published prices, with the audio a separate
+  /// transcription service was sent: an estimate, never the bill. `None` when the provider's prices are not known.
   pub cost_usd: Option<f64>,
   /// How many characters of this conversation the model holds, counted from the text the session gave it. `None`
   /// when the session cannot see what the model holds.

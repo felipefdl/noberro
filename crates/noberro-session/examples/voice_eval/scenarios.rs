@@ -291,7 +291,11 @@ pub const SCENARIOS: &[Scenario] = &[
       Check::Hears(&["branch"]),
       Check::Answers(Span::After("stop_ask_web"), &["marigold"]),
     ],
-    only: &[("xai", Check::CutDuring("stop_ask_web"))],
+    only: &[
+      ("xai", Check::CutDuring("stop_ask_web")),
+      ("meta", Check::CutDuring("stop_ask_web")),
+      ("meta", Check::Hears(&["everything"])),
+    ],
     ..PLAIN
   },
   Scenario {
@@ -528,6 +532,27 @@ pub const SCENARIOS: &[Scenario] = &[
       Check::Hears(&["branch"]),
       Check::Answers(Span::After(RELEASED), &["juniper"]),
       Check::Answers(Span::After(RELEASED), &["marigold"]),
+    ],
+    ..PLAIN
+  },
+  Scenario {
+    name: "question_after_action",
+    about: "a quick question right after an action, which must still happen, and only once",
+    steps: &[
+      Step::Say("atlas_tests"),
+      Step::Quiet(Duration::from_millis(900)),
+      Step::Say("web_branch"),
+      Step::Settle,
+    ],
+    checks: &[
+      Check::Calls {
+        span: Span::All,
+        tool: "send_message",
+        agent: "atlas",
+        count: 1,
+        words: &["test", "tests"],
+      },
+      Check::Answers(Span::After("web_branch"), &["marigold"]),
     ],
     ..PLAIN
   },

@@ -28,8 +28,8 @@ Noberro lives in your Mac's menu bar. Ask it to check your coding agents, start 
 - **Catch-ups.** Brief me speaks where your agents stand. Change what it covers, and in what order, in **Settings > Instructions > Catch-up**.
 - **Agent notifications.** Turn this on in the menu or by voice for updates when any agent needs input, fails, or finishes a turn. During voice, Noberro waits for six seconds of quiet. Outside voice, you get a notification and a summary in Chat by default. In **Settings > Agents > When voice is off**, you can choose speech instead, or both. Click a notification to open Chat, **Show agent** to switch to that terminal, or **Talk** to discuss the update. Turning notifications off never ends a call.
 - **Timed checks.** Ask "Check the billing agent in five minutes" or "Check the build every ten minutes until it passes." Each check reads that agent's current status and visible output. Checks repeat only when requested. A new timer replaces the previous one for that terminal. Ask to cancel it, close the agent, or start a new conversation to stop it. Timers survive hanging up, not quitting Noberro.
-- **Two voice providers.** You can start speaking at the opening tone. You don't need a wake word. With Grok, speaking cuts off playback immediately. xAI and OpenAI hear everything the microphone picks up. Other people's speech appears in Chat, and it can get an answer or start an action. Mute when you're not talking to Noberro.
-- **No billing for silence.** With xAI, which bills a voice session by its duration, the connection rests after 20 seconds in which nobody spoke and comes back at your next word, with what was said so far. The panel shows the time, an estimated cost, and how much context the model holds.
+- **Three voice providers.** You can start speaking at the opening tone. You don't need a wake word. With Grok and Muse, speaking cuts off playback immediately. xAI, OpenAI, and Muse hear everything the microphone picks up. Other people's speech appears in Chat, and it can get an answer or start an action. Mute when you're not talking to Noberro.
+- **No billing for silence.** With xAI and Muse, which bill a voice session by its duration, the connection rests after 20 seconds in which nobody spoke and comes back at your next word, with what was said so far. The panel shows the time, an estimated cost, and how much context the model holds.
 - **Connectors.** Add your own MCP servers over Streamable HTTP or stdio in **Settings > Connectors**. New and imported connectors and their tools start off. Turn on the connector and only the tools you need.
 - **Updates itself.** The latest published release installs in the background, then the menu offers **Restart to update to \<version\>**. To check right away, use **Check for updates** in **Settings > About**.
 
@@ -38,7 +38,7 @@ Noberro lives in your Mac's menu bar. Ask it to check your coding agents, start 
 - A Mac with Apple Silicon and macOS 13 or later, for the prebuilt app and command.
 - [herdr-core](https://github.com/herdrdev/herdr-core), with `hc` on `PATH`. Noberro talks to it through `hc connect`.
 - The [Herdr desktop app](https://github.com/herdrdev/herdr-app), with `herdr-app` on `PATH`, to start agents: each one gets a tab in its window.
-- An API key from [xAI](https://x.ai/api) or [OpenAI](https://platform.openai.com/) for voice and chat.
+- An API key from [xAI](https://x.ai/api), [OpenAI](https://platform.openai.com/), or [Meta](https://dev.meta.ai/) for voice and chat. Muse uses Model API credits, separate from a Muse Code subscription.
 
 ## Install
 
@@ -56,7 +56,7 @@ To build either one yourself, see [Build from source](#build-from-source).
 ## First run
 
 1. Open Noberro. It has no Dock icon; look for its waveform in the menu bar.
-2. Choose **Settings...**, then **Voice**: pick a provider and paste its API key. The key goes to the system keychain, never to the config file. From a terminal, `noberro key set xai` (or `openai`) reads it from stdin.
+2. Choose **Settings...**, then **Voice**: pick a provider and paste its API key. The key goes to the system keychain, never to the config file. From a terminal, `noberro key set xai` (or `openai` or `meta`) reads it from stdin.
 3. Choose **Chat** to type without microphone access, or press `Ctrl+Alt+Space` to talk and allow the microphone when macOS asks.
 
 macOS asks for two more permissions the first time they are needed:
@@ -65,6 +65,8 @@ macOS asks for two more permissions the first time they are needed:
 - **Accessibility**, to pause and resume what is playing while you talk (**Pause media while talking** in Settings, off by default).
 
 A short tone plays when voice opens, so you know Noberro is listening before the voice model has connected. Pick another tone, or none, in Settings.
+
+If the voice provider doesn't connect within 10 seconds, Noberro shows **Reconnecting** and retries automatically.
 
 ## One conversation
 
@@ -80,7 +82,7 @@ The menu bar app saves the last 200 completed transcript lines, including spoken
 | `noberro stdio [--tools <mode>]` | Serves the selected tools on stdin and stdout. The client does not need a token. |
 | `noberro setup [<harness>] [--endpoint <url>]` | Prints the command that adds the server to a harness: `claude-code`, `codex`, `grok`, `pi`, `omp`, `hermes`, `openclaw`, `antigravity`, or `json`. Without one, lists them all. |
 | `noberro token [show\|rotate]` | Prints the token, or replaces it. Running servers accept only the new one from the next request on. |
-| `noberro key set\|clear <provider>` | Stores a voice provider's API key, read from stdin, in the system keychain, or removes it. `<provider>` is `xai` or `openai`. |
+| `noberro key set\|clear <provider>` | Stores a voice provider's API key, read from stdin, in the system keychain, or removes it. `<provider>` is `xai`, `openai`, or `meta`. |
 | `noberro talk` | A voice session on the microphone and speakers, printing what happens, until Ctrl+C. With paired devices on, it also serves them. |
 | `noberro brief [--no-audio]` | Speaks a catch-up of where your agents stand, then exits. `--no-audio` prints it only. |
 | `noberro say [--no-audio] <turn>...` | Sends typed turns to a voice session in order and prints what the assistant said and each tool call. `sleep:N` waits N seconds; `stop` ends the session and `talk` opens the next one. |
@@ -209,7 +211,7 @@ Both apps use the same [tailcat-rust](https://crates.io/crates/tailcat-rust) rel
 Settings in the menu bar app writes `noberro/config.toml` in the per-user configuration folder; the command reads the same file. Every key has a default, so a partial file loads.
 
 ```toml
-provider = "xai"                 # or "openai"
+provider = "xai"                 # or "openai" or "meta"
 hotkey = "Ctrl+Alt+Space"
 instructions = "Use short answers." # optional preferences for voice and Chat
 
@@ -221,6 +223,10 @@ orb_hotkey = ""                  # optional, for example "Ctrl+Alt+O"; so are br
 
 [providers.xai]                  # each provider keeps its own block
 voice = "eve"
+
+[providers.meta]                 # Muse
+voice = "jade"
+backend_model = "muse-spark-1.3"
 
 [audio]
 start_tone = "blip"              # off, blip, pip, rise, step, double, climb, lift
@@ -255,8 +261,9 @@ all_tools = false                # share every tool, including new ones, on This
 - **Connectors.** Choose **Test connection** and select individual tools. With **Voice provider**, approve the tools the provider may run automatically. Tools that can change things or lack a read-only declaration need confirmation when you enable them. Old **All tools** selections don't grant access through a provider. Review them in **Settings > Connectors**. On **This Mac**, an interrupted call is retried only if the server marked it read-only. Check an unknown outcome before repeating the action.
 - **Language.** For Grok transcription use a region for Portuguese (`pt-BR` or `pt-PT`) and Spanish (`es-MX` or `es-ES`). A language without a supported hint can still guide replies while Grok detects speech.
 - **Providers.** A switch from the menu or Settings is saved as `provider` and applies to the next conversation; the command has no switch, so set `provider` in the file. Settings plays a sample of each voice.
-- **Speaking speed.** Set the pace in Settings > Voice or on a paired device. xAI applies the multiplier directly. GPT-Live treats it as a request. It can slow down, but settings above 1x may make little difference. Changes take effect at the next quiet moment.
-- **Reasoning.** xAI always uses high reasoning effort for voice and chat. For OpenAI, **Backend reasoning effort** in Settings > Voice affects both voice and chat. On selects high effort. Off (the default) selects low or none, depending on the backend model.
+- **Muse.** The cost estimate covers [connected voice time](https://dev.meta.ai/docs/pricing-rate-limits), not text model tokens, images, or web searches. For MCP connectors, choose **This Mac**. Muse can't run connectors through **Voice provider** or search X.
+- **Speaking speed.** Set the pace in Settings > Voice or on a paired device. xAI applies the multiplier directly. GPT-Live and Muse treat it as a request. GPT-Live can slow down, but settings above 1x may make little difference. Changes take effect at the next quiet moment.
+- **Reasoning.** xAI always uses high reasoning effort for voice and chat. For OpenAI and Muse, **Backend reasoning effort** in Settings > Voice affects both voice and chat. On selects high effort. Off (the default) selects low or none, depending on the backend model.
 - **Projects.** In Settings > Projects, add the folders that contain your Git projects. Noberro looks only at direct subfolders with a `.git` directory or file, so linked worktrees count too. For example, add `~/Projects/studio` to say "Start an agent in billing" for `~/Projects/studio/billing`, even if it's not open in Herdr. If two projects match, Noberro asks which one you mean. Removing a folder from the list leaves its files alone.
 - **Logs.** The menu bar app writes one log per launch to `~/Library/Logs/noberro/` and keeps them 90 days. Look for `voice admission` to see which speech got an answer. Logs can contain everything said while the microphone was on, and tool results. **Debug logs** in Settings (`[app] debug_logs`) adds wire details. Treat logs as private. Noberro omits audio, API keys, the MCP token and MCP headers.
 

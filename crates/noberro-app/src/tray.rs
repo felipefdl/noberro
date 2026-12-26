@@ -558,8 +558,17 @@ mod tests {
         checked: true
       }
     );
+    assert_eq!(
+      entry("meta"),
+      ProviderEntry {
+        id: "meta",
+        label: "Muse (not set up)".to_owned(),
+        checked: false
+      }
+    );
     assert_eq!(providers_title("openai"), "Provider: OpenAI");
     assert_eq!(providers_title("xai"), "Provider: xAI");
+    assert_eq!(providers_title("meta"), "Provider: Muse");
   }
 
   #[test]
@@ -571,6 +580,10 @@ mod tests {
     assert_eq!(
       Tray::action(&MenuId::new("provider:xai")),
       Some(MenuAction::Provider("xai"))
+    );
+    assert_eq!(
+      Tray::action(&MenuId::new("provider:meta")),
+      Some(MenuAction::Provider("meta"))
     );
     assert_eq!(Tray::action(&MenuId::new("provider:other")), None);
     assert_eq!(Tray::action(&MenuId::new("settings")), Some(MenuAction::Settings));
