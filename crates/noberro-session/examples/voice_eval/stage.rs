@@ -358,6 +358,7 @@ impl ToolSource for Desk {
         updates: Vec::new(),
         about: Vec::new(),
         plain: Vec::new(),
+        started: Vec::new(),
       })
     })
   }

@@ -7,6 +7,7 @@ mod notifications;
 mod permissions;
 mod timers;
 mod updates;
+mod workspace;
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -167,10 +168,8 @@ enum Internal {
     result: Result<String, String>,
     covered: usize,
   },
-  /// A digest request ended.
-  Digested(Digested),
-  /// The agents that existed when the agents were first watched, to digest.
-  DigestSeed(Vec<Mention>),
+  /// The monitor belongs to the installed tools and shared conversation, not a voice connection.
+  Workspace(workspace::Event),
   /// The microphone carried sound (a non-zero sample), reported at most once a second.
   Heard,
   /// The microphone of the audio opened `audio`-th ended: the device closed itself (the opener switched to another).
@@ -221,32 +220,34 @@ struct Prepared {
 struct Facts {
   /// The sources' guidance, with the projects that have agents and the agent in front.
   guidance: String,
-  /// The agents that exist now, read only while there are digests to prune and date.
+  /// Only the agents eligible for background reads.
   live: Option<Vec<Mention>>,
+  /// An explicit timer can still target an agent excluded from automatic checks.
+  timed: Option<Vec<Mention>>,
 }
 
 impl Facts {
-  async fn read(registry: &Registry, prune: bool) -> Self {
+  async fn read(registry: &Registry, prune: bool, timers: bool) -> Self {
     let live = async {
       if !prune || !registry.offers("check_agents") {
+        return None;
+      }
+      tokio::time::timeout(LIVE_AGENTS_WAIT, registry.agents_to_digest())
+        .await
+        .ok()
+        .flatten()?
+        .ok()
+    };
+    let timed = async {
+      if !timers || !registry.offers("check_agents") {
         return None;
       }
       let agents = tokio::time::timeout(LIVE_AGENTS_WAIT, registry.agents_now()).await;
       agents.ok().flatten()?.ok()
     };
-    let (guidance, live) = tokio::join!(registry.guidance(), live);
-    Self { guidance, live }
+    let (guidance, live, timed) = tokio::join!(registry.guidance(), live, timed);
+    Self { guidance, live, timed }
   }
-}
-
-/// What a digest request came to.
-struct Digested {
-  token: u64,
-  agent: Mention,
-  reviewed: bool,
-  /// How long the summary took, once its turn came.
-  ms: u128,
-  result: Result<String, String>,
 }
 
 struct ToolRun {
@@ -327,6 +328,8 @@ struct Held {
   /// Whether this arrived while notifications for all agents were enabled.
   watch: bool,
   news: News,
+  /// Captured for this report only. Not part of the persisted notification or transcript.
+  detail: Option<digests::Evidence>,
 }
 
 /// What resolving a call's `agent` argument came to, for the call it belongs to. `None`: not in time.
@@ -525,10 +528,9 @@ pub(super) struct Actor {
   turns: Turns,
   /// When either side last spoke (or the session became ready).
   last_speech: Instant,
-  /// What each agent has been working on, for the next session's prompt.
+  /// The shared workspace snapshot and the tasks refreshing it, even while voice is off.
   digests: Digests,
-  /// Reads the agents to digest once they are first watched.
-  digest_seed: Option<Task>,
+  background: workspace::Background,
 }
 
 impl Actor {
@@ -592,7 +594,7 @@ impl Actor {
       turns: Turns::default(),
       last_speech: Instant::now(),
       digests: Digests::default(),
-      digest_seed: None,
+      background: workspace::Background::default(),
     }
   }
 
@@ -750,8 +752,7 @@ impl Actor {
       }
       Internal::Focused(address) => self.turns.front_told = Some(address),
       Internal::CallTarget(target) => self.call_target(target),
-      Internal::Digested(done) => self.digested(done),
-      Internal::DigestSeed(agents) => self.seed_digests(agents),
+      Internal::Workspace(event) => self.workspace_event(event),
       Internal::Compacted { token, result, covered } => self.compacted(token, result, covered),
       Internal::SpeechTick => self.speech_tick(),
       Internal::WorkTick => self.work_tick(),
@@ -764,6 +765,7 @@ impl Actor {
       Internal::UsageTick { generation } => {
         if generation == self.generation {
           self.report_usage();
+          self.publish_context();
         }
       }
       Internal::Front { generation, step } => self.front_step(generation, step),
@@ -1246,12 +1248,13 @@ impl Actor {
   }
 
   /// A running conversation nobody added to for long ([`Memory::lapsed`]) ends, and another begins: its old lines
-  /// leave the prompt.
+  /// leave the prompt. Work the person assigned can still be running, so its requests stay.
   fn renew_record(&mut self) {
     if !self.memory.lapsed() {
       return;
     }
     tracing::info!("the conversation was quiet for long; its old lines leave the prompt");
+    self.digests.forget_conversation();
     if self.memory.end() && self.compaction.is_none() {
       self.compact();
     }
@@ -1319,6 +1322,7 @@ impl Actor {
     self.tool_sync = None;
     let removed = self.registry.install(&prepared.registry);
     self.reconcile_watches(self.registry.watchers());
+    self.sync_monitor();
     if !removed.is_empty() {
       tokio::spawn(async move {
         for source in removed {
@@ -1382,7 +1386,7 @@ impl Actor {
         .turns
         .offered
         .check_agents
-        .then(|| self.digests.section())
+        .then(|| self.digests.context())
         .flatten();
       for section in [self.memory.prompt_sections(), digests].into_iter().flatten() {
         if !previous.text.is_empty() {
@@ -1413,7 +1417,7 @@ impl Actor {
       model = %setup.model,
       voice = %setup.voice,
       tools = ?setup.tools.iter().map(tool_name).collect::<Vec<_>>(),
-      prompt = %setup.instructions,
+      prompt = %crate::logging::model_text(&setup.instructions),
       voice_prompt = setup.delegation.as_ref().map_or("", |delegation| delegation.voice_instructions.as_str()),
       backend_model = setup.delegation.as_ref().map_or("", |delegation| delegation.backend_model.as_str()),
       "session opens with"
@@ -1483,13 +1487,6 @@ impl Actor {
       instructions.push_str("\n\n");
       instructions.push_str(&prompts::tool_guidance_section(&self.turns.guidance));
     }
-    if self.chat.is_none()
-      && offered.check_agents
-      && let Some(digests) = self.digests.section()
-    {
-      instructions.push_str("\n\n");
-      instructions.push_str(&digests);
-    }
     instructions.push_str("\n\n");
     instructions.push_str(&prompts::updates_section(self.watch, offered));
     if let Some(language) = self.turns.language_hint.as_deref().filter(|hint| !hint.is_empty()) {
@@ -1508,6 +1505,7 @@ impl Actor {
       instructions = format!("{}\n\n{instructions}", prompts::backend_context(offered));
     }
     self.turns.base = instructions;
+    self.digests.published();
     let instructions = self.with_memory(&self.turns.base);
     self.turns.meter.instructions(&instructions);
     if voice_instructions == self.turns.connected_voice {
@@ -1527,8 +1525,15 @@ impl Actor {
 
   /// `base` (the session's instructions) with the memory sections as they are now.
   fn with_memory(&self, base: &str) -> String {
+    let mut instructions = base.to_owned();
+    if self.turns.offered.check_agents
+      && let Some(context) = self.digests.context()
+    {
+      instructions.push_str("\n\n");
+      instructions.push_str(&context);
+    }
     let Some(memory) = self.memory.prompt_sections() else {
-      return base.to_owned();
+      return instructions;
     };
     let (memory_chars, tail_chars) = self.memory.sizes();
     tracing::info!(
@@ -1538,7 +1543,9 @@ impl Actor {
       "session prompt includes the memory and recent transcript"
     );
     tracing::debug!(%memory, "memory in the prompt");
-    format!("{base}\n\n{memory}")
+    instructions.push_str("\n\n");
+    instructions.push_str(&memory);
+    instructions
   }
 
   /// The registry's functions, hosted tools, and the session controls appropriate to this connection.
@@ -1667,6 +1674,9 @@ impl Actor {
     if !(restart || self.config.audio.keep_ready) {
       self.audio = None;
     }
+    if !restart {
+      self.digests.end_conversation();
+    }
     match phase {
       Phase::Idle => {
         let rest = self.rest_phase();
@@ -1688,6 +1698,7 @@ impl Actor {
     }
     self.tool_sync = None;
     self.watches.clear();
+    self.background = workspace::Background::default();
     self.audio = None;
     self.registry.close_all().await;
     self.history.flush().await;
@@ -1702,6 +1713,9 @@ impl Actor {
       || old.screen != self.config.screen
       || old.mcp_servers != self.config.mcp_servers
       || tools_window(&old) != tools_window(&self.config);
+    if provider_changed && !tools_changed {
+      self.sync_monitor();
+    }
     if old.herdr_app != self.config.herdr_app
       && (self.herdr.is_some() || self.phase().is_active() || self.chat.is_some())
     {
@@ -1837,6 +1851,9 @@ impl Actor {
       return;
     }
     let tool = run.name.as_str();
+    if matches!(tool, "ignore_agents" | "unignore_agents") {
+      self.refresh_facts();
+    }
     // A started agent takes the front of the window by the model's doing, not the person's.
     if tool == "start_agent" {
       self.check_front(true);
@@ -1848,24 +1865,39 @@ impl Actor {
       if let Some(herdr) = &self.herdr {
         herdr.shown();
       }
+      if let Some(agent) = result.about.first() {
+        self.digests.discuss(agent, None, false);
+      }
       // The person asked for it: the window shows what the model already knows.
       self.turns.front_told = result.about.first().map(|agent| agent.address.clone());
       return;
     }
     // An overview of several agents is no work with any of them.
-    let overview = tool == "check_agents" && result.about.len() > 1;
+    let overview = matches!(tool, "check_agents" | "list_agents") && result.about.len() > 1;
     if overview {
       self.turn_overview = true;
     }
     let mut assignment = updates::assignment(run);
     for agent in result.about.clone() {
-      if !overview {
+      if !overview && !matches!(tool, "ignore_agents" | "unignore_agents") {
         let request = self.touched.entry(agent.address.clone()).or_default();
+        let replaced = assignment.is_some();
         if let Some(assigned) = assignment.take() {
           *request = match assigned {
             updates::Assignment::Request(text) => Some(text),
             updates::Assignment::Withdraw => None,
           };
+        }
+        let restart = replaced && self.background.cancel(&agent.address) && request.is_some();
+        self.digests.discuss(&agent, request.as_deref(), replaced);
+        if restart {
+          self.read_for_context(agent.clone(), workspace::Read::Started);
+        }
+        if tool == "read_agent" {
+          self.digests.answer(
+            &agent,
+            Some(Arc::from(digests::tail(&result.text, digests::DETAIL_CHARS))),
+          );
         }
       }
       self.mention(agent);
@@ -1979,13 +2011,14 @@ impl Actor {
     let revision = self.tool_revision;
     let active = self.phase().is_active() || self.chat.is_some();
     let prune = active && !self.digests.is_empty();
+    let timers = active && !self.timers.is_empty();
     let current = self.registry.clone();
     let wanted = self.sources.build(&self.config, self.secrets.as_ref());
     let internal = self.internal.clone();
     self.tool_sync = Some(Task::spawn(async move {
       let (registry, statuses) = current.listed(wanted).await;
       let facts = if active {
-        Facts::read(&registry, prune).await
+        Facts::read(&registry, prune, timers).await
       } else {
         Facts::default()
       };
@@ -2273,13 +2306,11 @@ impl Actor {
       .turns
       .announcing
       .retain(|held| self.watches.contains_key(&held.source));
-    let mut added = false;
     for source in sources {
       if self.watches.contains_key(source.key()) {
         continue;
       }
       tracing::info!(source = source.label(), "watching for updates");
-      added = true;
       let key: Arc<str> = Arc::from(source.key());
       let internal = self.internal.clone();
       self.watches.insert(
@@ -2288,20 +2319,6 @@ impl Actor {
           _task: Task::spawn(watch_loop(source, key, internal)),
         },
       );
-    }
-    if added && !self.digests.seeded && self.registry.offers("check_agents") && self.text_model().is_some() {
-      self.digests.seeded = true;
-      let registry = self.registry.clone();
-      let internal = self.internal.clone();
-      self.digest_seed = Some(Task::spawn(async move {
-        match registry.agents_now().await {
-          Some(Ok(agents)) => {
-            let _ = internal.send(Internal::DigestSeed(agents));
-          }
-          Some(Err(error)) => tracing::info!(%error, "could not list the agents to digest"),
-          None => {}
-        }
-      }));
     }
   }
 
@@ -2312,26 +2329,33 @@ impl Actor {
     let notify = self.review_for_notification();
     for update in updates {
       let mut news = News::OnRequest;
-      if let Some(agent) = &update.about {
-        self.digests.seen(agent);
-        let review = notify || self.touched.contains_key(&agent.address);
-        if review || self.registry.offers("check_agents") {
-          let token = self.digest(agent.clone(), review.then_some(update.text.as_str()));
-          if review {
-            news = token.map_or_else(|| updates::fallback(agent), News::Reviewing);
+      let mut detail = None;
+      if let Some(agent) = &update.about
+        && self
+          .registry
+          .source("check_agents")
+          .is_some_and(|agents| agents.key() == source.as_ref())
+      {
+        detail = self.evidence_for(agent);
+        let review = notify || self.touched.contains_key(&agent.address) || detail.is_some();
+        if review || self.background.monitoring() {
+          let token = self.read_for_context(agent.clone(), workspace::Read::Report { review });
+          if detail.is_some() {
+            news = News::Reading(token);
+          } else if review {
+            news = News::Reviewing(token);
           }
         }
       }
-      ready |= self.watch || matches!(news, News::Ready(_));
-      enqueue(
-        &mut self.pending,
-        Held {
-          source: source.clone(),
-          update,
-          watch: self.watch,
-          news,
-        },
-      );
+      let held = Held {
+        source: source.clone(),
+        update,
+        watch: self.watch,
+        news,
+        detail,
+      };
+      ready |= held.ready();
+      enqueue(&mut self.pending, held);
     }
     if ready {
       self.dispatch_updates();
@@ -2407,22 +2431,7 @@ impl Actor {
   }
 
   fn deliver_pending_updates(&mut self) {
-    if self.provider.is_none() {
-      return;
-    }
-    let updates: Vec<_> = self.take_announced().into_iter().map(|held| held.update).collect();
-    if updates.is_empty() {
-      return;
-    }
-    tracing::info!(count = updates.len(), "delivering updates");
-    // First, so the record the connection opens with does not hold as said what is still to be told.
-    self.wake("a message from the app");
-    if let Some(log) = self.memory.log() {
-      for update in &updates {
-        log.app(&format!("update: {}", update.text));
-      }
-    }
-    self.send_follow_up(prompts::update_follow_up(&updates, &self.language_rule()));
+    self.say_updates(false);
   }
 
   /// Every held update for the person, drained.
@@ -2503,111 +2512,6 @@ impl Actor {
     }
   }
 
-  // MARK: Digests
-
-  /// Digests the agents that exist and are not working, most recently active first, at most [`digests::SEED_MAX`].
-  fn seed_digests(&mut self, agents: Vec<Mention>) {
-    self.digest_seed = None;
-    self.digests.retain(&agents);
-    let idle: Vec<Mention> = agents
-      .into_iter()
-      .filter(|agent| agent.state != "working" && !self.digests.has(&agent.address))
-      .take(digests::SEED_MAX)
-      .collect();
-    tracing::info!(count = idle.len(), "digesting the agents that exist");
-    for agent in idle {
-      self.digest(agent, None);
-    }
-  }
-
-  /// Refreshes the digest and, when given a report, asks the same model whether to pass it on.
-  /// A newer digest for this agent cancels the previous one.
-  fn digest(&mut self, agent: Mention, report: Option<&str>) -> Option<u64> {
-    let text = self.text_model()?;
-    let instructions = if self.review_for_notification() {
-      prompts::NOTIFICATION_INSTRUCTIONS
-    } else {
-      prompts::UPDATE_INSTRUCTIONS
-    };
-    let review = report.map(|report| {
-      let request = self.touched.get(&agent.address).cloned().flatten();
-      (
-        report.to_owned(),
-        request,
-        self.config.provider_settings().language_hint,
-      )
-    });
-    let token = self.digests.next_token();
-    let permits = self.digests.permits();
-    let registry = self.registry.clone();
-    let internal = self.internal.clone();
-    let address = agent.address.clone();
-    let task = Task::spawn(async move {
-      let Ok(_permit) = permits.acquire_owned().await else {
-        return;
-      };
-      let started = std::time::Instant::now();
-      let material = registry.digest_material(&agent.address).await;
-      let reviewed = review.is_some();
-      let result = if let Some((report, request, language)) = review {
-        // A disappearing terminal need not cost us the watcher's original report.
-        let screen = material.ok().flatten().unwrap_or_default();
-        let input = prompts::update_input(&agent, &report, &screen, request.as_deref(), language.as_deref());
-        text.complete(instructions, &input).await
-      } else {
-        match material {
-          Ok(Some(material)) => {
-            text
-              .complete(prompts::DIGEST_INSTRUCTIONS, &prompts::digest_input(&agent, &material))
-              .await
-          }
-          Ok(None) => Err("its screen is empty".to_owned()),
-          Err(error) => Err(error),
-        }
-      };
-      let ms = started.elapsed().as_millis();
-      let _ = internal.send(Internal::Digested(Digested {
-        token,
-        agent,
-        reviewed,
-        ms,
-        result,
-      }));
-    });
-    self.digests.making(address, token, task);
-    Some(token)
-  }
-
-  fn digested(&mut self, done: Digested) {
-    let Digested {
-      token,
-      agent,
-      ms,
-      reviewed,
-      result,
-    } = done;
-    if !self.digests.done(&agent.address, token) {
-      return;
-    }
-    let result = if reviewed {
-      let report =
-        result.and_then(|text| Report::parse(&text).ok_or_else(|| "invalid agent update summary".to_owned()));
-      self.reviewed(&agent, token, report.as_ref().ok());
-      report.map(|report| report.digest)
-    } else {
-      result
-    };
-    match result {
-      Ok(text) if !text.trim().is_empty() => {
-        let label = agent.label.clone();
-        let chars = self.digests.keep(agent, &text);
-        tracing::info!(agent = %label, chars, ms, "digest made");
-      }
-      Ok(_) => tracing::info!(agent = %agent.label, ms, "digest failed: the text model answered nothing"),
-      Err(error) => tracing::info!(agent = %agent.label, ms, %error, "digest failed"),
-    }
-  }
-
   // MARK: Watch
 
   /// Watch changes what the person hears, never whether their microphone is open.
@@ -2653,25 +2557,52 @@ impl Actor {
 
   /// A spoken alert while idle: all the news in one follow-up.
   fn announce(&mut self) {
+    self.say_updates(true);
+  }
+
+  fn say_updates(&mut self, opening: bool) {
     if self.provider.is_none() {
       return;
     }
     let held = self.take_announced();
-    let (origins, updates): (Vec<_>, Vec<_>) = held
-      .into_iter()
-      .map(|held| ((held.source, held.watch, held.news), held.update))
-      .unzip();
-    if updates.is_empty() {
-      self.turns.speaking_alone = false;
+    if held.is_empty() {
+      if opening {
+        self.turns.speaking_alone = false;
+      }
       return;
     }
-    tracing::info!(count = updates.len(), "announcing updates");
+    // Wake first so the resumed conversation does not count these reports as already told.
+    self.wake("a message from the app");
+    let (origins, updates): (Vec<_>, Vec<_>) = held
+      .into_iter()
+      .map(|held| ((held.source, held.watch, held.news, held.detail), held.update))
+      .unzip();
+    // Several answers can arrive together. Give each its newest lines without multiplying the
+    // context budget by the number of terminals in the batch.
+    let detailed = origins.iter().filter(|(_, _, _, detail)| detail.is_some()).count();
+    let per_answer = digests::DETAIL_CHARS / detailed.max(1);
+    let details: Vec<_> = updates
+      .iter()
+      .zip(&origins)
+      .filter_map(|(update, (_, _, _, evidence))| {
+        let mut detail = evidence.as_ref()?.detail(update.about.as_ref()?);
+        detail.terminal = detail.terminal.map(|text| digests::tail(text, per_answer));
+        Some(detail)
+      })
+      .collect();
+    let label = if opening { "announced" } else { "update" };
+    tracing::info!(
+      count = updates.len(),
+      detailed = details.len(),
+      opening,
+      "delivering updates"
+    );
     if let Some(log) = self.memory.log() {
       for update in &updates {
-        log.app(&format!("announced: {}", update.text));
+        log.app(&format!("{label}: {}", update.text));
       }
     }
-    self.send_follow_up(prompts::update_follow_up(&updates, &self.language_rule()));
+    self.send_follow_up(prompts::update_follow_up(&updates, &details, &self.language_rule()));
     self.new_turn();
     for update in &updates {
       if let Some(agent) = &update.about {
@@ -2679,16 +2610,19 @@ impl Actor {
       }
     }
     self.turn_overview = self.turn_about.len() > 1;
-    self.turns.announcing = origins
-      .into_iter()
-      .zip(updates)
-      .map(|((source, watch, news), update)| Held {
-        source,
-        update,
-        watch,
-        news,
-      })
-      .collect();
+    if opening {
+      self.turns.announcing = origins
+        .into_iter()
+        .zip(updates)
+        .map(|((source, watch, news, detail), update)| Held {
+          source,
+          update,
+          watch,
+          news,
+          detail,
+        })
+        .collect();
+    }
   }
 
   fn error_shown(&mut self, generation: u64) {
@@ -3254,6 +3188,8 @@ impl Actor {
     self.memory.forget();
     self.history.clear();
     self.touched.clear();
+    self.digests.forget_conversation();
+    self.background.reset();
     self.pending.clear();
     self.timers.clear();
     self.emit(SessionEvent::NotificationsCleared);
@@ -3305,11 +3241,12 @@ impl Actor {
     }
     let registry = self.registry.clone();
     let prune = !self.digests.is_empty();
+    let timers = !self.timers.is_empty();
     let generation = self.generation;
     let revision = self.tool_revision;
     let internal = self.internal.clone();
     self.turns.refresh = Some(Task::spawn(async move {
-      let facts = Facts::read(&registry, prune).await;
+      let facts = Facts::read(&registry, prune, timers).await;
       let _ = internal.send(Internal::Refreshed {
         generation,
         revision,
@@ -3332,10 +3269,11 @@ impl Actor {
 
   /// Takes facts just read into the prompt, for the next [`Self::tool_update`].
   fn install_facts(&mut self, facts: Facts) {
-    if let Some(live) = &facts.live {
-      // Agents that no longer exist have nothing to tell; the others are dated by their latest activity.
-      self.digests.retain(live);
-      self.timers.retain(live);
+    if let Some(live) = facts.live {
+      self.refresh_agents(live, false);
+    }
+    if let Some(timed) = &facts.timed {
+      self.timers.retain(timed);
     }
     self.turns.guidance = facts.guidance;
     self.drop_front_note();
@@ -3778,8 +3716,17 @@ async fn watch_loop(source: Arc<dyn ToolSource>, key: Arc<str>, internal: mpsc::
   let mut backoff = WATCH_BACKOFF_START;
   loop {
     let error = match tokio::time::timeout(WATCH_TIMEOUT, source.watch(cursor.clone(), WATCH_WAIT)).await {
-      Ok(Ok(reply)) => {
-        cursor = Some(reply.cursor.clone());
+      Ok(Ok(mut reply)) => {
+        cursor = Some(std::mem::take(&mut reply.cursor));
+        if !reply.started.is_empty() {
+          let event = workspace::Event::Started {
+            source: key.clone(),
+            agents: std::mem::take(&mut reply.started),
+          };
+          if internal.send(Internal::Workspace(event)).is_err() {
+            return;
+          }
+        }
         backoff = WATCH_BACKOFF_START;
         if !reply.updates.is_empty() {
           tracing::info!(source = source.label(), count = reply.updates.len(), "watch updates");

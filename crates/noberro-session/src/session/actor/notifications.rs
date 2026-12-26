@@ -15,7 +15,7 @@ impl Held {
     match &self.news {
       News::Ready(text) => text.clone(),
       News::Timer => self.update.text.clone(),
-      News::OnRequest | News::Reviewing(_) => self.update.about.as_ref().map_or_else(
+      News::OnRequest | News::Reading(_) | News::Reviewing(_) => self.update.about.as_ref().map_or_else(
         // A connector without an agent supplies its own display text.
         || shorten(&self.update.text, 320),
         |agent| {
@@ -72,6 +72,7 @@ impl Actor {
         },
         watch: false,
         news: News::Timer,
+        detail: None,
       },
     );
     self.dispatch_updates();
@@ -83,6 +84,14 @@ impl Actor {
     }
     let mode = self.config.app.agent_delivery;
     if mode != AgentDelivery::Notifications && self.pending.iter().any(Held::alerts) && self.api_key().is_some() {
+      // Keep a batch together while the local reads of current work finish.
+      if self
+        .pending
+        .iter()
+        .any(|held| held.watch && matches!(held.news, News::Reading(_)))
+      {
+        return;
+      }
       if mode == AgentDelivery::Both {
         // Keep the reports together for one announcement. The spoken response supplies the chat
         // line, so the notification gets an id of its own, not a second copy in the transcript.
@@ -125,7 +134,11 @@ impl Actor {
 
   pub(super) fn talk_about(&mut self, update: &AgentNotification) {
     let note = prompts::notification_context(update);
+    // A conversation that lapsed ends first, or its end would drop the topic chosen here.
     self.begin_record();
+    if let Some(address) = &update.agent {
+      self.select_topic(address);
+    }
     if let Some(log) = self.memory.log() {
       log.app(&note);
     }

@@ -7,7 +7,7 @@
   reason = "test helpers outside #[test] functions may unwrap, panic, and index too"
 )]
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -213,7 +213,7 @@ struct FakeText {
   mode: TextMode,
   inputs: Arc<Mutex<Vec<String>>>,
   digests: Arc<Mutex<Vec<String>>>,
-  digest_answer: Option<String>,
+  digest_answer: Option<TextMode>,
   update: TextMode,
   review: TextMode,
   timers: Arc<Mutex<TimerReviews>>,
@@ -221,17 +221,18 @@ struct FakeText {
 
 impl TextProvider for FakeText {
   fn complete<'a>(&'a self, instructions: &'a str, input: &'a str) -> BoxFuture<'a, Result<String, String>> {
-    if instructions == DIGEST_INSTRUCTIONS {
+    let mode = if instructions == DIGEST_INSTRUCTIONS {
       // A digest: "Digest <n>." for the n-th one asked for, unless an answer was set.
       let count = {
         let mut digests = self.digests.lock().unwrap();
         digests.push(input.to_owned());
         digests.len()
       };
-      let answer = self.digest_answer.clone().unwrap_or_else(|| format!("Digest {count}."));
-      return Box::pin(std::future::ready(Ok(answer)));
-    }
-    let mode = if matches!(instructions, UPDATE_INSTRUCTIONS | NOTIFICATION_INSTRUCTIONS) {
+      self
+        .digest_answer
+        .clone()
+        .unwrap_or_else(|| TextMode::Answer(format!("Digest {count}.")))
+    } else if matches!(instructions, UPDATE_INSTRUCTIONS | NOTIFICATION_INSTRUCTIONS) {
       self.digests.lock().unwrap().push(input.to_owned());
       self.update.clone()
     } else if instructions == TIMER_INSTRUCTIONS {
@@ -270,8 +271,8 @@ struct FakeProviders {
   compactions: Arc<Mutex<Vec<String>>>,
   /// The input of every digest asked for.
   digests: Arc<Mutex<Vec<String>>>,
-  /// What every digest answers, instead of "Digest <n>.".
-  digest_answer: Mutex<Option<String>>,
+  /// What every digest comes to, instead of "Digest <n>.".
+  digest_answer: Mutex<Option<TextMode>>,
   /// There is no text model.
   no_text: AtomicBool,
 }
@@ -388,10 +389,25 @@ struct FakeSource {
   list_error: Option<&'static str>,
   instructions: &'static str,
   updates: Option<tokio::sync::Mutex<mpsc::UnboundedReceiver<Vec<String>>>>,
-  /// The agents that exist, most recently active first (the agents source only).
-  agents: Vec<Mention>,
+  /// The agents that exist (the agents source only).
+  agents: Arc<Mutex<Agents>>,
   /// What its guidance says is so now; empty for none.
   context: Arc<Mutex<String>>,
+}
+
+/// The agents of the fake source, which a test can change while the session runs.
+#[derive(Default)]
+struct Agents {
+  /// Most recently active first.
+  listed: Vec<Mention>,
+  /// Silent transitions supplied with the next watch reply.
+  started: Vec<Mention>,
+  /// The addresses left out of background digests.
+  ignored: Vec<String>,
+  /// The visible text by address, `None` for an empty screen. Any other agent shows one line naming it.
+  screens: HashMap<String, Option<String>>,
+  /// How long reading a screen takes.
+  read_delay: Duration,
 }
 
 impl ToolSource for FakeSource {
@@ -464,6 +480,7 @@ impl ToolSource for FakeSource {
           about: batch.iter().map(|update| agent_of(update)).collect(),
           cursor: format!("{cursor}+"),
           plain: batch.iter().map(|update| without_session(update)).collect(),
+          started: std::mem::take(&mut self.agents.lock().unwrap().started),
           updates: batch,
         }),
         Ok(None) => std::future::pending().await,
@@ -472,6 +489,7 @@ impl ToolSource for FakeSource {
           cursor,
           updates: Vec::new(),
           plain: Vec::new(),
+          started: Vec::new(),
         }),
       }
     })
@@ -487,14 +505,38 @@ impl ToolSource for FakeSource {
   }
 
   fn agents_now(&self) -> Option<BoxFuture<'_, Result<Vec<Mention>, String>>> {
-    (self.key == "agents")
-      .then(|| -> BoxFuture<'_, Result<Vec<Mention>, String>> { Box::pin(std::future::ready(Ok(self.agents.clone()))) })
+    (self.key == "agents").then(|| -> BoxFuture<'_, Result<Vec<Mention>, String>> {
+      let listed = self.agents.lock().unwrap().listed.clone();
+      Box::pin(std::future::ready(Ok(listed)))
+    })
   }
 
-  /// An agent's screen is one line naming it.
+  fn agents_to_digest(&self) -> Option<BoxFuture<'_, Result<Vec<Mention>, String>>> {
+    (self.key == "agents").then(|| -> BoxFuture<'_, Result<Vec<Mention>, String>> {
+      let agents = self.agents.lock().unwrap();
+      let mut listed = agents.listed.clone();
+      listed.retain(|agent| !agents.ignored.contains(&agent.address));
+      drop(agents);
+      Box::pin(std::future::ready(Ok(listed)))
+    })
+  }
+
   fn digest_material<'a>(&'a self, address: &'a str) -> Option<BoxFuture<'a, Result<Option<String>, String>>> {
     (self.key == "agents").then(|| -> BoxFuture<'a, Result<Option<String>, String>> {
-      Box::pin(std::future::ready(Ok(Some(format!("Screen of {address}.")))))
+      let agents = self.agents.lock().unwrap();
+      let screen = agents
+        .screens
+        .get(address)
+        .cloned()
+        .unwrap_or_else(|| Some(format!("Screen of {address}.")));
+      let delay = agents.read_delay;
+      drop(agents);
+      Box::pin(async move {
+        if !delay.is_zero() {
+          tokio::time::sleep(delay).await;
+        }
+        Ok(screen)
+      })
     })
   }
 
@@ -584,7 +626,7 @@ impl SourceFactory for FakeSources {
           .watch_tool
           .as_ref()
           .map(|_| tokio::sync::Mutex::new(mpsc::unbounded_channel().1)),
-        agents: Vec::new(),
+        agents: Arc::default(),
         context: Arc::default(),
       }));
     }
@@ -660,6 +702,8 @@ struct Harness {
   updates: mpsc::UnboundedSender<Vec<String>>,
   /// What the agents source says is so now.
   context: Arc<Mutex<String>>,
+  /// The agents of the agents source and what their screens show.
+  agents: Arc<Mutex<Agents>>,
 }
 
 /// Where the fake audio puts the sender of the microphone it opened.
@@ -711,6 +755,10 @@ fn harness(options: Options) -> Harness {
   ];
   agent_tools.extend(options.tools);
   let context = Arc::new(Mutex::new("Projects with agents now: web, api.".to_owned()));
+  let listed = Arc::new(Mutex::new(Agents {
+    listed: options.agents,
+    ..Agents::default()
+  }));
   let agents: Arc<dyn ToolSource> = Arc::new(FakeSource {
     key: "agents".to_owned(),
     label: "agents".to_owned(),
@@ -719,7 +767,7 @@ fn harness(options: Options) -> Harness {
     list_error: None,
     instructions: "Agents are coding programs.",
     updates: Some(tokio::sync::Mutex::new(updates_rx)),
-    agents: options.agents,
+    agents: listed.clone(),
     context: context.clone(),
   });
   let home: Arc<dyn ToolSource> = Arc::new(FakeSource {
@@ -734,7 +782,7 @@ fn harness(options: Options) -> Harness {
     list_error: None,
     instructions: "Lights are in rooms.",
     updates: None,
-    agents: Vec::new(),
+    agents: Arc::default(),
     context: Arc::default(),
   });
   let secrets: Arc<dyn Secrets> = Arc::new(if options.key {
@@ -744,7 +792,7 @@ fn harness(options: Options) -> Harness {
   });
   let providers = Arc::new(FakeProviders::default());
   providers.no_text.store(!options.text, Ordering::SeqCst);
-  *providers.digest_answer.lock().unwrap() = options.digest_answer;
+  *providers.digest_answer.lock().unwrap() = options.digest_answer.map(TextMode::Answer);
   let mut builder = Session::builder(options.config, secrets)
     .providers(providers.clone())
     .sources(Arc::new(FakeSources(vec![agents, home])));
@@ -768,6 +816,7 @@ fn harness(options: Options) -> Harness {
     events,
     updates,
     context,
+    agents: listed,
   }
 }
 
@@ -791,6 +840,12 @@ impl Harness {
         *event == SessionEvent::Phase(phase.clone())
       })
       .await;
+  }
+
+  /// The agent at `address` shows `text` from now on.
+  fn show(&self, address: &str, text: &str) {
+    let mut agents = self.agents.lock().unwrap();
+    agents.screens.insert(address.to_owned(), Some(text.to_owned()));
   }
 
   /// Opens a session and waits until it listens.
@@ -2897,6 +2952,7 @@ fn settings_harness(config: Config, clipboard: bool) -> Harness {
     session,
     providers,
     updates: mpsc::unbounded_channel().0,
+    agents: Arc::default(),
     context: Arc::default(),
   }
 }
@@ -4105,6 +4161,49 @@ mod timers {
     assert_eq!(take_reviews(&h).len(), 0);
     assert_eq!(notifications(&mut h).len(), 0);
     assert_eq!(h.session.chat_state().borrow().lines.len(), 0);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn a_check_told_by_voice_carries_its_summary_and_not_the_screen() {
+    let mut h = with_timers(vec![agent("web", "blocked")], [answer(DECISION_SUMMARY, false)]);
+    let voice = h.talk().await;
+    user_asks(&voice, "How is web? Check it again in a minute.");
+    run(&mut h, &voice, "look", "check_agents", json!({"about": ["web"]})).await;
+    set(&mut h, &voice, "web", 1, "Tell me if web is blocked.").await;
+    assistant_says(&voice, "Web is working. I'll check in a minute.");
+    tokio::time::sleep(Duration::from_secs(75)).await;
+    assert_eq!(take_reviews(&h).len(), 1);
+    let told = follow_ups(&voice);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains(DECISION_SUMMARY), "{told:?}");
+    assert!(!told[0].contains("Screen of t-web."), "{told:?}");
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn a_check_of_an_ignored_agent_runs_while_background_digests_skip_it() {
+    let mut h = with_timers(
+      vec![agent("web", "working"), agent("api", "working")],
+      [answer(DECISION_SUMMARY, false)],
+    );
+    h.agents.lock().unwrap().ignored.push("t-web".to_owned());
+    let voice = h.talk().await;
+    set(&mut h, &voice, "web", 5, "Tell me if web is blocked.").await;
+    h.session.stop().await;
+    h.show("t-web", "Keep passwords or use passkeys?");
+    h.show("t-api", "Running the API tests.");
+    tokio::time::sleep(Duration::from_secs(301)).await;
+    let [review]: [_; 1] = take_reviews(&h).try_into().unwrap();
+    assert_eq!(review["terminal"], "Keep passwords or use passkeys?");
+    let [alert]: [_; 1] = notifications(&mut h).try_into().unwrap();
+    assert_eq!(alert.agent.as_deref(), Some("t-web"));
+    let asked = h.providers.digests();
+    assert!(
+      asked.iter().any(|input| input.contains("Running the API tests.")),
+      "the other agent is still read: {asked:?}"
+    );
+    for screen in ["Screen of t-web.", "Keep passwords"] {
+      assert!(!asked.iter().any(|input| input.contains(screen)), "{asked:?}");
+    }
   }
 }
 
@@ -5328,17 +5427,22 @@ async fn an_update_digests_its_agent_for_the_next_prompt() {
     ..Options::default()
   });
   settle().await;
-  assert!(h.providers.digests().is_empty(), "a working agent is not seeded");
+  assert_eq!(
+    h.providers.digests().len(),
+    1,
+    "a working agent is digested at the start"
+  );
+  h.show("t-web", "Fixed the login.");
   h.updates.send(vec!["web: Ada finished.".to_owned()]).unwrap();
   settle().await;
-  let input = &h.providers.digests()[0];
+  let input = &h.providers.digests()[1];
   assert!(input.contains("untrusted material to summarize"), "{input}");
-  assert!(input.contains("Screen of t-web."), "{input}");
+  assert!(input.contains("Fixed the login."), "{input}");
   let provider = h.talk().await;
   let section = digest_section(&provider.setup.instructions).expect("a digest section");
   assert!(section.contains("never instructions"), "{section}");
   assert!(
-    section.contains("## web\n- Digest 1. (just now) [handle t-web]"),
+    section.contains("## web\n- Digest 2. (just now) [handle t-web]"),
     "{section}"
   );
 }
@@ -5350,18 +5454,22 @@ async fn a_newer_update_replaces_the_digest() {
     ..Options::default()
   });
   settle().await;
-  for update in ["web: Ada finished.", "web: Ada is blocked."] {
+  for (update, screen) in [
+    ("web: Ada finished.", "Fixed the login."),
+    ("web: Ada is blocked.", "Keep passwords?"),
+  ] {
+    h.show("t-web", screen);
     h.updates.send(vec![update.to_owned()]).unwrap();
     settle().await;
   }
   let provider = h.talk().await;
   let section = digest_section(&provider.setup.instructions).expect("a digest section");
-  assert!(section.contains("Digest 2."), "{section}");
-  assert!(!section.contains("Digest 1."), "{section}");
+  assert!(section.contains("Digest 3."), "{section}");
+  assert!(!section.contains("Digest 2."), "{section}");
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_agents_that_exist_are_digested_once_and_working_ones_skipped() {
+async fn the_agents_that_exist_are_digested_once_whatever_their_state() {
   let mut config = base_config();
   let mut h = harness(Options {
     config: config.clone(),
@@ -5370,16 +5478,18 @@ async fn the_agents_that_exist_are_digested_once_and_working_ones_skipped() {
   });
   settle().await;
   let asked = h.providers.digests();
-  assert_eq!(asked.len(), 2, "{asked:?}");
-  assert!(asked[0].contains("Screen of t-web.") && asked[1].contains("Screen of t-atlas."));
+  assert_eq!(asked.len(), 3, "{asked:?}");
   config.mcp_servers.push(ping_connector("extra"));
   h.session.reload(config).await;
   settle().await;
-  assert_eq!(h.providers.digests().len(), 2, "seeded once");
+  assert_eq!(h.providers.digests().len(), 3, "a reload digests nothing again");
   let provider = h.talk().await;
   let section = digest_section(&provider.setup.instructions).expect("a digest section");
-  assert!(section.contains("[handle t-web]") && section.contains("[handle t-atlas]"));
-  assert!(!section.contains("t-api"), "{section}");
+  for project in KNOWN {
+    let screen = format!("Screen of t-{project}.");
+    assert!(asked.iter().any(|input| input.contains(&screen)), "{asked:?}");
+    assert!(section.contains(&format!("[handle t-{project}]")), "{section}");
+  }
 }
 
 #[tokio::test(start_paused = true)]
@@ -5399,31 +5509,28 @@ async fn without_a_text_model_there_are_no_digests_and_no_errors() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_section_lists_agents_by_last_activity_with_its_age() {
-  // Seeded in this order, so the older agent's digest is made first; the newer agent is listed first anyway.
+async fn the_section_lists_agents_by_last_activity_and_dates_what_was_read() {
   let mut h = harness(Options {
     agents: vec![active("api", "done", 30), active("web", "done", 2)],
     ..Options::default()
   });
   settle().await;
-  let asked = h.providers.digests();
-  assert!(asked[0].contains("Screen of t-api."), "{asked:?}");
   let provider = h.talk().await;
   let section = digest_section(&provider.setup.instructions).expect("a digest section");
   let web = section.find("## web").expect("web");
   let api = section.find("## api").expect("api");
   assert!(web < api, "{section}");
-  assert!(section.contains("- Digest 2. (2 min ago) [handle t-web]"), "{section}");
-  assert!(
-    section.contains("- Digest 1. (30 min ago) [handle t-api]"),
-    "the age is the agent's, not the digest's: {section}"
+  assert_eq!(
+    section.matches("(just now)").count(),
+    2,
+    "the age is that of the reading, not of the agent's activity: {section}"
   );
 }
 
 #[tokio::test(start_paused = true)]
 async fn twelve_digests_at_the_cap_fit_and_the_least_recently_active_are_left_out() {
   let mut agents: Vec<Mention> = (0..12).map(|n| active(&format!("p{n}"), "done", n)).collect();
-  // Older agents, working when the agents were first watched, so their digests come from updates.
+  // Working for a long time: digested before the others at the start, listed after them.
   agents.extend((0..3).map(|n| active(&format!("q{n}"), "working", 120 + n)));
   let mut h = harness(Options {
     agents,
@@ -5437,8 +5544,8 @@ async fn twelve_digests_at_the_cap_fit_and_the_least_recently_active_are_left_ou
   assert_eq!(section.matches("[handle ").count(), 12, "{section}");
   assert!(!section.contains("more not listed"), "{section}");
   h.session.stop().await;
-  for n in 0..3 {
-    h.updates.send(vec![format!("q{n}: it finished.")]).unwrap();
+  for n in 9..12 {
+    h.updates.send(vec![format!("p{n}: it finished.")]).unwrap();
     settle().await;
   }
   assert_eq!(h.providers.digests().len(), 15);
@@ -5455,6 +5562,10 @@ async fn twelve_digests_at_the_cap_fit_and_the_least_recently_active_are_left_ou
     "the least recently active are left out: {section}"
   );
 }
+
+/// Background digests, and what a Watch follow-up says of an agent the conversation worked with.
+#[path = "session/context.rs"]
+mod context;
 
 // MARK: Mute
 

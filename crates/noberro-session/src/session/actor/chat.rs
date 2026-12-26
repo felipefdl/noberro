@@ -175,6 +175,7 @@ impl Actor {
     self.new_turn();
     match chat.voice {
       Voice::Off => {
+        self.digests.end_conversation();
         // The next message is told of another agent in front only when the person moved after this one.
         self.turns = Turns {
           front_told: self.turns.front_told.take(),

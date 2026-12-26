@@ -46,6 +46,8 @@ pub(super) fn assignment(run: &ToolRun) -> Option<Assignment> {
 
 pub(super) enum News {
   OnRequest,
+  /// A report about current work waits only for the bounded local read before Watch can speak.
+  Reading(u64),
   /// The digest token, not the voice connection: a decision can arrive after a hangup.
   Reviewing(u64),
   Ready(String),
@@ -63,7 +65,7 @@ impl Held {
   }
 
   pub(super) const fn ready(&self) -> bool {
-    self.alerts() || matches!(self.news, News::Ready(_))
+    !matches!(self.news, News::Reading(_)) && (self.alerts() || matches!(self.news, News::Ready(_)))
   }
 }
 
@@ -129,6 +131,20 @@ pub(super) fn fallback(agent: &Mention) -> News {
 
 impl Actor {
   pub(super) fn reviewed(&mut self, agent: &Mention, token: u64, report: Option<&Report>) {
+    // Watch may have spoken from the local read before the review arrived. Consume a confirmed
+    // completion even then. A new assignment cancels this job before it can clear the new request.
+    let request = self.touched.get_mut(&agent.address);
+    let assigned = request.as_ref().is_some_and(|task| task.is_some());
+    let touched = request.is_some();
+    if assigned
+      && agent.state == "done"
+      && let Some(report) = report
+      && matches!(report.kind, Kind::Completed)
+      && valid_summary(agent, report.summary.trim())
+      && let Some(request) = request
+    {
+      *request = None;
+    }
     // A newer update, a direct check, a catch-up or a reset may already have consumed this report.
     let Some(held) = self
       .pending
@@ -137,20 +153,11 @@ impl Actor {
     else {
       return;
     };
-    let request = self.touched.get_mut(&agent.address);
-    if !held.watch && request.is_none() {
+    if !held.watch && !touched {
       held.news = News::OnRequest;
       return;
     }
-    let summary = report.and_then(|report| {
-      let message = report.message(agent, request.as_ref().is_some_and(|task| task.is_some()), held.watch)?;
-      if matches!(report.kind, Kind::Completed)
-        && let Some(request) = request
-      {
-        *request = None;
-      }
-      Some(message)
-    });
+    let summary = report.and_then(|report| report.message(agent, assigned, held.watch));
     held.news = summary.map_or_else(|| fallback(agent), News::Ready);
     if held.ready() {
       self.dispatch_updates();

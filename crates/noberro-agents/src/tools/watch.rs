@@ -99,14 +99,26 @@ fn qualifies(before: Option<&(u64, String)>, now: &Mark) -> bool {
   moved && matches!(now.state.as_str(), "done" | "blocked" | "error")
 }
 
-/// Agents whose state or turn changed enough to interrupt the person, excluding ignored agents.
-fn moved_agents<'a>(snapshot: &'a Snapshot, cursor: &Cursor, memory: &Memory) -> Vec<(&'a Terminal, Mark)> {
+/// Whether moving from `before` (absent for an agent the cursor did not know) to `now` is the start of new work.
+/// Going on after a block in the same turn is not.
+fn starts(before: Option<&(u64, String)>, now: &Mark) -> bool {
+  now.state == "working"
+    && before.is_none_or(|(turn, state)| *turn != now.turn || !matches!(state.as_str(), "working" | "blocked"))
+}
+
+/// Agents whose move since `cursor` counts by `counts`, excluding ignored agents.
+fn moved_agents<'a>(
+  snapshot: &'a Snapshot,
+  cursor: &Cursor,
+  memory: &Memory,
+  counts: fn(Option<&(u64, String)>, &Mark) -> bool,
+) -> Vec<(&'a Terminal, Mark)> {
   snapshot
     .agents
     .iter()
     .filter_map(|agent| {
       let mark = mark_of(agent);
-      (qualifies(cursor.agents.get(&agent.address), &mark)
+      (counts(cursor.agents.get(&agent.address), &mark)
         && !memory.hides(&Memory::key(&snapshot.core, &agent.address), &mark))
       .then_some((agent, mark))
     })
@@ -143,27 +155,55 @@ impl Agents {
   /// with no updates and a cursor of the current state. The cursor holds all the state: several watchers can run
   /// side by side. Ignored agents and helpers are never reported.
   pub async fn watch(&self, cursor: Option<&str>, wait: Duration) -> Result<WatchResult, String> {
+    Ok(self.poll(cursor, wait, false).await?.0)
+  }
+
+  /// [`Self::watch`] that also returns as soon as an agent starts new work: the updates of that poll, which may be
+  /// none, and the agents that started. Without a valid cursor nothing has started.
+  pub async fn watch_with_starts(
+    &self,
+    cursor: Option<&str>,
+    wait: Duration,
+  ) -> Result<(WatchResult, Vec<Mention>), String> {
+    self.poll(cursor, wait, true).await
+  }
+
+  /// The poll behind both watches. Without `with_starts`, starts neither end the wait nor are returned.
+  async fn poll(
+    &self,
+    cursor: Option<&str>,
+    wait: Duration,
+    with_starts: bool,
+  ) -> Result<(WatchResult, Vec<Mention>), String> {
     let wait = wait.min(Duration::from_secs(u64::from(MAX_WAIT_SECONDS)));
     let start = Instant::now();
     let mut snapshot = self.snapshot().await.map_err(|error| failed(&error))?;
     let Some(previous) = cursor.and_then(|cursor| Cursor::decode(cursor, &snapshot.core)) else {
-      return Ok(WatchResult::empty(&snapshot));
+      return Ok((WatchResult::empty(&snapshot), Vec::new()));
     };
     loop {
-      let moved = moved_agents(&snapshot, &previous, &self.memory().load());
-      if !moved.is_empty() {
+      let memory = self.memory().load();
+      let moved = moved_agents(&snapshot, &previous, &memory, qualifies);
+      let started: Vec<Mention> = if with_starts {
+        let started = moved_agents(&snapshot, &previous, &memory, starts);
+        started.into_iter().map(|(agent, _)| Mention::of(agent)).collect()
+      } else {
+        Vec::new()
+      };
+      if !moved.is_empty() || !started.is_empty() {
         let (updates, plain) = self.updates(&moved).await;
         let about = moved.into_iter().map(|(agent, _)| Mention::of(agent)).collect();
-        return Ok(WatchResult {
+        let news = WatchResult {
           cursor: Cursor::of(&snapshot).encode(),
           updates,
           about,
           plain,
-        });
+        };
+        return Ok((news, started));
       }
       let left = wait.saturating_sub(start.elapsed());
       if left.is_zero() {
-        return Ok(WatchResult::empty(&snapshot));
+        return Ok((WatchResult::empty(&snapshot), Vec::new()));
       }
       tokio::time::sleep(self.pace.watch_poll.min(left)).await;
       snapshot = self.snapshot().await.map_err(|error| failed(&error))?;
@@ -249,6 +289,19 @@ mod tests {
       "an agent that started and finished after the cursor"
     );
     assert!(!qualifies(None, &mark(1, "working")));
+  }
+
+  #[test]
+  fn new_work_starts_and_going_on_after_a_block_does_not() {
+    for settled in ["idle", "done", "error"] {
+      assert!(starts(Some(&(3, settled.to_owned())), &mark(3, "working")), "{settled}");
+    }
+    assert!(starts(Some(&(3, "working".to_owned())), &mark(4, "working")));
+    assert!(starts(Some(&(3, "blocked".to_owned())), &mark(4, "working")));
+    assert!(starts(None, &mark(1, "working")), "an agent the cursor did not know");
+    assert!(!starts(Some(&(3, "working".to_owned())), &mark(3, "working")));
+    assert!(!starts(Some(&(3, "blocked".to_owned())), &mark(3, "working")));
+    assert!(!starts(Some(&(3, "working".to_owned())), &mark(4, "done")));
   }
 
   #[test]

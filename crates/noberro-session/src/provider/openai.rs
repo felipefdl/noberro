@@ -602,7 +602,7 @@ impl Client {
       Command::Text(text) => self.typed(text),
       Command::FollowUp(text) => {
         tracing::info!("follow-up handed to the backend");
-        tracing::debug!(%text, "follow-up for the backend");
+        tracing::debug!(text = %crate::logging::model_text(&text), "follow-up for the backend");
         self.turn_open = true;
         let out = self.sequencer.queue(Source::App, text);
         self.send_or_explain(out, "the follow-up");
@@ -1409,7 +1409,9 @@ impl OpenAiVision {
     self.touch();
     let body = vision_request(&self.model, image, instructions, question);
     let bytes = responses::create(API_BASE, "OpenAI", &self.api_key, &body, VISION_TIMEOUT).await?;
-    responses::output_text(&bytes).ok_or_else(|| "The image model returned no text.".to_owned())
+    responses::output_text(&bytes)
+      .filter(|text| !text.is_empty())
+      .ok_or_else(|| "The image model returned no text.".to_owned())
   }
 
   /// Opens a pooled connection with a cheap request, unless one was used within [`WARM_FOR`].
@@ -1455,7 +1457,7 @@ impl OpenAiText {
   async fn ask(&self, instructions: &str, input: &str) -> Result<String, String> {
     let body = text_request(&self.model, instructions, input);
     let bytes = responses::create(API_BASE, "OpenAI", &self.api_key, &body, TEXT_TIMEOUT).await?;
-    responses::output_text(&bytes).ok_or_else(|| "The text model returned no text.".to_owned())
+    responses::output_text(&bytes).ok_or_else(|| "The text model gave no complete answer.".to_owned())
   }
 }
 

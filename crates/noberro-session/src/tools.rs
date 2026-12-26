@@ -122,6 +122,9 @@ pub struct WatchReply {
   /// `updates` without the agent's program and session title, in the same order, when the source has them.
   #[serde(skip)]
   pub plain: Vec<String>,
+  /// Local work that just started. Refresh the context silently, never treat it as news.
+  #[serde(skip)]
+  pub started: Vec<Mention>,
 }
 
 /// One update a source reported: its spoken-ready text and, when the source knows it, the agent it is about.
@@ -201,6 +204,11 @@ pub trait ToolSource: Send + Sync {
   /// agents.
   fn agents_now(&self) -> Option<BoxFuture<'_, Result<Vec<Mention>, String>>> {
     None
+  }
+
+  /// Agents eligible for automatic background reads. Explicit timer checks use the complete list instead.
+  fn agents_to_digest(&self) -> Option<BoxFuture<'_, Result<Vec<Mention>, String>>> {
+    self.agents_now()
   }
 
   /// Visible terminal text for the agent at `address` (`Ok(None)` when the screen is empty).
@@ -608,6 +616,11 @@ impl Registry {
       }
     }
     None
+  }
+  /// The built-in agents source applies the same exclusions here as it does for Watch.
+  pub(crate) async fn agents_to_digest(&self) -> Option<Result<Vec<Mention>, String>> {
+    let source = self.source("check_agents")?;
+    Some(source.agents_to_digest()?.await)
   }
 
   /// Digest material for the agent at `address`, from the first connected source that has agents

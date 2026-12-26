@@ -74,6 +74,10 @@ impl Timers {
     self.changed.clear();
   }
 
+  pub(super) fn is_empty(&self) -> bool {
+    self.active.is_empty()
+  }
+
   pub(super) fn retain(&mut self, live: &[Mention]) {
     self
       .active

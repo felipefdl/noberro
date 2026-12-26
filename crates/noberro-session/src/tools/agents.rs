@@ -327,12 +327,13 @@ impl ToolSource for AgentsSource {
 
   fn watch(&self, cursor: Option<String>, wait: Duration) -> BoxFuture<'_, Result<WatchReply, String>> {
     Box::pin(async move {
-      let result = self.agents.watch(cursor.as_deref(), wait).await?;
+      let (result, started) = self.agents.watch_with_starts(cursor.as_deref(), wait).await?;
       Ok(WatchReply {
         cursor: result.cursor,
         updates: result.updates,
         about: result.about,
         plain: result.plain,
+        started,
       })
     })
   }
@@ -343,6 +344,10 @@ impl ToolSource for AgentsSource {
 
   fn agents_now(&self) -> Option<BoxFuture<'_, Result<Vec<Mention>, String>>> {
     Some(Box::pin(self.agents.agents_now()))
+  }
+
+  fn agents_to_digest(&self) -> Option<BoxFuture<'_, Result<Vec<Mention>, String>>> {
+    Some(Box::pin(self.agents.agents_to_digest()))
   }
 
   fn digest_material<'a>(&'a self, address: &'a str) -> Option<BoxFuture<'a, Result<Option<String>, String>>> {

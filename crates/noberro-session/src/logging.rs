@@ -35,6 +35,16 @@ pub fn directives(base: &str, debug_logs: bool) -> String {
   })
 }
 
+/// Automatic work notes include terminal text and the corresponding request. Do not copy either
+/// into the detailed log, including when a provider has quoted the note in another JSON string.
+pub(crate) fn model_text(text: &str) -> &str {
+  if text.contains(r#"{"work":[{"#) || text.contains(r#"{\"work\":[{"#) {
+    "[agent work omitted]"
+  } else {
+    text
+  }
+}
+
 /// `event` with every credential it can carry replaced: the `authorization` and the values of the `headers` of an
 /// MCP tool definition, at any depth.
 pub fn redacted(event: &Value) -> Value {
@@ -63,6 +73,7 @@ pub fn redacted(event: &Value) -> Value {
         .collect(),
     ),
     Value::Array(items) => Value::Array(items.iter().map(redacted).collect()),
+    Value::String(text) => Value::String(model_text(text).to_owned()),
     other => other.clone(),
   }
 }
@@ -80,6 +91,13 @@ mod tests {
     assert!(on.starts_with("info,"));
     assert!(on.contains("noberro_session=debug") && on.contains("noberro_agents=debug"));
     assert!(!on.contains("rmcp"), "other crates stay at the base level: {on}");
+  }
+
+  #[test]
+  fn automatic_work_stays_out_of_wire_logs_even_when_nested_in_a_prompt() {
+    let work = json!({"work": [{"terminal": "private output"}]}).to_string();
+    let event = json!({"instructions": format!("Work follows.\n{work}"), "quoted": json!({"text": work}).to_string()});
+    assert!(!redacted(&event).to_string().contains("private output"));
   }
 
   #[test]

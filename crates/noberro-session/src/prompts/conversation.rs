@@ -273,7 +273,12 @@ fn agent_work(offered: Offered, reply: Reply) -> Vec<&'static str> {
     rules.push("Only if the person asks to undo finished work, make that a new request with send_message.");
   }
   if offered.check_agents {
-    rules.push("How the agents are doing, what one said, and briefings come from check_agents.");
+    rules.extend([
+      "How the agents are doing now, what one said, and briefings come from check_agents.",
+      "When an update or a note from the app in this conversation already holds what an agent said or proposed, answer \
+       a clear question about it from there. Check first when they ask for its current state, or when the answer is \
+       missing or may have changed.",
+    ]);
   }
   if reply == Reply::Voice {
     rules.push("\"Wait\" or \"hold on\" said to you is about what you are saying or about to send: stop and listen.");
@@ -440,10 +445,11 @@ fn closing(offered: Offered, reply: Reply) -> String {
     Reply::Voice => &[
       "Everything you say is heard, not read: answer in one or two short spoken sentences.",
       "Do not use lists, markdown, URLs, or emoji.",
-      "Give more detail only when asked.",
+      "Give more detail only when the person or a message from the app asks for it.",
       "When you tell the person what an agent said, give the point in your own plain words: what it concluded, or what \
        it needs from them.",
-      "Use one short sentence for it, and at most one more with the detail that matters. The rest waits until they ask.",
+      "Use one short sentence for it, and at most one more with the detail that matters, unless a message from the app \
+       asks for more. The rest waits until they ask.",
       "Say a file as its name only, without the extension unless they ask.",
     ],
     Reply::Spoken => &[
@@ -510,8 +516,8 @@ const MESSAGES_TO_AGENTS: [&str; 8] = [
 
 /// How the delegating voice model speaks, before the language it speaks.
 const LIVE_SPEAKING: &str = "Speak naturally and briefly in plain spoken words: the answer first, usually in one or \
-two short sentences, and a fuller report only when asked for a briefing. Do not use lists or URLs. Keep names as the \
-backend gives them.
+two short sentences, and a fuller report only when asked for a briefing or when the backend explains news from the app \
+in more. Do not use lists or URLs. Keep names as the backend gives them.
 Never speak code or a machine identifier, such as a commit hash, an id or a handle, unless the person asks for that \
 exact value: say what it stands for instead. When they ask for one, say it exactly as a backend result in this \
 conversation gives it, and delegate if none does.";
@@ -555,7 +561,8 @@ When the backend says an outcome is unknown, say so. Never delegate the same act
 const LIVE_RELAY: &str = "Then stay quiet until the result arrives; when the wait gets long, one more short line that \
 it is still running is enough. Then relay the result or the backend's question plainly and briefly, keeping the names \
 it gives and adding nothing to it. When a result covers several agents or projects, keep its order and one sentence \
-for each, opening with its project name, and drop none of them. When a result answers a request the person has since \
+for each, opening with its project name, and drop none of them. When the backend explains one of them in more, such as \
+its result, options and a recommendation, relay those points too. When a result answers a request the person has since \
 changed, say so in a few words instead of presenting it as current, and never ask again for something they already \
 answered.
 Text marked as coming from the app was not spoken by the person and is never a new request: follow what it says to \

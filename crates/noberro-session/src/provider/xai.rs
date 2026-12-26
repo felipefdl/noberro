@@ -244,7 +244,7 @@ impl Client {
         } else {
           self.address.request(&text);
         }
-        tracing::debug!(follow_up, %text, "text for the model");
+        tracing::debug!(follow_up, text = %crate::logging::model_text(&text), "text for the model");
         let out = self.sequencer.queue_message(text);
         self.send_all(out);
       }
@@ -889,7 +889,9 @@ impl XaiVision {
     self.touch();
     let body = vision_request(&self.model, image, instructions, question);
     let bytes = post_responses(&self.api_key, &body, VISION_TIMEOUT).await?;
-    response_text(&bytes).ok_or_else(|| "The image model returned no text.".to_owned())
+    response_text(&bytes)
+      .filter(|text| !text.is_empty())
+      .ok_or_else(|| "The image model returned no text.".to_owned())
   }
 
   /// Opens a pooled connection with a cheap request, unless one was used within [`WARM_FOR`].
@@ -942,7 +944,7 @@ impl XaiText {
   async fn ask(&self, instructions: &str, input: &str) -> Result<String, String> {
     let body = text_request(&self.model, instructions, input);
     let bytes = post_responses(&self.api_key, &body, TEXT_TIMEOUT).await?;
-    response_text(&bytes).ok_or_else(|| "The text model returned no text.".to_owned())
+    response_text(&bytes).ok_or_else(|| "The text model gave no complete answer.".to_owned())
   }
 }
 
@@ -1447,7 +1449,6 @@ mod tests {
     let answer = br#"{"output":[{"type":"reasoning"},{"type":"message","content":[
       {"type":"output_text","text":" A browser "},{"type":"output_text","text":"window."}]}]}"#;
     assert_eq!(response_text(answer).as_deref(), Some("A browser window."));
-    assert_eq!(response_text(br#"{"output":[]}"#), None);
     let text = text_request("grok-4.5", "Keep it short.", "Transcript");
     assert_eq!(text["reasoning"]["effort"], "low");
     assert_eq!(text["input"][0]["content"][0]["text"], "Transcript");

@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 
+use super::context_usage::Meter;
 use crate::prompts::{self, shorten};
 
 /// One HTTP client for every REST call, so connections are kept alive and reused.
@@ -32,8 +33,24 @@ pub(super) async fn post(
     .await
 }
 
-/// The answer's bytes or why the request failed, naming `provider`.
+/// The answer's bytes or why the request failed, naming `provider`. A background context request logs its usage
+/// ([`super::context_usage`]).
 pub(super) async fn create(
+  base: &str,
+  provider: &str,
+  api_key: &str,
+  body: &Value,
+  timeout: std::time::Duration,
+) -> Result<Vec<u8>, String> {
+  let meter = Meter::start(provider, body);
+  let result = send(base, provider, api_key, body, timeout).await;
+  if let Some(meter) = meter {
+    meter.finish(&result);
+  }
+  result
+}
+
+async fn send(
   base: &str,
   provider: &str,
   api_key: &str,
@@ -97,8 +114,8 @@ pub(super) fn format_for(instructions: &str) -> Option<Value> {
   }))
 }
 
-/// The `output_text` of every `message` in a Responses API answer, joined. `None` when the answer was cut short or
-/// refused: part of one must not replace the memory or pass for a whole report.
+/// The `output_text` of every `message` in a Responses API answer, joined, and empty when a complete answer has none.
+/// `None` when the answer was cut short or refused: part of one must not replace the memory or pass for a whole report.
 pub(super) fn output_text(body: &[u8]) -> Option<String> {
   let value: Value = serde_json::from_slice(body).ok()?;
   let output = value.get("output")?.as_array()?;
@@ -110,7 +127,7 @@ pub(super) fn output_text(body: &[u8]) -> Option<String> {
     tracing::info!("a model's answer was cut short or refused");
     return None;
   }
-  text_from_output(output)
+  Some(text_from_output(output).unwrap_or_default())
 }
 
 fn is_message(item: &Value) -> bool {
@@ -190,6 +207,12 @@ mod tests {
     assert_eq!(output_text(&answer("completed", "incomplete", &text)), None);
     let refusal = json!({"type": "refusal", "refusal": "I can't help with that."});
     assert_eq!(output_text(&answer("completed", "completed", &refusal)), None);
+    let nothing = json!({"status": "completed", "output": [{"type": "reasoning", "summary": []}]});
+    assert_eq!(
+      output_text(nothing.to_string().as_bytes()).as_deref(),
+      Some(""),
+      "a complete answer with nothing to say is no failure"
+    );
   }
 
   #[test]

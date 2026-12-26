@@ -5,6 +5,7 @@
 //! opening a realtime connection. The session supplies the conversation memory for each turn.
 
 mod chat;
+mod context_usage;
 pub mod openai;
 mod responses;
 mod sample;

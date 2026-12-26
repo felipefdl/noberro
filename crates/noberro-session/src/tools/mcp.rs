@@ -505,7 +505,7 @@ mod tests {
   #[test]
   fn watch_replies_come_from_structured_content_or_text() {
     let mut result = CallToolResult::success(vec![ContentBlock::text("ignored")]);
-    result.structured_content = Some(json!({"cursor": "c2", "updates": ["Done."]}));
+    result.structured_content = Some(json!({"cursor": "c2", "updates": ["Done."], "started": ["not a local agent"]}));
     assert_eq!(
       watch_reply(&result),
       Some(WatchReply {
@@ -513,6 +513,7 @@ mod tests {
         cursor: "c2".to_owned(),
         updates: vec!["Done.".to_owned()],
         plain: Vec::new(),
+        started: Vec::new(),
       })
     );
     let text = CallToolResult::success(vec![ContentBlock::text(r#"{"cursor":"c3","updates":[]}"#)]);

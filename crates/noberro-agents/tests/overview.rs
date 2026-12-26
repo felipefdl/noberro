@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use noberro_agents::hc::{HcClient, HcConfig};
 use noberro_agents::memory::MemoryFile;
-use noberro_agents::{Agents, ExternalTools, Pace, Window};
+use noberro_agents::{Agents, ExternalTools, Mention, Pace, Window};
 use serde_json::{Value, json};
 
 const FAKE: &str = env!("CARGO_BIN_EXE_fake-hc");
@@ -432,6 +432,54 @@ async fn ignoring_hides_until_the_turn_advances_and_forever_until_shown_again() 
 }
 
 #[tokio::test]
+async fn digest_listings_omit_ignored_agents_and_leave_the_checks_as_they_were() {
+  fn addresses(agents: Result<Vec<Mention>, String>) -> Vec<String> {
+    agents.unwrap().into_iter().map(|agent| agent.address).collect()
+  }
+  const ALL: [&str; 6] = ["t1", "t2", "t7", "homeserver/t10", "t6", "t3"];
+  let fixture = Fixture::new(&scenario(false));
+  let client = fixture.client(false);
+  assert_eq!(addresses(client.agents.agents_to_digest().await), ALL);
+
+  client.call("ignore_agents", json!({"agents": ["lakeside"]})).await;
+  client
+    .call("ignore_agents", json!({"agents": ["homeserver"], "until": "forever"}))
+    .await;
+  assert_eq!(
+    addresses(client.agents.agents_to_digest().await),
+    ["t1", "t7", "t6", "t3"]
+  );
+  assert_eq!(
+    addresses(client.agents.agents_now().await),
+    ALL,
+    "an ignored agent still exists, so its timer goes on"
+  );
+
+  let before = std::fs::read(fixture.memory()).unwrap();
+  fixture.change(|scenario| {
+    scenario["terminals"][T2]["turn"] = json!(4);
+    scenario["terminals"][T2]["status"] = json!({"app": "omp", "state": "working"});
+    scenario["terminals"][5]["turn"] = json!(18);
+  });
+  assert_eq!(
+    addresses(client.agents.agents_to_digest().await),
+    ["t1", "t2", "t7", "t6", "t3"],
+    "t2 changed; homeserver/t10 is ignored whatever it does"
+  );
+  assert_eq!(std::fs::read(fixture.memory()).unwrap(), before);
+  let (_, check) = client.call("check_agents", json!({})).await;
+  assert!(
+    check.contains("[handle t1]") && check.contains("[handle t2]"),
+    "listing reported nothing, so both are still new: {check}"
+  );
+
+  client
+    .call("unignore_agents", json!({"agents": ["homeserver/t10"]}))
+    .await;
+  assert_eq!(addresses(client.agents.agents_to_digest().await), ALL);
+}
+
+#[tokio::test]
 async fn ignoring_a_project_never_hides_others_whose_names_contain_it() {
   let fixture = Fixture::new(&json!({"terminals": [
     agent("t1", Some("done"), 5, "/work/api"),
@@ -770,6 +818,49 @@ async fn watch_runs_in_process_without_a_tool_call() {
   assert_eq!(next.updates.len(), 1, "{:?}", next.updates);
   assert!(next.updates[0].contains("finished its latest turn"));
   assert_eq!(visible_text(&next.updates[0], "t1"), "Running the test suite now.");
+}
+
+#[tokio::test]
+async fn watching_with_starts_returns_new_work_beside_the_same_news_as_a_plain_watch() {
+  let fixture = Fixture::new(&scenario(false));
+  let client = fixture.client(false);
+  let hold = Duration::from_secs(20);
+  client
+    .call("ignore_agents", json!({"agents": ["homeserver"], "until": "forever"}))
+    .await;
+  let (first, started) = client.agents.watch_with_starts(None, hold).await.unwrap();
+  assert!(
+    first.updates.is_empty() && started.is_empty(),
+    "t1 already worked before the first cursor: {started:?}"
+  );
+
+  fixture.change(|scenario| {
+    set_state(scenario, T1, "done");
+    for index in [T2, 5] {
+      set_state(scenario, index, "working");
+      scenario["terminals"][index]["turn"] = json!(2);
+    }
+  });
+  let (news, started) = client
+    .agents
+    .watch_with_starts(Some(&first.cursor), hold)
+    .await
+    .unwrap();
+  let addresses: Vec<&str> = started.iter().map(|agent| agent.address.as_str()).collect();
+  assert_eq!(addresses, ["t2"], "homeserver/t10 is ignored");
+  assert_eq!(news.updates.len(), 1, "{:?}", news.updates);
+  let plain = client.agents.watch(Some(&first.cursor), hold).await.unwrap();
+  assert_eq!(news, plain);
+
+  fixture.change(|scenario| set_state(scenario, T7, "working"));
+  let quiet = client.agents.watch(Some(&news.cursor), Duration::ZERO).await.unwrap();
+  assert!(quiet.updates.is_empty(), "{:?}", quiet.updates);
+  let asked = Instant::now();
+  let (next, started) = client.agents.watch_with_starts(Some(&news.cursor), hold).await.unwrap();
+  assert!(asked.elapsed() < Duration::from_secs(3), "a start ends the wait");
+  assert!(next.updates.is_empty(), "{:?}", next.updates);
+  assert_eq!(started.len(), 1, "t2 was already told: {started:?}");
+  assert_eq!(started[0].address, "t7");
 }
 
 #[tokio::test]
