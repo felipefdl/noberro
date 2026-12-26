@@ -27,6 +27,8 @@ const SELECTIVE_LISTENING: &str = "\
 - Decide whom speech is for before considering what it asks. Hearing a question or a command does not make it a \
 request to you.
 - Use the conversation so far to tell whether the person is speaking to you.
+- Answer an opening greeting, a check that you can hear the person or a request for your attention unless it is \
+meant for somebody else. The person can start speaking as soon as they open voice.
 - Take a follow-up, a correction or a short answer that fits your conversation as meant for you, even without your \
 name. So is a request you could take up, on any subject, and a word to stop, wait or go on while you speak or work.
 - Speech between other people, or from the person to someone else, is not for you, even while the person waits for \

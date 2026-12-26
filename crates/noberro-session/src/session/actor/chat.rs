@@ -91,11 +91,12 @@ impl Actor {
 
   /// Opening voice while a typed request is in flight attaches audio now, but waits for its answer to connect.
   pub(super) fn queue_voice(&mut self, opener: Opener) {
+    self.feed.send_modify(|feed| feed.hold = true);
     if let Err(error) = self.ensure_audio() {
+      self.feed.send_modify(super::Feed::detach);
       self.show_error(format!("Audio unavailable: {error}"));
       return;
     }
-    self.feed.send_modify(|feed| feed.hold = true);
     self.set_phase(Phase::Connecting);
     if let Some(chat) = &mut self.chat {
       chat.voice = Voice::Start(opener);
@@ -107,7 +108,7 @@ impl Actor {
     if let Some(chat) = &mut self.chat {
       chat.stop_voice();
     }
-    self.feed.send_replace(super::Feed::default());
+    self.feed.send_modify(super::Feed::detach);
     self.turns.catch_up_queued = None;
     if !self.config.audio.keep_ready {
       self.audio = None;
@@ -139,6 +140,10 @@ impl Actor {
       // A typed turn never plays audio or accepts a second user message from the provider.
       ProviderEvent::Audio(_)
       | ProviderEvent::Silence(_)
+      | ProviderEvent::SpeechOnset
+      | ProviderEvent::SpeechIgnored
+      | ProviderEvent::PreviewAudio(_)
+      | ProviderEvent::DiscardPreview
       | ProviderEvent::UserSpeechStarted
       | ProviderEvent::UserSpeechStopped
       | ProviderEvent::UserTranscript(_)

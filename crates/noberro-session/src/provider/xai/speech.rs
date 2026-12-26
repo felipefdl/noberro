@@ -38,6 +38,8 @@ struct Response {
   /// The oldest provisional items, ending before this response began.
   covers: usize,
   answered: bool,
+  /// Someone spoke since, or was speaking when it began.
+  interrupted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +67,9 @@ impl Speech {
   }
 
   pub(super) fn started(&mut self, item: Option<&str>) {
+    if let Some(response) = &mut self.response {
+      response.interrupted = true;
+    }
     let covered = self.covered();
     if let Some(last) = self.provisional.last_mut()
       && !last.committed
@@ -152,6 +157,7 @@ impl Speech {
       id: id.map(str::to_owned),
       covers,
       answered: false,
+      interrupted: self.provisional.last().is_some_and(|u| u.stage == Stage::Speaking),
     });
   }
 
@@ -160,6 +166,23 @@ impl Speech {
       (Some(current), Some(id)) => current == id,
       _ => true,
     }
+  }
+
+  /// Sound arriving now is older than the latest speech. Between responses it can only be a late tail.
+  pub(super) fn interrupted(&self) -> bool {
+    self
+      .response
+      .as_ref()
+      .map_or_else(|| self.newer_unresolved(), |response| response.interrupted)
+  }
+
+  /// Speech after what the response covers whose outcome is still to come: a response, or a pause without one.
+  pub(super) fn newer_unresolved(&self) -> bool {
+    self
+      .provisional
+      .iter()
+      .skip(self.covered())
+      .any(|u| u.stage != Stage::Settled)
   }
 
   pub(super) const fn undecided(&self) -> bool {

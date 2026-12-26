@@ -151,7 +151,15 @@ pub enum ProviderEvent {
   /// The pause inside or after assistant speech, from a provider that streams it: played, so the stream stays
   /// continuous, but nobody speaks in it.
   Silence(Pcm),
-  /// The provider accepted an utterance addressed to the assistant. Only now interrupt playback.
+  /// Speech detected: stop output immediately. No words or permissions have been accepted.
+  SpeechOnset,
+  /// Voice activity ended without an answer or an accepted turn.
+  SpeechIgnored,
+  /// Proposed answer audio while the addressee is checked. Not repeated on acceptance.
+  PreviewAudio(Pcm),
+  /// Withdraw the proposed audio, independently of permission to resume held actions.
+  DiscardPreview,
+  /// The provider accepted an utterance addressed to the assistant.
   UserSpeechStarted,
   /// The user stopped speaking.
   UserSpeechStopped,

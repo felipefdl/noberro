@@ -248,8 +248,7 @@ impl Actor {
     self.resume(review.held);
   }
 
-  /// The provider decides whether an utterance was for the assistant. None of this is the person speaking: it neither
-  /// interrupts nor counts as activity.
+  /// Decide what to do with held actions. Interrupting or playing audio is never authorization.
   pub(super) fn speech_check(&mut self, check: SpeechCheck) {
     tracing::info!(?check, "speech check");
     match check {

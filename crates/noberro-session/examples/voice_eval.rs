@@ -17,7 +17,10 @@
 //!
 //! The key comes only from `--key-file` or `NOBERRO_KEY_FILE`, never the keychain. The microphone, the speakers, the
 //! agents, and the settings are stand-ins, so nothing on this computer is heard, sent, or changed. The output names
-//! scenarios and checks, never the key, a transcript, or a provider's message.
+//! scenarios, clips, checks, and times, never the key, a transcript, or a provider's message.
+//!
+//! Each run also prints `time:` lines, which decide nothing: how soon playback was cut after a clip's first word, and
+//! how soon a voice began after its last. They are taken where the session hands audio to the speakers.
 //!
 //! The scoring and the stand-ins have offline tests: `cargo nextest run -p noberro-session --example voice_eval`.
 //!
@@ -47,7 +50,7 @@ use noberro_session::{Config, MemorySecrets, Secrets, Session, provider};
 use scenarios::{CLIPS, SCENARIOS, Scenario, Step};
 use stage::{Clips, Desk, Microphone, OnlyDesk, Speaker, Stage};
 
-/// A recording whose loudest sample is under this holds no speech.
+/// A recording whose loudest sample is under this holds no speech. Its words begin and end with a sample this loud.
 const SPEECH_PEAK: u16 = 500;
 /// The longest usable recording, in seconds. Every line takes a few.
 const LONGEST: usize = 60;
@@ -132,10 +135,11 @@ fn print(text: &str) -> Result<(), String> {
 
 /// The clips `scenario` plays.
 fn clips_of(scenario: &Scenario) -> impl Iterator<Item = &'static str> {
-  scenario.steps.iter().filter_map(|step| match step {
+  let steps = scenario.steps.iter().filter_map(|step| match step {
     Step::Say(name) => Some(*name),
     _ => None,
-  })
+  });
+  scenario.opening.into_iter().chain(steps)
 }
 
 /// Raw 24 kHz mono s16le bytes as samples, when they can be a recorded line.
@@ -250,13 +254,21 @@ fn secrets(args: &Args, provider: &str) -> Result<Arc<dyn Secrets>, String> {
   Ok(Arc::new(MemorySecrets::with([(keys::api_key(provider).as_str(), key)])))
 }
 
+/// What one run showed.
+#[derive(Debug)]
+struct Outcome {
+  failures: Vec<String>,
+  timings: Vec<String>,
+}
+
 /// Runs `scenario` once. A connection error stops the evaluation, a failed check counts against this scenario.
 async fn run(
   scenario: &Scenario,
   mut config: Config,
   secrets: Arc<dyn Secrets>,
   clips: &Clips,
-) -> Result<Vec<String>, String> {
+) -> Result<Outcome, String> {
+  let checks = scenario.checks_for(&config.provider);
   config.instructions = scenario.preferences.map(str::to_owned);
   let desk = Arc::new(Desk::new(scenario));
   let microphone = Arc::new(Microphone::default());
@@ -267,7 +279,7 @@ async fn run(
     .sources(Arc::new(OnlyDesk(desk.clone())))
     .spawn();
   let mut stage = Stage::new(session, microphone, speaker, desk);
-  if let Err(error) = stage.open().await {
+  if let Err(error) = stage.open(scenario.opening, clips).await {
     feed.abort();
     stage.finish().await;
     return Err(error);
@@ -275,9 +287,12 @@ async fn run(
   let performed = stage.perform(scenario.steps, clips).await;
   let evidence = stage.finish().await;
   feed.abort();
-  Ok(match performed {
-    Ok(()) => score::failures(scenario.checks, &evidence),
-    Err(problem) => vec![problem],
+  Ok(Outcome {
+    failures: match performed {
+      Ok(()) => score::failures(&checks, &evidence),
+      Err(problem) => vec![problem],
+    },
+    timings: evidence.timings(),
   })
 }
 
@@ -293,15 +308,15 @@ async fn live(args: &Args, clips: &Clips) -> Result<bool, String> {
   let (mut passed, mut total) = (0_u32, 0_u32);
   for turn in 1..=args.runs {
     for scenario in &args.scenarios {
-      let failures = run(scenario, config.clone(), secrets.clone(), clips).await?;
+      let Outcome { failures, timings } = run(scenario, config.clone(), secrets.clone(), clips).await?;
       total += 1;
       if failures.is_empty() {
         passed += 1;
       }
       let result = if failures.is_empty() { "pass" } else { "FAIL" };
       print(&format!("{result} {} (run {turn})", scenario.name))?;
-      for failure in failures {
-        print(&format!("  {failure}"))?;
+      for line in failures.iter().chain(&timings) {
+        print(&format!("  {line}"))?;
       }
     }
   }
@@ -365,7 +380,7 @@ mod tests {
       | Check::NoAnswer(span)
       | Check::HearsNothing(span)
       | Check::CutOff(span) => span,
-      Check::PlaysThrough(clip) => return vec![*clip],
+      Check::CutDuring(clip) | Check::PlaysThrough(clip) => return vec![*clip],
       Check::Hears(_) | Check::Ignores(_) | Check::Deferred => return Vec::new(),
     };
     match span {
@@ -384,16 +399,17 @@ mod tests {
       }
       let releases = scenario.steps.iter().any(|step| matches!(step, Step::Release));
       assert_eq!(releases, scenario.hold.is_some(), "{}", scenario.name);
-      let made: Vec<&str> = scenario
-        .steps
-        .iter()
-        .filter_map(|step| match step {
-          Step::Say(name) => Some(*name),
-          Step::Release => Some(RELEASED),
-          _ => None,
-        })
-        .collect();
-      for names in scenario.checks.iter().map(marks) {
+      let steps = scenario.steps.iter().filter_map(|step| match step {
+        Step::Say(name) => Some(*name),
+        Step::Release => Some(RELEASED),
+        _ => None,
+      });
+      let made: Vec<&str> = scenario.opening.into_iter().chain(steps).collect();
+      let only = scenario.only.iter().map(|(id, check)| {
+        assert!(provider::info(id).is_some(), "{id}");
+        check
+      });
+      for names in scenario.checks.iter().chain(only).map(marks) {
         let places: Vec<_> = names
           .iter()
           .map(|name| made.iter().position(|mark| mark == name))

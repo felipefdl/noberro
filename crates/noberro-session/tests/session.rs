@@ -387,6 +387,8 @@ struct FakeSource {
   prefixed: bool,
   tools: Vec<FakeTool>,
   list_error: Option<&'static str>,
+  /// How long listing its tools takes.
+  list_delay: Duration,
   instructions: &'static str,
   updates: Option<tokio::sync::Mutex<mpsc::UnboundedReceiver<Vec<String>>>>,
   /// The agents that exist (the agents source only).
@@ -441,7 +443,13 @@ impl ToolSource for FakeSource {
         .collect(),
       instructions: Some(self.instructions.to_owned()),
     };
-    Box::pin(async move { Ok(listing) })
+    let delay = self.list_delay;
+    Box::pin(async move {
+      if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+      }
+      Ok(listing)
+    })
   }
 
   fn call(&self, tool: String, arguments: Value) -> BoxFuture<'_, CallResult> {
@@ -637,6 +645,7 @@ impl SourceFactory for FakeSources {
           .filter(|tool| server.offers_local_tool(tool.name))
           .collect(),
         list_error: server.url.is_none().then_some("no address"),
+        list_delay: Duration::ZERO,
         instructions: "",
         updates: server
           .watch_tool
@@ -661,6 +670,8 @@ struct FakeAudio {
   heard: Mutex<Option<u64>>,
   /// Every playout lead asked for.
   leads: Mutex<Vec<Duration>>,
+  /// The first sample of every chunk played and not flushed since.
+  kept: Mutex<Vec<i16>>,
 }
 
 impl FakeAudio {
@@ -672,15 +683,27 @@ impl FakeAudio {
   fn hear(&self, samples: u64) {
     *self.heard.lock().unwrap() = Some(samples);
   }
+
+  /// Everything queued so far has been heard.
+  fn hear_all(&self) {
+    self.hear(u64::try_from(*self.played.lock().unwrap()).unwrap());
+  }
+
+  /// The first sample of every chunk played and not flushed since.
+  fn kept(&self) -> Vec<i16> {
+    self.kept.lock().unwrap().clone()
+  }
 }
 
 impl AudioDevice for FakeAudio {
   fn play(&self, pcm: Pcm) {
+    self.kept.lock().unwrap().extend(pcm.first());
     *self.played.lock().unwrap() += pcm.len();
   }
 
   fn flush(&self) {
     *self.flushes.lock().unwrap() += 1;
+    self.kept.lock().unwrap().clear();
     let queued = u64::try_from(*self.played.lock().unwrap()).unwrap();
     if let Some(heard) = self.heard.lock().unwrap().as_mut() {
       // Like the real output: flushed audio counts as passed.
@@ -738,6 +761,8 @@ struct Options {
   text: bool,
   /// What every digest answers.
   digest_answer: Option<String>,
+  /// How long the agents source takes to list its tools.
+  list_delay: Duration,
 }
 
 impl Default for Options {
@@ -751,6 +776,7 @@ impl Default for Options {
       agents: Vec::new(),
       text: true,
       digest_answer: None,
+      list_delay: Duration::ZERO,
     }
   }
 }
@@ -781,6 +807,7 @@ fn harness(options: Options) -> Harness {
     prefixed: false,
     tools: agent_tools,
     list_error: None,
+    list_delay: options.list_delay,
     instructions: "Agents are coding programs.",
     updates: Some(tokio::sync::Mutex::new(updates_rx)),
     agents: listed.clone(),
@@ -796,6 +823,7 @@ fn harness(options: Options) -> Harness {
       output: "on",
     }],
     list_error: None,
+    list_delay: Duration::ZERO,
     instructions: "Lights are in rooms.",
     updates: None,
     agents: Arc::default(),
@@ -1221,6 +1249,9 @@ async fn only_a_confirmed_correction_reaches_history_and_room_speech_does_not_st
 
 #[path = "session/speech_check.rs"]
 mod speech_check;
+
+#[path = "session/startup.rs"]
+mod startup;
 
 #[tokio::test(start_paused = true)]
 async fn a_screen_call_requires_current_words_and_permission_for_the_requested_action() {

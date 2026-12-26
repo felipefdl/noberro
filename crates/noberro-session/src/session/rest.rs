@@ -1,6 +1,5 @@
-//! The microphone side of a resting connection ([`crate::provider::ProviderInfo::rests`]): while the provider is
-//! disconnected for quiet, audio is held, the last moment of silence and everything from the first word on, and goes
-//! to the provider in order once the next connection is ready.
+//! Hold the first words through voice startup and a resting connection's wake. Release the bounded
+//! pre-roll and everything from the first word on, in order, once the provider accepts audio.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -27,6 +26,16 @@ const HEARD_EVERY: Duration = Duration::from_secs(1);
 pub(super) struct Feed {
   pub provider: Option<Arc<dyn VoiceProvider>>,
   pub hold: bool,
+  /// A kept-open device can miss the intermediate idle state when two watch updates coalesce.
+  session: u64,
+}
+
+impl Feed {
+  pub(super) fn detach(&mut self) {
+    self.session += 1;
+    self.provider = None;
+    self.hold = false;
+  }
 }
 
 /// Feeds microphone chunks to the provider, or holds them while `feed` says so. `heard` is called when a chunk has a
@@ -37,43 +46,46 @@ pub(super) async fn feed_microphone(
   heard: impl Fn() + Send + 'static,
 ) {
   let mut held = Held::default();
+  let mut session = feed.borrow().session;
   let mut reported: Option<Instant> = None;
   loop {
-    tokio::select! {
+    let chunk = tokio::select! {
       changed = feed.changed() => {
         if changed.is_err() {
           return;
         }
-        let now = feed.borrow_and_update().clone();
-        if !now.hold {
-          held.release(now.provider.as_deref());
-        }
+        None
       }
-      chunk = mic.recv() => {
-        let Some(chunk) = chunk else {
-          return;
-        };
-        let speech = chunk.iter().any(|sample| *sample != 0);
-        if speech && reported.is_none_or(|at| at.elapsed() >= HEARD_EVERY) {
-          reported = Some(Instant::now());
-          heard();
-        }
-        let now = feed.borrow().clone();
-        if now.hold {
-          held.push(chunk, speech);
-        } else {
-          // Held audio always goes first, also when this chunk came before the change was seen.
-          held.release(now.provider.as_deref());
-          if let Some(provider) = now.provider {
-            provider.send_audio(chunk);
-          }
-        }
+      chunk = mic.recv() => match chunk {
+        Some(chunk) => Some(chunk),
+        None => return,
       }
+    };
+    let now = feed.borrow_and_update().clone();
+    if session != now.session {
+      held.release(None);
+      session = now.session;
+      reported = None;
+    }
+    // A live chunk can win the select just as Ready arrives. The held audio still goes first.
+    if !now.hold {
+      held.release(now.provider.as_deref());
+    }
+    let Some(chunk) = chunk else { continue };
+    let speech = chunk.iter().any(|sample| *sample != 0);
+    if speech && reported.is_none_or(|at| at.elapsed() >= HEARD_EVERY) {
+      reported = Some(Instant::now());
+      heard();
+    }
+    if now.hold {
+      held.push(chunk, speech);
+    } else if let Some(provider) = now.provider {
+      provider.send_audio(chunk);
     }
   }
 }
 
-/// Audio held while the connection rests.
+/// Audio held until the provider is ready.
 #[derive(Default)]
 struct Held {
   chunks: VecDeque<Pcm>,

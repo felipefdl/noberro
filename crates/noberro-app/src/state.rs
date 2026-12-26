@@ -180,6 +180,17 @@ impl AppState {
     self.apply_at(event, Instant::now())
   }
 
+  // The start tone comes through these speakers too. It must not hide connection status.
+  fn output_quiet_ticks(&self) -> u8 {
+    if matches!(self.phase, Phase::Connecting | Phase::Reconnecting) {
+      OUTPUT_HOLD
+    } else if self.output_level > SILENCE {
+      0
+    } else {
+      self.output_quiet.saturating_add(1).min(OUTPUT_HOLD)
+    }
+  }
+
   fn apply_at(&mut self, event: &SessionEvent, now: Instant) -> Changes {
     let mut changes = Changes::default();
     match event {
@@ -202,6 +213,9 @@ impl AppState {
           self.running.retain(|(id, _)| !id.starts_with(HOSTED));
           self.show_running();
         }
+        if matches!(phase, Phase::Connecting | Phase::Reconnecting) {
+          self.output_quiet = OUTPUT_HOLD;
+        }
         self.phase = phase.clone();
         changes.phase = true;
       }
@@ -213,11 +227,7 @@ impl AppState {
       SessionEvent::Levels(levels) => {
         self.input_level = levels.input.clamp(0.0, 1.0);
         self.output_level = levels.output.clamp(0.0, 1.0);
-        self.output_quiet = if self.output_level > SILENCE {
-          0
-        } else {
-          self.output_quiet.saturating_add(1).min(OUTPUT_HOLD)
-        };
+        self.output_quiet = self.output_quiet_ticks();
         changes.content = true;
       }
       SessionEvent::Spoken { line, chars } => {
@@ -797,6 +807,21 @@ mod tests {
         output: level,
         input_ungated: 0.0,
       }));
+    }
+  }
+
+  #[test]
+  fn a_connection_tone_is_not_an_assistant_reply() {
+    let mut state = AppState::new();
+    for phase in [Phase::Connecting, Phase::Reconnecting] {
+      state.apply(&SessionEvent::Phase(phase));
+      assert!(!state.assistant_heard());
+      output(&mut state, 0.6, 2);
+      assert!(!state.assistant_heard());
+      state.apply(&SessionEvent::Phase(Phase::Listening));
+      assert!(!state.assistant_heard());
+      output(&mut state, 0.6, 1);
+      assert!(state.assistant_heard());
     }
   }
 

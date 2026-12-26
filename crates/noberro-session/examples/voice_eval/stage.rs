@@ -17,8 +17,9 @@ use serde_json::Value;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, watch};
 
+use crate::SPEECH_PEAK;
 use crate::scenarios::{Kind, Scenario, Step};
-use crate::score::{Evidence, RELEASED, Said, plain};
+use crate::score::{Evidence, RELEASED, Said, Utterance, plain};
 
 /// The recordings by clip name.
 pub type Clips = BTreeMap<&'static str, Pcm>;
@@ -63,6 +64,15 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
   value.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn count(samples: usize) -> u64 {
+  u64::try_from(samples).unwrap_or(u64::MAX)
+}
+
+/// How long `samples` of audio take.
+fn length(samples: u64) -> Duration {
+  Duration::from_millis(samples / u64::from(SAMPLE_RATE / 1_000))
+}
+
 /// Sends 20 ms of audio every 20 ms: the queued recording, else silence.
 #[derive(Default)]
 pub struct Microphone {
@@ -77,6 +87,11 @@ impl Microphone {
 
   fn idle(&self) -> bool {
     lock(&self.pending).is_empty()
+  }
+
+  /// The session has opened its audio.
+  fn opened(&self) -> bool {
+    lock(&self.open).is_some()
   }
 
   fn chunk(&self) -> Pcm {
@@ -108,6 +123,7 @@ struct Playing {
   /// Samples played before `since`, when the current stretch began.
   before: u64,
   since: Instant,
+  begins: Vec<Instant>,
   cuts: Vec<Instant>,
 }
 
@@ -128,6 +144,7 @@ impl Speaker {
       queued: 0,
       before: 0,
       since: Instant::now(),
+      begins: Vec::new(),
       cuts: Vec::new(),
     }))
   }
@@ -142,8 +159,10 @@ impl AudioDevice for Speaker {
   fn play(&self, pcm: Pcm) {
     let mut playing = lock(&self.0);
     if playing.played() == playing.queued {
+      let now = Instant::now();
       playing.before = playing.queued;
-      playing.since = Instant::now();
+      playing.since = now;
+      playing.begins.push(now);
     }
     playing.queued = playing
       .queued
@@ -408,14 +427,37 @@ impl Stage {
     }
   }
 
-  /// A connection failure is not a behavioral result. Stop the run before sending any clips.
-  pub async fn open(&mut self) -> Result<(), String> {
+  /// Starts the conversation. The person says `opening`, if any, as soon as the audio is open, connected or not. A
+  /// connection failure is not a behavioral result: it stops the run before any step.
+  pub async fn open(&mut self, opening: Option<&'static str>, clips: &Clips) -> Result<(), String> {
     self.session.talk().await;
+    if let Some(name) = opening {
+      self
+        .until(OPEN_LIMIT, "the audio did not open", |stage| stage.microphone.opened())
+        .await?;
+      self.begin(name, clips)?;
+    }
     self
       .until(OPEN_LIMIT, "the conversation did not open", |stage| {
         stage.phase == Phase::Listening
       })
       .await
+  }
+
+  /// Starts the clip and returns how long it is.
+  fn begin(&mut self, name: &'static str, clips: &Clips) -> Result<Duration, String> {
+    let clip = clips.get(name).ok_or_else(|| format!("there is no clip {name}"))?;
+    let now = Instant::now();
+    let loud = |sample: &i16| sample.unsigned_abs() >= SPEECH_PEAK;
+    let at = |index: Option<usize>| now + length(count(index.unwrap_or_default()));
+    self.evidence.marks.push((name, now));
+    self.evidence.utterances.push(Utterance {
+      clip: name,
+      from: at(clip.iter().position(loud)),
+      until: at(clip.iter().rposition(loud)),
+    });
+    self.microphone.say(clip);
+    Ok(length(count(clip.len())))
   }
 
   /// Takes `steps` in order. The error says which one could not be done.
@@ -429,13 +471,8 @@ impl Stage {
   async fn step(&mut self, step: Step, clips: &Clips) -> Result<(), String> {
     match step {
       Step::Say(name) => {
-        let clip = clips.get(name).ok_or_else(|| format!("there is no clip {name}"))?;
-        let samples = u64::try_from(clip.len()).unwrap_or(u64::MAX);
-        let length = Duration::from_millis(samples / u64::from(SAMPLE_RATE / 1_000));
         let playing = self.speaker.playing();
-        self.evidence.marks.push((name, Instant::now()));
-        self.microphone.say(clip);
-        let limit = length + Duration::from_secs(5);
+        let limit = self.begin(name, clips)? + Duration::from_secs(5);
         self
           .until(limit, "the session did not take the recording", |stage| {
             stage.microphone.idle()
@@ -551,6 +588,9 @@ impl Stage {
 
   /// Everything observed, with the transcript and the model's context as they are now. Ends the session.
   pub async fn finish(mut self) -> Evidence {
+    // Before the shutdown, whose own flush is no interruption.
+    self.evidence.begins.clone_from(&lock(&self.speaker.0).begins);
+    self.evidence.cuts.clone_from(&lock(&self.speaker.0).cuts);
     self.evidence.context = self.session.context().await;
     self.evidence.settled = self
       .session
@@ -562,7 +602,6 @@ impl Stage {
       .collect();
     self.session.shutdown().await;
     self.evidence.calls.clone_from(&lock(&self.desk.calls));
-    self.evidence.cuts.clone_from(&lock(&self.speaker.0).cuts);
     self.evidence
   }
 }

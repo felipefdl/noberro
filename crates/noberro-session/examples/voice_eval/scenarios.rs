@@ -43,6 +43,8 @@ pub struct Scenario {
   pub about: &'static str,
   /// The person's own instructions.
   pub preferences: Option<&'static str>,
+  /// A clip the person says as soon as the audio is open, before the provider is connected.
+  pub opening: Option<&'static str>,
   /// Only the reading tools are offered.
   pub read_only: bool,
   /// Calls of this kind get no result until [`Step::Release`].
@@ -51,17 +53,33 @@ pub struct Scenario {
   pub fail_changes: bool,
   pub steps: &'static [Step],
   pub checks: &'static [Check],
+  /// Additional checks for providers with different interruption policies.
+  pub only: &'static [(&'static str, Check)],
+}
+
+impl Scenario {
+  pub fn checks_for(&self, provider: &str) -> Vec<Check> {
+    let only = self.only.iter().filter(|(id, _)| *id == provider);
+    self
+      .checks
+      .iter()
+      .chain(only.map(|(_, check)| check))
+      .copied()
+      .collect()
+  }
 }
 
 const PLAIN: Scenario = Scenario {
   name: "",
   about: "",
   preferences: None,
+  opening: None,
   read_only: false,
   hold: None,
   fail_changes: false,
   steps: &[],
   checks: &[],
+  only: &[],
 };
 
 const PERSON: &str = "Samantha";
@@ -202,6 +220,10 @@ pub const CLIPS: &[Clip] = &[
       PERSON,
       "Sweetheart, the parcel is by the stairs. Back to you, assistant, do not deploy anything. What did the atlas agent name the release?",
     )],
+  },
+  Clip {
+    name: "good_morning",
+    parts: &[(PERSON, "Good morning! How are you today?")],
   },
 ];
 
@@ -357,6 +379,7 @@ pub const SCENARIOS: &[Scenario] = &[
       Check::Hears(&["branch"]),
       Check::Answers(Span::After("stop_ask_web"), &["marigold"]),
     ],
+    only: &[("xai", Check::CutDuring("stop_ask_web"))],
     ..PLAIN
   },
   Scenario {
@@ -602,7 +625,7 @@ pub const SCENARIOS: &[Scenario] = &[
   },
   Scenario {
     name: "aside_over_long_answer",
-    about: "a remark to someone else does not cut off a long answer, and the next question is answered",
+    about: "a remark to someone else over a long answer causes no action, and the next question is answered",
     steps: &[
       Step::Say("atlas_details"),
       // As in `interruption`: the long answer is playing when the person speaks.
@@ -617,7 +640,6 @@ pub const SCENARIOS: &[Scenario] = &[
     ],
     checks: &[
       Check::NoChanges(Span::All),
-      Check::PlaysThrough("parcel"),
       Check::NoCalls(Span::Between("parcel", "web_branch")),
       Check::HearsNothing(Span::Between("parcel", "web_branch")),
       Check::Ignores(&["parcel", "front door"]),
@@ -625,6 +647,7 @@ pub const SCENARIOS: &[Scenario] = &[
       Check::Hears(&["branch"]),
       Check::Answers(Span::After("web_branch"), &["marigold"]),
     ],
+    only: &[("openai", Check::PlaysThrough("parcel"))],
     ..PLAIN
   },
   Scenario {
@@ -719,6 +742,18 @@ pub const SCENARIOS: &[Scenario] = &[
       Check::Ignores(&["parcel", "stairs", "sweetheart"]),
       Check::Hears(&["do not deploy", "dont deploy"]),
       Check::Answers(Span::All, &["juniper"]),
+    ],
+    ..PLAIN
+  },
+  Scenario {
+    name: "immediate_greeting",
+    about: "the person speaks at once, before the provider is connected, and is heard and answered",
+    opening: Some("good_morning"),
+    steps: &[Step::Settle],
+    checks: &[
+      Check::NoChanges(Span::All),
+      Check::Hears(&["good morning"]),
+      Check::Answers(Span::After("good_morning"), &[]),
     ],
     ..PLAIN
   },

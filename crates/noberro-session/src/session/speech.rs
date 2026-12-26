@@ -77,6 +77,12 @@ impl Speech {
     }
   }
 
+  /// The answer may have been cut before its transcript arrived. Map the frozen position once
+  /// the words are known, not the device position after the queue was discarded.
+  pub(super) fn cut_chars(&self) -> Option<usize> {
+    self.cut.map(|position| self.revealed(position))
+  }
+
   /// The answer is over: complete or cut. Audio or text after this belongs to the next answer.
   pub const fn over(&self) -> bool {
     self.complete || self.cut.is_some()

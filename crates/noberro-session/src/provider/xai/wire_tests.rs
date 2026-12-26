@@ -5,6 +5,9 @@ use std::time::Duration;
 use super::*;
 use crate::config::Speed;
 
+const ONSET: ProviderEvent = ProviderEvent::SpeechOnset;
+const IGNORED: ProviderEvent = ProviderEvent::SpeechIgnored;
+const DISCARD: ProviderEvent = ProviderEvent::DiscardPreview;
 const PENDING: ProviderEvent = ProviderEvent::SpeechCheck(SpeechCheck::Pending);
 const DIRECTED: ProviderEvent = ProviderEvent::SpeechCheck(SpeechCheck::Directed);
 const ROOM: ProviderEvent = ProviderEvent::SpeechCheck(SpeechCheck::Room);
@@ -174,11 +177,23 @@ impl Wire {
       "arguments": "{}",
     }));
   }
+
+  /// Audio from a server that fell back to JSON transport.
+  fn json_voice(&mut self, id: &str, sample: i16) {
+    let delta = base64::engine::general_purpose::STANDARD.encode(sample.to_le_bytes());
+    self.get(&json!({"type": "response.output_audio.delta", "response_id": id, "delta": delta}));
+  }
+
+  fn verdict(&mut self, decision: Decision) {
+    self
+      .client
+      .report(Report::Reviewed(self.client.address.token, decision));
+  }
 }
 
 /// The person's turn as the session gets it, then `rest`.
 fn turn(words: &str, rest: &[ProviderEvent]) -> Vec<ProviderEvent> {
-  let mut events = vec![PENDING];
+  let mut events = vec![ONSET, PENDING];
   events.extend(admitted(words, rest));
   events
 }
@@ -192,6 +207,14 @@ fn admitted(words: &str, rest: &[ProviderEvent]) -> Vec<ProviderEvent> {
   ];
   events.extend_from_slice(rest);
   events
+}
+
+fn preview(sample: i16) -> ProviderEvent {
+  ProviderEvent::PreviewAudio(vec![sample])
+}
+
+fn audio(sample: i16) -> ProviderEvent {
+  ProviderEvent::Audio(vec![sample])
 }
 
 fn heard(words: &str) -> ProviderEvent {
@@ -220,12 +243,16 @@ async fn speech_the_model_ignores_leaves_no_trace() {
   wire.done("r1", "completed");
   wire.pass(SETTLE).await;
   wire.words("a", "did you feed the cat?");
-  assert_eq!(wire.seen(), [PENDING, DIRECTED]);
+  assert_eq!(wire.seen(), [ONSET, PENDING, DIRECTED, IGNORED]);
   assert_eq!(wire.sent(), [""; 0]);
 
   wire.utterance("b", "How is web?");
   wire.response("r2");
-  assert_eq!(wire.seen(), [PENDING], "a response that only started is no answer");
+  assert_eq!(
+    wire.seen(),
+    [ONSET, PENDING],
+    "a response that only started is no answer"
+  );
   wire.text("r2", "Web is");
   wire.text("r2", " done.");
   wire.done("r2", "completed");
@@ -246,7 +273,7 @@ async fn a_tool_call_admits_the_speech_and_waits_for_its_late_words() {
   wire.response("r1");
   wire.call("r1", "c1");
   wire.done("r1", "completed");
-  assert_eq!(wire.seen(), [PENDING]);
+  assert_eq!(wire.seen(), [ONSET, PENDING]);
   wire.words("a", "How is web?");
   assert_eq!(wire.seen(), [], "the transcript is not a verdict");
   wire.accept();
@@ -267,7 +294,7 @@ async fn missing_words_do_not_release_a_call_or_its_siblings() {
   wire.speech_stopped("a");
   wire.response("r1");
   wire.call("r1", "c1");
-  assert_eq!(wire.seen(), [PENDING]);
+  assert_eq!(wire.seen(), [ONSET, PENDING]);
   wire.pass(WORDS_WAIT).await;
   assert_eq!(wire.seen(), [UNCLEAR]);
   wire.call("r1", "c2");
@@ -289,17 +316,17 @@ async fn missing_words_do_not_release_a_call_or_its_siblings() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn spoken_answers_wait_for_the_words_and_a_verdict() {
+async fn a_spoken_answer_is_heard_before_its_words_and_verdict_but_not_reported() {
   let mut wire = Wire::open();
   wire.speech_started("a");
   wire.speech_stopped("a");
   wire.response("r1");
   wire.voice(7);
-  assert_eq!(wire.seen(), [PENDING]);
+  assert_eq!(wire.seen(), [ONSET, PENDING, preview(7)]);
   wire.words("a", "Hello.");
   assert_eq!(wire.seen(), []);
   wire.accept();
-  assert_eq!(wire.seen(), admitted("Hello.", &[ProviderEvent::Audio(vec![7])]));
+  assert_eq!(wire.seen(), admitted("Hello.", &[]), "the sound is not sent twice");
 }
 
 #[tokio::test(start_paused = true)]
@@ -320,16 +347,11 @@ async fn only_an_answered_interruption_takes_the_floor() {
   wire.done("r2", "completed");
   assert_eq!(
     wire.seen(),
-    [
-      ProviderEvent::Audio(vec![2]),
-      ProviderEvent::TurnDone,
-      PENDING,
-      DIRECTED
-    ]
+    [ONSET, ProviderEvent::TurnDone, PENDING, DIRECTED, IGNORED]
   );
 
   wire.utterance("c", "Stop, check api.");
-  assert_eq!(wire.seen(), []);
+  assert_eq!(wire.seen(), [ONSET]);
   wire.response("r3");
   wire.text("r1", "late");
   assert_eq!(wire.seen(), [PENDING], "a late delta cannot speak for a different turn");
@@ -349,14 +371,15 @@ async fn speech_split_by_a_pause_is_one_turn() {
   wire.done("r1", "cancelled");
   assert_eq!(
     wire.seen(),
-    [PENDING, DIRECTED],
+    [ONSET, PENDING, ONSET, DIRECTED],
     "no playback or transcript from the cut-off proposal"
   );
   wire.speech_stopped("b");
   wire.words("b", "the web agent?");
   wire.response("r2");
+  assert_eq!(wire.seen(), [PENDING]);
   wire.call("r2", "c1");
-  assert_eq!(wire.seen(), turn("Can you check the web agent?", &[called("c1")]));
+  assert_eq!(wire.seen(), admitted("Can you check the web agent?", &[called("c1")]));
 }
 
 #[tokio::test(start_paused = true)]
@@ -364,6 +387,7 @@ async fn speech_without_a_response_does_not_join_the_next_turn() {
   let mut wire = Wire::open();
   wire.utterance("a", "pass me the salt");
   wire.pass(SETTLE).await;
+  assert_eq!(wire.seen(), [ONSET, IGNORED], "nothing else would settle its onset");
   wire.utterance("b", "How is web?");
   wire.response("r1");
   wire.text("r1", "Done.");
@@ -375,9 +399,11 @@ async fn a_late_response_still_admits_its_speech() {
   let mut wire = Wire::open();
   wire.utterance("a", "How is web?");
   wire.pass(SETTLE).await;
+  assert_eq!(wire.seen(), [ONSET, IGNORED]);
   wire.response("r1");
+  assert_eq!(wire.seen(), [PENDING]);
   wire.text("r1", "Done.");
-  assert_eq!(wire.seen(), turn("How is web?", &[delta("Done.")]));
+  assert_eq!(wire.seen(), admitted("How is web?", &[delta("Done.")]));
 }
 
 #[tokio::test(start_paused = true)]
@@ -390,6 +416,7 @@ async fn an_app_message_is_no_answer_to_unanswered_speech() {
   });
   assert_eq!(wire.sent(), [""; 0]);
   wire.pass(SETTLE).await;
+  assert_eq!(wire.seen(), [ONSET, IGNORED]);
   assert_eq!(wire.sent(), ["conversation.item.create", "response.create"]);
   wire.response("r1");
   wire.text("r1", "Web finished.");
@@ -431,7 +458,7 @@ async fn noise_does_not_swallow_a_tool_result() {
   assert_eq!(wire.sent(), ["conversation.item.delete", "response.create"]);
   assert_eq!(
     wire.seen(),
-    [PENDING, UNCLEAR],
+    [ONSET, PENDING, UNCLEAR],
     "reads can continue, but changes need confirmation"
   );
   wire.response("r3");
@@ -470,7 +497,13 @@ async fn a_lost_connection_drops_unchecked_calls_and_late_verdicts() {
   wire.client.command(Command::Disconnect);
   assert_eq!(
     wire.seen(),
-    [PENDING, UNCLEAR, ProviderEvent::Closed(Some("disconnected".to_owned()))]
+    [
+      ONSET,
+      PENDING,
+      ONSET,
+      UNCLEAR,
+      ProviderEvent::Closed(Some("disconnected".to_owned()))
+    ]
   );
 
   (wire.sent, wire.events) = Wire::connect(&mut wire.client);
@@ -498,7 +531,7 @@ async fn an_answer_to_an_aside_never_reaches_playback_history_or_tools() {
   );
   wire.call("r1", "c1");
   wire.done("r1", "completed");
-  assert_eq!(wire.seen(), [PENDING]);
+  assert_eq!(wire.seen(), [ONSET, PENDING, preview(8)]);
   // A second turn arrives before the first review, with its transcript after its proposed reply.
   wire.speech_started("b");
   wire.speech_stopped("b");
@@ -508,7 +541,11 @@ async fn an_answer_to_an_aside_never_reaches_playback_history_or_tools() {
   wire.done("r2", "completed");
   let reply = wire.reports.recv().await.unwrap();
   wire.client.report(reply);
-  assert_eq!(wire.seen(), [PENDING], "no release before the second decision");
+  assert_eq!(
+    wire.seen(),
+    [ONSET, DISCARD, PENDING],
+    "no release before the second decision"
+  );
   for item in ["action", "reply", "a"] {
     let sent = wire.sent.try_recv().unwrap();
     let event: Value = serde_json::from_str(sent.to_text().unwrap()).unwrap();
@@ -529,8 +566,9 @@ async fn repeated_vad_starts_for_one_item_need_only_one_transcript() {
   wire.get(&json!({"type":"input_audio_buffer.speech_stopped","item_id":"a"}));
   wire.utterance("a", "Tell web to run the tests.");
   wire.response("r1");
+  assert_eq!(wire.seen(), [ONSET, ONSET, PENDING]);
   wire.call("r1", "c1");
-  assert_eq!(wire.seen(), turn("Tell web to run the tests.", &[called("c1")]));
+  assert_eq!(wire.seen(), admitted("Tell web to run the tests.", &[called("c1")]));
 }
 
 #[tokio::test(start_paused = true)]
@@ -571,7 +609,7 @@ async fn failed_or_fabricated_verdicts_cannot_authorize_anything() {
     wire.call("r1", "c1");
     wire.done("r1", "completed");
     wire.pass(Duration::from_secs(6)).await;
-    assert_eq!(wire.seen(), [PENDING, UNCLEAR]);
+    assert_eq!(wire.seen(), [ONSET, PENDING, preview(8), DISCARD, UNCLEAR]);
     assert_eq!(wire.sent(), ["conversation.item.delete"]);
   }
 }
@@ -595,7 +633,7 @@ async fn a_failed_speech_check_blocks_changes_before_an_owed_reply() {
   wire.propose("r2");
   wire.done("r2", "completed");
   wire.pass(Duration::ZERO).await;
-  assert_eq!(wire.seen(), [PENDING, UNCLEAR]);
+  assert_eq!(wire.seen(), [ONSET, PENDING, UNCLEAR]);
   assert_eq!(
     wire.sent(),
     [
@@ -613,7 +651,7 @@ async fn a_rejection_deletes_each_item_once_across_both_wire_formats() {
   wire.utterance("a", "Here is the salt.");
   wire.propose("r1");
   wire.pass(Duration::ZERO).await;
-  assert_eq!(wire.seen(), [PENDING, ROOM]);
+  assert_eq!(wire.seen(), [ONSET, PENDING, ROOM]);
   for kind in ["response.output_item.added", "response.output_item.done"] {
     wire.get(&json!({"type":kind,"response_id":"r1","item":{"id":"reply","type":"web_search_call"}}));
   }
@@ -645,7 +683,7 @@ async fn a_held_response_does_not_send_messages_between_queued_speech_turns() {
   wire.pass(SETTLE).await;
   assert_eq!(
     wire.seen(),
-    [PENDING],
+    [ONSET, PENDING, ONSET],
     "even an onset in the backlog keeps changes on hold"
   );
   assert_eq!(
@@ -678,7 +716,7 @@ async fn a_correction_without_a_server_answer_cannot_be_cleared_by_an_earlier_as
   wire.done("r1", "completed");
   wire.utterance("b", "Wait, don't send it.");
   wire.pass(Duration::ZERO).await;
-  assert_eq!(wire.seen(), [PENDING]);
+  assert_eq!(wire.seen(), [ONSET, PENDING, ONSET]);
   wire.pass(SETTLE).await;
   assert_eq!(wire.seen(), [UNCLEAR]);
 }
@@ -705,7 +743,11 @@ async fn a_buffered_answer_does_not_take_credit_for_a_result_that_arrived_later(
   });
   assert_eq!(wire.sent(), ["conversation.item.create"]);
   wire.client.report(Report::Reviewed(token, Decision::Room));
-  assert_eq!(wire.seen(), [PENDING, PENDING], "never authorize the earlier change");
+  assert_eq!(
+    wire.seen(),
+    [ONSET, PENDING, ONSET, PENDING],
+    "never authorize the earlier change"
+  );
   assert_eq!(wire.sent(), ["conversation.item.delete"]);
   wire.accept();
   assert_eq!(
@@ -737,7 +779,12 @@ async fn a_check_lost_during_a_lookup_carries_the_result_to_the_fresh_conversati
   wire.client.command(Command::Disconnect);
   assert_eq!(
     wire.seen(),
-    [PENDING, UNCLEAR, ProviderEvent::Closed(Some("disconnected".to_owned()))]
+    [
+      ONSET,
+      PENDING,
+      UNCLEAR,
+      ProviderEvent::Closed(Some("disconnected".to_owned()))
+    ]
   );
   assert_eq!(wire.client.conversation_id, None);
   wire.client.command(Command::FunctionOutput {
@@ -798,6 +845,221 @@ async fn a_short_answer_is_checked_against_what_the_person_heard_and_the_work_in
     })
   );
   assert_eq!(wire.seen(), turn("Wait.", &[delta("Waiting.")]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_check_holds_back_everything_but_the_sound_and_repeats_none_of_it() {
+  let mut wire = Wire::open();
+  wire.utterance("a", "Check web.");
+  wire.propose("r1");
+  wire.voice(0);
+  assert_eq!(wire.seen(), [ONSET, PENDING], "silence is no answer");
+  wire.text("r1", "Checking.");
+  wire.voice(5);
+  assert_eq!(wire.seen(), [preview(5)], "without waiting for the check");
+  wire.voice(0);
+  wire.json_voice("r1", 6);
+  wire.call("r1", "c1");
+  assert_eq!(wire.seen(), [preview(0), preview(6)]);
+  wire.accept();
+  wire.voice(7);
+  wire.done("r1", "completed");
+  assert_eq!(
+    wire.seen(),
+    admitted(
+      "Check web.",
+      &[delta("Checking."), called("c1"), audio(7), ProviderEvent::TurnDone]
+    )
+  );
+  assert_eq!(wire.sent(), [""; 0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_of_sound_alone_is_admitted_after_its_preview() {
+  let mut wire = Wire::open();
+  wire.utterance("a", "Hello.");
+  wire.propose("r1");
+  wire.voice(5);
+  wire.done("r1", "completed");
+  assert_eq!(wire.seen(), [ONSET, PENDING, preview(5)]);
+  wire.accept();
+  assert_eq!(wire.seen(), admitted("Hello.", &[ProviderEvent::TurnDone]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rejected_reply_takes_its_preview_back() {
+  let mut wire = Wire::open();
+  wire.utterance("a", "Pass the salt.");
+  wire.propose("r1");
+  wire.voice(1);
+  wire.call("r1", "c1");
+  wire.verdict(Decision::Room);
+  wire.voice(2);
+  wire.done("r1", "completed");
+  assert_eq!(wire.seen(), [ONSET, PENDING, preview(1), DISCARD, ROOM]);
+
+  wire.utterance("b", "How is web?");
+  wire.propose("r2");
+  wire.json_voice("r1", 3);
+  assert_eq!(wire.seen(), [ONSET, PENDING], "late sound of the rejected reply");
+  wire.json_voice("r2", 4);
+  assert_eq!(wire.seen(), [preview(4)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_preview_of_a_mixed_turn_is_gone_before_the_request_takes_the_floor() {
+  let mut wire = Wire::open();
+  wire.utterance("a", "Here is your coffee. Do not send it.");
+  wire.propose("r1");
+  wire.voice(1);
+  wire.call("r1", "c1");
+  wire.verdict(Decision::Mixed("Do not send it.".to_owned()));
+  assert_eq!(wire.seen(), [ONSET, PENDING, preview(1), DISCARD]);
+  wire.voice(2);
+  wire.done("r1", "completed");
+  assert_eq!(wire.seen(), admitted("Do not send it.", &[]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_words_and_a_lost_connection_take_the_preview_back() {
+  let mut wire = Wire::open();
+  wire.speech_started("a");
+  wire.speech_stopped("a");
+  wire.propose("r1");
+  wire.voice(1);
+  wire.pass(WORDS_WAIT).await;
+  wire.voice(2);
+  wire.done("r1", "completed");
+  assert_eq!(wire.seen(), [ONSET, PENDING, preview(1), DISCARD, UNCLEAR]);
+
+  wire.utterance("b", "How is web?");
+  wire.propose("r2");
+  wire.voice(3);
+  wire.client.command(Command::Disconnect);
+  assert_eq!(
+    wire.seen(),
+    [
+      ONSET,
+      PENDING,
+      preview(3),
+      DISCARD,
+      UNCLEAR,
+      ProviderEvent::Closed(Some("disconnected".to_owned()))
+    ]
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_sound_of_an_earlier_turn_follows_newer_speech() {
+  let mut wire = Wire::open();
+  wire.utterance("a", "How is web?");
+  wire.propose("r1");
+  wire.voice(1);
+  wire.speech_started("b");
+  assert_eq!(wire.seen(), [ONSET, PENDING, preview(1), ONSET], "at once");
+  wire.voice(2);
+  assert_eq!(wire.seen(), []);
+  wire.accept();
+  assert_eq!(wire.seen(), admitted("How is web?", &[]));
+
+  // The same without a backlog: the check was over, but the reply had not said anything yet.
+  let mut wire = Wire::open();
+  wire.utterance("a", "How is web?");
+  wire.response("r1");
+  wire.speech_started("b");
+  wire.voice(3);
+  assert_eq!(
+    wire.seen(),
+    [vec![ONSET, PENDING, ONSET], admitted("How is web?", &[])].concat()
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_interrupted_answer_stays_silent_until_the_next_reply() {
+  let mut wire = Wire::open();
+  wire.client.command(Command::Message {
+    text: "web finished".to_owned(),
+    follow_up: true,
+  });
+  wire.propose("r1");
+  wire.voice(1);
+  wire.speech_started("a");
+  wire.voice(2);
+  wire.speech_stopped("a");
+  wire.json_voice("r1", 3);
+  wire.done("r1", "cancelled");
+  wire.voice(4);
+  assert_eq!(wire.seen(), [audio(1), ONSET, ProviderEvent::TurnDone]);
+  wire.words("a", "Which one?");
+  wire.propose("r2");
+  wire.voice(5);
+  assert_eq!(wire.seen(), [PENDING, preview(5)]);
+  wire.accept();
+  wire.voice(6);
+  assert_eq!(wire.seen(), admitted("Which one?", &[audio(6)]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_that_begins_while_someone_speaks_is_not_played_over_them() {
+  let mut wire = Wire::open();
+  wire.utterance("a", "How is web?");
+  wire.speech_started("b");
+  wire.propose("r1");
+  wire.voice(1);
+  assert_eq!(wire.seen(), [ONSET, ONSET, PENDING]);
+  wire.accept();
+  wire.call("r1", "c1");
+  assert_eq!(wire.seen(), admitted("How is web?", &[called("c1")]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_preview_rejected_under_newer_speech_does_not_release_held_changes() {
+  let mut wire = Wire::open();
+  wire.utterance("a", "Pass the salt.");
+  wire.propose("r1");
+  wire.voice(1);
+  wire.speech_started("b");
+  wire.done("r1", "cancelled");
+  wire.verdict(Decision::Room);
+  assert_eq!(
+    wire.seen(),
+    [ONSET, PENDING, preview(1), ONSET, DISCARD],
+    "Room would let changes through before the newer speech is checked"
+  );
+  wire.speech_stopped("b");
+  wire.pass(SETTLE).await;
+  assert_eq!(wire.seen(), [UNCLEAR], "the newer speech got no response");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_reply_is_previewed_once_its_own_check_begins() {
+  for newer in [false, true] {
+    let mut wire = Wire::open();
+    wire.utterance("a", "How is web?");
+    wire.propose("r1");
+    wire.voice(1);
+    wire.done("r1", "completed");
+    wire.utterance("b", "And api?");
+    wire.propose("r2");
+    wire.voice(2);
+    wire.done("r2", "completed");
+    let mut onsets = vec![ONSET, PENDING, preview(1), ONSET];
+    if newer {
+      wire.speech_started("c");
+      onsets.push(ONSET);
+    }
+    assert_eq!(wire.seen(), onsets, "nothing of a reply behind an undecided one");
+
+    wire.accept();
+    let mut first = admitted("How is web?", &[ProviderEvent::TurnDone, PENDING]);
+    if !newer {
+      first.push(preview(2));
+    }
+    assert_eq!(wire.seen(), first);
+
+    wire.accept();
+    assert_eq!(wire.seen(), admitted("And api?", &[ProviderEvent::TurnDone]));
+  }
 }
 
 #[test]

@@ -1,5 +1,7 @@
 //! Grok can answer a question intended for someone in the room. Check the addressee independently
-//! before releasing even a speech onset. Socket I/O, microphone input and the app's work continue.
+//! before releasing words or effects. Only wordless signals go ahead of the verdict: that someone
+//! started speaking, and the sound of the reply under review, which a rejection takes back.
+//! Socket I/O, microphone input and the app's work continue.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -10,7 +12,9 @@ use serde_json::{Map, Value, json};
 use tokio::time::{Instant, sleep, timeout};
 
 use super::super::TextProvider;
-use super::{Client, MAX_MESSAGE, ProviderEvent, Report, SpeechCheck, WORDS_WAIT, pcm_from_bytes};
+use super::{
+  Client, MAX_MESSAGE, ProviderEvent, Report, SPEECH_STARTED, SpeechCheck, WORDS_WAIT, audio_delta, pcm_from_bytes,
+};
 use crate::prompts;
 use crate::util::Task;
 
@@ -22,6 +26,35 @@ pub(super) enum Frame {
   /// A replayed response can only answer results the server had when it started.
   Event(Map<String, Value>, u64),
   Audio(Vec<u8>),
+  /// Where the reply under review was heard. The session already has the sound.
+  Previewed,
+}
+
+impl Frame {
+  fn is_onset(&self) -> bool {
+    matches!(self, Self::Event(event, _) if event.get("type").and_then(Value::as_str) == Some(SPEECH_STARTED))
+  }
+}
+
+/// The sound of the reply under review, sent ahead of the verdict.
+#[derive(Default, Clone, Copy)]
+enum Preview {
+  #[default]
+  Off,
+  /// Nothing but silence so far.
+  Ready,
+  Playing,
+  /// The reply ended or newer speech cut it off. What was sent still needs the verdict.
+  Played,
+}
+
+impl Preview {
+  const fn close(&mut self) {
+    *self = match self {
+      Self::Off | Self::Ready => Self::Off,
+      Self::Playing | Self::Played => Self::Played,
+    };
+  }
 }
 
 #[derive(Deserialize)]
@@ -82,8 +115,11 @@ pub(super) struct Address {
   pub(super) reviewer: Arc<dyn TextProvider>,
   pub(super) token: u64,
   state: State,
+  preview: Preview,
   frames: VecDeque<(Frame, usize)>,
   bytes: usize,
+  /// Onsets in `frames`, each already reported.
+  onsets: usize,
   rejected_id: Option<String>,
   /// Keep the actor's hold across an aside and a newer utterance already on the wire.
   pub(super) awaiting_next: bool,
@@ -104,8 +140,10 @@ impl Address {
       reviewer,
       token: 0,
       state: State::Open,
+      preview: Preview::Off,
       frames: VecDeque::new(),
       bytes: 0,
+      onsets: 0,
       rejected_id: None,
       awaiting_next: false,
       request: String::new(),
@@ -116,8 +154,10 @@ impl Address {
 
   pub(super) fn reset(&mut self) {
     self.state = State::Open;
+    self.preview = Preview::Off;
     self.frames.clear();
     self.bytes = 0;
+    self.onsets = 0;
     self.rejected_id = None;
     self.awaiting_next = false;
   }
@@ -152,6 +192,11 @@ impl Address {
 
   pub(super) const fn blocked(&self) -> bool {
     matches!(self.state, State::Blocked { .. })
+  }
+
+  /// Someone spoke after what is being replayed.
+  pub(super) const fn onset_queued(&self) -> bool {
+    self.onsets > 0
   }
 
   pub(super) const fn interrupted(&self) -> Option<SpeechCheck> {
@@ -227,7 +272,78 @@ impl Client {
     self.address.state = State::Checking { _task: task };
   }
 
-  fn unclear_address(&self, reason: &'static str) -> State {
+  /// Take the preview back before anything else is said about the speech it answered.
+  pub(super) fn discard_preview(&mut self) {
+    if matches!(
+      std::mem::take(&mut self.address.preview),
+      Preview::Playing | Preview::Played
+    ) {
+      self.emit(ProviderEvent::DiscardPreview);
+    }
+  }
+
+  /// Lets the reply whose check just began be heard, along with what the backlog already has of it.
+  pub(super) fn start_preview(&mut self) {
+    // Newer speech took the floor from this reply.
+    if !self.address.pending() || self.speech.has_newer_input() || self.address.onset_queued() {
+      return;
+    }
+    self.address.preview = Preview::Ready;
+    for (frame, size) in std::mem::take(&mut self.address.frames) {
+      match self.preview(frame) {
+        Some(frame) => self.address.frames.push_back((frame, size)),
+        None => self.address.bytes -= size,
+      }
+    }
+  }
+
+  /// Sends the sound of the reply under review and returns what is left to hold for the verdict.
+  fn preview(&mut self, frame: Frame) -> Option<Frame> {
+    if matches!(self.address.preview, Preview::Off | Preview::Played) {
+      return Some(frame);
+    }
+    let pcm = match &frame {
+      Frame::Audio(bytes) => Some(pcm_from_bytes(bytes)),
+      Frame::Previewed => None,
+      Frame::Event(event, _) => {
+        let field = |key: &str| event.get(key).and_then(Value::as_str);
+        match field("type").unwrap_or_default() {
+          SPEECH_STARTED | "response.created" => {
+            self.address.preview.close();
+            None
+          }
+          "response.done" => {
+            let id = event.get("response").and_then(|r| r.get("id")).and_then(Value::as_str);
+            if self.speech.is_current(id) {
+              self.address.preview.close();
+            }
+            None
+          }
+          "response.output_audio.delta" | "response.audio.delta" if !self.is_stale(field("response_id")) => {
+            audio_delta(event)
+          }
+          _ => None,
+        }
+      }
+    };
+    let Some(pcm) = pcm else { return Some(frame) };
+    // Silence before the first sound is no answer to speech.
+    let silent = matches!(self.address.preview, Preview::Ready) && pcm.iter().all(|sample| *sample == 0);
+    if silent || pcm.is_empty() {
+      return None;
+    }
+    self.address.preview = Preview::Playing;
+    self.emit(ProviderEvent::PreviewAudio(pcm));
+    Some(Frame::Previewed)
+  }
+
+  /// The event is of an earlier response or a rejected one.
+  fn is_stale(&self, id: Option<&str>) -> bool {
+    !self.speech.is_current(id) || (id.is_some() && id == self.address.rejected_id.as_deref())
+  }
+
+  fn unclear_address(&mut self, reason: &'static str) -> State {
+    self.discard_preview();
     tracing::info!(provider = "xai", reason, "speech could not be verified");
     self.emit(ProviderEvent::SpeechCheck(SpeechCheck::Unclear));
     State::blocked(reason, None)
@@ -239,9 +355,18 @@ impl Client {
     }
     let room = matches!(decision, Decision::Room);
     self.address.state = match decision {
-      Decision::Direct(words) => State::Accepted(words),
-      Decision::Mixed(excerpt) => State::blocked("mixed speech", Some(excerpt)),
-      Decision::Room => State::blocked("room speech", None),
+      Decision::Direct(words) => {
+        self.address.preview = Preview::Off;
+        State::Accepted(words)
+      }
+      Decision::Mixed(excerpt) => {
+        self.discard_preview();
+        State::blocked("mixed speech", Some(excerpt))
+      }
+      Decision::Room => {
+        self.discard_preview();
+        State::blocked("room speech", None)
+      }
       Decision::Unclear(reason) => self.unclear_address(reason),
     };
     self.drain_frames();
@@ -257,6 +382,10 @@ impl Client {
   }
 
   pub(super) fn receive(&mut self, frame: Frame, size: usize) {
+    // Someone speaking cuts playback at once, even while older speech is under review.
+    if frame.is_onset() {
+      self.emit(ProviderEvent::SpeechOnset);
+    }
     if !self.address.pending() {
       self.dispatch_frame(frame);
       return;
@@ -272,7 +401,9 @@ impl Client {
       self.teardown(Some("Too much data waiting for the speech check.".to_owned()));
       return;
     }
+    let Some(frame) = self.preview(frame) else { return };
     self.address.bytes += size;
+    self.address.onsets += usize::from(frame.is_onset());
     self.address.frames.push_back((frame, size));
     if self.address.waiting() {
       self.drain_frames();
@@ -300,6 +431,7 @@ impl Client {
       };
       let Some((frame, size)) = next else { break };
       self.address.bytes -= size;
+      self.address.onsets -= usize::from(frame.is_onset());
       self.dispatch_frame(frame);
     }
     let out = self.sequencer.caught_up();
@@ -313,11 +445,16 @@ impl Client {
           self.audio(None, pcm_from_bytes(&bytes));
         }
       }
+      Frame::Previewed => {
+        if !self.address.blocked() {
+          self.answered(None, "speech");
+        }
+      }
       Frame::Event(event, cursor) => {
         let kind = event.get("type").and_then(Value::as_str).unwrap_or_default();
         if kind.starts_with("response.") && !matches!(kind, "response.created" | "response.done") {
           let id = event.get("response_id").and_then(Value::as_str);
-          if !self.speech.is_current(id) || (id.is_some() && id == self.address.rejected_id.as_deref()) {
+          if self.is_stale(id) {
             return;
           }
           if let State::Blocked { output, .. } = &mut self.address.state {
@@ -369,6 +506,10 @@ impl Client {
         // An empty or interrupted reply is not evidence for playback. It is still unsafe to
         // let a pending change through after a possible correction.
         self.emit(ProviderEvent::SpeechCheck(SpeechCheck::Directed));
+        // Newer speech has its own outcome to come.
+        if !self.speech.newer_unresolved() {
+          self.emit(ProviderEvent::SpeechIgnored);
+        }
         return None;
       }
       _ => return None,

@@ -55,6 +55,7 @@ const MAX_MESSAGE: usize = 16 << 20;
 const SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 /// The final transcript sometimes arrives after the server has started its answer.
 const WORDS_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+const SPEECH_STARTED: &str = "input_audio_buffer.speech_started";
 /// The transcription hints Grok Voice accepts.
 ///
 /// The reference also gives bare Arabic as an example. Spanish and Portuguese need a region.
@@ -332,6 +333,7 @@ impl Client {
   fn teardown(&mut self, reason: Option<String>) {
     // Never resume a provider conversation with an unchecked turn still in it.
     let abandon = self.speech.undecided() || self.address.blocked() || self.address.awaiting_next;
+    self.discard_preview();
     if let Some(outcome) = self.address.interrupted() {
       self.emit(ProviderEvent::SpeechCheck(outcome));
     }
@@ -349,21 +351,24 @@ impl Client {
 
   fn emit(&self, event: ProviderEvent) {
     if let Some(connection) = &self.connection {
-      if !matches!(event, ProviderEvent::Audio(_)) {
+      if !matches!(event, ProviderEvent::Audio(_) | ProviderEvent::PreviewAudio(_)) {
         tracing::debug!(?event, "to the session");
       }
       let _ = connection.events.send(event);
     }
   }
 
-  /// Assistant audio. Silence is no answer to speech.
+  /// Assistant audio. Silence is no answer to speech. Sound that newer speech interrupted still counts as an
+  /// answer, but is never played.
   fn audio(&mut self, id: Option<&str>, pcm: Pcm) {
     if pcm.iter().any(|sample| *sample != 0) {
       self.answered(id, "speech");
     } else if self.speech.undecided() {
       return;
     }
-    self.emit(ProviderEvent::Audio(pcm));
+    if !self.address.onset_queued() && !self.speech.interrupted() {
+      self.emit(ProviderEvent::Audio(pcm));
+    }
   }
 
   /// Assistant words. White space is no answer to speech.
@@ -462,10 +467,14 @@ impl Client {
       Report::Closed(id, reason) if self.is_current(id) => self.teardown(reason),
       Report::Settled(token) if token == self.settle_token && self.settle.is_some() => {
         self.settle = None;
+        let ignored = self.speech.has_newer_input();
         self.speech.settled();
         if std::mem::take(&mut self.address.awaiting_next) {
           // No response to the newer utterance means no verdict on a possible correction.
           self.emit(ProviderEvent::SpeechCheck(SpeechCheck::Unclear));
+        } else if ignored {
+          // Its onset was reported, and no check will come to settle it.
+          self.emit(ProviderEvent::SpeechIgnored);
         }
         let out = self.sequencer.settled();
         self.send_all(out);
@@ -505,7 +514,7 @@ impl Client {
           self.send_json(&json!({"type": "pong", "timestamp": timestamp}));
         }
       }
-      "input_audio_buffer.speech_started" => {
+      SPEECH_STARTED => {
         self.sequencer.speech_started();
         self.settle = None;
         self.speech.started(text("item_id"));
@@ -527,14 +536,13 @@ impl Client {
         self.address.begin_reply();
         if self.speech.undecided() {
           self.check_address();
+          self.start_preview();
         }
       }
       // Only seen if the server falls back to JSON transport.
       "response.output_audio.delta" | "response.audio.delta" => {
-        if let Some(bytes) =
-          text("delta").and_then(|delta| base64::engine::general_purpose::STANDARD.decode(delta).ok())
-        {
-          self.audio(text("response_id"), pcm_from_bytes(&bytes));
+        if let Some(pcm) = audio_delta(event) {
+          self.audio(text("response_id"), pcm);
         }
       }
       "response.output_audio_transcript.delta"
@@ -621,6 +629,13 @@ fn error_message(event: &Map<String, Value>) -> Option<String> {
     _ => event.get("message"),
   };
   message.and_then(Value::as_str).map(str::to_owned)
+}
+
+/// The audio of an event from a server that fell back to JSON transport.
+fn audio_delta(event: &Map<String, Value>) -> Option<Pcm> {
+  let delta = event.get("delta")?.as_str()?;
+  let bytes = base64::engine::general_purpose::STANDARD.decode(delta).ok()?;
+  Some(pcm_from_bytes(&bytes))
 }
 
 /// Little-endian PCM16 bytes as samples; a trailing odd byte is dropped.

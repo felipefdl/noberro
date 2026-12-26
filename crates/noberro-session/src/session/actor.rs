@@ -361,6 +361,18 @@ struct CallTarget {
   result: Option<Result<Mention, String>>,
 }
 
+/// Grok can stop playback and start the next answer before it admits the new turn.
+#[derive(Default)]
+enum EarlyPlayback {
+  #[default]
+  None,
+  Cut,
+  /// Samples already sent to the speaker. Never replay or flush them on admission.
+  Preview(u64),
+  /// A second onset cut this preview before the first verdict and transcript arrived.
+  CutPreview,
+}
+
 /// What the open session is for and what happened in it so far. Reset by every start and teardown.
 #[derive(Default)]
 #[expect(
@@ -403,6 +415,7 @@ struct Turns {
   end_fallback: Option<Task>,
   /// The provider has admitted an utterance and its end has not arrived.
   user_speaking: bool,
+  early_playback: EarlyPlayback,
   /// The assistant's response is streaming.
   assistant_turn_open: bool,
   /// Delivers held updates at the next pause.
@@ -869,6 +882,13 @@ impl Actor {
   /// text.
   fn close_open_line(&mut self) -> Option<String> {
     let OpenLine { id, text, heard } = self.open_line.take()?;
+    let heard = heard.or_else(|| {
+      if self.speech.line != Some(id) {
+        return None;
+      }
+      let leading = text.chars().take_while(|c| c.is_whitespace()).count();
+      self.speech.cut_chars().map(|chars| chars.saturating_sub(leading))
+    });
     let text = text.trim().to_owned();
     self.emit(SessionEvent::Transcript(TranscriptLine {
       id,
@@ -890,6 +910,7 @@ impl Actor {
   }
 
   fn flush_playback(&mut self) {
+    self.turns.early_playback = EarlyPlayback::None;
     let Some(device) = self.audio.as_ref().map(|audio| audio.device.clone()) else {
       return;
     };
@@ -1265,7 +1286,7 @@ impl Actor {
   fn begin_voice(&mut self, opener: Opener) {
     let Some(api_key) = self.api_key() else {
       let provider = &self.config.provider;
-      self.feed.send_replace(Feed::default());
+      self.feed.send_modify(Feed::detach);
       if !self.config.audio.keep_ready {
         self.audio = None;
       }
@@ -1287,6 +1308,8 @@ impl Actor {
       self.memory.end();
       self.memory.begin();
     }
+    // The start cue invites speech. Hold the mic even through tool discovery and the first handshake.
+    self.feed.send_modify(|feed| feed.hold = true);
     self.set_phase(Phase::Connecting);
     self.open_line = None;
     self.turns = Turns {
@@ -1669,7 +1692,7 @@ impl Actor {
     if let Some(provider) = self.provider.take() {
       provider.close();
     }
-    self.feed.send_replace(Feed::default());
+    self.feed.send_modify(Feed::detach);
     if !restart && self.memory.end() && self.compaction.is_none() {
       self.compact();
     }
@@ -2875,10 +2898,8 @@ impl Actor {
         in_flight: false,
         timer: None,
       });
-      if self.rests() {
-        // What the person says until the next connection goes to it, as after a rest.
-        self.feed.send_modify(|feed| feed.hold = true);
-      }
+      // Keep the first words through a failed handshake and subsequent reconnects alike.
+      self.feed.send_modify(|feed| feed.hold = true);
       self.flush_playback();
       self.close_open_line();
       self.drop_turn(was_ready);
@@ -2981,7 +3002,7 @@ impl Actor {
   fn reconnected(&mut self) {
     self.turns.rest.state = RestState::Awake;
     if self.feed.borrow().hold {
-      tracing::debug!("the connection is ready again: the held microphone audio goes first");
+      tracing::debug!("the connection is ready: the held microphone audio goes first");
       self.feed.send_modify(|feed| feed.hold = false);
     }
     let Some(current) = self.reconnect.take() else {
@@ -3584,14 +3605,15 @@ impl Actor {
   /// More of what the assistant is saying: the open line grows.
   fn assistant_delta(&mut self, delta: String) {
     self.assistant_said();
-    self.turns.assistant_turn_open = true;
+    let continuing = std::mem::replace(&mut self.turns.assistant_turn_open, true);
     self.last_speech = Instant::now();
     let line = if let Some(mut line) = self.open_line.take() {
       line.text.push_str(&delta);
       line
     } else {
       self.next_line += 1;
-      if self.chat.is_none() {
+      // A preview may have been cut before its first word was admitted. Keep its frozen position.
+      if self.chat.is_none() && !continuing {
         self.next_speech();
       }
       if self.chat.is_none() && self.playback().is_some() {
@@ -3643,12 +3665,97 @@ impl Actor {
     self.emit(SessionEvent::Tool { name, state });
   }
 
+  /// Stop at detection, not when transcription or a second model finishes. This does not admit
+  /// words, create a new request, or grant permission to use the current foreground agent.
+  fn interrupt_output(&mut self) {
+    tracing::debug!(playing = self.playing(), "speech detected: playback is flushed");
+    let cut_preview = matches!(
+      self.turns.early_playback,
+      EarlyPlayback::Preview(_) | EarlyPlayback::CutPreview
+    );
+    self.flush_playback();
+    self.turns.early_playback = if cut_preview {
+      EarlyPlayback::CutPreview
+    } else {
+      EarlyPlayback::Cut
+    };
+    self.set_phase(Phase::Listening);
+  }
+
+  fn preview_audio(&mut self, pcm: Pcm) {
+    let samples = u64::try_from(pcm.len()).unwrap_or(u64::MAX);
+    match &mut self.turns.early_playback {
+      EarlyPlayback::Preview(played) => *played += samples,
+      _ => self.turns.early_playback = EarlyPlayback::Preview(samples),
+    }
+    self.play(pcm);
+    self.set_phase(Phase::Speaking);
+  }
+
+  fn discard_preview(&mut self) {
+    if matches!(self.turns.early_playback, EarlyPlayback::Preview(_)) {
+      self.flush_playback();
+      self.turns.early_playback = EarlyPlayback::Cut;
+      self.set_phase(Phase::Thinking);
+    } else if matches!(self.turns.early_playback, EarlyPlayback::CutPreview) {
+      self.turns.early_playback = EarlyPlayback::Cut;
+    }
+  }
+
+  fn ignored_speech(&mut self) {
+    self.discard_preview();
+    self.turns.early_playback = EarlyPlayback::None;
+    self.set_phase(
+      if self.work.admission.checking() || self.has_foreground_tools() || self.work.working {
+        Phase::Thinking
+      } else {
+        Phase::Listening
+      },
+    );
+  }
+
+  fn accepted_speech(&mut self) {
+    self.new_turn();
+    self.join_in();
+    self.turns.user_speaking = true;
+    self.last_speech = Instant::now();
+    // An interruption can start the next turn before the previous TurnDone. Only audio
+    // previewed for this request can already belong to the new answer.
+    self.turns.assistant_turn_open = match std::mem::take(&mut self.turns.early_playback) {
+      EarlyPlayback::None => {
+        self.flush_playback();
+        self.set_phase(Phase::Listening);
+        false
+      }
+      EarlyPlayback::Cut => false,
+      EarlyPlayback::CutPreview => {
+        self.turns.early_playback = EarlyPlayback::Cut;
+        true
+      }
+      EarlyPlayback::Preview(samples) => {
+        self.answer_samples += samples;
+        self.assistant_said();
+        true
+      }
+    };
+    self.turns.front_moved = false;
+    self.check_front(false);
+    self.close_open_line();
+  }
+
   fn provider_event(&mut self, event: ProviderEvent) {
     if self.chat.is_some() {
       self.chat_event(event);
       return;
     }
-    if !matches!(event, ProviderEvent::SpeechCheck(_)) {
+    if !matches!(
+      event,
+      ProviderEvent::SpeechCheck(_)
+        | ProviderEvent::SpeechOnset
+        | ProviderEvent::SpeechIgnored
+        | ProviderEvent::PreviewAudio(_)
+        | ProviderEvent::DiscardPreview
+    ) {
       self.stir();
     }
     match event {
@@ -3669,6 +3776,10 @@ impl Actor {
           Phase::Listening
         });
       }
+      ProviderEvent::SpeechOnset => self.interrupt_output(),
+      ProviderEvent::SpeechIgnored => self.ignored_speech(),
+      ProviderEvent::PreviewAudio(pcm) => self.preview_audio(pcm),
+      ProviderEvent::DiscardPreview => self.discard_preview(),
       ProviderEvent::Audio(pcm) => {
         self.answer_samples += u64::try_from(pcm.len()).unwrap_or(u64::MAX);
         self.assistant_said();
@@ -3678,25 +3789,21 @@ impl Actor {
         self.set_phase(Phase::Speaking);
       }
       ProviderEvent::Silence(pcm) => self.play_pause(pcm),
-      ProviderEvent::UserSpeechStarted => {
-        self.new_turn();
-        self.join_in();
-        self.turns.user_speaking = true;
-        self.last_speech = Instant::now();
-        tracing::debug!(playing = self.playing(), "the user has the floor: playback is flushed");
-        self.flush_playback();
-        self.turns.front_moved = false;
-        self.check_front(false);
-        self.close_open_line();
-        self.set_phase(Phase::Listening);
-      }
+      ProviderEvent::UserSpeechStarted => self.accepted_speech(),
       ProviderEvent::UserSpeechStopped => {
         self.turns.user_speaking = false;
         self.last_speech = Instant::now();
       }
       ProviderEvent::UserTranscript(text) => self.user_transcript(&text),
       ProviderEvent::ReviewSpeech(text) => self.review_speech(text),
-      ProviderEvent::SpeechCheck(check) => self.speech_check(check),
+      ProviderEvent::SpeechCheck(check) => {
+        self.speech_check(check);
+        match check {
+          SpeechCheck::Pending => self.set_phase(Phase::Thinking),
+          SpeechCheck::Room | SpeechCheck::Unclear => self.ignored_speech(),
+          SpeechCheck::Directed => {}
+        }
+      }
       ProviderEvent::BackendResponseStarted => self.work.admission.response_started(),
       ProviderEvent::AssistantDelta(delta) => self.assistant_delta(delta),
       ProviderEvent::TurnDone => {

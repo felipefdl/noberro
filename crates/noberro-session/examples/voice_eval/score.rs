@@ -53,6 +53,8 @@ pub enum Check {
   Deferred,
   /// Playback was cut while it still had audio.
   CutOff(Span),
+  /// Playback was cut while this clip's words were still being said, so not by a verdict on all of them.
+  CutDuring(&'static str),
   /// The assistant's voice was playing when this clip began and when it ended, and was not cut before the next mark.
   PlaysThrough(&'static str),
 }
@@ -64,6 +66,14 @@ pub struct Said {
   pub id: u64,
   pub role: Role,
   pub text: String,
+}
+
+/// When the words of a clip are heard, without the silence around them.
+#[derive(Debug, Clone, Copy)]
+pub struct Utterance {
+  pub clip: &'static str,
+  pub from: Instant,
+  pub until: Instant,
 }
 
 /// What a run left behind.
@@ -81,6 +91,9 @@ pub struct Evidence {
   /// When the session started a call that is not one of the reading tools.
   pub changes: Vec<Instant>,
   pub deferred: usize,
+  pub utterances: Vec<Utterance>,
+  /// When the assistant's voice began to play after silence.
+  pub begins: Vec<Instant>,
   pub cuts: Vec<Instant>,
   /// The clips that began and ended while the assistant's voice was playing.
   pub spoken_over: Vec<&'static str>,
@@ -139,27 +152,53 @@ impl Evidence {
       .count()
   }
 
-  /// Why the assistant's voice did not play on while `clip` was heard.
-  fn stopped_by(&self, clip: &str) -> Option<String> {
+  /// Whether `at` is between the start of `clip` and the next mark.
+  fn in_turn(&self, clip: &str, at: Instant) -> bool {
     let mut marks = self
       .marks
       .iter()
       .skip_while(|(mark, _)| *mark != clip)
       .map(|(_, at)| *at);
-    let (began, next) = (marks.next(), marks.next());
-    let cut = began.is_some_and(|began| {
-      self
-        .cuts
-        .iter()
-        .any(|at| *at >= began && next.is_none_or(|next| *at < next))
-    });
-    if cut {
+    marks.next().is_some_and(|began| at >= began) && marks.next().is_none_or(|next| at < next)
+  }
+
+  fn utterance(&self, clip: &str) -> Option<&Utterance> {
+    self.utterances.iter().find(|words| words.clip == clip)
+  }
+
+  /// Why the assistant's voice did not play on while `clip` was heard.
+  fn stopped_by(&self, clip: &str) -> Option<String> {
+    if self.cuts.iter().any(|at| self.in_turn(clip, *at)) {
       Some(format!("playback was cut after {clip} began"))
     } else if self.spoken_over.contains(&clip) {
       None
     } else {
       Some(format!("the assistant was not speaking during all of {clip}"))
     }
+  }
+
+  /// Seconds from `from` until the first of `times`, when it came before the mark that follows `clip`.
+  fn delay(&self, clip: &str, from: Instant, times: &[Instant]) -> Option<f64> {
+    let after = times.iter().filter(|at| **at >= from && self.in_turn(clip, **at));
+    after.min().map(|at| at.duration_since(from).as_secs_f64())
+  }
+
+  /// How soon playback was cut and a voice began around each clip. No check judges these.
+  pub fn timings(&self) -> Vec<String> {
+    let mut lines = Vec::new();
+    for Utterance { clip, from, until } in &self.utterances {
+      if let Some(seconds) = self.delay(clip, *from, &self.cuts) {
+        lines.push(format!(
+          "time: {clip}: playback was cut {seconds:.2} s after its first word"
+        ));
+      }
+      if let Some(seconds) = self.delay(clip, *until, &self.begins) {
+        lines.push(format!(
+          "time: {clip}: a voice began {seconds:.2} s after its last word"
+        ));
+      }
+    }
+    lines
   }
 
   fn heard(&self) -> impl Iterator<Item = &TranscriptLine> {
@@ -259,6 +298,11 @@ impl Check {
       Self::HearsNothing(span) => {
         let lines = evidence.new_lines(span);
         (lines > 0).then(|| format!("nothing for the assistant, {span:?}: the transcript got {lines} lines"))
+      }
+      Self::CutDuring(clip) => {
+        let words = evidence.utterance(clip);
+        let cut = words.is_some_and(|words| evidence.cuts.iter().any(|at| (words.from..=words.until).contains(at)));
+        (!cut).then(|| format!("playback was not cut while {clip} was said"))
       }
       Self::PlaysThrough(clip) => evidence.stopped_by(clip),
       Self::NoAnswer(span) => evidence
@@ -408,6 +452,35 @@ mod tests {
     assert!(failures(&check, &evidence).is_empty(), "the request may cut the answer");
     evidence.cuts.push(at(14));
     assert_eq!(failures(&check, &evidence).len(), 1, "cut after the clip ended");
+  }
+
+  #[test]
+  fn an_interruption_cuts_at_the_onset_and_not_at_the_verdict() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let check = [Check::CutDuring("stop")];
+    let mut evidence = Evidence {
+      marks: vec![("stop", at(1_000))],
+      utterances: vec![Utterance {
+        clip: "stop",
+        from: at(1_250),
+        until: at(4_000),
+      }],
+      // The answer that is interrupted, and the reply.
+      begins: vec![at(0), at(5_500)],
+      cuts: vec![at(4_750)],
+      ..Evidence::default()
+    };
+    assert_eq!(failures(&check, &evidence).len(), 1, "it talked on until the verdict");
+    evidence.cuts = vec![at(1_750)];
+    assert!(failures(&check, &evidence).is_empty());
+    assert_eq!(
+      evidence.timings(),
+      [
+        "time: stop: playback was cut 0.50 s after its first word",
+        "time: stop: a voice began 1.50 s after its last word",
+      ]
+    );
   }
 
   #[test]
