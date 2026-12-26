@@ -44,6 +44,7 @@ struct TalkOrb: View {
       glyph
         .font(.system(size: side * 0.32, weight: .semibold))
         .foregroundStyle(color.opacity(look.emphasis))
+        .animation(look.animates ? .smooth : nil, value: look.status.symbol)
     }
     .animation(look.animates ? .linear(duration: 0.1) : nil, value: meter)
   }
@@ -72,15 +73,21 @@ struct TalkOrb: View {
     }
   }
 
-  /// The phase's symbol, changing with a replace effect and moving as the phase says while the screen animates.
+  /// Give each motion its own image identity. Otherwise the reconnect arrow finishes its rotation on the
+  /// microphone when SwiftUI replaces the symbol.
+  @ContentBuilder
   private var glyph: some View {
-    let motion = look.symbolMotion
-    return Image(systemName: look.status.symbol)
-      .contentTransition(.symbolEffect(.replace))
-      .symbolEffect(.variableColor.iterative, options: .repeat(.continuous), isActive: motion == .progress)
-      .symbolEffect(.rotate, options: .repeat(.continuous), isActive: motion == .rotate)
-      .symbolEffect(.breathe, options: .repeat(.continuous), isActive: motion == .breathe)
-      .animation(look.animates ? .smooth : nil, value: look.status.symbol)
+    let image = Image(systemName: look.status.symbol)
+    switch look.symbolMotion {
+    case .still:
+      image.contentTransition(.symbolEffect(.replace))
+    case .progress:
+      image.symbolEffect(.variableColor.iterative, options: .repeat(.continuous))
+    case .rotate:
+      image.symbolEffect(.rotate, options: .repeat(.continuous))
+    case .breathe:
+      image.symbolEffect(.breathe, options: .repeat(.continuous))
+    }
   }
 }
 
