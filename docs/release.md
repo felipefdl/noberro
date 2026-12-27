@@ -13,7 +13,11 @@ How a release is built, signed, and published, and how the menu bar app updates 
 
 ## The publish workflow
 
-`.github/workflows/publish.yml` runs on every `v*` tag.
+`.github/workflows/publish.yml` runs on every `v*` tag. From **Actions > Publish Release > Run workflow**, the owner can also run it on `main`:
+
+- Enter an existing unpublished tag to build that tag with the workflow from `main`. Use this to retry a release after fixing the workflow without moving the tag.
+- Leave the tag blank to check signing and notarization without creating a release or updating Homebrew.
+- Select `require_vmpal` to stop if the local Mac is unavailable instead of using a GitHub Mac.
 
 - One run per tag at a time; a second run waits instead of cancelling the first.
 - A failed run is re-run from the Actions page. A release that is still a draft gets its notes and files again. A published release is never modified: the run fails instead.
@@ -30,9 +34,13 @@ The notes are the version's `CHANGELOG.md` section, then the conventional commit
 
 Preview the notes before a release with `scripts/release_notes.py v<version>`: for a tag that does not exist yet, the commits run up to `HEAD`.
 
-### The package job
+### Building and signing
 
-Runs on `macos-26` with the workspace's pinned Rust, cargo-packager 0.11.8, and cargo-about 0.9.3 (both cached). It imports the Developer ID certificate, checks that the signing identity is in the keychain, writes the App Store Connect key, then runs `crates/noberro-app/bundle/release.sh`:
+For the owner's runs, the workflow waits up to two minutes for a disposable Apple Silicon Mac in VMPal. Other contributors' runs use GitHub's `macos-26`. GitHub also supplies the Mac if the local worker is busy or offline. A failed build stops the release rather than trying the same build again on GitHub.
+
+The guest generates a one-time key. GitHub encrypts the signing credentials for that guest, which imports them into a temporary keychain on a RAM disk. The worker copies the signed files to the unpublished GitHub draft and removes the guest from VMPal. GitHub credentials stay outside the guest.
+
+Both paths use the workspace's pinned Rust, cargo-packager 0.11.8 and cargo-about 0.9.3. After importing the Developer ID certificate and checking the signing identity, the Mac runs `crates/noberro-app/bundle/release.sh`:
 
 - Writes the third-party license notices first with `crates/noberro-app/bundle/licenses.sh` (see [Third-party notices](#third-party-notices)). Without cargo-about the release stops there.
 - Builds `noberro-app` and `noberro-cli` for `aarch64-apple-darwin` with `NOBERRO_UPDATES=1` and `MACOSX_DEPLOYMENT_TARGET=13.0`.
@@ -46,7 +54,7 @@ Runs on `macos-26` with the workspace's pinned Rust, cargo-packager 0.11.8, and 
 Runs on Linux after the package job. It:
 
 1. Writes `latest.json`. A missing asset or a missing or empty `.sig` fails the run.
-2. Creates the release `Noberro v<version>` as a draft first, with the notes and every asset, so it is never public without its files.
+2. Creates or updates the draft `Noberro v<version>` with the notes and every asset, so it is never public without its files.
 3. Publishes a stable tag as the latest release. A tag with a `-` stays a draft prerelease.
 
 ### Assets

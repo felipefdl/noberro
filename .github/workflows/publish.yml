@@ -2,15 +2,28 @@ name: Publish Release
 
 # `just release <version>` pushes the tag that runs this. Re-run a failed run from the Actions page: a release that is
 # still a draft gets its notes and files again, and a published one is never touched.
+#
+# The owner can also run it by hand on main: with a tag it releases that existing tag, and without one it only builds,
+# signs, and notarizes main to check that a release would work.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to release (vX.Y.Z). Empty builds and signs main without a release.
+        type: string
+        default: ""
+      require_vmpal:
+        description: Fail instead of using a hosted Mac when no VMPal VM takes the build
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 concurrency:
-  group: publish-${{ github.ref }}
+  group: publish-${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
   cancel-in-progress: false
 
 env:
@@ -20,10 +33,17 @@ jobs:
   # Everything that can refuse the release runs first, on Linux, before the Mac build: the tag must match Cargo.toml,
   # its release must not be published yet, and a stable version needs its CHANGELOG.md section, which opens the notes.
   prepare:
+    if: >-
+      github.event_name == 'push'
+      || github.ref == 'refs/heads/main'
+      && github.actor == github.repository_owner
+      && github.triggering_actor == github.repository_owner
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
+      # Empty when the run makes no release.
       tag: ${{ steps.version.outputs.tag }}
+      sha: ${{ steps.version.outputs.sha }}
       version: ${{ steps.version.outputs.version }}
       stable: ${{ steps.version.outputs.stable }}
     steps:
@@ -35,23 +55,40 @@ jobs:
       - name: Resolve version
         id: version
         shell: bash
+        env:
+          TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
         run: |
           set -euo pipefail
+          SHA="$GITHUB_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && -n "$TAG" ]]; then
+            if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.]+)?$ ]]; then
+              echo "the tag must look like v1.2.3 or v1.2.3-rc.1" >&2
+              exit 1
+            fi
+            SHA="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+            if ! git merge-base --is-ancestor "$SHA" "$GITHUB_SHA"; then
+              echo "tag ${TAG} is not on main" >&2
+              exit 1
+            fi
+            # The tag's own version, changelog, and notes script from here on.
+            git checkout --quiet --detach "$SHA"
+          fi
           VERSION="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"])')"
-          TAG="${GITHUB_REF_NAME}"
-          if [[ "${TAG#v}" != "${VERSION}" ]]; then
+          if [[ -n "$TAG" && "${TAG#v}" != "${VERSION}" ]]; then
             echo "tag ${TAG} does not match Cargo.toml version ${VERSION}" >&2
             exit 1
           fi
           STABLE=true
-          [[ "$TAG" == *-* ]] && STABLE=false
+          [[ -z "$TAG" || "$TAG" == *-* ]] && STABLE=false
           {
             echo "tag=${TAG}"
+            echo "sha=${SHA}"
             echo "version=${VERSION}"
             echo "stable=${STABLE}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Refuse a published release
+        if: steps.version.outputs.tag != ''
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -66,6 +103,7 @@ jobs:
 
       - name: Write release notes
         shell: bash
+        if: steps.version.outputs.tag != ''
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.version.outputs.tag }}
@@ -78,19 +116,126 @@ jobs:
           cat notes.md
 
       - uses: actions/upload-artifact@v7
+        if: steps.version.outputs.tag != ''
         with:
           name: notes
           path: notes.md
           if-no-files-found: error
           retention-days: 1
 
-  # The Apple Silicon build, signed and notarized by crates/noberro-app/bundle/release.sh.
-  package:
+  # Waits for the owner's Mac to build, sign, and notarize in a VMPal VM, as in ci.yml. The Mac finds this job by its
+  # exact name and reports through the commit status vmpal/<run id>/<attempt>. Its first status carries the VM's
+  # one-time age key: the signing values reach the VM only encrypted to it. For a tag, the Mac then uploads the files
+  # to the tag's draft release. The hosted Mac builds instead when no VM takes the build within two minutes or the VM
+  # breaks, unless require_vmpal is set. A failed build is final.
+  route:
+    name: VMPal ${{ github.event_name == 'workflow_dispatch' && needs.prepare.outputs.tag || 0 }} ${{ needs.prepare.outputs.sha }}
     needs: prepare
-    runs-on: macos-26
-    timeout-minutes: 90
+    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    permissions:
+      contents: read
+      statuses: read
+      # Deletes the encrypted signing values once the build ends.
+      actions: write
+    outputs:
+      mac: ${{ steps.build.outputs.mac || steps.claim.outputs.mac }}
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+      OWNER_ID: ${{ github.repository_owner_id }}
+      REQUIRE_VMPAL: ${{ inputs.require_vmpal || false }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github
+          persist-credentials: false
+
+      - name: Wait for a VM
+        id: claim
+        run: node .github/vmpal-route.mjs claim
+
+      # A failure up to the upload leaves the build to the hosted Mac: the VM has no signing values yet.
+      - name: Install age
+        if: steps.claim.outputs.recipient != ''
+        continue-on-error: ${{ !inputs.require_vmpal }}
+        shell: bash
+        run: |
+          command -v age > /dev/null \
+            || sudo apt-get install -y --no-install-recommends age \
+            || { sudo apt-get update && sudo apt-get install -y --no-install-recommends age; }
+
+      - name: Encrypt the signing values for the VM
+        id: encrypt
+        if: steps.claim.outputs.recipient != ''
+        continue-on-error: ${{ !inputs.require_vmpal }}
+        shell: bash
+        env:
+          RECIPIENT: ${{ steps.claim.outputs.recipient }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT }}
+          PACKAGER_SIGN_PRIVATE_KEY: ${{ secrets.PACKAGER_SIGN_PRIVATE_KEY }}
+          PACKAGER_SIGN_PRIVATE_KEY_PASSWORD: ${{ secrets.PACKAGER_SIGN_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          jq --null-input '
+            $ENV
+            | {
+                APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY,
+                APPLE_API_KEY, APPLE_API_ISSUER, APPLE_API_KEY_CONTENT,
+                PACKAGER_SIGN_PRIVATE_KEY, PACKAGER_SIGN_PRIVATE_KEY_PASSWORD
+              }
+            | if any(.[]; . == "") then error("a signing value is empty") else . end
+          ' | age --encrypt --recipient "$RECIPIENT" --output signing.age
+
+      - name: Hand over the encrypted signing values
+        id: upload
+        if: steps.encrypt.outcome == 'success'
+        continue-on-error: ${{ !inputs.require_vmpal }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: signing-${{ github.run_id }}-${{ github.run_attempt }}
+          path: signing.age
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Wait for the VMPal build
+        id: build
+        if: steps.upload.outcome == 'success'
+        env:
+          BUILD_MINUTES: 90
+        run: node .github/vmpal-route.mjs build
+
+      - name: Delete the encrypted signing values
+        if: always() && steps.upload.outputs.artifact-id != ''
+        shell: bash
+        env:
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+        run: |
+          gh api --method DELETE "repos/${GITHUB_REPOSITORY}/actions/artifacts/${ARTIFACT_ID}" \
+            || echo "::warning::The encrypted signing values were not deleted. They expire in a day."
+
+  # The Apple Silicon build, signed and notarized by crates/noberro-app/bundle/release.sh, when no VM made it.
+  package:
+    needs: [prepare, route]
+    if: >-
+      !cancelled()
+      && needs.prepare.result == 'success'
+      && needs.route.outputs.mac != 'vmpal'
+      && !inputs.require_vmpal
+      && (github.event_name == 'push' || github.triggering_actor == github.repository_owner)
+    runs-on: macos-26
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
 
       # The workspace's rust-version, as in ci.yml.
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -193,6 +338,7 @@ jobs:
         run: ./crates/noberro-app/bundle/release.sh
 
       - uses: actions/upload-artifact@v7
+        if: needs.prepare.outputs.tag != ''
         with:
           name: dist
           path: target/dist/*
@@ -203,15 +349,37 @@ jobs:
   # latest release, which the updater's latest/download URL serves; a tag with a "-" (v0.2.0-rc1) stays a draft
   # prerelease to test by hand.
   publish:
-    needs: [prepare, package]
+    needs: [prepare, route, package]
+    # Either Mac may have made the build, and the other one's job is then skipped or without a result.
+    if: >-
+      !cancelled()
+      && needs.prepare.result == 'success'
+      && needs.prepare.outputs.tag != ''
+      && (needs.package.result == 'success' || needs.route.result == 'success' && needs.route.outputs.mac == 'vmpal')
+      && (github.event_name == 'push' || github.triggering_actor == github.repository_owner)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
       VERSION: ${{ needs.prepare.outputs.version }}
       STABLE: ${{ needs.prepare.outputs.stable }}
+      MAC: ${{ needs.route.outputs.mac }}
     steps:
+      # The owner's Mac left its files on the tag's draft release. A hosted build never reads them.
+      - name: Download the VMPal build
+        if: needs.route.outputs.mac == 'vmpal'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
+            --pattern "Noberro_${VERSION}_aarch64.dmg" \
+            --pattern "Noberro_${VERSION}_aarch64.app.tar.gz" \
+            --pattern "Noberro_${VERSION}_aarch64.app.tar.gz.sig" \
+            --pattern "noberro_${VERSION}_aarch64-apple-darwin.tar.gz"
+
       - uses: actions/download-artifact@v8
+        if: needs.route.outputs.mac != 'vmpal'
         with:
           name: dist
           path: dist
@@ -264,9 +432,16 @@ jobs:
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
         run: |
           set -euo pipefail
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" != "$SOURCE_SHA" ]]; then
+            echo "Tag ${TAG} no longer points at the signed commit." >&2
+            exit 1
+          fi
           mapfile -t files < <(find dist -type f | sort)
+          # The draft already holds the rest of a VMPal build.
+          [[ "$MAC" == "vmpal" ]] && files=(dist/latest.json)
           if is_draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null); then
             if [[ "$is_draft" != "true" ]]; then
               echo "release ${TAG} is published; refusing to replace it" >&2
@@ -274,6 +449,9 @@ jobs:
             fi
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
             gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          elif [[ "$MAC" == "vmpal" ]]; then
+            echo "Could not find the draft with the signed files for ${TAG}." >&2
+            exit 1
           else
             prerelease=()
             [[ "$STABLE" == "true" ]] || prerelease=(--prerelease)
@@ -297,7 +475,8 @@ jobs:
   # homebrew.yml's own events, so the same run calls it.
   homebrew:
     needs: [prepare, publish]
-    if: needs.prepare.outputs.stable == 'true'
+    # Without !cancelled(), a skipped package job would skip this one too.
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.prepare.outputs.stable == 'true' }}
     permissions:
       contents: read
     uses: ./.github/workflows/homebrew.yml
