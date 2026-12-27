@@ -2,6 +2,15 @@
 
 What changed in each release of Noberro, newest first, written for the people who use it. Each release has a `## <version> - <YYYY-MM-DD>` heading, then one `- ` line for each change. A change may start with a short `**title.**` in bold; the rest is plain text. A release's section opens its notes on GitHub.
 
+## 0.12.0 - 2026-12-26
+
+- **Talk and chat with Meta Muse.** In **Settings > Voice**, choose **Muse** and add your Meta Model API key. It works in voice and Chat, and can look at your screen and search the web. Muse uses Model API credits, separate from a Muse Code subscription.
+- **Use connectors with Muse on This Mac.** Muse can't run connectors set to **Voice provider**. Settings shows which ones to change to **This Mac**. Muse can't search X.
+- **Catch-ups follow your conversation.** **Brief me** starts with changes and decisions that matter to what you were discussing, and groups routine progress. Your order in **Settings > Instructions > Catch-up** still applies.
+- **Pick up where you left off after a catch-up.** Ask about the news, or say "What were we talking about before that?" to return to the earlier discussion, even if you hang up and call back.
+- **Voice no longer gets stuck connecting.** If the provider doesn't connect within 10 seconds, Noberro shows **Reconnecting** and tries again. It keeps what you said while waiting.
+- On Apple Watch, the microphone no longer spins after voice reconnects. This fix comes with the Apple Watch app through TestFlight, not this GitHub release, which is for Mac only.
+
 ## 0.11.5 - 2026-12-26
 
 - **Follow up without repeating the agent's name.** A clear follow-up goes to the agent you were discussing, even if another one is in front. If it isn't clear which agent you mean, Noberro asks. When you do give a name, it doesn't have to match exactly.
