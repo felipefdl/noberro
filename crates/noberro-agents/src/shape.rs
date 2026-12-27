@@ -10,10 +10,15 @@ pub const MAX_CHARS: usize = 8_000;
 /// Most agents `list_agents` names.
 const MAX_AGENTS: usize = 50;
 
+/// Whether the program is gone and only its history is left.
+fn is_exited(terminal: &Terminal) -> bool {
+  terminal.state == "finished"
+}
+
 /// The status word: what the program last reported, `none` for programs that report nothing, `finished` once it
 /// exited.
 pub fn status_word(terminal: &Terminal) -> &str {
-  if terminal.state == "finished" {
+  if is_exited(terminal) {
     return "finished";
   }
   terminal.status.as_ref().map_or("none", |status| status.state.as_str())
@@ -98,14 +103,15 @@ pub fn agent_line(terminal: &Terminal, now_ms: u64) -> String {
     let _ = write!(line, " \"{name}\"");
   }
   let status = status_word(terminal);
-  let since_ms = if status == "finished" {
+  let exited = is_exited(terminal);
+  let since_ms = if exited {
     terminal.finished_ms
   } else {
     terminal.status_ms
   };
   let seconds = now_ms.saturating_sub(since_ms.unwrap_or(terminal.created_ms)) / 1_000;
   let _ = write!(line, ": {status} for {seconds}s");
-  if let Some(code) = terminal.exit_code.filter(|_| status == "finished") {
+  if let Some(code) = terminal.exit_code.filter(|_| exited) {
     let _ = write!(line, " (exit {code})");
   }
   let folder = terminal
@@ -116,20 +122,25 @@ pub fn agent_line(terminal: &Terminal, now_ms: u64) -> String {
   if !terminal.title.is_empty() {
     let _ = write!(line, "; session title \"{}\"", terminal.title);
   }
-  if terminal.status.is_none() && terminal.state == "live" {
+  if exited {
+    line.push_str("; HISTORY ONLY: exited, cannot be shown or closed");
+  } else if terminal.status.is_none() {
     line.push_str("; NOT AN AGENT: a shell or another program, never the answer to an agent or project name");
   }
   let _ = write!(line, " {}", crate::overview::handle(&terminal.address));
   line
 }
 
-/// The agents, one per line.
+/// The agents, one per line: live ones first, so exited ones never push them past the cap, each group in the order
+/// given.
 pub fn agent_list(terminals: &[Terminal], now_ms: u64) -> String {
   if terminals.is_empty() {
     return "No agents are running.".to_owned();
   }
   let mut text = String::new();
-  for (shown, terminal) in terminals.iter().enumerate() {
+  let running = terminals.iter().filter(|terminal| !is_exited(terminal));
+  let exited = terminals.iter().filter(|terminal| is_exited(terminal));
+  for (shown, terminal) in running.chain(exited).enumerate() {
     let line = agent_line(terminal, now_ms);
     if shown == MAX_AGENTS || text.len() + line.len() + 1 > MAX_CHARS {
       let _ = writeln!(text, "({} more not shown)", terminals.len() - shown);
@@ -440,6 +451,51 @@ mod tests {
     done.finished_ms = Some(20_000);
     done.exit_code = Some(0);
     assert!(agent_line(&done, 25_000).starts_with("repo \"review\": finished for 5s (exit 0); claude"));
+  }
+
+  #[test]
+  fn exited_agents_and_shells_are_marked_history_only_and_live_ones_are_not() {
+    let agent = terminal();
+    let mut shell = terminal();
+    shell.argv = vec!["-zsh".into()];
+    shell.status = None;
+    for mut terminal in [agent, shell] {
+      assert!(!agent_line(&terminal, 25_000).contains("HISTORY ONLY"));
+      terminal.state = "finished".into();
+      terminal.finished_ms = Some(20_000);
+      let line = agent_line(&terminal, 25_000);
+      assert!(
+        line.contains("HISTORY ONLY") && line.contains("cannot be shown"),
+        "{line}"
+      );
+      assert!(!line.contains("NOT AN AGENT"), "one mark per row: {line}");
+      assert!(line.ends_with("[handle t7]"), "its history is read by handle: {line}");
+    }
+  }
+
+  #[test]
+  fn exited_terminals_never_push_live_ones_out_of_a_capped_list() {
+    let terminals: Vec<Terminal> = (0..60)
+      .map(|index| {
+        let mut terminal = terminal();
+        terminal.address = format!("t{index}");
+        terminal.title = "x".repeat(300);
+        if index % 20 != 19 {
+          terminal.state = "finished".into();
+        }
+        terminal
+      })
+      .collect();
+    let text = agent_list(&terminals, 20_000);
+    let handles: Vec<&str> = text
+      .lines()
+      .filter_map(|line| line.rsplit_once("[handle ")?.1.strip_suffix(']'))
+      .collect();
+    assert!(
+      handles.starts_with(&["t19", "t39", "t59", "t0", "t1", "t2"]),
+      "{handles:?}"
+    );
+    assert!(text.contains(&format!("({} more not shown)", terminals.len() - handles.len())));
   }
 
   #[test]

@@ -155,8 +155,10 @@ fn scenario_answer(scenario: &Value, method: &str, params: &Value, keys_sent: us
     }
     _ => {
       let lean = scenario.get("lean").and_then(Value::as_bool).unwrap_or(false);
+      let all = params.get("all").and_then(Value::as_bool).unwrap_or(false);
       let listed: Vec<Value> = terminals
         .into_iter()
+        .filter(|terminal| all || terminal["state"] != "finished")
         .map(|mut terminal| {
           if lean && let Some(fields) = terminal.as_object_mut() {
             for field in ["labels", "title", "status_ms", "turn"] {

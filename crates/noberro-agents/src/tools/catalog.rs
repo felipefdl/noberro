@@ -71,12 +71,12 @@ fn terminal_tools() -> Vec<ToolDef> {
   vec![
     ToolDef {
       name: "list_agents",
-      summary: Some("list live terminals, including shells; all=true adds exited ones. For status, use check_agents."),
-      description: "List live terminals on this computer and connected machines, including shells. With all=true, \
-    include terminals that exited. Each line gives the project, name, status word (working, blocked, done, idle, \
-    error, none, finished), seconds since the status last changed, program, folder, session title, and handle for \
-    tool calls. Use it for terminals that are not \
-    agents, such as shells, which it marks NOT AN AGENT. For how agents or projects are doing, use check_agents. \
+      summary: Some("list live terminals, including shells; all=true adds exit history. For status, use check_agents."),
+      description: "List live terminals on this computer and connected machines, including shells. For a review of \
+    agents to keep or close, leave all=false and skip entries marked NOT AN AGENT. Only use all=true when the \
+    person asks about terminals that exited. Each line gives the project, name, status word (working, blocked, \
+    done, idle, error, none, finished), seconds since the status last changed, program, folder, session title, \
+    and handle for tool calls. For how agents or projects are doing, use check_agents. \
     Never use it to find an agent by a name the person gave: check_agents and the `agent` argument match names to \
     the agents.",
       input_schema: input_schema::<ListAgentsArgs>(),

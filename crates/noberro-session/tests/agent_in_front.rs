@@ -18,7 +18,8 @@ const FAKE: &str = env!("CARGO_BIN_EXE_fake-hc-for-session");
 
 /// A stand-in for `herdr-app` whose `status` names `agent` as the focused terminal and whose `ls` lists the
 /// terminals in its `listing` file. It records each `do` in `calls`; a `refuse` file names a command it refuses, and
-/// a `closed` file makes it answer as the real command does with no window.
+/// a `closed` file makes it answer as the real command does with no window. Its `hc` is the fake with canned
+/// terminals, or over those [`FakeWindow::terminals`] sets.
 struct FakeWindow {
   dir: tempfile::TempDir,
 }
@@ -70,10 +71,30 @@ esac
 
   fn config(&self) -> Config {
     let mut config = Config::default();
-    FAKE.clone_into(&mut config.agents.hc);
+    let hc = self.dir.path().join("hc");
+    config.agents.hc = if hc.exists() {
+      hc.display().to_string()
+    } else {
+      FAKE.to_owned()
+    };
     config.screen.enabled = false;
     config.herdr_app = self.settings();
     config
+  }
+
+  /// Run the configured hc with a scenario instead of its canned terminals.
+  fn scenario(&self, content: &serde_json::Value) {
+    let scenario = self.dir.path().join("scenario.json");
+    std::fs::write(&scenario, content.to_string()).unwrap();
+    let program = self.dir.path().join("hc");
+    let script = format!(
+      "#!/bin/sh\nexec \"{FAKE}\" \"$@\" --scenario \"{}\"\n",
+      scenario.display()
+    );
+    std::fs::write(&program, script).unwrap();
+    let mut permissions = std::fs::metadata(&program).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&program, permissions).unwrap();
   }
 
   fn close(&self) {
@@ -172,6 +193,61 @@ async fn show_agent_gives_an_agent_the_window_does_not_have_a_tab_first() {
   assert_eq!(
     window.calls(),
     [r#"terminal.keep {"terminal":"t2"}"#, r#"agent.focus {"terminal":"t2"}"#]
+  );
+}
+
+#[tokio::test]
+async fn reviewing_agents_distinguishes_a_completed_turn_from_an_exited_terminal() {
+  let window = FakeWindow::new("t1");
+  window.scenario(&serde_json::json!({
+    "terminals": [
+      {"address": "t7", "state": "finished", "argv": ["zsh"], "cwd": "/work"},
+      {"address": "t8", "state": "finished", "argv": ["omp"], "cwd": "/work", "status": "done"},
+      {"address": "t5", "state": "live", "argv": ["omp"], "cwd": "/work", "status": "done"},
+      {"address": "t6", "state": "live", "argv": ["zsh"], "cwd": "/work"}
+    ],
+    "screens": {"t7": "shell output", "t8": "agent output"}
+  }));
+  let registry = registry(&window).await;
+  let live = registry.call("list_agents", "{}").await;
+  assert!(!live.is_error && live.text.contains("[handle t5]"), "{}", live.text);
+  assert!(live.text.contains("NOT AN AGENT") && live.text.contains("[handle t6]"));
+  let history = registry.call("list_agents", r#"{"all":true}"#).await;
+  for (address, output) in [("t7", "shell output"), ("t8", "agent output")] {
+    let handle = format!("[handle {address}]");
+    assert!(!live.text.contains(&handle), "{}", live.text);
+    assert!(
+      history
+        .text
+        .lines()
+        .any(|line| line.ends_with(&handle) && line.contains("HISTORY ONLY")),
+      "{}",
+      history.text
+    );
+    for query in [address, &handle] {
+      let args = serde_json::json!({"agent": query}).to_string();
+      let shown = registry.call("show_agent", &args).await;
+      assert!(shown.is_error && shown.text.contains("has exited"), "{}", shown.text);
+      let read = registry.call("read_agent", &args).await;
+      assert!(!read.is_error && read.text.contains(output), "{}", read.text);
+    }
+  }
+  assert_eq!(window.calls(), Vec::<String>::new());
+
+  for handle in ["t5", "t6"] {
+    let args = serde_json::json!({"agent": handle}).to_string();
+    let shown = registry.call("show_agent", &args).await;
+    assert!(!shown.is_error && shown.show, "{}", shown.text);
+  }
+  registry.close_all().await;
+  assert_eq!(
+    window.calls(),
+    [
+      r#"terminal.keep {"terminal":"t5"}"#,
+      r#"agent.focus {"terminal":"t5"}"#,
+      r#"terminal.keep {"terminal":"t6"}"#,
+      r#"agent.focus {"terminal":"t6"}"#
+    ]
   );
 }
 

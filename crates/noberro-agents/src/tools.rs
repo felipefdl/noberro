@@ -151,9 +151,13 @@ agents, only for \"my last agent\" or \"the last one\", or when neither the conv
 the person tells which one they mean. For a question about one project (\"what did \
 the one in X do\"), pass project X with scope \"all\". Project names are folder names and can be ordinary words: a \
 project may be called \"working\" or \"server\", so read such a word in a question as a possible project name.\n\n\
-Status words: working, blocked (it needs a person: read its screen and ask the person), done, idle, error, none \
-(the program reports no status), finished (it exited). A session title is the name an agent gave its session from \
-its first request: it tells agents of one project apart and is never what the agent did, is doing, or finished.\n\n\
+For a review of which agents to keep or close, use list_agents with all=false, even for older agents. Skip \
+shells and exited terminals, even when they have session titles.\n\n\
+In list_agents, done means the latest turn finished and the agent is still live. The overview counts these \
+turns as finished. The status word finished in list_agents means the terminal exited. Other statuses are \
+working, blocked (it needs a person: read its screen and ask the person), idle, error and none (the program \
+reports no status). A session title is the name an agent gave its session from its first request: it tells \
+agents of one project apart and is never what the agent did, is doing, or finished.\n\n\
 In a summary, follow the coverage, order and format the person or their instructions ask for. Otherwise lead with \
 the decisions, blockers, failures and changes that matter to the work under discussion. Group routine progress \
 instead of reciting the counts and the list. Name the projects involved. Describe only what the status and terminal \
@@ -310,7 +314,7 @@ struct AskNoberroArgs {
 /// `list_agents` arguments.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct ListAgentsArgs {
-  /// Also list terminals that have exited.
+  /// Include exited terminals for history only. Leave false even for a review of all live agents.
   #[serde(default)]
   pub all: bool,
 }
@@ -768,6 +772,19 @@ impl Agents {
   /// of its session title. The error is the text a tool would answer.
   pub async fn resolve(&self, agent: &str) -> Result<Mention, String> {
     self.target(agent).await.map(|target| target.mention)
+  }
+
+  /// Like [`Self::resolve`], but for actions that require a running terminal. An exited terminal can still have
+  /// a handle and a last reported turn status.
+  pub async fn resolve_live(&self, agent: &str) -> Result<Mention, String> {
+    let target = self.target(agent).await?;
+    if !target.live {
+      return Err(format!(
+        "{} has exited and cannot be shown. Do not substitute another agent.",
+        capitalized(&target.label)
+      ));
+    }
+    Ok(target.mention)
   }
 
   /// Puts `bytes` in a file named `name` beside `agent`'s terminal (herdr-core's file transfer), then sends the agent
@@ -1613,6 +1630,7 @@ fn first_message(instructions: &str, task: Option<&str>) -> Option<String> {
 struct Target {
   address: String,
   created_ms: u64,
+  live: bool,
   /// The agent in words for the result: its program, project, and session title.
   label: String,
   /// Which name was used when the one given was only close.
@@ -1627,6 +1645,7 @@ impl Target {
     Self {
       address: terminal.address.clone(),
       created_ms: terminal.created_ms,
+      live: terminal.state == "live",
       label: mention.label.clone(),
       note,
       mention,
@@ -1650,7 +1669,7 @@ impl Target {
 /// A terminal in words, by project and session title: `the omp agent in xvan (session "Fix the parser")`.
 fn describe(terminal: &Terminal) -> String {
   let title = overview::tidy_title(&terminal.title);
-  let what = if reports_status(terminal) { "agent" } else { "terminal" };
+  let what = if terminal.status.is_some() { "agent" } else { "terminal" };
   let mut text = format!(
     "the {} {what} in {}",
     shape::program(terminal),

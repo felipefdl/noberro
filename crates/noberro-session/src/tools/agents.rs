@@ -52,7 +52,8 @@ impl AgentsSource {
     Self { agents, key, window }
   }
 
-  /// [`SHOW_AGENT`]: the agent resolved as the agent tools do, shown in the Herdr window before it answers.
+  /// [`SHOW_AGENT`]: the live terminal `agent` names, shown in the Herdr window before it answers. An exited one is
+  /// refused before the window is asked anything.
   async fn show_agent(&self, arguments: Value) -> CallResult {
     let Some(agent) = arguments.get("agent").and_then(Value::as_str) else {
       return CallResult::error(
@@ -62,7 +63,7 @@ impl AgentsSource {
     let Some(window) = &self.window else {
       return CallResult::error("The Herdr window is turned off in settings.");
     };
-    let mention = match self.agents.resolve(agent).await {
+    let mention = match self.agents.resolve_live(agent).await {
       Ok(mention) => mention,
       Err(text) => return CallResult::error(text),
     };
@@ -91,9 +92,10 @@ impl AgentsSource {
 fn show_agent_tool() -> SourceTool {
   SourceTool {
     name: SHOW_AGENT.to_owned(),
-    description: "Shows an agent in the Herdr app window, the person's window of agents and terminals. Call it only \
-when the person asks to open, show, or go to an agent; never on your own, and never just to answer a question about \
-an agent."
+    description: "Shows a live agent in the Herdr app window, the person's window of agents and terminals. Call it \
+only when the person asks to open, show, or go to an agent or a shell; never on your own, and never just to answer a \
+question about one. An agent that is done or idle is still live, with or without a tab. A terminal that has finished \
+has exited and cannot be shown, even by its handle. A live shell is shown only by its handle."
       .to_owned(),
     parameters: serde_json::json!({
       "type": "object",

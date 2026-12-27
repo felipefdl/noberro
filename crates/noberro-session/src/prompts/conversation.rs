@@ -275,6 +275,12 @@ fn agent_work(offered: Offered, reply: Reply) -> Vec<&'static str> {
        missing or may have changed.",
     ]);
   }
+  if offered.show_agent {
+    rules.push(
+      "When asked to go through agents one at a time, use show_agent only for live agents in the requested group. \
+       Skip shells and exited terminals. Wait for the person's decision before showing the next agent.",
+    );
+  }
   if reply == Reply::Voice {
     rules.push("\"Wait\" or \"hold on\" said to you is about what you are saying or about to send: stop and listen.");
   }
