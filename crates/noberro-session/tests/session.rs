@@ -1970,6 +1970,61 @@ async fn a_failed_compaction_keeps_the_tail_for_the_next_one() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_talk_after_a_briefing_carries_the_earlier_topic_and_the_briefing_but_not_its_request() {
+  let own = "- Start with failed tests.";
+  let mut config = base_config();
+  config.catch_up_instructions = Some(own.to_owned());
+  let mut h = harness(Options {
+    config,
+    ..Options::default()
+  });
+  let first = h.talk().await;
+  exchange(
+    &mut h,
+    &first,
+    "Should billing use monthly invoices?",
+    "Monthly fits billing best.",
+  )
+  .await;
+  h.session.stop().await;
+  h.phase(Phase::Idle).await;
+
+  h.session.brief().await;
+  h.phase(Phase::Listening).await;
+  let briefing = h.providers.last();
+  let told = follow_ups(&briefing);
+  assert!(told.len() == 1 && told[0].contains(own), "{told:?}");
+  assistant_says(&briefing, "The studio tests failed.");
+  settle().await;
+  h.session.stop().await;
+  h.phase(Phase::Idle).await;
+
+  let returned = h.talk().await;
+  assert_eq!(h.providers.opened().len(), 3);
+  let prompt = &returned.setup.instructions;
+  let (_, tail) = prompt.rsplit_once(TAIL).expect("the recent conversation");
+  let entries: Vec<String> = tail
+    .lines()
+    .skip_while(|line| !line.starts_with('"'))
+    .map_while(|line| serde_json::from_str(line).ok())
+    .collect();
+  let [question, answer, marker, news] = entries.as_slice() else {
+    panic!("one entry for each thing said and one for the briefing: {entries:?}");
+  };
+  assert_eq!(question, "User: Should billing use monthly invoices?");
+  assert_eq!(answer, "Assistant: Monthly fits billing best.");
+  assert!(marker.starts_with("App: ") && marker.contains("catch-up"), "{marker}");
+  assert_eq!(news, "Assistant: The studio tests failed.");
+  assert!(
+    !prompt.contains(noberro_session::prompts::CATCH_UP) && !prompt.contains(own),
+    "{prompt}"
+  );
+  settle().await;
+  assert_eq!(follow_ups(&returned), Vec::<String>::new());
+  assert_eq!(texts(&returned), Vec::<String>::new());
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_memory_is_capped() {
   let mut h = harness(Options::default());
   h.providers

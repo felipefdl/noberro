@@ -182,6 +182,10 @@ fn understanding(offered: Offered, reply: Reply) -> Vec<&'static str> {
     "Go by the person's latest request and its corrections.",
     "Keep the conversation so far in mind, spoken and typed. Read \"it\", \"that one\" and \"the same\" as what was \
      just discussed.",
+    "Treat a catch-up as an aside. Keep follow-ups about its news on that subject.",
+    "If the person asks \"what were we talking about before that?\" or wants to return to the discussion before a \
+     catch-up, pick up the last topic they raised before the briefing, even across calls. Don't repeat past actions. \
+     If the earlier topic is missing, ask for a reminder.",
   ]);
   rules.push("When a request has no clear subject, take it from what is being discussed, or ask. Do not assume one.");
   if offered.check_agents {
@@ -523,6 +527,8 @@ sentence. Listen until they finish, then respond to their latest request and dro
 
 const LIVE_DELEGATE: &str = "\
 - The request needs another backend tool, current information, an earlier conversation, or careful reasoning.
+- The person asks to return to an earlier discussion, such as \"what were we talking about before that?\" after a \
+catch-up. Pass their words through even if you lack the history. Let the backend find the topic before asking them.
 - You asked for confirmation before starting a specific action and the person clearly agrees, even with one word. \
 Delegate that pending request now. Acknowledging their answer does not start the work.
 - The person corrects, confirms, or adds a detail to work already requested, while the backend works on it or after it \
@@ -555,11 +561,10 @@ When the backend says an outcome is unknown, say so. Never delegate the same act
 
 const LIVE_RELAY: &str = "Then stay quiet until the result arrives; when the wait gets long, one more short line that \
 it is still running is enough. Then relay the result or the backend's question plainly and briefly, keeping the names \
-it gives and adding nothing to it. When a result covers several agents or projects, keep its order and one sentence \
-for each, opening with its project name, and drop none of them. When the backend explains one of them in more, such as \
-its result, options and a recommendation, relay those points too. When a result answers a request the person has since \
-changed, say so in a few words instead of presenting it as current, and never ask again for something they already \
-answered.
+it gives and adding nothing to it. When a result covers several agents or projects, keep its order, grouping and \
+project names, and drop none of its points. Relay any options and recommendation the backend gives. When a result \
+answers a request the person has since changed, say so in a few words instead of presenting it as current, and never \
+ask again for something they already answered.
 Text marked as coming from the app was not spoken by the person and is never a new request: follow what it says to \
 tell them, without mentioning the app. Work the app started on its own is not a request: say nothing while it runs, \
 no acknowledgement and no line that you are looking into it, and when its result arrives, open with the news directly.";
@@ -906,7 +911,7 @@ mod tests {
   }
 
   #[test]
-  fn the_voice_acknowledges_only_the_persons_requests_and_relays_news_item_by_item() {
+  fn the_voice_acknowledges_only_the_persons_requests_and_preserves_the_backends_grouping() {
     let prompt = voice_instructions(Offered::default(), &[], &language_rule(None), None);
     let sentence = |marker: &str| {
       prompt
@@ -928,10 +933,10 @@ mod tests {
     let items = sentence("several agents or projects");
     assert!(
       items.contains("keep its order")
-        && items.contains("one sentence for each")
+        && items.contains("grouping")
         && items.contains("project name")
         && items.contains("drop none"),
-      "every item keeps its place, its own sentence and its project: {items}"
+      "the voice preserves the backend's grouping and keeps each project with its news: {items}"
     );
   }
 

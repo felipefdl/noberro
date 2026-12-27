@@ -154,10 +154,10 @@ project may be called \"working\" or \"server\", so read such a word in a questi
 Status words: working, blocked (it needs a person: read its screen and ask the person), done, idle, error, none \
 (the program reports no status), finished (it exited). A session title is the name an agent gave its session from \
 its first request: it tells agents of one project apart and is never what the agent did, is doing, or finished.\n\n\
-In a summary, follow the order and format the person or their instructions ask for. Without any, start with how many \
-agents there are by state, then cover blocked, failed, finished and still working \
-agents in that order. Give each agent's project, then briefly describe the work its status and terminal text \
-confirm. If only the state is clear, report just that. Then stop and wait for the person.";
+In a summary, follow the coverage, order and format the person or their instructions ask for. Otherwise lead with \
+the decisions, blockers, failures and changes that matter to the work under discussion. Group routine progress \
+instead of reciting the counts and the list. Name the projects involved. Describe only what the status and terminal \
+text confirm. If only the state is clear, report just that. Then stop and wait for the person.";
 
 const HAND_OVER: &str = "### Hand over work\n\
 Work is asynchronous: start_agent, send_message and correct_message return quickly. The agent works on its own. \
