@@ -81,20 +81,14 @@ security import "$work/certificate.p12" -k "$keychain" -f pkcs12 -P "$certificat
 rm "$work/certificate.p12"
 # Lets codesign use the key without a dialog.
 security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain"
-security list-keychains -d user -s "$keychain" /Library/Keychains/System.keychain \
-  /System/Library/Keychains/SystemRootCertificates.keychain
-
-# A new Mac lacks Apple's intermediate certificates, and codesign needs the one that issued the identity.
-if ! security find-certificate -c "Developer ID Certification Authority" "$keychain"; then
-  stage "getting Apple's intermediate certificates"
-  for name in DeveloperIDCA DeveloperIDG2CA; do
-    curl -fsS --retry 3 --max-time 60 -o "$work/$name.cer" "https://www.apple.com/certificateauthority/$name.cer"
-  done
-  security add-certificates -k "$keychain" "$work/DeveloperIDCA.cer" "$work/DeveloperIDG2CA.cer"
-fi
+# The guest's login keychain holds both Apple Developer ID intermediates. Keep it in the search list:
+# codesign must build the chain to Apple's system root, even when the imported identity looks valid.
+security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
 
 stage "finding the signing identity"
 security find-identity -p codesigning -v "$keychain" | grep -F -- "$identity"
+cp /usr/bin/true "$work/probe"
+codesign --force --dryrun --timestamp=none --sign "$identity" "$work/probe"
 
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 dist="target/dist"
