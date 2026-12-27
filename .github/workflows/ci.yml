@@ -18,6 +18,100 @@ env:
   NEXTEST_PROFILE: ci
 
 jobs:
+  # Waits for the owner's Mac to build this commit in a VMPal VM. The Mac finds this job by its exact name and
+  # reports through the commit status vmpal/<run id>/<attempt>. The hosted macOS job runs instead when no VM takes
+  # the build within two minutes or the VM breaks. A failed build is final.
+  route:
+    name: VMPal ${{ github.event.pull_request.number || 0 }} ${{ github.sha }}
+    if: >-
+      github.actor == github.repository_owner
+      && github.triggering_actor == github.repository_owner
+      && (
+        github.event_name == 'push' && github.ref == 'refs/heads/main'
+        || github.event_name == 'pull_request'
+        && github.event.pull_request.user.login == github.repository_owner
+        && github.event.pull_request.head.repo.full_name == github.repository
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    permissions:
+      statuses: read
+    outputs:
+      mac: ${{ steps.route.outputs.mac }}
+    steps:
+      - name: Wait for the VMPal build
+        id: route
+        shell: node {0}
+        env:
+          BUILD_MINUTES: 45
+          GITHUB_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          OWNER_ID: ${{ github.repository_owner_id }}
+        run: |
+          const { appendFileSync } = require("node:fs");
+
+          const { env } = process;
+          const PICKUP_SECONDS = 120;
+          const CONTEXT = `vmpal/${env.GITHUB_RUN_ID}/${env.GITHUB_RUN_ATTEMPT}`;
+          const STATUSES = `${env.GITHUB_API_URL}/repos/${env.GITHUB_REPOSITORY}/commits/${env.HEAD_SHA}/statuses?per_page=100`;
+
+          const sleep = (seconds) => new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+          const setMac = (value) => appendFileSync(env.GITHUB_OUTPUT, `mac=${value}\n`);
+
+          // GitHub lists the newest status first. Undefined when there is none or GitHub does not answer.
+          async function readStatus() {
+            try {
+              const response = await fetch(STATUSES, {
+                headers: {
+                  Accept: "application/vnd.github+json",
+                  Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+                  "X-GitHub-Api-Version": "2026-03-10",
+                },
+                signal: AbortSignal.timeout(10_000),
+              });
+              if (!response.ok) throw new Error(`HTTP ${response.status}`);
+              const statuses = await response.json();
+              return statuses.find(({ context, creator }) => context === CONTEXT && String(creator?.id) === env.OWNER_ID);
+            } catch (error) {
+              console.log(`Could not read the commit statuses: ${error.message}`);
+              return undefined;
+            }
+          }
+
+          function useHostedMac(reason) {
+            console.log(`::notice title=Hosted Mac::${reason}`);
+            setMac("hosted");
+          }
+
+          async function route() {
+            let taken = false;
+            let deadline = Date.now() + PICKUP_SECONDS * 1000;
+            for (;;) {
+              // Taken before the request, so a status is always read once more after the deadline.
+              const readAt = Date.now();
+              const status = await readStatus();
+              if (status?.state === "error") return useHostedMac("VMPal could not run the build.");
+              if (status && !taken) {
+                taken = true;
+                deadline = Date.now() + Number(env.BUILD_MINUTES) * 60_000;
+                setMac("vmpal");
+                console.log("::notice title=VMPal::A VM took the Mac build.");
+              }
+              if (status?.state === "success") return;
+              if (status?.state === "failure") throw new Error(`The Mac build failed. ${status.description ?? ""}`);
+              if (readAt >= deadline) {
+                if (!taken) return useHostedMac("No VM took the build.");
+                throw new Error(`The Mac build gave no result in ${env.BUILD_MINUTES} minutes.`);
+              }
+              await sleep(taken ? 15 : 5);
+            }
+          }
+
+          route().catch((error) => {
+            console.log(`::error::${error.message}`);
+            process.exitCode = 1;
+          });
+
   gate:
     runs-on: ${{ matrix.os }}
     # A cold Windows build (clippy, then the test profile) takes over 20 minutes before the first test runs.
@@ -25,8 +119,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26, ubuntu-24.04, windows-2025]
-    steps:
+        os: [ubuntu-24.04, windows-2025]
+    steps: &gate-steps
       - uses: actions/checkout@v7
 
       # The workspace's rust-version: a newer stable brings lints the gate has not been run against.
@@ -55,3 +149,12 @@ jobs:
       - name: Quality gate
         shell: bash
         run: just check
+
+  # Apart from the matrix, so the other systems do not wait for the route.
+  gate-macos:
+    name: gate (macos-26)
+    needs: route
+    if: ${{ !cancelled() && needs.route.outputs.mac != 'vmpal' }}
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps: *gate-steps
