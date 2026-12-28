@@ -6,12 +6,16 @@ mod speech;
 #[cfg(test)]
 mod wire_tests;
 
+use std::collections::VecDeque;
 use std::fmt::Write as _;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use base64::Engine as _;
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -51,6 +55,17 @@ const TEXT_MAX_TOKENS: u32 = 4_000;
 const MAX_MESSAGE: usize = 16 << 20;
 /// After the user stops speaking, how long to wait for the server's own answer before asking for an owed response.
 const SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+/// The socket queue and a blocked write have their own limit. Only a successful send starts the server's clock.
+const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const RESPONSE_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// A long answer can continue as long as the model is making progress.
+const RESPONSE_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const RESPONSE_CREATE: &str = "response_create_";
+
+// One atomic snapshot: the low bit belongs to the sequencer, the rest counts reply-bearing commands that
+// have not reached it yet. Clearing either cannot hide work reserved by the other.
+const ACTIVE: usize = 1;
+const QUEUED: usize = 2;
 /// The transcription hints Grok Voice accepts.
 ///
 /// The reference also gives bare Arabic as an example. Spanish and Portuguese need a region.
@@ -63,18 +78,27 @@ pub const TRANSCRIPTION_HINTS: &[&str] = &[
 /// One xAI realtime conversation.
 pub struct XaiProvider {
   commands: mpsc::UnboundedSender<Command>,
+  replies: Arc<AtomicUsize>,
 }
 
 impl XaiProvider {
   /// A conversation set up with `setup`; nothing connects until [`VoiceProvider::connect`]. Needs a tokio runtime.
   pub fn new(setup: SessionSetup) -> Self {
     let (commands, receiver) = mpsc::unbounded_channel();
-    tokio::spawn(run(Client::new(setup), receiver));
-    Self { commands }
+    let client = Client::new(setup);
+    let replies = Arc::clone(&client.replies);
+    tokio::spawn(run(client, receiver));
+    Self { commands, replies }
   }
 
   fn send(&self, command: Command) {
-    let _ = self.commands.send(command);
+    let waits = command.waits_for_reply();
+    if waits {
+      self.replies.fetch_add(QUEUED, Ordering::Release);
+    }
+    if self.commands.send(command).is_err() && waits {
+      self.replies.fetch_sub(QUEUED, Ordering::Release);
+    }
   }
 }
 
@@ -87,6 +111,14 @@ impl VoiceProvider for XaiProvider {
 
   fn send_audio(&self, pcm: Pcm) {
     self.send(Command::Audio(pcm));
+  }
+
+  fn set_muted(&self, muted: bool) {
+    self.send(Command::Muted(muted));
+  }
+
+  fn waiting_for_reply(&self) -> bool {
+    self.replies.load(Ordering::Acquire) != 0 && !self.commands.is_closed()
   }
 
   fn send_text(&self, text: String) {
@@ -137,6 +169,7 @@ impl VoiceProvider for XaiProvider {
 enum Command {
   Connect(mpsc::UnboundedSender<ProviderEvent>),
   Audio(Pcm),
+  Muted(bool),
   Message { text: String, follow_up: bool },
   Context(String),
   ClearContext,
@@ -149,17 +182,71 @@ enum Command {
   Close,
 }
 
+impl Command {
+  const fn waits_for_reply(&self) -> bool {
+    matches!(self, Self::Message { .. } | Self::FunctionOutput { .. })
+  }
+}
+
 /// What a socket task or timer reports, tagged with the connection it belongs to.
 enum Report {
   Text(u64, String),
   Binary(u64, Vec<u8>),
   Closed(u64, Option<String>),
   Settled(u64),
+  Written(u64, Receipt),
+  Timeout(u64, Wait),
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wait {
+  Write,
+  Start,
+  Progress,
+}
+
+struct Deadline {
+  token: u64,
+  wait: Wait,
+  at: Instant,
+  task: Task,
+}
+
+impl Deadline {
+  fn new(token: u64, wait: Wait, reports: &mpsc::UnboundedSender<Report>) -> Self {
+    let at = Instant::now()
+      + match wait {
+        Wait::Write => WRITE_TIMEOUT,
+        Wait::Start => RESPONSE_START_TIMEOUT,
+        Wait::Progress => RESPONSE_STALL_TIMEOUT,
+      };
+    Self {
+      token,
+      wait,
+      at,
+      task: Self::timer(token, wait, at, reports.clone()),
+    }
+  }
+
+  fn timer(token: u64, wait: Wait, at: Instant, reports: mpsc::UnboundedSender<Report>) -> Task {
+    Task::spawn(async move {
+      tokio::time::sleep_until(at).await;
+      let _ = reports.send(Report::Timeout(token, wait));
+    })
+  }
+}
+
+/// The socket writes in order. A result that never got there still has to reach the resumed conversation.
+enum Receipt {
+  Output,
+  Request(u64),
+}
+
+type Outgoing = (Message, Option<Receipt>);
 
 struct Connection {
   id: u64,
-  out: mpsc::UnboundedSender<Message>,
+  out: mpsc::UnboundedSender<Outgoing>,
   events: mpsc::UnboundedSender<ProviderEvent>,
   _socket: Task,
 }
@@ -173,12 +260,18 @@ struct Client {
   /// The conversation so far as text ([`VoiceProvider::send_history`]), in the instructions of later connections.
   history: Option<String>,
   sequencer: Sequencer,
+  unwritten: VecDeque<Message>,
+  replies: Arc<AtomicUsize>,
+  muted: bool,
   /// Which speech the model answered.
   speech: Speech,
   connection: Option<Connection>,
   next_id: u64,
   settle: Option<Task>,
   settle_token: u64,
+  request: Option<Deadline>,
+  response: Option<Deadline>,
+  response_token: u64,
   /// Times the wire events for the detailed log.
   clock: WireClock,
   reports: mpsc::UnboundedSender<Report>,
@@ -196,7 +289,7 @@ async fn run(mut client: Client, mut commands: mpsc::UnboundedReceiver<Command>)
           client.teardown(None);
           return;
         }
-        Some(command) => client.command(command),
+        Some(command) => client.receive(command),
       },
       Some(report) = reports.recv() => client.report(report),
     }
@@ -212,14 +305,37 @@ impl Client {
       context: None,
       history: None,
       sequencer: Sequencer::default(),
+      unwritten: VecDeque::new(),
+      replies: Arc::default(),
+      muted: false,
       speech: Speech::default(),
       connection: None,
       next_id: 0,
       settle: None,
       settle_token: 0,
+      request: None,
+      response: None,
+      response_token: 0,
       clock: WireClock::default(),
       reports,
       report_receiver: Some(report_receiver),
+    }
+  }
+
+  fn receive(&mut self, command: Command) {
+    let waits = command.waits_for_reply();
+    self.command(command);
+    if waits {
+      // The sequencer has published the work before we let go of its place in the channel.
+      self.replies.fetch_sub(QUEUED, Ordering::Release);
+    }
+  }
+
+  fn publish(&self) {
+    if self.sequencer.waiting_for_reply() {
+      self.replies.fetch_or(ACTIVE, Ordering::Release);
+    } else {
+      self.replies.fetch_and(!ACTIVE, Ordering::Release);
     }
   }
 
@@ -227,6 +343,12 @@ impl Client {
     match command {
       Command::Connect(events) => self.connect(events),
       Command::Audio(pcm) => self.send_audio(&pcm),
+      Command::Muted(muted) => {
+        self.muted = muted;
+        if muted {
+          self.speech_stopped(None, false);
+        }
+      }
       Command::Message { text, follow_up } => {
         if follow_up {
           tracing::info!("follow-up added to the conversation");
@@ -297,7 +419,7 @@ impl Client {
     let update = json!({"type": "session.update", "session": session});
     self.clock.open();
     self.clock.log("sent", &update);
-    let _ = out.send(Message::text(update.to_string()));
+    let _ = out.send((Message::text(update.to_string()), None));
     let url = realtime_url(&self.setup.model, self.conversation_id.as_deref());
     let socket = Task::spawn(socket(
       url,
@@ -319,11 +441,14 @@ impl Client {
   fn teardown(&mut self, reason: Option<String>) {
     self.speech.reset();
     self.record_unanswered();
+    self.sequencer.reset();
+    self.settle = None;
+    self.request = None;
+    self.response = None;
+    self.publish();
     if let Some(connection) = self.connection.take() {
       let _ = connection.events.send(ProviderEvent::Closed(reason));
     }
-    self.sequencer.reset();
-    self.settle = None;
   }
 
   fn emit(&self, event: ProviderEvent) {
@@ -337,10 +462,18 @@ impl Client {
 
   /// Response `id` produced `evidence`: the speech it answers becomes part of the conversation, before the effect.
   fn answered(&mut self, id: Option<&str>, evidence: &'static str) {
+    if let Some(response) = &mut self.response {
+      // Update the time, not the task, for each chunk of speech.
+      response.at = Instant::now() + RESPONSE_STALL_TIMEOUT;
+      self.sequencer.answered();
+    }
     if self.speech.answered(id, evidence) {
       self.record_unanswered();
       self.emit(ProviderEvent::UserSpeechStarted);
-      self.emit(ProviderEvent::UserSpeechStopped);
+      // A late answer can admit an older request while the person is already speaking again.
+      if !self.speech.newer_unresolved() {
+        self.emit(ProviderEvent::UserSpeechStopped);
+      }
       self.report_words();
     }
   }
@@ -382,9 +515,24 @@ impl Client {
     self.emit(ProviderEvent::AssistantDelta(delta.to_owned()));
   }
 
-  fn speech_stopped(&mut self, item: Option<&str>) {
+  fn speech_started(&mut self, item: Option<&str>) {
+    self.sequencer.speech_started();
+    self.publish();
+    self.emit(ProviderEvent::SpeechOnset);
+    self.settle = None;
+    self.speech.started(item);
+    self.record_unanswered();
+    // Audio already on the wire can trigger VAD even after the microphone stopped producing chunks.
+    if self.muted {
+      self.speech_stopped(item, false);
+    }
+  }
+
+  fn speech_stopped(&mut self, item: Option<&str>, committed: bool) {
+    if !self.speech.stopped(item, committed, self.muted) || !self.sequencer.speaking() {
+      return;
+    }
     self.sequencer.speech_stopped();
-    self.speech.stopped(item, false);
     // Server VAD normally answers the turn, including any function outputs. If it does not (noise, an empty
     // turn), release queued messages and any owed response after a short pause.
     self.settle_token += 1;
@@ -396,41 +544,112 @@ impl Client {
     }));
   }
 
+  fn response_created(&mut self, id: Option<&str>) {
+    let ours = if self
+      .request
+      .as_ref()
+      .map_or(!self.unwritten.is_empty(), |r| r.wait == Wait::Write)
+    {
+      self.sequencer.automatic_response();
+      false
+    } else {
+      self.request = None;
+      self.sequencer.response_created()
+    };
+    self.settle = None;
+    self.response_token += 1;
+    self.response = Some(Deadline::new(self.response_token, Wait::Progress, &self.reports));
+    self.publish();
+    self.speech.response_created(id, ours);
+  }
+
   fn response_done(&mut self, event: &Map<String, Value>) {
     let field = |key: &str| event.get("response").and_then(|r| r.get(key)).and_then(Value::as_str);
     if !self.speech.is_current(field("id")) {
-      self.emit(ProviderEvent::TurnDone);
+      // A late cancellation belongs to the response it names, not the next turn.
       return;
     }
-    // Newer speech has its own outcome to come.
-    let newer = self.speech.newer_unresolved();
+    self.response = None;
+    let newer = self.speech.has_newer_input();
+    let interrupted = self.speech.interrupted();
     let ended = self.speech.response_done(field("status") != Some("completed"));
     self.record_unanswered();
-    if ended == Ended::Ignored && !newer {
-      self.emit(ProviderEvent::SpeechIgnored);
-    }
-    let again = ended != Ended::Answered && self.sequencer.unanswered(ended == Ended::Ignored);
+    let again = ended != Ended::Answered && self.sequencer.unanswered(ended == Ended::Ignored || interrupted);
     if again {
       tracing::debug!("the response said nothing about a message or tool result: asking again");
     }
     let out = self.sequencer.response_done();
+    self.send_all(out);
+    if ended == Ended::Ignored && !newer {
+      self.emit(ProviderEvent::SpeechIgnored);
+    }
     // Speech that was ignored was no turn, and one that is asked for again has not ended.
     if ended == Ended::Answered || (ended == Ended::Silent && !again) {
       self.emit(ProviderEvent::TurnDone);
     }
-    self.send_all(out);
   }
 
-  fn send_json(&self, value: &Value) {
-    if let Some(connection) = &self.connection {
-      self.clock.log("sent", value);
-      let _ = connection.out.send(Message::text(value.to_string()));
+  fn failed(&mut self, event: &Map<String, Value>) {
+    let message = error_message(event).unwrap_or_else(|| "Unknown realtime error".to_owned());
+    self.emit(ProviderEvent::Error(message));
+    let Some(request) = &self.request else {
+      return;
+    };
+    let refused = event
+      .get("error")
+      .and_then(|error| error.get("event_id"))
+      .and_then(Value::as_str);
+    if request.wait == Wait::Start && refused.is_some_and(|id| id == format!("{RESPONSE_CREATE}{}", request.token)) {
+      // Only an explicit refusal of this write makes it safe to stay on the same socket.
+      self.request = None;
+      let out = self.sequencer.refused();
+      self.send_all(out);
+      if self.response.is_none() {
+        self.emit(ProviderEvent::TurnDone);
+      }
     }
   }
 
-  fn send_all(&self, values: Vec<Value>) {
-    for value in values {
-      self.send_json(&value);
+  fn send_json(&mut self, value: &Value) {
+    self.send_frame(value, None);
+  }
+
+  fn send_frame(&mut self, value: &Value, receipt: Option<Receipt>) {
+    if let Some(connection) = &self.connection {
+      self.clock.log("sent", value);
+      let message = Message::text(value.to_string());
+      if matches!(receipt, Some(Receipt::Output)) {
+        // Text frames share their bytes. Keep only results the socket has not written, never the tool call.
+        self.unwritten.push_back(message.clone());
+      }
+      let _ = connection.out.send((message, receipt));
+    }
+  }
+
+  fn send_all(&mut self, values: Vec<Value>) {
+    self.publish();
+    for mut value in values {
+      if let Some(event) = value.as_object_mut()
+        && event.get("type").and_then(Value::as_str) == Some("response.create")
+      {
+        self.response_token += 1;
+        let token = self.response_token;
+        event.insert(
+          "event_id".to_owned(),
+          Value::String(format!("{RESPONSE_CREATE}{token}")),
+        );
+        self.request = Some(Deadline::new(token, Wait::Write, &self.reports));
+        self.send_frame(&value, Some(Receipt::Request(token)));
+      } else if value
+        .get("item")
+        .and_then(|item| item.get("type"))
+        .and_then(Value::as_str)
+        == Some("function_call_output")
+      {
+        self.send_frame(&value, Some(Receipt::Output));
+      } else {
+        self.send_json(&value);
+      }
     }
   }
 
@@ -441,12 +660,58 @@ impl Client {
     }
     if let Some(connection) = &self.connection {
       let bytes: Vec<u8> = pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
-      let _ = connection.out.send(Message::binary(bytes));
+      let _ = connection.out.send((Message::binary(bytes), None));
     }
   }
 
   fn is_current(&self, id: u64) -> bool {
     self.connection.as_ref().is_some_and(|connection| connection.id == id)
+  }
+
+  fn deadline(&mut self, token: u64, wait: Wait) {
+    let current = match wait {
+      Wait::Write | Wait::Start => &mut self.request,
+      Wait::Progress => &mut self.response,
+    };
+    let Some(timer) = current.as_mut().filter(|t| t.token == token && t.wait == wait) else {
+      return;
+    };
+    if timer.at > Instant::now() {
+      timer.task = Deadline::timer(token, wait, timer.at, self.reports.clone());
+    } else if wait == Wait::Write || !self.sequencer.speech_pending() {
+      // A late response has no correlation id. It must not get a chance to answer a different request.
+      let reason = match wait {
+        Wait::Write => "The xAI request could not be sent in time.",
+        Wait::Start => "xAI did not start its response in time.",
+        Wait::Progress => "xAI stopped responding.",
+      };
+      tracing::warn!(reason);
+      self.teardown(Some(reason.to_owned()));
+    }
+  }
+
+  fn settled(&mut self) {
+    self.settle = None;
+    let ignored = self.speech.has_newer_input();
+    self.speech.settled();
+    let out = self.sequencer.settled();
+    self.send_all(out);
+    if ignored {
+      self.emit(ProviderEvent::SpeechIgnored);
+    }
+    // An expired deadline may have deferred to live speech. Only VAD and this pause extend it, never words
+    // retained for a late transcript or a delayed cancellation.
+    if let Some(request) = &self.request
+      && request.wait == Wait::Start
+      && request.at <= Instant::now()
+    {
+      self.deadline(request.token, request.wait);
+    }
+    if let Some(response) = &self.response
+      && response.at <= Instant::now()
+    {
+      self.deadline(response.token, response.wait);
+    }
   }
 
   fn report(&mut self, report: Report) {
@@ -465,17 +730,20 @@ impl Client {
       }
       Report::Binary(id, bytes) if self.is_current(id) => self.audio(None, pcm_from_bytes(&bytes)),
       Report::Closed(id, reason) if self.is_current(id) => self.teardown(reason),
-      Report::Settled(token) if token == self.settle_token && self.settle.is_some() => {
-        self.settle = None;
-        let ignored = self.speech.has_newer_input();
-        self.speech.settled();
-        if ignored {
-          // Its onset was reported, and no response has settled it.
-          self.emit(ProviderEvent::SpeechIgnored);
-        }
-        let out = self.sequencer.settled();
-        self.send_all(out);
+      Report::Written(id, Receipt::Output) if self.is_current(id) => {
+        self.unwritten.pop_front();
       }
+      Report::Written(id, Receipt::Request(token)) if self.is_current(id) => {
+        if self
+          .request
+          .as_ref()
+          .is_some_and(|r| r.token == token && r.wait == Wait::Write)
+        {
+          self.request = Some(Deadline::new(token, Wait::Start, &self.reports));
+        }
+      }
+      Report::Timeout(token, wait) => self.deadline(token, wait),
+      Report::Settled(token) if token == self.settle_token && self.settle.is_some() => self.settled(),
       _ => {}
     }
   }
@@ -507,6 +775,11 @@ impl Client {
       }
       "session.updated" => {
         if !self.sequencer.is_ready() {
+          if let Some(connection) = &self.connection {
+            for message in &self.unwritten {
+              let _ = connection.out.send((message.clone(), Some(Receipt::Output)));
+            }
+          }
           let out = self.sequencer.ready();
           self.emit(ProviderEvent::Ready);
           self.send_all(out);
@@ -517,16 +790,9 @@ impl Client {
           self.send_json(&json!({"type": "pong", "timestamp": timestamp}));
         }
       }
-      "input_audio_buffer.speech_started" => {
-        // Someone speaking cuts playback at once, whatever comes of the speech.
-        self.emit(ProviderEvent::SpeechOnset);
-        self.sequencer.speech_started();
-        self.settle = None;
-        self.speech.started(text("item_id"));
-        self.record_unanswered();
-      }
-      "input_audio_buffer.speech_stopped" => self.speech_stopped(text("item_id")),
-      "input_audio_buffer.committed" => self.speech.stopped(text("item_id"), true),
+      "input_audio_buffer.speech_started" => self.speech_started(text("item_id")),
+      "input_audio_buffer.speech_stopped" => self.speech_stopped(text("item_id"), false),
+      "input_audio_buffer.committed" => self.speech_stopped(text("item_id"), true),
       "conversation.item.input_audio_transcription.completed" => {
         self
           .speech
@@ -536,8 +802,7 @@ impl Client {
       }
       "response.created" => {
         let id = event.get("response").and_then(|r| r.get("id")).and_then(Value::as_str);
-        let ours = self.sequencer.response_created();
-        self.speech.response_created(id, ours);
+        self.response_created(id);
       }
       // Only seen if the server falls back to JSON transport.
       "response.output_audio.delta" | "response.audio.delta" => {
@@ -565,6 +830,7 @@ impl Client {
         }
       }
       "response.done" => self.response_done(event),
+      "error" => self.failed(event),
       _ => {
         if let Some(reported) = hosted_or_error(kind, event) {
           if matches!(reported, ProviderEvent::HostedTool(_)) {
@@ -615,9 +881,6 @@ fn hosted_or_error(kind: &str, event: &Map<String, Value>) -> Option<ProviderEve
         .map_or_else(|| item_type.replace("_call", ""), str::to_owned);
       Some(ProviderEvent::HostedTool(name))
     }
-    "error" => Some(ProviderEvent::Error(
-      error_message(event).unwrap_or_else(|| "Unknown realtime error".to_owned()),
-    )),
     "mcp_list_tools.failed" => Some(ProviderEvent::Error(format!("MCP tools unavailable: {}", failed()))),
     "response.mcp_call.failed" => Some(ProviderEvent::Error(failed())),
     _ => None,
@@ -811,7 +1074,7 @@ async fn socket(
   url: String,
   api_key: String,
   id: u64,
-  out: mpsc::UnboundedReceiver<Message>,
+  out: mpsc::UnboundedReceiver<Outgoing>,
   reports: mpsc::UnboundedSender<Report>,
 ) {
   let pump = std::panic::AssertUnwindSafe(pump_socket(&url, &api_key, id, out, &reports));
@@ -831,7 +1094,7 @@ async fn pump_socket(
   url: &str,
   api_key: &str,
   id: u64,
-  mut out: mpsc::UnboundedReceiver<Message>,
+  mut out: mpsc::UnboundedReceiver<Outgoing>,
   reports: &mpsc::UnboundedSender<Report>,
 ) -> Result<Option<String>, String> {
   let mut request = url.into_client_request().map_err(|error| error.to_string())?;
@@ -847,11 +1110,17 @@ async fn pump_socket(
   loop {
     tokio::select! {
       outgoing = out.recv() => {
-        let Some(message) = outgoing else {
+        let Some((message, receipt)) = outgoing else {
           let _ = write.close().await;
           return Ok(None);
         };
-        write.send(message).await.map_err(|error| error.to_string())?;
+        tokio::time::timeout(WRITE_TIMEOUT, write.send(message))
+          .await
+          .map_err(|_| "The xAI socket write timed out.")?
+          .map_err(|error| error.to_string())?;
+        if let Some(receipt) = receipt {
+          let _ = reports.send(Report::Written(id, receipt));
+        }
       }
       incoming = read.next() => match incoming {
         Some(Ok(Message::Text(text))) => {
@@ -1299,7 +1568,7 @@ mod tests {
       .into()
   }
 
-  fn connect_wire(client: &mut Client) -> mpsc::UnboundedReceiver<Message> {
+  fn connect_wire(client: &mut Client) -> mpsc::UnboundedReceiver<Outgoing> {
     let (out, wire) = mpsc::unbounded_channel();
     let (events, _events) = mpsc::unbounded_channel();
     client.connection = Some(Connection {
@@ -1320,7 +1589,7 @@ mod tests {
       instructions: "Search the web.".to_owned(),
       voice_instructions: None,
     }));
-    let frame = wire.try_recv().unwrap();
+    let (frame, _) = wire.try_recv().unwrap();
     let update: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
     assert_eq!(update["session"], json!({"instructions": "Search the web."}));
     let resumed = session_payload(&client.setup, client.history.as_deref(), client.context.as_deref());
@@ -1339,7 +1608,7 @@ mod tests {
       instructions: "xvan is in front.".to_owned(),
       voice_instructions: None,
     }));
-    let frame = wire.try_recv().unwrap();
+    let (frame, _) = wire.try_recv().unwrap();
     let update: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
     assert_eq!(update["session"]["instructions"], "xvan is in front.");
     let resumed = session_payload(&client.setup, client.history.as_deref(), client.context.as_deref());
@@ -1361,7 +1630,7 @@ mod tests {
         instructions: prompt.to_owned(),
         voice_instructions: None,
       }));
-      let frame = wire.try_recv().unwrap();
+      let (frame, _) = wire.try_recv().unwrap();
       let update: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
       assert_eq!(update["type"], "session.update");
       let session = &update["session"];

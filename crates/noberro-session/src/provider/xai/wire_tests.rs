@@ -11,7 +11,9 @@ const IGNORED: ProviderEvent = ProviderEvent::SpeechIgnored;
 /// A connection with scripted server events in place of its socket.
 struct Wire {
   client: Client,
-  sent: mpsc::UnboundedReceiver<Message>,
+  provider: XaiProvider,
+  commands: mpsc::UnboundedReceiver<Command>,
+  sent: mpsc::UnboundedReceiver<Outgoing>,
   events: mpsc::UnboundedReceiver<ProviderEvent>,
   reports: mpsc::UnboundedReceiver<Report>,
 }
@@ -31,8 +33,15 @@ impl Wire {
     });
     let reports = client.report_receiver.take().unwrap();
     let (sent, events) = Self::connect(&mut client);
+    let (commands, receiver) = mpsc::unbounded_channel();
+    let provider = XaiProvider {
+      commands,
+      replies: Arc::clone(&client.replies),
+    };
     let mut wire = Self {
       client,
+      provider,
+      commands: receiver,
       sent,
       events,
       reports,
@@ -42,7 +51,12 @@ impl Wire {
     wire
   }
 
-  fn connect(client: &mut Client) -> (mpsc::UnboundedReceiver<Message>, mpsc::UnboundedReceiver<ProviderEvent>) {
+  fn connect(
+    client: &mut Client,
+  ) -> (
+    mpsc::UnboundedReceiver<Outgoing>,
+    mpsc::UnboundedReceiver<ProviderEvent>,
+  ) {
     let (out, sent) = mpsc::unbounded_channel();
     let (events, seen) = mpsc::unbounded_channel();
     client.next_id += 1;
@@ -53,6 +67,16 @@ impl Wire {
       _socket: Task::spawn(std::future::pending()),
     });
     (sent, seen)
+  }
+
+  fn reconnect(&mut self) {
+    (self.sent, self.events) = Self::connect(&mut self.client);
+    self.get(&json!({"type": "session.updated"}));
+    assert_eq!(self.seen(), [ProviderEvent::Ready]);
+  }
+
+  fn receive(&mut self) {
+    self.client.receive(self.commands.try_recv().unwrap());
   }
 
   fn get(&mut self, event: &Value) {
@@ -72,14 +96,70 @@ impl Wire {
     std::iter::from_fn(|| self.events.try_recv().ok()).collect()
   }
 
+  /// Reading one frame stands in for a successful socket write.
+  fn write(&mut self) -> Option<Message> {
+    let (message, receipt) = self.sent.try_recv().ok()?;
+    if let Some(receipt) = receipt {
+      self.client.report(Report::Written(self.client.next_id, receipt));
+    }
+    Some(message)
+  }
+
   /// The types of the events sent since the last call.
   fn sent(&mut self) -> Vec<String> {
-    std::iter::from_fn(|| self.sent.try_recv().ok())
+    std::iter::from_fn(|| self.write())
       .map(|message| {
         let event: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
         event["type"].as_str().unwrap().to_owned()
       })
       .collect()
+  }
+
+  fn sent_event(&mut self, kind: &str) -> Value {
+    let message = self.write().unwrap();
+    let event: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+    assert_eq!(event["type"], kind);
+    event
+  }
+
+  fn sent_item(&mut self) -> Value {
+    self.sent_event("conversation.item.create")["item"].take()
+  }
+
+  /// The id of the `response.create` sent next.
+  fn sent_request(&mut self) -> String {
+    self.sent_event("response.create")["event_id"]
+      .as_str()
+      .unwrap()
+      .to_owned()
+  }
+
+  fn follow_up(&mut self, text: &str) {
+    self.provider.send_follow_up(text.to_owned());
+    self.receive();
+  }
+
+  /// A spoken request whose tool result is in and waits for its response. Returns the id of the `response.create`.
+  fn result_requested(&mut self) -> String {
+    self.utterance("a", "How is web?");
+    self.response("r1");
+    self.call("r1", "c1");
+    self.done("r1", "completed");
+    self
+      .provider
+      .send_function_output("c1".to_owned(), "web is done".to_owned());
+    self.receive();
+    assert_eq!(self.sent_item()["call_id"], "c1");
+    let request = self.sent_request();
+    assert_eq!(self.sent(), [""; 0]);
+    request
+  }
+
+  /// The server refuses the client event `id`.
+  fn refused(&mut self, id: &str) {
+    self.get(&json!({
+      "type": "error", "error": {"type": "invalid_request_error", "message": "refused", "event_id": id},
+    }));
   }
 
   fn speech_started(&mut self, item: &str) {
@@ -504,16 +584,60 @@ async fn an_app_message_waits_while_someone_speaks_again() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_update_during_speech_waits_for_the_delivery_confirmation() {
+  let mut wire = Wire::open();
+  wire.speech_started("a");
+  wire.client.command(Command::Message {
+    text: "Web finished.".to_owned(),
+    follow_up: true,
+  });
+  wire.speech_stopped("a");
+  wire.words("a", "Tell the app agent to check the layout.");
+  wire.response("r1");
+  wire.get(&json!({
+    "type": "response.function_call_arguments.done", "response_id": "r1", "call_id": "c1",
+    "name": "send_message", "arguments": r#"{"agent":"app","text":"Check the layout."}"#,
+  }));
+  wire.done("r1", "completed");
+  assert_eq!(wire.sent(), [""; 0]);
+  assert!(matches!(
+    wire.seen().as_slice(),
+    [.., ProviderEvent::FunctionCall { name, call_id, .. }, ProviderEvent::TurnDone]
+      if name == "send_message" && call_id == "c1"
+  ));
+
+  wire.client.command(Command::FunctionOutput {
+    call_id: "c1".to_owned(),
+    output: "Sent to app.".to_owned(),
+  });
+  assert_eq!(wire.sent_item()["call_id"], "c1");
+  assert_eq!(wire.sent(), ["response.create"], "only the tool result is in context");
+
+  wire.response("r2");
+  wire.text("r2", "Sent to app.");
+  assert_eq!(wire.sent(), [""; 0]);
+  wire.done("r2", "completed");
+  assert_eq!(wire.seen(), [delta("Sent to app."), ProviderEvent::TurnDone]);
+  assert_eq!(wire.sent_item()["content"][0]["text"], "Web finished.");
+  assert_eq!(wire.sent(), ["response.create"]);
+  wire.response("r3");
+  wire.text("r3", "Web finished.");
+  wire.done("r3", "completed");
+  assert_eq!(wire.seen(), [delta("Web finished."), ProviderEvent::TurnDone]);
+  assert_eq!(wire.sent(), [""; 0]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_empty_answer_to_a_typed_message_ends_its_turn() {
   let mut wire = Wire::open();
   wire.client.command(Command::Message {
     text: "Thanks".to_owned(),
     follow_up: false,
   });
+  assert_eq!(wire.sent(), ["conversation.item.create", "response.create"]);
   wire.response("r1");
   wire.done("r1", "completed");
   assert_eq!(wire.seen(), [ProviderEvent::TurnDone]);
-  assert_eq!(wire.sent(), ["conversation.item.create", "response.create"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -575,6 +699,489 @@ async fn an_answer_does_not_take_credit_for_a_result_that_arrived_during_it() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn only_the_refusal_of_the_current_request_releases_what_waits_for_it() {
+  let mut wire = Wire::open();
+  let first = wire.result_requested();
+  wire.follow_up("Web finished.");
+  wire.refused("another-event");
+  assert_eq!(wire.sent(), [""; 0], "the error is about something else");
+
+  wire.pass(RESPONSE_START_TIMEOUT / 2).await;
+  assert_eq!(wire.sent(), [""; 0]);
+  wire.refused(&first);
+  assert_eq!(wire.sent_item()["content"][0]["text"], "Web finished.");
+  let second = wire.sent_request();
+  assert_eq!(wire.sent(), [""; 0], "no retry of the result or its request");
+
+  wire.follow_up("App finished.");
+  wire.refused(&first);
+  assert_eq!(wire.sent(), [""; 0], "that request is over");
+  wire.pass(RESPONSE_START_TIMEOUT / 2).await;
+  assert_eq!(wire.sent(), [""; 0], "the newer request has its own time to start");
+
+  wire.refused(&second);
+  assert_eq!(wire.sent_item()["content"][0]["text"], "App finished.");
+  let third = wire.sent_request();
+  assert_eq!(wire.sent(), [""; 0]);
+  wire.refused(&third);
+  wire.pass(RESPONSE_START_TIMEOUT).await;
+  assert_eq!(wire.sent(), [""; 0], "a refused request is not repeated");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_interruption_past_the_start_deadline_preserves_the_tool_result() {
+  let stop_before_deadline = RESPONSE_START_TIMEOUT.checked_sub(SETTLE / 2).unwrap();
+  for duration in [RESPONSE_START_TIMEOUT * 2, stop_before_deadline] {
+    let mut wire = Wire::open();
+    wire.result_requested();
+    wire.seen();
+    wire.speech_started("b");
+    wire.follow_up("App finished.");
+    wire.pass(duration).await;
+    assert_eq!(wire.seen(), [ONSET], "no turn ends while the person speaks");
+    assert_eq!(wire.sent(), [""; 0]);
+
+    wire.speech_stopped("b");
+    wire.pass(SETTLE).await;
+    assert!(matches!(
+      wire.seen().as_slice(),
+      [IGNORED, ProviderEvent::Closed(Some(_))]
+    ));
+    assert_eq!(wire.sent(), [""; 0], "no second request on this connection");
+    wire.reconnect();
+    assert_eq!(wire.sent(), ["response.create"], "answer the result first");
+    wire.response("r2");
+    wire.text("r2", "Web is done.");
+    wire.done("r2", "completed");
+    assert_eq!(wire.sent_item()["content"][0]["text"], "App finished.");
+    assert_eq!(wire.sent(), ["response.create"]);
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_never_starts_recovers_only_on_a_new_socket() {
+  let mut wire = Wire::open();
+  let request = wire.result_requested();
+  wire.seen();
+  let old = wire.client.next_id;
+  let token = wire.client.response_token;
+  wire.follow_up("App finished.");
+  wire.get(&json!({"type": "error", "error": {"type": "server_error", "message": "failed"}}));
+  assert_eq!(wire.seen(), [ProviderEvent::Error("failed".to_owned())]);
+  assert!(wire.provider.waiting_for_reply());
+  wire.pass(RESPONSE_START_TIMEOUT).await;
+  assert!(matches!(wire.seen().as_slice(), [ProviderEvent::Closed(Some(_))]));
+  assert_eq!(wire.sent(), [""; 0]);
+
+  wire.reconnect();
+  wire.sent_request();
+  wire.client.report(Report::Written(old, Receipt::Request(token)));
+  wire.client.report(Report::Timeout(token, Wait::Start));
+  wire.client.report(Report::Binary(old, vec![1, 0]));
+  wire.client.report(Report::Closed(old, None));
+  for event in [
+    json!({"type": "response.created", "response": {"id": "late"}}),
+    json!({"type": "response.function_call_arguments.done", "response_id": "late", "call_id": "c1", "name": "check_agents"}),
+    json!({"type": "response.done", "response": {"id": "late"}}),
+  ] {
+    wire.client.report(Report::Text(old, event.to_string()));
+  }
+  assert_eq!(wire.seen(), []);
+  wire.refused(&request);
+  assert_eq!(wire.sent(), [""; 0]);
+  assert_eq!(wire.seen(), [ProviderEvent::Error("refused".to_owned())]);
+  wire.response("r2");
+  wire.done("late", "cancelled");
+  assert_eq!(wire.seen(), []);
+  assert!(wire.provider.waiting_for_reply());
+  wire.text("r2", "The check finished.");
+  wire.done("r2", "completed");
+  assert_eq!(wire.seen(), [delta("The check finished."), ProviderEvent::TurnDone]);
+  assert_eq!(wire.sent_item()["content"][0]["text"], "App finished.");
+  wire.sent_request();
+  wire.response("r3");
+  wire.done("r3", "completed");
+  assert!(!wire.provider.waiting_for_reply());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_write_does_not_spend_the_time_to_start_or_release_an_unsent_request() {
+  let mut wire = Wire::open();
+  wire.follow_up("Check the build.");
+  wire.follow_up("The tests passed.");
+  wire.pass(RESPONSE_START_TIMEOUT).await;
+  assert_eq!(wire.seen(), []);
+  assert!(wire.provider.waiting_for_reply());
+  wire.sent_item();
+  let token = wire.client.response_token;
+  let request = wire.sent_request();
+  wire.client.report(Report::Timeout(token, Wait::Write));
+  wire.pass(RESPONSE_START_TIMEOUT / 2).await;
+  assert_eq!(wire.seen(), []);
+  wire.refused(&request);
+  assert_eq!(wire.sent_item()["content"][0]["text"], "The tests passed.");
+  // The next request is stuck behind a blocked write. A refusal cannot be about a request not yet sent.
+  let (message, _) = wire.sent.try_recv().unwrap();
+  let unsent: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+  wire.refused(unsent["event_id"].as_str().unwrap());
+  wire.seen();
+  wire.follow_up("The build passed.");
+  wire.pass(WRITE_TIMEOUT).await;
+  assert!(matches!(wire.seen().as_slice(), [ProviderEvent::Closed(Some(_))]));
+  assert_eq!(wire.sent(), [""; 0]);
+  wire.reconnect();
+  assert_eq!(wire.sent_item()["content"][0]["text"], "The build passed.");
+  assert_eq!(wire.sent(), ["response.create"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_blocked_socket_replays_only_the_unwritten_tool_output() {
+  let mut wire = Wire::open();
+  wire.utterance("a", "Compare the builds.");
+  wire.response("r1");
+  wire.call("r1", "c1");
+  wire.call("r1", "c2");
+  wire.done("r1", "completed");
+  wire.seen();
+  wire
+    .provider
+    .send_function_output("c1".to_owned(), "Tests passed.".to_owned());
+  wire.receive();
+  assert_eq!(wire.sent_item()["call_id"], "c1");
+  wire
+    .provider
+    .send_function_output("c2".to_owned(), "Build passed.".to_owned());
+  wire.receive();
+  wire.pass(WRITE_TIMEOUT).await;
+  assert!(matches!(wire.seen().as_slice(), [ProviderEvent::Closed(Some(_))]));
+  wire.reconnect();
+  assert_eq!(wire.sent_item()["call_id"], "c2");
+  assert_eq!(wire.sent(), ["response.create"]);
+  wire.response("r2");
+  wire.text("r2", "Both passed.");
+  wire.done("r2", "completed");
+  assert!(!wire.provider.waiting_for_reply());
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_the_connection_ends_speech_and_its_pause_cannot_settle_the_next_turn() {
+  let mut wire = Wire::open();
+  wire.speech_started("a");
+  assert!(wire.provider.waiting_for_reply());
+  wire.speech_stopped("a");
+  let stale = wire.client.settle_token;
+  wire.provider.disconnect();
+  wire.receive();
+  assert!(!wire.provider.waiting_for_reply());
+  wire.reconnect();
+  wire.speech_started("b");
+  wire.speech_stopped("b");
+  wire.client.report(Report::Settled(stale));
+  assert_eq!(wire.seen(), [ONSET]);
+  assert!(wire.provider.waiting_for_reply());
+  wire.pass(SETTLE).await;
+  assert_eq!(wire.seen(), [IGNORED]);
+  assert!(!wire.provider.waiting_for_reply());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_stop_from_before_a_mute_cannot_end_new_speech() {
+  let mut wire = Wire::open();
+  wire.speech_started("a");
+  wire.words("a", "The first report.");
+  for muted in [true, false] {
+    wire.provider.set_muted(muted);
+    wire.receive();
+  }
+  wire.speech_started("b");
+  wire.speech_stopped("a");
+  wire.follow_up("The tests passed.");
+  wire.pass(SETTLE).await;
+  assert_eq!(wire.seen(), [ONSET, ONSET, recorded("The first report.")]);
+  assert_eq!(wire.sent(), [""; 0]);
+  wire.speech_stopped("b");
+  wire.words("b", "Read the other report.");
+  wire.response("r1");
+  wire.call("r1", "c1");
+  assert_eq!(wire.seen(), admitted("Read the other report.", &[called("c1")]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_response_stalls_even_if_pings_or_empty_audio_keep_arriving() {
+  for automatic in [false, true] {
+    let mut wire = Wire::open();
+    if automatic {
+      wire.utterance("a", "Is the build ready?");
+    } else {
+      wire.result_requested();
+    }
+    wire.seen();
+    wire.response("r2");
+    wire.follow_up("The app is ready.");
+    wire.pass(RESPONSE_STALL_TIMEOUT / 2).await;
+    wire.get(&json!({"type":"ping","timestamp":1}));
+    wire.text("r2", " ");
+    wire.voice(0);
+    assert_eq!(wire.sent(), ["pong"]);
+    assert!(wire.provider.waiting_for_reply());
+    wire.pass(RESPONSE_STALL_TIMEOUT / 2).await;
+    assert!(matches!(wire.seen().last(), Some(ProviderEvent::Closed(Some(_)))));
+    assert_eq!(wire.sent(), [""; 0]);
+    wire.reconnect();
+    if !automatic {
+      wire.sent_request();
+      wire.response("r3");
+      wire.text("r3", "The tool finished.");
+      wire.done("r3", "completed");
+    }
+    assert_eq!(wire.sent_item()["content"][0]["text"], "The app is ready.");
+    assert_eq!(wire.sent(), ["response.create"]);
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn progress_renews_the_stall_deadline_but_a_missing_end_still_closes_the_socket() {
+  let mut wire = Wire::open();
+  wire.result_requested();
+  wire.seen();
+  wire.response("r2");
+  let token = wire.client.response_token;
+  for i in 1..=3 {
+    wire.pass(RESPONSE_STALL_TIMEOUT / 2).await;
+    wire.voice(i);
+    assert_eq!(wire.seen(), [audio(i)]);
+    assert!(wire.provider.waiting_for_reply());
+  }
+  wire.pass(RESPONSE_STALL_TIMEOUT).await;
+  assert!(matches!(wire.seen().as_slice(), [ProviderEvent::Closed(Some(_))]));
+  wire.reconnect();
+  wire.client.report(Report::Timeout(token, Wait::Progress));
+  assert_eq!(wire.sent(), [""; 0], "an answer already heard is never requested again");
+  assert!(!wire.provider.waiting_for_reply());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_cancellation_keeps_words_for_admission_but_does_not_suspend_recovery() {
+  let mut wire = Wire::open();
+  wire.utterance("a", "Check the");
+  wire.response("r1");
+  wire.speech_started("b");
+  wire.speech_stopped("b");
+  wire.follow_up("The app is ready.");
+  wire.pass(SETTLE).await;
+  assert_eq!(wire.seen(), [ONSET, ONSET, IGNORED]);
+  wire.done("r1", "cancelled");
+  assert_eq!(wire.seen(), []);
+  assert_eq!(wire.sent(), ["conversation.item.create", "response.create"]);
+  wire.pass(RESPONSE_START_TIMEOUT).await;
+  assert!(matches!(wire.seen().as_slice(), [first, ProviderEvent::Closed(Some(_))] if *first == recorded("Check the")));
+  wire.reconnect();
+  assert_eq!(wire.sent(), [""; 0], "the app handles interrupted announcements");
+  assert!(!wire.provider.waiting_for_reply());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_cancellation_of_an_unanswered_confirmation_does_not_lose_it() {
+  let mut wire = Wire::open();
+  wire.result_requested();
+  wire.seen();
+  wire.response("r2");
+  wire.speech_started("b");
+  wire.speech_stopped("b");
+  wire.follow_up("The app is ready.");
+  wire.pass(SETTLE).await;
+  assert_eq!(wire.seen(), [ONSET, IGNORED]);
+  wire.done("r2", "cancelled");
+  assert_eq!(wire.sent(), ["response.create"], "the result needs an answer");
+  wire.response("r3");
+  wire.voice(1);
+  wire.done("r3", "completed");
+  assert_eq!(wire.seen(), [audio(1), ProviderEvent::TurnDone]);
+  assert_eq!(wire.sent(), ["conversation.item.create", "response.create"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn muting_bounds_an_open_onset_in_either_order_and_unmuting_never_reopens_it() {
+  for late in [false, true] {
+    let mut wire = Wire::open();
+    if !late {
+      wire.speech_started("a");
+    }
+    wire.provider.set_muted(true);
+    wire.receive();
+    if late {
+      wire.speech_started("a");
+    }
+    wire.follow_up("The build finished.");
+    assert!(wire.provider.waiting_for_reply());
+    assert_eq!(wire.sent(), [""; 0]);
+    if !late {
+      wire.provider.set_muted(false);
+      wire.receive();
+    }
+    wire.pass(SETTLE).await;
+    assert_eq!(wire.seen(), [ONSET, IGNORED]);
+    assert_eq!(wire.sent_item()["content"][0]["text"], "The build finished.");
+    wire.sent_request();
+    if late {
+      wire.provider.set_muted(false);
+      wire.receive();
+    }
+    wire.speech_stopped("a");
+    wire.response("r1");
+    wire.voice(1);
+    wire.done("r1", "completed");
+    wire.pass(SETTLE).await;
+    assert_eq!(wire.seen(), [audio(1), ProviderEvent::TurnDone]);
+    assert!(!wire.provider.waiting_for_reply());
+    wire.utterance("b", "Show me the report.");
+    wire.response("r2");
+    wire.call("r2", "c1");
+    assert_eq!(wire.seen(), turn("Show me the report.", &[called("c1")]));
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tool_call_still_runs_while_muted_before_the_transcript() {
+  let mut wire = Wire::open();
+  wire.speech_started("a");
+  wire.provider.set_muted(true);
+  wire.receive();
+  wire.response("r1");
+  wire.call("r1", "c1");
+  wire.done("r1", "completed");
+  assert_eq!(
+    wire.seen(),
+    [
+      ONSET,
+      ProviderEvent::UserSpeechStarted,
+      ProviderEvent::UserSpeechStopped,
+      called("c1"),
+      ProviderEvent::TurnDone
+    ]
+  );
+  wire.pass(SETTLE).await;
+  wire.words("a", "Read the report.");
+  assert_eq!(wire.seen(), [heard("Read the report.")]);
+  assert!(wire.provider.waiting_for_reply());
+}
+
+#[tokio::test(start_paused = true)]
+async fn commands_already_on_the_way_hold_the_floor_even_when_the_last_turn_ends() {
+  let mut wire = Wire::open();
+  assert!(!wire.provider.waiting_for_reply());
+  wire.provider.send_text("Read the report.".to_owned());
+  assert!(wire.provider.waiting_for_reply());
+  wire.receive();
+  wire.sent_item();
+  wire.sent_request();
+  assert!(wire.provider.waiting_for_reply());
+  wire.response("r1");
+  wire.provider.send_follow_up("The app is ready.".to_owned());
+  wire.done("r1", "completed");
+  assert!(
+    wire.provider.waiting_for_reply(),
+    "the next command is still in the channel"
+  );
+  wire.receive();
+  assert_eq!(wire.sent(), ["conversation.item.create", "response.create"]);
+  wire.response("r2");
+  assert!(wire.provider.waiting_for_reply());
+  wire.done("r2", "completed");
+  assert!(!wire.provider.waiting_for_reply());
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_follow_up_gets_its_own_response_after_the_tool_confirmation() {
+  for (first, second) in [("Build passed.", "App update."), ("App update.", "Build passed.")] {
+    let mut wire = Wire::open();
+    wire.result_requested();
+    wire.follow_up(first);
+    wire.follow_up(second);
+    assert!(wire.provider.waiting_for_reply());
+    assert_eq!(wire.sent(), [""; 0]);
+    wire.response("confirmation");
+    wire.text("confirmation", "The tool finished.");
+    wire.done("confirmation", "completed");
+    for (id, text) in [("one", first), ("two", second)] {
+      assert!(wire.provider.waiting_for_reply());
+      assert_eq!(wire.sent_item()["content"][0]["text"], text);
+      assert_eq!(wire.sent(), ["response.create"]);
+      wire.response(id);
+      wire.text(id, text);
+      assert!(wire.provider.waiting_for_reply());
+      wire.done(id, "completed");
+    }
+    assert!(!wire.provider.waiting_for_reply());
+    assert_eq!(wire.sent(), [""; 0]);
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_tools_survive_a_reconnect_and_keep_priority_over_queued_text() {
+  let mut wire = Wire::open();
+  wire.utterance("a", "Read both reports.");
+  wire.response("r1");
+  wire.call("r1", "c1");
+  wire.call("r1", "c2");
+  wire.done("r1", "completed");
+  wire.follow_up("The app is ready.");
+  wire.client.command(Command::Disconnect);
+  wire.seen();
+  wire
+    .provider
+    .send_function_output("c1".to_owned(), "Build passed.".to_owned());
+  wire.receive();
+  wire.reconnect();
+  assert_eq!(wire.sent_item()["call_id"], "c1");
+  assert_eq!(wire.sent(), [""; 0]);
+  assert!(wire.provider.waiting_for_reply());
+  wire
+    .provider
+    .send_function_output("c2".to_owned(), "App passed.".to_owned());
+  wire.receive();
+  assert_eq!(wire.sent_item()["call_id"], "c2");
+  wire.sent_request();
+  wire.response("r2");
+  wire.text("r2", "Both passed.");
+  wire.done("r2", "completed");
+  assert_eq!(wire.sent_item()["content"][0]["text"], "The app is ready.");
+  assert_eq!(wire.sent(), ["response.create"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_automatic_reply_before_the_write_does_not_acknowledge_a_queued_request() {
+  let mut wire = Wire::open();
+  wire.follow_up("Build passed.");
+  wire.speech_started("a");
+  wire.speech_stopped("a");
+  wire.response("automatic");
+  wire.call("automatic", "c1");
+  wire.done("automatic", "completed");
+  assert!(matches!(
+    wire.seen().as_slice(),
+    [
+      ONSET,
+      ProviderEvent::UserSpeechStarted,
+      ProviderEvent::UserSpeechStopped,
+      ProviderEvent::FunctionCall { .. },
+      ProviderEvent::TurnDone
+    ]
+  ));
+  wire.sent_item();
+  wire.sent_request();
+  wire
+    .provider
+    .send_function_output("c1".to_owned(), "Report ready.".to_owned());
+  wire.receive();
+  assert_eq!(wire.sent_item()["call_id"], "c1");
+  assert_eq!(wire.sent(), [""; 0]);
+  wire.response("requested");
+  wire.done("requested", "completed");
+  assert_eq!(wire.sent(), ["response.create"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_provider_run_tool_admits_the_speech() {
   let mut wire = Wire::open();
   wire.utterance("a", "Search for tide times.");
@@ -620,10 +1227,9 @@ async fn a_lost_connection_keeps_unanswered_words_and_the_result_of_a_call() {
 
   (wire.sent, wire.events) = Wire::connect(&mut wire.client);
   wire.get(&json!({"type": "session.updated"}));
-  let sent = wire.sent.try_recv().unwrap();
-  let output: Value = serde_json::from_str(sent.to_text().unwrap()).unwrap();
-  assert_eq!(output["item"]["type"], "function_call_output");
-  assert_eq!(output["item"]["call_id"], "c1");
+  let output = wire.sent_item();
+  assert_eq!(output["type"], "function_call_output");
+  assert_eq!(output["call_id"], "c1");
   assert_eq!(wire.sent(), ["response.create"]);
   wire.words("b", "pass me the salt");
   wire.response("r2");
@@ -649,7 +1255,14 @@ async fn no_sound_of_an_earlier_turn_follows_newer_speech() {
   wire.response("r1");
   wire.speech_started("b");
   wire.voice(3);
-  assert_eq!(wire.seen(), [vec![ONSET, ONSET], admitted("How is web?", &[])].concat());
+  assert_eq!(
+    wire.seen(),
+    [ONSET, ONSET, ProviderEvent::UserSpeechStarted, heard("How is web?")]
+  );
+  wire.done("r1", "cancelled");
+  wire.speech_stopped("b");
+  wire.pass(SETTLE).await;
+  assert_eq!(wire.seen(), [ProviderEvent::TurnDone, IGNORED]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -659,6 +1272,7 @@ async fn an_interrupted_answer_stays_silent_until_the_next_reply() {
     text: "web finished".to_owned(),
     follow_up: true,
   });
+  assert_eq!(wire.sent(), ["conversation.item.create", "response.create"]);
   wire.response("r1");
   wire.voice(1);
   wire.speech_started("a");
@@ -699,7 +1313,22 @@ async fn a_reply_that_begins_while_someone_speaks_is_not_played_over_them() {
   wire.call("r1", "c1");
   assert_eq!(
     wire.seen(),
-    [vec![ONSET, ONSET], admitted("How is web?", &[called("c1")])].concat()
+    [
+      ONSET,
+      ONSET,
+      ProviderEvent::UserSpeechStarted,
+      heard("How is web?"),
+      called("c1")
+    ]
+  );
+  wire.done("r1", "completed");
+  wire.speech_stopped("b");
+  wire.words("b", "And the app?");
+  wire.response("r2");
+  wire.voice(2);
+  assert_eq!(
+    wire.seen(),
+    [vec![ProviderEvent::TurnDone], admitted("And the app?", &[audio(2)])].concat()
   );
 }
 

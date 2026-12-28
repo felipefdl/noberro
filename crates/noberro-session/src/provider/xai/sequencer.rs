@@ -2,10 +2,12 @@
 //! `response.create`, sent only when it is safe.
 //!
 //! Items wait while the connection is down. Function outputs go out as soon as it is ready. Messages and
-//! `response.create` wait for all outputs and for any response to finish. The server ignores text added during
-//! speech, so they also wait for its answer to the spoken turn or a short pause if it never answers.
+//! `response.create` wait for all outputs, for any response to finish, and for one already asked for to start. The
+//! server ignores text added during speech, so they also wait for its answer to the spoken turn or a short pause if it
+//! never answers. A response may answer only the latest item it finds, so tool results go first, then one message
+//! per response.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 use serde_json::{Value, json};
 
@@ -18,31 +20,36 @@ enum Speech {
   Settling,
 }
 
-/// Where items added by the app stand in relation to the server's response.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum Items {
+/// The item already in the conversation for which we still need an answer, not another copy of the item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Item {
+  Result,
+  Message,
+}
+
+#[derive(Debug, Default)]
+enum Response {
   #[default]
-  None,
-  /// We sent `response.create`, but its response has not started yet.
-  Requested,
-  /// The server can answer the items, possibly along with a spoken request.
-  InContext,
+  Idle,
+  /// Until the first word, sound or call, an interrupted answer can still owe an item.
+  Active(Option<Item>),
 }
 
 #[derive(Debug, Default)]
 pub struct Sequencer {
   ready: bool,
-  /// Function calls of the current turn still waiting for an output.
+  /// The session keeps running calls over a reconnect. Their outputs still take priority.
   pending_calls: HashSet<String>,
-  response_in_progress: bool,
-  /// Items were added that the model has not answered yet; sent as `response.create` once safe.
-  response_owed: bool,
-  items: Items,
+  /// A request in the socket queue or on the wire. An automatic response can start before it goes out.
+  requested: Option<Item>,
+  response: Response,
+  result_owed: bool,
+  message_owed: bool,
   speech: Speech,
   /// Items created while the connection was down, sent once the resumed session is ready.
   outbox: Vec<Value>,
   /// User text and app follow-ups, added only between responses. Survives reconnects.
-  queued: Vec<String>,
+  queued: VecDeque<String>,
 }
 
 impl Sequencer {
@@ -50,13 +57,34 @@ impl Sequencer {
     self.ready
   }
 
-  /// The connection ended: the turn state of that connection is gone, held work stays.
-  pub fn reset(&mut self) {
+  pub fn waiting_for_reply(&self) -> bool {
+    self.requested.is_some()
+      || !matches!(self.response, Response::Idle)
+      || !self.pending_calls.is_empty()
+      || self.result_owed
+      || self.message_owed
+      || !self.queued.is_empty()
+      || self.speech_pending()
+  }
+
+  pub const fn speaking(&self) -> bool {
+    matches!(self.speech, Speech::Speaking)
+  }
+
+  pub const fn speech_pending(&self) -> bool {
+    !matches!(self.speech, Speech::Idle)
+  }
+
+  /// Ask only for the missing confirmation on the resumed conversation. Never repeat an action or replay a
+  /// message that already went out. The session handles interrupted announcements.
+  pub const fn reset(&mut self) {
     self.ready = false;
-    self.pending_calls.clear();
-    self.response_in_progress = false;
+    self.result_owed |=
+      matches!(self.requested, Some(Item::Result)) || matches!(self.response, Response::Active(Some(Item::Result)));
+    self.message_owed = false;
+    self.requested = None;
+    self.response = Response::Idle;
     self.speech = Speech::Idle;
-    self.items = Items::None;
   }
 
   pub fn ready(&mut self) -> Vec<Value> {
@@ -65,7 +93,7 @@ impl Sequencer {
   }
 
   pub fn queue_message(&mut self, text: String) -> Vec<Value> {
-    self.queued.push(text);
+    self.queued.push_back(text);
     self.pump()
   }
 
@@ -91,40 +119,79 @@ impl Sequencer {
       self.outbox.push(item);
     }
     self.pending_calls.remove(call_id);
-    if answer && self.pending_calls.is_empty() {
-      self.response_owed = true;
-    }
+    self.result_owed |= answer;
     out.extend(self.pump());
     out
   }
 
-  /// A response started. Returns whether it is one this queue asked for, not the server's own answer to speech.
-  pub const fn response_created(&mut self) -> bool {
-    self.clear_settling();
-    self.response_in_progress = true;
-    // Items already added are in this response's context.
-    let ours = matches!(self.items, Items::Requested);
-    if ours || self.response_owed {
-      self.items = Items::InContext;
-    }
-    self.response_owed = false;
-    ours
+  /// The reply to speech began before the socket sent the app's items. It cannot cover them.
+  pub const fn automatic_response(&mut self) {
+    self.begin_response(None);
   }
 
-  /// The response in flight ended with nothing said or called; `to_speech` when it was the server's answer to
-  /// speech. The items it was to answer are owed again if speech is why: the model ignored that speech, or it cut the
-  /// response off. Returns whether they are. Call before [`Sequencer::response_done`].
-  pub const fn unanswered(&mut self, to_speech: bool) -> bool {
-    let again = !matches!(self.items, Items::None) && (to_speech || !matches!(self.speech, Speech::Idle));
-    if again {
-      self.response_owed = true;
+  /// Returns whether the response is ours, rather than the server's answer to speech. If speech ended since
+  /// the request went out, the server can answer the spoken turn and the item together.
+  pub const fn response_created(&mut self) -> bool {
+    if let Some(item) = self.requested.take() {
+      let ours = !matches!(self.speech, Speech::Settling);
+      self.begin_response(Some(item));
+      return ours;
     }
-    again
+    let item = self.take_owed();
+    self.begin_response(item);
+    false
+  }
+
+  const fn begin_response(&mut self, item: Option<Item>) {
+    self.clear_settling();
+    if let Response::Active(Some(previous)) = self.response {
+      self.owe(previous);
+    }
+    self.response = Response::Active(item);
+  }
+
+  pub const fn answered(&mut self) {
+    self.response = Response::Active(None);
+  }
+
+  const fn owe(&mut self, item: Item) {
+    match item {
+      Item::Result => self.result_owed = true,
+      Item::Message => self.message_owed = true,
+    }
+  }
+
+  const fn take_owed(&mut self) -> Option<Item> {
+    if self.result_owed {
+      self.result_owed = false;
+      Some(Item::Result)
+    } else if self.message_owed {
+      self.message_owed = false;
+      Some(Item::Message)
+    } else {
+      None
+    }
+  }
+
+  /// An empty reply to speech, or one that speech cut off, did not answer its items. A cancellation can arrive
+  /// after the newer speech has already settled.
+  pub const fn unanswered(&mut self, interrupted: bool) -> bool {
+    if let Response::Active(Some(item)) = self.response
+      && (interrupted || self.speech_pending())
+    {
+      self.owe(item);
+      return true;
+    }
+    false
   }
 
   pub fn response_done(&mut self) -> Vec<Value> {
-    self.response_in_progress = false;
-    self.items = Items::None;
+    self.response = Response::Idle;
+    self.pump()
+  }
+
+  pub fn refused(&mut self) -> Vec<Value> {
+    self.requested = None;
     self.pump()
   }
 
@@ -134,10 +201,6 @@ impl Sequencer {
 
   pub const fn speech_stopped(&mut self) {
     self.speech = Speech::Settling;
-    // A requested response starts well within an utterance. This one never did, so the next is the server's.
-    if matches!(self.items, Items::Requested) {
-      self.items = Items::InContext;
-    }
   }
 
   const fn clear_settling(&mut self) {
@@ -157,22 +220,26 @@ impl Sequencer {
       return Vec::new();
     }
     let mut out: Vec<Value> = self.outbox.drain(..).map(item_create).collect();
-    if self.response_in_progress || !self.pending_calls.is_empty() || !matches!(self.speech, Speech::Idle) {
+    if !matches!(self.response, Response::Idle)
+      || self.requested.is_some()
+      || !self.pending_calls.is_empty()
+      || self.speech_pending()
+    {
       return out;
     }
-    for text in self.queued.drain(..) {
+    self.requested = if let Some(item) = self.take_owed() {
+      Some(item)
+    } else {
+      let Some(text) = self.queued.pop_front() else {
+        return out;
+      };
       out.push(item_create(json!({
         "type": "message",
         "role": "user",
         "content": [{"type": "input_text", "text": text}],
       })));
-      self.response_owed = true;
-    }
-    if !self.response_owed {
-      return out;
-    }
-    self.response_owed = false;
-    self.items = Items::Requested;
+      Some(Item::Message)
+    };
     out.push(json!({"type": "response.create"}));
     out
   }
@@ -243,11 +310,84 @@ mod tests {
     );
     assert_eq!(
       kinds(&s.function_output("c2", "two")),
-      [
-        "conversation.item.create:function_call_output",
-        "conversation.item.create:message",
-        "response.create"
-      ]
+      ["conversation.item.create:function_call_output", "response.create"]
+    );
+    assert!(s.response_created());
+    assert_eq!(
+      kinds(&s.response_done()),
+      ["conversation.item.create:message", "response.create"]
+    );
+    assert!(s.response_created());
+    assert_eq!(kinds(&s.response_done()), NONE, "the message was sent once");
+  }
+
+  #[test]
+  fn text_waits_between_a_request_and_the_start_of_its_response() {
+    let mut s = ready();
+    s.function_called("c1");
+    assert_eq!(
+      kinds(&s.function_output("c1", "done")),
+      ["conversation.item.create:function_call_output", "response.create"]
+    );
+    assert_eq!(kinds(&s.queue_message("web finished".to_owned())), NONE);
+    assert!(s.response_created());
+    assert_eq!(kinds(&s.queue_message("tests finished".to_owned())), NONE);
+    let out = s.response_done();
+    assert_eq!(kinds(&out), ["conversation.item.create:message", "response.create"]);
+    assert_eq!(out[0]["item"]["content"][0]["text"], "web finished");
+    assert!(s.response_created());
+    let out = s.response_done();
+    assert_eq!(kinds(&out), ["conversation.item.create:message", "response.create"]);
+    assert_eq!(out[0]["item"]["content"][0]["text"], "tests finished");
+    assert!(s.response_created());
+    assert_eq!(kinds(&s.response_done()), NONE);
+  }
+
+  #[test]
+  fn text_waits_for_the_whole_chain_of_tool_calls() {
+    let mut s = ready();
+    s.response_created();
+    s.function_called("c1");
+    assert_eq!(kinds(&s.queue_message("web finished".to_owned())), NONE);
+    assert_eq!(
+      kinds(&s.function_output("c1", "one")),
+      ["conversation.item.create:function_call_output"]
+    );
+    assert_eq!(kinds(&s.response_done()), ["response.create"]);
+    assert!(s.response_created());
+    s.function_called("c2");
+    assert_eq!(kinds(&s.response_done()), NONE);
+    assert_eq!(
+      kinds(&s.function_output("c2", "two")),
+      ["conversation.item.create:function_call_output", "response.create"]
+    );
+    assert!(s.response_created());
+    assert_eq!(
+      kinds(&s.response_done()),
+      ["conversation.item.create:message", "response.create"]
+    );
+  }
+
+  #[test]
+  fn an_output_after_the_request_goes_out_at_once_and_gets_its_own_answer() {
+    let mut s = ready();
+    s.function_called("c1");
+    assert_eq!(kinds(&s.queue_message("web finished".to_owned())), NONE);
+    assert_eq!(
+      kinds(&s.function_output("c1", "one")),
+      ["conversation.item.create:function_call_output", "response.create"]
+    );
+    s.function_called("c2");
+    assert_eq!(
+      kinds(&s.function_output("c2", "two")),
+      ["conversation.item.create:function_call_output"]
+    );
+    assert!(s.response_created());
+    assert_eq!(kinds(&s.response_done()), ["response.create"]);
+    assert!(s.response_created());
+    assert_eq!(
+      kinds(&s.response_done()),
+      ["conversation.item.create:message", "response.create"]
     );
   }
 
@@ -345,11 +485,12 @@ mod tests {
     assert_eq!(kinds(&s.response_done()), NONE);
     assert_eq!(
       kinds(&s.function_output("c1", "done")),
-      [
-        "conversation.item.create:function_call_output",
-        "conversation.item.create:message",
-        "response.create"
-      ]
+      ["conversation.item.create:function_call_output", "response.create"]
+    );
+    assert!(s.response_created());
+    assert_eq!(
+      kinds(&s.response_done()),
+      ["conversation.item.create:message", "response.create"]
     );
   }
 
@@ -404,11 +545,12 @@ mod tests {
     assert_eq!(kinds(&s.queue_message("hello".to_owned())), NONE);
     assert_eq!(
       kinds(&s.ready()),
-      [
-        "conversation.item.create:function_call_output",
-        "conversation.item.create:message",
-        "response.create"
-      ]
+      ["conversation.item.create:function_call_output", "response.create"]
+    );
+    assert!(s.response_created());
+    assert_eq!(
+      kinds(&s.response_done()),
+      ["conversation.item.create:message", "response.create"]
     );
   }
 
@@ -438,5 +580,40 @@ mod tests {
     s.speech_stopped();
     assert!(!s.response_created());
     assert_eq!(kinds(&s.response_done()), NONE, "the answer covered it");
+  }
+
+  #[test]
+  fn text_waits_for_the_answer_that_speech_cut_off() {
+    let mut s = ready();
+    s.function_called("c1");
+    s.function_output("c1", "done");
+    assert!(s.response_created());
+    s.speech_started();
+    assert_eq!(kinds(&s.queue_message("web finished".to_owned())), NONE);
+    assert!(s.unanswered(false));
+    assert_eq!(kinds(&s.response_done()), NONE);
+    s.speech_stopped();
+    assert_eq!(kinds(&s.settled()), ["response.create"], "the tool result comes first");
+    assert!(s.response_created());
+    assert_eq!(
+      kinds(&s.response_done()),
+      ["conversation.item.create:message", "response.create"]
+    );
+  }
+
+  #[test]
+  fn a_pause_without_an_answer_does_not_authorize_overlapping_requests() {
+    let mut s = ready();
+    s.function_called("c1");
+    s.function_output("c1", "done");
+    s.speech_started();
+    assert_eq!(kinds(&s.queue_message("web finished".to_owned())), NONE);
+    s.speech_stopped();
+    assert_eq!(kinds(&s.settled()), NONE);
+    assert!(s.response_created());
+    assert_eq!(
+      kinds(&s.response_done()),
+      ["conversation.item.create:message", "response.create"]
+    );
   }
 }

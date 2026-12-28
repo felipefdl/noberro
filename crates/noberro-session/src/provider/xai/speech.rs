@@ -69,6 +69,8 @@ pub(super) struct Speech {
   unanswered: Vec<String>,
   /// Items left behind before their transcript came.
   overdue: Vec<String>,
+  /// A mute ended this item locally. Its server stop may arrive after the microphone opens on another one.
+  muted_item: Option<String>,
   response: Option<Response>,
   serial: u64,
 }
@@ -83,6 +85,7 @@ impl Speech {
     }
     self.set_aside(left);
     self.overdue.clear();
+    self.muted_item = None;
     self.response = None;
   }
 
@@ -117,7 +120,8 @@ impl Speech {
     }
     let mut left = Vec::new();
     for (index, mut utterance) in std::mem::take(&mut self.provisional).into_iter().enumerate() {
-      if index < covered || (utterance.stage != Stage::Settled && utterance.committed) {
+      let cut_by_mute = self.muted_item.is_some() && self.muted_item == utterance.item;
+      if index < covered || (!cut_by_mute && utterance.stage != Stage::Settled && utterance.committed) {
         utterance.stage = Stage::Ended;
         self.provisional.push(utterance);
       } else {
@@ -137,22 +141,32 @@ impl Speech {
     });
   }
 
-  pub(super) fn stopped(&mut self, item: Option<&str>, committed: bool) {
+  /// Returns false for a late end that cannot belong to the current speech.
+  pub(super) fn stopped(&mut self, item: Option<&str>, committed: bool, muted: bool) -> bool {
     let Some(utterance) = self.provisional.last_mut() else {
-      return;
+      // Speech can have been admitted before its stop.
+      return true;
     };
+    if item.is_some() && item == self.muted_item.as_deref() && item != utterance.item.as_deref() {
+      return false;
+    }
     if utterance.stage == Stage::Speaking {
       utterance.stage = Stage::Ended;
+      if muted {
+        self.muted_item.clone_from(&utterance.item);
+      }
     }
     if item.is_some() && utterance.item.as_deref() != item && !utterance.committed {
       utterance.item = item.map(str::to_owned);
     }
     utterance.committed |= committed;
+    true
   }
 
   pub(super) fn settled(&mut self) {
-    let covered = self.covered();
-    for utterance in self.provisional.iter_mut().skip(covered) {
+    // A cancellation may arrive after the pause. Keep the covered words for a late answer, but none of the
+    // preceding items is still live speech.
+    for utterance in &mut self.provisional {
       if utterance.stage == Stage::Ended {
         utterance.stage = Stage::Settled;
       }
@@ -197,10 +211,13 @@ impl Speech {
   }
 
   pub(super) fn is_current(&self, id: Option<&str>) -> bool {
-    match (self.response.as_ref().and_then(|response| response.id.as_deref()), id) {
-      (Some(current), Some(id)) => current == id,
-      _ => true,
-    }
+    self
+      .response
+      .as_ref()
+      .is_some_and(|response| match (response.id.as_deref(), id) {
+        (Some(current), Some(id)) => current == id,
+        _ => true,
+      })
   }
 
   /// Sound arriving now is older than the latest speech. Between responses it can only be a late tail.

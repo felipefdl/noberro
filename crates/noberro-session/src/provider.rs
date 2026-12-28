@@ -223,6 +223,14 @@ pub trait VoiceProvider: Send + Sync {
   fn connect(&self) -> mpsc::UnboundedReceiver<ProviderEvent>;
   /// Microphone audio; dropped while the connection is not ready.
   fn send_audio(&self, pcm: Pcm);
+  /// The device stops producing chunks while muted. Providers that depend on a final chunk to end speech
+  /// need this signal; those that supply their own silence do not.
+  fn set_muted(&self, _muted: bool) {}
+  /// Work still waiting for a reply on the wire, including the gap before the first output. Providers without
+  /// a separate response queue rely on the session's speech and tool events alone.
+  fn waiting_for_reply(&self) -> bool {
+    false
+  }
   /// A typed user turn.
   fn send_text(&self, text: String);
   /// App context (a late tool result, a catch-up, agent updates) the model should answer.
