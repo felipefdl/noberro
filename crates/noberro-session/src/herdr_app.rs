@@ -105,7 +105,8 @@ impl HerdrApp {
   }
 
   /// What is in front, read through `status` after the calls queued before it (so a peek this module opened is
-  /// closed by then when an `end` was queued).
+  /// closed by then when an `end` was queued): `None` when the window has no terminal in front. The sender is dropped
+  /// when no window answers, which says nothing about what is in front.
   pub fn in_front(&self) -> oneshot::Receiver<Option<String>> {
     let (tx, rx) = oneshot::channel();
     let _ = self.ops.send(Op::Front(tx));
@@ -282,7 +283,9 @@ impl Worker {
       Op::End => self.end().await,
       Op::Shown => self.close_peek().await,
       Op::Front(reply) => {
-        let _ = reply.send(self.cli.status().await.as_ref().and_then(front_agent));
+        if let Some(status) = self.cli.status().await {
+          let _ = reply.send(front_agent(&status));
+        }
       }
     }
   }

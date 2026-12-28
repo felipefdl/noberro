@@ -961,7 +961,7 @@ async fn the_known_names_add_the_agent_in_front_in_the_herdr_window() {
       .await
       .unwrap();
     assert!(
-      known.starts_with("Projects with agents now") && !known.contains("in front"),
+      known.starts_with("Projects with agents now") && known.contains(noberro_agents::Agents::UNKNOWN_FOCUS),
       "{not_an_agent} is no agent: {known}"
     );
   }

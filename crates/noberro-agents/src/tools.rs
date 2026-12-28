@@ -823,6 +823,11 @@ impl Agents {
     }
   }
 
+  /// The focus information to include alongside project names when Herdr identifies no agent.
+  pub const UNKNOWN_FOCUS: &'static str = "Herdr focus is unknown. The list above is activity, not a selection. \
+    If the person refers to \"this agent\" and neither a name nor the conversation identifies it, ask which one \
+    before doing anything, even if only one project is listed.";
+
   /// The projects that have agents now, most recently active first, and agent names that differ from their project,
   /// as a few lines for a session prompt; `None` when herdr-core cannot be reached.
   ///
@@ -879,6 +884,9 @@ impl Agents {
       let excerpt = screen.map(|screen| shape::screen_excerpt(&screen, overview::SCREEN_CHARS));
       text.push_str("\n\n");
       text.push_str(&in_front_paragraph(&Mention::of(agent), excerpt.as_deref()));
+    } else {
+      text.push_str("\n\n");
+      text.push_str(Self::UNKNOWN_FOCUS);
     }
     Some(text)
   }

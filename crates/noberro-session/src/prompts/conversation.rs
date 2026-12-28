@@ -157,7 +157,7 @@ fn opening(offered: Offered, reply: Reply) -> String {
       topic("Work with agents", &agent_work(offered, reply)),
       topic("Agent names", &names(offered, reply)),
       topic("Scheduled checks", scheduled_checks(offered)),
-      topic("Screen, clipboard and web", &other_tools(offered)),
+      topic("Other tools", &other_tools(offered)),
       topic("Outcomes", &OUTCOMES),
       topic("Around tool calls", &around_calls(offered, reply)),
       topic("Ending", ending(reply)),
@@ -169,6 +169,10 @@ fn opening(offered: Offered, reply: Reply) -> String {
     bullets(&objective)
   )
 }
+
+const SPOKEN_AGENT_TERMS: &str = "In talk about coding agents, Portuguese \"a gente\" may be \"agente\" and \
+\"header\" may be \"Herdr\". Go by the whole sentence: keep \"a gente\" meaning \"we\" and actual headers, such as \
+page or HTTP headers, as they are.";
 
 fn understanding(offered: Offered, reply: Reply) -> Vec<&'static str> {
   let mut rules = vec!["Decide what is asked before choosing a tool."];
@@ -189,6 +193,9 @@ fn understanding(offered: Offered, reply: Reply) -> Vec<&'static str> {
   ]);
   rules.push("When a request has no clear subject, take it from what is being discussed, or ask. Do not assume one.");
   if offered.check_agents {
+    if reply != Reply::Written {
+      rules.push(SPOKEN_AGENT_TERMS);
+    }
     rules.extend([
       "An agent the person names now, by project, alias, session title, program or handle, is the target, whatever is \
        in front or was discussed before.",
@@ -199,13 +206,22 @@ fn understanding(offered: Offered, reply: Reply) -> Vec<&'static str> {
   }
   if offered.can_read_front() {
     rules.extend([
-      "\"This agent\" or \"this project\" without a name means the one in front in the Herdr window, even if it was \
-       already in front when the conversation opened, unless what was just said makes another one clear.",
-      "The agent in front is only a hint for those words. A change of focus alone never moves a request to another \
-       agent and is never a reason to ask.",
+      "\"This agent\", \"this project\" and the agent the person asks if you can see mean the one marked in front \
+       in the latest Herdr context, unless a name or a clear follow-up identifies another. This includes the agent \
+       already in front when the conversation opened.",
+      "For a request to that agent, use its marked handle directly. If nothing marks an agent in front and no name \
+       or follow-up identifies it, ask which agent before calling any tool. Even a single listed project is not \
+       evidence of focus. Never try an action to find out who would get it.",
+      "A change of focus alone never moves a request to another agent and is never a reason to ask.",
     ]);
   }
   if offered.check_agents {
+    rules.push(
+      "Answer which agent is in focus from Herdr's latest focus report alone, without calling a tool. Give its \
+       project. Never use check_agents with latest for this: activity is not focus. If the person says they switched \
+       but the report still names the same agent, say what Herdr still reports. If unknown, say so. Neither case \
+       calls for looking at the screen.",
+    );
     rules.push("Never call check_agents only because a request is unclear.");
   }
   rules.extend([
@@ -269,11 +285,13 @@ fn agent_work(offered: Offered, reply: Reply) -> Vec<&'static str> {
   }
   if offered.check_agents {
     rules.extend([
-      "How the agents are doing now, what one said, and briefings come from check_agents.",
-      "When an update or a note from the app in this conversation already holds what an agent said or proposed, answer \
-       a clear question about it from there. Check first when they ask for its current state, or when the answer is \
-       missing or may have changed.",
+      "For current agent status and briefings, use check_agents.",
+      "Answer questions about an agent's work from what it said in the conversation, updates or app notes. Check \
+       when the answer is missing or may have changed.",
     ]);
+  }
+  if offered.read_agent {
+    rules.push("For more detail about one agent's work, use read_agent to read its terminal text.");
   }
   if offered.show_agent {
     rules.push(
@@ -304,13 +322,13 @@ fn names(offered: Offered, reply: Reply) -> Vec<&'static str> {
   };
   if reply != Reply::Written {
     rules.push(
-      "For an existing agent, use the projects listed under the agent tools. When one is clearly the nearest in sound \
-       or spelling, use it without asking.",
+      "When the person gives a name, compare it with the listed projects. Use a clear match in sound or spelling \
+       without asking. \"This agent\" is not a name.",
     );
   }
   rules.extend([
     "When the conversation, the agent data or a result shows which agent they mean, pass its handle alone, such as t7: \
-     it tells apart the agents of one project. Otherwise pass the name.",
+     it tells apart the agents of one project. Otherwise pass the name the person gave.",
     "The tools match a name and say which one they used. Never ask the person for an exact name or a handle.",
     "When no agent matches, the tool lists projects with agents: use the only plausible one, else ask the person which \
      one, naming two or three. Never search other terminals for it.",
@@ -342,17 +360,16 @@ fn other_tools(offered: Offered) -> Vec<&'static str> {
   let mut rules = Vec::new();
   if offered.look_at_screen {
     rules.extend([
-      "Use look_at_screen only when the person asks in this conversation about their screen, a window, or something \
-       they point at there.",
-      "Any other request is never about the screen, even when it points at something without naming it: it is about \
-       what was just discussed, or about an agent. \"This agent\" and \"this project\" never ask for the screen.",
+      "Use look_at_screen only when the person clearly asks you to inspect their screen, a window's contents or \
+       what their pointer is on.",
+      "Asking which agent you see or what it is doing is not a request to look at the screen. Never use a screen \
+       capture to fill in missing agent information or resolve an unclear reference.",
     ]);
   }
   if offered.show_screen_to_agent {
     rules.push(
-      "Use show_screen_to_agent only when the person asks in this conversation to show an agent their screen or a \
-       place they point at on it. A request to look, to send text, or for \"this agent\" is not a request to share \
-       the screen.",
+      "Use show_screen_to_agent only on a direct request to share a picture of the screen or the spot the person \
+       points at with an agent. Asking you to look or send text is not permission to share. If in doubt, ask.",
     );
   }
   if offered.copy_to_clipboard {
@@ -387,8 +404,7 @@ const OUTCOMES: [&str; 8] = [
 fn around_calls(offered: Offered, reply: Reply) -> Vec<&'static str> {
   match (offered.hands_over(), reply) {
     (true, Reply::Voice) => vec![
-      "When a request hands something to an agent (a new task, a message, a correction, a picture of the screen), call \
-       the tool first, without a word before it.",
+      "When a request hands something to an agent, call the tool first, without a word before it.",
       "Once its result arrives, say one time, in a few words, which agent got it, by its project, so the person hears \
        at once when it went to the wrong one.",
       "Do not repeat what you sent, and do not say what the agent will do with it.",
@@ -645,8 +661,10 @@ fn delegate_when(offered: Offered) -> String {
   if offered.check_agents {
     when.push_str(
       "- The person asks about their coding agents or how their work is doing, or asks for any of the coding agent \
-       actions listed above.\n",
+       actions listed above. ",
     );
+    when.push_str(SPOKEN_AGENT_TERMS);
+    when.push('\n');
   } else if offered.send_message
     || offered.correct_message
     || offered.interrupt_agent
@@ -657,11 +675,23 @@ fn delegate_when(offered: Offered) -> String {
   }
   if offered.can_read_front() {
     when.push_str(
-      "- The person says \"this agent\" or \"this project\" without a name: unless what was just said makes another \
-       one clear, they mean the one in front in their Herdr window, which only the backend knows. Delegate those \
-       words as said, without asking first.\n\
+      "- The person says \"this agent\", \"this project\" or asks which agent you see. Keep a clear prior subject. \
+       Otherwise pass the reference as said without asking first. The backend can use the agent marked in front \
+       in Herdr or ask which one if none is marked. Never supply a name the person did not give.\n\
        - A new request for an existing agent names none and does not clearly follow up on the one under discussion: \
        delegate it and say that no agent was named, so the backend can settle which one.\n",
+    );
+  }
+  if offered.look_at_screen {
+    when.push_str(
+      "- The person clearly asks to inspect their screen, a window's contents or what their pointer is on. Never \
+       turn a question about an agent you see, its work or an unclear subject into a request to look at the screen.\n",
+    );
+  }
+  if offered.show_screen_to_agent {
+    when.push_str(
+      "- The person directly asks to share a screen image with an agent. A request to look or send text is not \
+       permission to share. If in doubt, ask.\n",
     );
   }
   if offered.correct_message {
@@ -990,6 +1020,8 @@ mod tests {
           (CANCEL_TIMER, offered.timers),
           ("correct_message", offered.correct_message),
           ("look_at_screen", offered.look_at_screen),
+          ("show_screen_to_agent", offered.show_screen_to_agent),
+          ("read_agent", offered.read_agent),
         ] {
           assert_eq!(text.contains(name), available, "{name} in {reader} with {offered:?}");
         }

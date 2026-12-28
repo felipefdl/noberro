@@ -128,6 +128,186 @@ async fn a_connection_lost_during_speech_leaves_the_next_request_free_to_act() {
   assert!(output(&voice, "fresh").starts_with("on"));
 }
 
+// MARK: Updates
+
+#[tokio::test(start_paused = true)]
+async fn an_update_waits_from_the_onset_to_a_pause_after_the_speech_and_is_told_once() {
+  let ignored: &[ProviderEvent] = &[ProviderEvent::SpeechIgnored];
+  let accepted: &[ProviderEvent] = &[ProviderEvent::UserSpeechStarted, ProviderEvent::UserSpeechStopped];
+  // With `overlap`, an earlier utterance is accepted while newer speech goes on.
+  for (overlap, end) in [(false, ignored), (false, accepted), (true, ignored), (true, accepted)] {
+    let case = format!("overlap: {overlap}, end: {end:?}");
+    let mut h = watching(base_config()).await;
+    let voice = h.talk().await;
+    voice.emit(ProviderEvent::SpeechOnset);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    h.updates.send(vec!["web: Ada finished.".to_owned()]).unwrap();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    if overlap {
+      voice.emit(ProviderEvent::SpeechOnset);
+      voice.emit(ProviderEvent::UserSpeechStarted);
+      call(&voice, "during", LIGHTS, &json!({}));
+      settle().await;
+      assert!(output(&voice, "during").starts_with("on"), "calls do not wait; {case}");
+      tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+    assert_eq!(follow_ups(&voice), Vec::<String>::new(), "still speaking; {case}");
+
+    for event in end {
+      voice.emit(event.clone());
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(follow_ups(&voice), Vec::<String>::new(), "no pause yet; {case}");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let told = follow_ups(&voice);
+    assert_eq!(told.len(), 1, "{case}");
+    assert!(told[0].contains("- web: Ada finished."), "{case}");
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    assert_eq!(follow_ups(&voice).len(), 1, "told once; {case}");
+    h.session.shutdown().await;
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_update_waits_for_a_pause_after_a_connection_lost_during_unaccepted_speech() {
+  let mut h = watching(base_config()).await;
+  let voice = h.talk().await;
+  voice.emit(ProviderEvent::SpeechOnset);
+  h.updates.send(vec!["web: Ada finished.".to_owned()]).unwrap();
+  tokio::time::sleep(Duration::from_secs(10)).await;
+  let lost = Instant::now();
+  voice.emit(ProviderEvent::Closed(None));
+  reconnected(&mut h).await;
+  tokio::time::sleep_until(lost + Duration::from_secs(5)).await;
+  assert_eq!(follow_ups(&voice), Vec::<String>::new());
+  tokio::time::sleep_until(lost + Duration::from_secs(7)).await;
+  assert_eq!(follow_ups(&voice).len(), 1, "the lost speech holds nothing back");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_deferred_result_has_its_own_answer_before_watch_in_either_arrival_order() {
+  for update_at in [6500, 7500] {
+    let mut h = harness(Options {
+      tools: vec![FakeTool {
+        name: "build_status",
+        delay: Duration::from_secs(7),
+        output: "The build passed.",
+      }],
+      ..Options::default()
+    });
+    h.session.set_watch(true).await;
+    h.phase(Phase::Watching).await;
+    let voice = h.talk().await;
+    user_asks(&voice, "Did the build pass?");
+    call(&voice, "build", "build_status", &json!({}));
+    voice.emit(ProviderEvent::TurnDone);
+    settle().await;
+    // The deferred acknowledgement is waiting for a reply as the result and news arrive.
+    voice.waiting_for_reply.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(update_at)).await;
+    assert_eq!(output(&voice, "build"), DEFERRED_OUTPUT);
+    h.updates.send(vec!["api: Deployment paused.".to_owned()]).unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let sent = follow_ups(&voice);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains("The build passed."));
+    assert!(!sent[0].contains("Deployment paused."));
+
+    assistant_says(&voice, "Your build passed.");
+    settle().await;
+    voice.waiting_for_reply.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(follow_ups(&voice), sent);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let told = follow_ups(&voice);
+    assert_eq!(told.len(), 2);
+    assert!(told[1].contains("Deployment paused."));
+    h.session.shutdown().await;
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_update_waits_for_the_tool_confirmation_and_six_seconds_after_playback() {
+  let (device, mic) = audio();
+  device.hear(0);
+  let mut h = harness(Options {
+    audio: Some((device.clone(), mic)),
+    ..Options::default()
+  });
+  h.session.set_watch(true).await;
+  h.phase(Phase::Watching).await;
+  let voice = h.talk().await;
+  user_asks(&voice, "Turn on the lights.");
+  call(&voice, "lights", LIGHTS, &json!({}));
+  voice.emit(ProviderEvent::TurnDone);
+  settle().await;
+  assert!(output(&voice, "lights").starts_with("on"));
+  voice.waiting_for_reply.store(true, Ordering::SeqCst);
+  h.updates.send(vec!["web: Build finished.".to_owned()]).unwrap();
+  tokio::time::sleep(Duration::from_secs(8)).await;
+  assert!(follow_ups(&voice).is_empty(), "the confirmation has not started");
+
+  voice.emit(ProviderEvent::AssistantDelta("The lights are on.".to_owned()));
+  voice.emit(ProviderEvent::Audio(second(START)));
+  voice.emit(ProviderEvent::TurnDone);
+  settle().await;
+  voice.waiting_for_reply.store(false, Ordering::SeqCst);
+  tokio::time::sleep(Duration::from_secs(7)).await;
+  assert!(follow_ups(&voice).is_empty(), "audio is still queued");
+  device.hear_all();
+  tokio::time::sleep(Duration::from_secs(5)).await;
+  assert!(
+    follow_ups(&voice).is_empty(),
+    "the pause starts at the last audible word"
+  );
+  tokio::time::sleep(Duration::from_secs(2)).await;
+  let told = follow_ups(&voice);
+  assert_eq!(told.len(), 1);
+  assert!(told[0].contains("Build finished."));
+}
+
+#[tokio::test(start_paused = true)]
+async fn unmuting_before_rest_does_not_revive_an_unfinished_utterance() {
+  let mut h = watching(base_config()).await;
+  let voice = h.talk().await;
+  voice.emit(ProviderEvent::SpeechOnset);
+  settle().await;
+  h.session.set_muted(true).await;
+  tokio::time::sleep(Duration::from_secs(1)).await;
+  h.session.set_muted(false).await;
+  h.updates.send(vec!["web: Build finished.".to_owned()]).unwrap();
+  tokio::time::sleep(Duration::from_secs(4)).await;
+  assert_eq!(follow_ups(&voice), Vec::<String>::new());
+  tokio::time::sleep(Duration::from_secs(2)).await;
+  assert_eq!(follow_ups(&voice).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn speech_cut_off_by_a_mute_holds_back_neither_updates_nor_the_rest() {
+  let mut h = watching(base_config()).await;
+  let voice = h.talk().await;
+  voice.emit(ProviderEvent::SpeechOnset);
+  h.updates.send(vec!["web: Ada finished.".to_owned()]).unwrap();
+  tokio::time::sleep(Duration::from_secs(10)).await;
+  h.session.set_muted(true).await;
+  tokio::time::sleep(Duration::from_secs(5)).await;
+  assert_eq!(follow_ups(&voice), Vec::<String>::new());
+  tokio::time::sleep(Duration::from_secs(2)).await;
+  assert_eq!(follow_ups(&voice).len(), 1);
+  assistant_says(&voice, "Ada finished.");
+  tokio::time::sleep(Duration::from_secs(30)).await;
+  assert!(rested(&voice));
+
+  // The speech went with that connection: open again, the microphone does not bring it back.
+  h.session.set_muted(false).await;
+  h.session.send_text("How is api?".to_owned()).await;
+  settle().await;
+  assistant_says(&voice, "It is fine.");
+  h.updates.send(vec!["api: Ben is blocked.".to_owned()]).unwrap();
+  tokio::time::sleep(Duration::from_secs(10)).await;
+  assert_eq!(follow_ups(&voice).len(), 2);
+}
+
 // MARK: Playback
 
 /// First samples that tell chunks apart: the answer being played, the start of a new answer, and the rest of it.

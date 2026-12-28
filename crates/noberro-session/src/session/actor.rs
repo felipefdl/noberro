@@ -189,8 +189,12 @@ enum Internal {
 
 /// A step of the check of the agent in front.
 enum FrontStep {
-  /// A baseline is already in the prompt or is the agent the model just started.
-  Read { front: Option<String>, baseline: bool },
+  /// What the window answered (`Err` when it did not, which says nothing about what is in front). A baseline is
+  /// already in the prompt or is the agent the model just started.
+  Read {
+    front: Result<Option<String>, oneshot::error::RecvError>,
+    baseline: bool,
+  },
   /// The agent in front resolved, or `None` when it took longer than [`FRONT_RESOLVE_WAIT`].
   Resolved {
     handle: String,
@@ -355,7 +359,7 @@ struct Turns {
   finish: Option<Task>,
   /// Ends the conversation if `end_conversation`'s turn never finishes.
   end_fallback: Option<Task>,
-  /// The provider has admitted an utterance and its end has not arrived.
+  /// Speech was detected or an utterance admitted, and it has not ended, been ignored or been cut off by mute.
   user_speaking: bool,
   /// Speech detection stopped the playback, and nothing has played since.
   output_cut: bool,
@@ -367,6 +371,8 @@ struct Turns {
   front_told: Option<String>,
   /// Only a change the person made warrants a note to the model.
   front_moved: bool,
+  /// Speech was detected and is neither accepted nor ignored yet; whether the model was told of a move since then.
+  onset_moved: Option<bool>,
   /// The check of the agent in front in flight (reading it, then resolving it), if any.
   front_check: Option<Task>,
   /// A new request arrived during an earlier read. Refresh the hint when that read finishes.
@@ -629,6 +635,13 @@ impl Actor {
       Command::Muted(muted) => {
         if self.muted != muted {
           self.emit(SessionEvent::Muted(muted));
+          if muted && std::mem::take(&mut self.turns.user_speaking) {
+            // Without more audio the provider may never report the end of this speech.
+            self.last_speech = Instant::now();
+          }
+          if let Some(provider) = &self.provider {
+            provider.set_muted(muted);
+          }
         }
         self.muted = muted;
         if !muted && self.turns.speaking_alone {
@@ -890,29 +903,21 @@ impl Actor {
       self.speech_tick = None;
       return;
     };
-    let Some(line) = self.speech.line else {
+    if let Some(line) = self.speech.line {
+      self.report_spoken(line, playback.played);
+    } else if !self.speech.has_audio() {
       return;
-    };
-    let chars = self.speech.revealed(playback.played);
-    if self.speech.shown != Some(chars) {
-      self.speech.shown = Some(chars);
-      self.emit(SessionEvent::Spoken { line, chars });
-      self.advance_showing(line, chars);
-    }
-    if self.speech_logged.is_none_or(|at| at.elapsed() >= SPEECH_LOG_EVERY) {
-      self.speech_logged = Some(Instant::now());
-      let (heard_ms, audio_ms) = self.speech.timing_ms(playback.played);
-      tracing::debug!(
-        heard_ms,
-        audio_ms,
-        chars,
-        of = self.speech.text.chars().count(),
-        "spoken position"
-      );
     }
     if self.speech.finished(playback.played) {
-      self.speech_tick = None;
-      if self.showing.as_ref().is_some_and(|showing| showing.line == line) {
+      // The provider can finish well before the device plays the last word, even without a transcript.
+      if self.speech_tick.take().is_some() && self.speech.has_audio() {
+        self.last_speech = Instant::now();
+      }
+      if self
+        .showing
+        .as_ref()
+        .is_some_and(|showing| Some(showing.line) == self.speech.line)
+      {
         self.end_showing();
       }
       return;
@@ -928,6 +933,26 @@ impl Actor {
           }
         }
       }));
+    }
+  }
+
+  fn report_spoken(&mut self, line: u64, played: u64) {
+    let chars = self.speech.revealed(played);
+    if self.speech.shown != Some(chars) {
+      self.speech.shown = Some(chars);
+      self.emit(SessionEvent::Spoken { line, chars });
+      self.advance_showing(line, chars);
+    }
+    if self.speech_logged.is_none_or(|at| at.elapsed() >= SPEECH_LOG_EVERY) {
+      self.speech_logged = Some(Instant::now());
+      let (heard_ms, audio_ms) = self.speech.timing_ms(played);
+      tracing::debug!(
+        heard_ms,
+        audio_ms,
+        chars,
+        of = self.speech.text.chars().count(),
+        "spoken position"
+      );
     }
   }
 
@@ -1883,7 +1908,7 @@ impl Actor {
     let generation = self.generation;
     let internal = self.internal.clone();
     self.turns.front_check = Some(Task::spawn(async move {
-      let front = reading.await.ok().flatten();
+      let front = reading.await;
       let _ = internal.send(Internal::Front {
         generation,
         step: FrontStep::Read { front, baseline },
@@ -1896,10 +1921,7 @@ impl Actor {
     if generation != self.generation {
       return;
     }
-    if self.herdr.is_none()
-      || (self.provider.is_some() && !self.turns.offered.can_read_front())
-      || (self.turns.front_again && !matches!(&step, FrontStep::Read { baseline: true, .. }))
-    {
+    if self.herdr.is_none() || (self.provider.is_some() && !self.turns.offered.can_read_front()) {
       self.front_checked();
       return;
     }
@@ -1910,12 +1932,11 @@ impl Actor {
   }
 
   /// A change of focus is context for the model. Neither the request nor its tools wait for it.
-  fn in_front(&mut self, front: Option<String>, baseline: bool) {
+  fn in_front(&mut self, front: Result<Option<String>, oneshot::error::RecvError>, baseline: bool) {
     tracing::debug!(?front, baseline, "read the agent in front");
-    if let Some(handle) = front {
-      if baseline {
-        self.turns.front_told = Some(handle);
-      } else if self.turns.front_told.as_ref() != Some(&handle) {
+    match front {
+      Ok(Some(handle)) if baseline => self.turns.front_told = Some(handle),
+      Ok(Some(handle)) if self.turns.front_told.as_ref() != Some(&handle) => {
         let registry = self.registry.clone();
         let internal = self.internal.clone();
         let generation = self.generation;
@@ -1931,6 +1952,8 @@ impl Actor {
         }));
         return;
       }
+      Ok(None) if !baseline => self.front_lost(),
+      _ => {}
     }
     self.front_checked();
   }
@@ -1938,20 +1961,11 @@ impl Actor {
   /// Tell the model about an agent, not a shell. The same shell can start an agent later.
   fn front_resolved(&mut self, handle: String, result: Option<Result<Mention, String>>) {
     match result {
-      Some(Ok(terminal)) if terminal.state.is_empty() => self.turns.front_told = None,
+      Some(Ok(terminal)) if terminal.state.is_empty() => self.front_lost(),
       Some(Ok(agent)) => {
-        if self.turns.front_told.as_ref() != Some(&handle)
-          && let Some(provider) = &self.provider
-        {
-          tracing::info!("told the model the person put another agent in front");
+        if self.turns.front_told.as_ref() != Some(&handle) {
           tracing::debug!(handle, label = agent.label, "the agent in front changed");
-          let note = prompts::in_front_note(&agent);
-          if self.chat.is_none() {
-            self.turns.meter.note(&note);
-          }
-          provider.send_context(note);
-          self.turns.front_told = Some(handle);
-          self.turns.front_moved = true;
+          self.tell_front(Some(handle), prompts::in_front_note(&agent));
         }
       }
       Some(Err(error)) => {
@@ -1963,6 +1977,29 @@ impl Actor {
       ),
     }
     self.front_checked();
+  }
+
+  /// No agent is in front any more. Clearing the last note is not enough: the prompt can name an even older agent.
+  fn front_lost(&mut self) {
+    if self.turns.front_told.is_some() {
+      self.tell_front(None, prompts::NO_FOCUS_NOTE.to_owned());
+    }
+  }
+
+  fn tell_front(&mut self, front: Option<String>, note: String) {
+    let Some(provider) = &self.provider else {
+      return;
+    };
+    tracing::info!(agent = front.is_some(), "told the model what is in front changed");
+    if self.chat.is_none() {
+      self.turns.meter.note(&note);
+    }
+    provider.send_context(note);
+    self.turns.front_told = front;
+    self.turns.front_moved = true;
+    if let Some(moved) = &mut self.turns.onset_moved {
+      *moved = true;
+    }
   }
 
   fn front_checked(&mut self) {
@@ -2218,11 +2255,17 @@ impl Actor {
       self.schedule_updates();
       return;
     }
-    let playing = self
-      .audio
-      .as_ref()
-      .is_some_and(|audio| audio.device.levels().output > QUIET_LEVEL);
-    if self.turns.user_speaking || self.turns.assistant_turn_open || self.has_foreground_tools() || playing {
+    // Keep the news here, not in a provider queue: the answer it waits for starts a fresh pause.
+    if self.turns.user_speaking
+      || self.reconnect.is_some()
+      || self.turns.handshake.is_some()
+      || self.turns.assistant_turn_open
+      || self.has_foreground_tools()
+      || self.work.working
+      || self.waiting_for_reply()
+      || self.playing()
+      || self.speech_tick.is_some() && self.speech.over()
+    {
       let generation = self.generation;
       let internal = self.internal.clone();
       self.turns.update_timer = Some(Task::spawn(async move {
@@ -2656,10 +2699,14 @@ impl Actor {
   /// assistant was saying on its own is over too if the connection `was_ready` to say it; before that the provider
   /// still holds the request and sends it on the next connection.
   fn drop_turn(&mut self, was_ready: bool) {
-    self.turns.user_speaking = false;
+    if std::mem::take(&mut self.turns.user_speaking) {
+      // They were speaking until now, however long ago it began.
+      self.last_speech = Instant::now();
+    }
     self.turns.assistant_turn_open = false;
     self.turns.awaited_line = None;
     self.turns.front_again = false;
+    self.turns.onset_moved = None;
     self.work = BackendWork::default();
     if was_ready {
       self.turns.speaking_alone = false;
@@ -2781,6 +2828,13 @@ impl Actor {
     }));
   }
 
+  fn waiting_for_reply(&self) -> bool {
+    self
+      .provider
+      .as_ref()
+      .is_some_and(|provider| provider.waiting_for_reply())
+  }
+
   /// Something is under way or still to come: the conversation is not quiet.
   fn busy(&self) -> bool {
     self.chat.is_some() || self.has_announced() || self.turn_in_progress()
@@ -2791,6 +2845,7 @@ impl Actor {
     self.phase() != Phase::Listening
       || self.reconnect.is_some()
       || turns.user_speaking
+      || self.waiting_for_reply()
       || turns.assistant_turn_open
       || turns.speaking_alone
       || turns.ending
@@ -3384,11 +3439,20 @@ impl Actor {
     tracing::debug!(playing = self.playing(), "speech detected: playback is flushed");
     self.flush_playback();
     self.turns.output_cut = true;
+    self.turns.user_speaking = !self.muted;
     self.set_phase(Phase::Listening);
+    if !self.muted {
+      // The provider can accept the speech only as its words end, too late for the answer to know what is in front.
+      self.turns.onset_moved = self.turns.onset_moved.or(Some(false));
+      self.check_front(false);
+    }
   }
 
   fn ignored_speech(&mut self) {
     self.turns.output_cut = false;
+    self.turns.user_speaking = false;
+    self.turns.onset_moved = None;
+    self.last_speech = Instant::now();
     self.set_phase(if self.has_foreground_tools() || self.work.working {
       Phase::Thinking
     } else {
@@ -3401,7 +3465,7 @@ impl Actor {
   fn accepted_speech(&mut self) {
     self.new_turn();
     self.join_in();
-    self.turns.user_speaking = true;
+    self.turns.user_speaking = !self.muted;
     self.last_speech = Instant::now();
     if !std::mem::take(&mut self.turns.output_cut) {
       self.flush_playback();
@@ -3409,7 +3473,8 @@ impl Actor {
     }
     // An interruption can start the next turn before the previous TurnDone.
     self.turns.assistant_turn_open = false;
-    self.turns.front_moved = false;
+    // A move told since the speech was detected belongs to this request.
+    self.turns.front_moved = self.turns.onset_moved.take() == Some(true);
     self.check_front(false);
     self.close_open_line();
     let line = self.new_line();
@@ -3432,6 +3497,9 @@ impl Actor {
     }
     match event {
       ProviderEvent::Ready => {
+        if let Some(provider) = &self.provider {
+          provider.set_muted(self.muted);
+        }
         self.turns.meter.up();
         self.reconnected();
         if self.turns.connected_voice.is_some() {

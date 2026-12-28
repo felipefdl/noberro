@@ -281,13 +281,14 @@ async fn a_session_opens_knowing_the_agent_in_front_in_the_herdr_window() {
 }
 
 #[tokio::test]
-async fn without_a_window_or_with_no_agent_in_front_the_session_gets_only_the_known_names() {
+async fn a_closed_window_or_an_unknown_terminal_leaves_the_focus_unknown() {
   let unknown = FakeWindow::new("t99");
   let closed = FakeWindow::new("t1");
   closed.close();
   for window in [unknown, closed] {
     let guidance = guidance(&window).await;
     assert!(guidance.contains("Projects with agents now"), "{guidance}");
-    assert!(!guidance.contains("in front"), "{guidance}");
+    assert!(guidance.contains(noberro_agents::Agents::UNKNOWN_FOCUS), "{guidance}");
+    assert!(!guidance.contains("[handle t1]"), "{guidance}");
   }
 }

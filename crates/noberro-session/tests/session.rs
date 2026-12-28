@@ -71,6 +71,7 @@ struct FakeProvider {
   audio: Mutex<Vec<(bool, i16)>>,
   /// A connection is open: connected and not dropped since.
   connected: AtomicBool,
+  waiting_for_reply: AtomicBool,
 }
 
 impl FakeProvider {
@@ -105,6 +106,10 @@ impl FakeProvider {
 }
 
 impl VoiceProvider for FakeProvider {
+  fn waiting_for_reply(&self) -> bool {
+    self.waiting_for_reply.load(Ordering::SeqCst)
+  }
+
   fn connect(&self) -> mpsc::UnboundedReceiver<ProviderEvent> {
     let (events, receiver) = mpsc::unbounded_channel();
     match self.mode.load(Ordering::SeqCst) {
@@ -334,6 +339,7 @@ impl FakeProviders {
       connects: Mutex::new(Vec::new()),
       audio: Mutex::new(Vec::new()),
       connected: AtomicBool::new(false),
+      waiting_for_reply: AtomicBool::new(false),
     })
   }
 }
@@ -5101,14 +5107,112 @@ mod herdr_window {
   }
 
   #[tokio::test]
-  async fn a_terminal_in_front_that_is_no_agent_draws_no_note_and_the_text_arrives() {
+  async fn a_terminal_in_front_that_is_no_agent_withdraws_the_focus_and_the_text_arrives() {
     let window = FakeWindow::new();
     let (h, _device, provider) = opened_with_web_in_front(&window, false).await;
     window.front("t-scratch");
     h.session.send_text("Anything new?".to_owned()).await;
     eventually("the typed text", || !texts(&provider).is_empty()).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    eventually("the withdrawal", || !contexts(&provider).is_empty()).await;
     assert_eq!(texts(&provider), ["Anything new?"]);
+    let told = contexts(&provider);
+    assert!(told.len() == 1 && told[0].contains(FOCUS_WITHDRAWN), "{told:?}");
+  }
+
+  /// What the note that withdraws the agent in front says.
+  const FOCUS_WITHDRAWN: &str = "no longer identifies a focused agent";
+
+  #[tokio::test]
+  async fn the_model_knows_of_a_move_before_the_speech_is_accepted() {
+    let window = FakeWindow::new();
+    let (mut h, _device, provider) = opened_with_web_in_front(&window, false).await;
+    window.front("t-api");
+    provider.emit(ProviderEvent::SpeechOnset);
+    eventually("a note before the speech is accepted", || {
+      !contexts(&provider).is_empty()
+    })
+    .await;
+    let told = contexts(&provider);
+    assert!(told.len() == 1 && told[0].contains("the omp agent in api"), "{told:?}");
+
+    speak(&window, &provider).await;
+    assert_eq!(contexts(&provider).len(), 1, "accepting the speech repeats nothing");
+    provider.emit(ProviderEvent::Closed(None));
+    reconnected(&mut h).await;
+    eventually("the prompt again", || provider.sent().contains(&Sent::Tools)).await;
+    assert!(
+      !provider.sent().contains(&Sent::ContextCleared),
+      "the person moved in this very turn"
+    );
+  }
+
+  #[tokio::test]
+  async fn a_move_during_the_speech_is_told_when_it_is_accepted() {
+    let window = FakeWindow::new();
+    let (_h, _device, provider) = opened_with_web_in_front(&window, false).await;
+    let before = window.statuses();
+    provider.emit(ProviderEvent::SpeechOnset);
+    window.wait_status(before).await;
+    assert_eq!(contexts(&provider), Vec::<String>::new(), "nobody moved yet");
+    window.front("t-api");
+    speak(&window, &provider).await;
+    eventually("a note", || !contexts(&provider).is_empty()).await;
+    let told = contexts(&provider);
+    assert!(told.len() == 1 && told[0].contains("the omp agent in api"), "{told:?}");
+  }
+
+  #[tokio::test]
+  async fn losing_the_agent_in_front_withdraws_it_once_and_returning_to_it_is_told() {
+    for (case, front) in [("no active agent", ""), ("plain shell", "t-scratch")] {
+      let window = FakeWindow::new();
+      let (h, _device, provider) = opened_with_web_in_front(&window, false).await;
+      window.front(front);
+      speak(&window, &provider).await;
+      eventually("the withdrawal", || !contexts(&provider).is_empty()).await;
+      speak(&window, &provider).await;
+      let told = contexts(&provider);
+      assert!(
+        told.len() == 1 && told[0].contains(FOCUS_WITHDRAWN),
+        "{case}: withdrawn once: {told:?}"
+      );
+
+      window.front("t-web");
+      speak(&window, &provider).await;
+      eventually("the agent again", || contexts(&provider).len() > 1).await;
+      let told = contexts(&provider);
+      assert!(
+        told.len() == 2 && told[1].contains("the omp agent in web"),
+        "{case}: {told:?}"
+      );
+      h.session.shutdown().await;
+    }
+  }
+
+  #[tokio::test]
+  async fn a_failed_read_or_lookup_keeps_the_agent_in_front() {
+    let window = FakeWindow::new();
+    let (_h, _device, provider) = opened_with_web_in_front(&window, false).await;
+    window.set("closed");
+    speak(&window, &provider).await;
+    std::fs::remove_file(window.dir.path().join("closed")).unwrap();
+    window.front("t-gone");
+    speak(&window, &provider).await;
+    window.front("t-web");
+    speak(&window, &provider).await;
+    assert_eq!(
+      contexts(&provider),
+      Vec::<String>::new(),
+      "nothing says the person moved"
+    );
+  }
+
+  #[tokio::test]
+  async fn no_agent_in_front_since_the_session_opened_draws_no_note() {
+    let window = FakeWindow::new();
+    let (mut h, _device) = window_harness(&window, false);
+    let provider = h.talk().await;
+    window.wait_status(0).await;
+    speak(&window, &provider).await;
     assert_eq!(contexts(&provider), Vec::<String>::new());
   }
 
