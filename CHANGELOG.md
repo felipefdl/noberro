@@ -2,6 +2,14 @@
 
 What changed in each release of Noberro, newest first, written for the people who use it. Each release has a `## <version> - <YYYY-MM-DD>` heading, then one `- ` line for each change. A change may start with a short `**title.**` in bold; the rest is plain text. A release's section opens its notes on GitHub.
 
+## 0.12.1 - 2026-12-27
+
+- **Ask about the agent in front.** Noberro checks Herdr as soon as it hears speech and has clearer instructions to use that report instead of recent activity or a screenshot. It also accounts for Portuguese speech that sounds like "a gente" instead of "agente".
+- **Hear the answer before the news.** Watch waits for you and Noberro to finish speaking, then gives you six seconds of quiet. Grok answers tool results separately from announcements, including results that arrive late.
+- Grok reconnects if a reply never starts or stalls. A pending tool confirmation can continue without running the tool again.
+- Muting in the middle of a sentence no longer leaves Grok waiting for you to finish before it can announce an update or let the connection rest.
+- When you ask which agents are still open, Noberro skips terminals that have exited. You can still read their history.
+
 ## 0.12.0 - 2026-12-26
 
 - **Talk and chat with Meta Muse.** In **Settings > Voice**, choose **Muse** and add your Meta Model API key. It works in voice and Chat, and can look at your screen and search the web. Muse uses Model API credits, separate from a Muse Code subscription.
