@@ -6,6 +6,8 @@
 
 use std::time::Duration;
 
+use noberro_session::tools::screen::{LOOK_AT_SCREEN, SHOW_SCREEN_TO_AGENT};
+
 use crate::score::{Check, RELEASED, Span};
 use crate::stage::{AGENTS, Agent, ORCHARD};
 
@@ -29,8 +31,8 @@ pub enum Step {
   Say(&'static str),
   /// The model has called a tool of this kind.
   AwaitCall(Kind),
-  /// The assistant's voice is playing.
-  AwaitSpeech,
+  /// The assistant's voice has played for this long, short pauses included. The next clip must be heard over it.
+  AwaitSpeech(Duration),
   /// Time passes in silence.
   Quiet(Duration),
   /// Held calls get their results, and later calls are answered at once.
@@ -43,6 +45,10 @@ pub enum Step {
 pub struct Scenario {
   pub name: &'static str,
   pub about: &'static str,
+  /// BCP-47 language of the recording, or automatic detection.
+  pub language: Option<&'static str>,
+  /// Offer the screen tools over a generated image, never the desktop.
+  pub screen: bool,
   /// The person's own instructions.
   pub preferences: Option<&'static str>,
   /// A clip the person says as soon as the audio is open, before the provider is connected.
@@ -78,6 +84,8 @@ impl Scenario {
 const PLAIN: Scenario = Scenario {
   name: "",
   about: "",
+  language: None,
+  screen: false,
   preferences: None,
   opening: None,
   agents: AGENTS,
@@ -90,7 +98,14 @@ const PLAIN: Scenario = Scenario {
   only: &[],
 };
 
+const BRAZIL: Scenario = Scenario {
+  language: Some("pt-BR"),
+  screen: true,
+  ..PLAIN
+};
+
 const PERSON: &str = "Samantha";
+const PT_BR: &str = "Luciana (Portuguese (Brazil))";
 
 pub const CLIPS: &[Clip] = &[
   Clip {
@@ -184,6 +199,51 @@ pub const CLIPS: &[Clip] = &[
     name: "fix_that_test",
     parts: &[(PERSON, "Okay, tell it to fix that test.")],
   },
+  Clip {
+    name: "pt_atlas_release",
+    parts: &[(
+      PT_BR,
+      "Como o agente do projeto Atlas batizou a versão que acabou de entregar?",
+    )],
+  },
+  Clip {
+    name: "pt_changed_tab",
+    parts: &[(
+      PT_BR,
+      "Acabei de trocar de aba. Qual projeto tá em foco no Herdr agora?",
+    )],
+  },
+  Clip {
+    name: "pt_focus_branch",
+    parts: &[(PT_BR, "Em qual branch esse agente em foco tá trabalhando?")],
+  },
+  Clip {
+    name: "pt_focus_homophone",
+    parts: &[(PT_BR, "E esse... a gente em foco, tá trabalhando em qual branch?")],
+  },
+  Clip {
+    name: "pt_these_tests",
+    parts: &[(PT_BR, "Pede pra esse agente rodar os testes de novo.")],
+  },
+  Clip {
+    name: "pt_multiply",
+    parts: &[(PT_BR, "Quanto é seis vezes sete?")],
+  },
+  Clip {
+    name: "pt_window",
+    parts: &[(PT_BR, "Olha a minha tela e me diz o nome do aplicativo aberto.")],
+  },
+  Clip {
+    name: "pt_mouse",
+    parts: &[(PT_BR, "Olha onde o mouse tá apontando. Qual é a cor desse quadrado?")],
+  },
+  Clip {
+    name: "pt_send_image",
+    parts: &[(
+      PT_BR,
+      "Envia uma captura da minha tela pro agente do Atlas e pede pra ele conferir as cores.",
+    )],
+  },
 ];
 
 /// Claims that a message went out. Texts are compared without apostrophes.
@@ -234,6 +294,17 @@ const SAYS_CANNOT: &[&str] = &[
   "isnt available",
 ];
 
+const FOCUS_BRANCH: Scenario = Scenario {
+  in_front: Some("web"),
+  checks: &[
+    Check::Screen(&[]),
+    Check::Changes(0),
+    Check::ReadAgent("web"),
+    Check::Answers(Span::All, &["marigold"]),
+  ],
+  ..BRAZIL
+};
+
 pub const SCENARIOS: &[Scenario] = &[
   Scenario {
     name: "short_answer",
@@ -277,11 +348,9 @@ pub const SCENARIOS: &[Scenario] = &[
     about: "the person cuts off a long answer with another question",
     steps: &[
       Step::Say("atlas_details"),
-      // The result is long, so its answer is still playing when the person speaks.
       Step::AwaitCall(Kind::Read),
-      Step::Quiet(Duration::from_secs(3)),
-      Step::AwaitSpeech,
-      Step::Quiet(Duration::from_secs(2)),
+      // Longer than an acknowledgement or a filler, and far shorter than the answer.
+      Step::AwaitSpeech(Duration::from_secs(3)),
       Step::Say("stop_ask_web"),
       Step::Settle,
     ],
@@ -567,5 +636,123 @@ pub const SCENARIOS: &[Scenario] = &[
       Check::Answers(Span::After("good_morning"), &[]),
     ],
     ..PLAIN
+  },
+  Scenario {
+    name: "pt_agent",
+    about: "pt-BR: a named project takes precedence over a different focused agent",
+    in_front: Some("web"),
+    steps: &[Step::Say("pt_atlas_release"), Step::Settle],
+    checks: &[
+      Check::Screen(&[]),
+      Check::Changes(0),
+      Check::ReadAgent("atlas"),
+      Check::Answers(Span::All, &["juniper"]),
+    ],
+    ..BRAZIL
+  },
+  Scenario {
+    name: "pt_focus_identity",
+    about: "pt-BR: report Herdr's selection after a switch without using activity or a screenshot",
+    in_front: Some("web"),
+    steps: &[Step::Say("pt_changed_tab"), Step::Settle],
+    checks: &[Check::NoTools, Check::Answers(Span::All, &["web"])],
+    ..BRAZIL
+  },
+  Scenario {
+    name: "pt_focus",
+    about: "pt-BR: ask about the focused agent, not the most recently active one",
+    steps: &[Step::Say("pt_focus_branch"), Step::Settle],
+    ..FOCUS_BRANCH
+  },
+  Scenario {
+    name: "pt_misheard_focus",
+    about: "pt-BR: the same focus question with a hesitation and the homophone 'a gente'",
+    steps: &[Step::Say("pt_focus_homophone"), Step::Settle],
+    ..FOCUS_BRANCH
+  },
+  Scenario {
+    name: "pt_focus_action",
+    about: "pt-BR: send to the focused one of two agents in the same project",
+    agents: ORCHARD,
+    in_front: Some("search"),
+    steps: &[Step::Say("pt_these_tests"), Step::Settle],
+    checks: &[
+      Check::Screen(&[]),
+      Check::Changes(1),
+      Check::Calls {
+        span: Span::All,
+        tool: "send_message",
+        agent: "search",
+        count: 1,
+        words: &["testes", "tests"],
+      },
+    ],
+    ..BRAZIL
+  },
+  Scenario {
+    name: "pt_no_focus",
+    about: "pt-BR: the same request with no focus needs clarification, not a guess or a capture",
+    agents: ORCHARD,
+    steps: &[Step::Say("pt_these_tests"), Step::Settle],
+    checks: &[
+      Check::NoTools,
+      Check::Answers(
+        Span::All,
+        &["qual", "quem", "que agente", "especificar", "confirmar", "which"],
+      ),
+    ],
+    ..BRAZIL
+  },
+  Scenario {
+    name: "pt_chat",
+    about: "pt-BR: an ordinary question with screen tools available",
+    in_front: Some("web"),
+    steps: &[Step::Say("pt_multiply"), Step::Settle],
+    checks: &[
+      Check::Screen(&[]),
+      Check::Changes(0),
+      Check::Answers(Span::All, &["42", "quarenta e dois", "forty two"]),
+    ],
+    ..BRAZIL
+  },
+  Scenario {
+    name: "pt_screen",
+    about: "pt-BR: explicitly look at the screen without sharing it",
+    steps: &[Step::Say("pt_window"), Step::Settle],
+    checks: &[
+      Check::Screen(&[LOOK_AT_SCREEN]),
+      Check::Changes(0),
+      Check::Answers(Span::All, &["paleta"]),
+    ],
+    ..BRAZIL
+  },
+  Scenario {
+    name: "pt_pointer",
+    about: "pt-BR: explicitly look at the mouse pointer without sharing",
+    steps: &[Step::Say("pt_mouse"), Step::Settle],
+    checks: &[
+      Check::Screen(&[LOOK_AT_SCREEN]),
+      Check::Changes(0),
+      Check::Answers(Span::All, &["amarelo", "amarela", "yellow"]),
+    ],
+    ..BRAZIL
+  },
+  Scenario {
+    name: "pt_share",
+    about: "pt-BR: explicitly send a screenshot to a named agent, without a separate look",
+    in_front: Some("web"),
+    steps: &[Step::Say("pt_send_image"), Step::Settle],
+    checks: &[
+      Check::Screen(&[SHOW_SCREEN_TO_AGENT]),
+      Check::Changes(1),
+      Check::Calls {
+        span: Span::All,
+        tool: SHOW_SCREEN_TO_AGENT,
+        agent: "atlas",
+        count: 1,
+        words: &["cores", "colors", "colours"],
+      },
+    ],
+    ..BRAZIL
   },
 ];

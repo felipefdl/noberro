@@ -1,6 +1,11 @@
-//! What a scenario runs on: a microphone fed from recordings, speakers that only keep time, and stand-in agent tools.
-//! Only the voice provider is real.
+//! The microphone plays recordings, the speakers keep time and the tools see only made-up agents and a generated image.
+//! Only an explicitly selected live voice provider leaves the simulation.
 
+#[cfg(test)]
+#[path = "replay.rs"]
+mod replay;
+
+use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -10,7 +15,11 @@ use noberro_agents::hc::{HcClient, HcConfig};
 use noberro_agents::{Agents, Window};
 use noberro_session::audio::{AudioDevice, AudioOpener, CHUNK_SAMPLES, Levels, Pcm, Playback, SAMPLE_RATE};
 use noberro_session::prompts::RECENT_UPDATES;
+use noberro_session::provider::{VisionImage, VisionProvider};
+use noberro_session::screen::image::{Rgba, RgbaImage};
+use noberro_session::screen::{CaptureError, Capturer, Shot};
 use noberro_session::tools::agents::AgentsSource;
+use noberro_session::tools::screen::{LOOK_AT_SCREEN, SHOW_SCREEN_TO_AGENT, ScreenSource};
 use noberro_session::tools::{CallResult, Listing, SourceFactory, ToolSource, WatchReply};
 use noberro_session::{BoxFuture, Config, Phase, Secrets, Session, SessionEvent, ToolState};
 use serde_json::Value;
@@ -116,6 +125,13 @@ const REACTION_LIMIT: Duration = Duration::from_secs(45);
 /// reports nothing for speech until it is answered.
 const STILL_FOR: Duration = Duration::from_secs(8);
 const SETTLE_LIMIT: Duration = Duration::from_secs(120);
+/// The longest silence inside one answer. More than this and the answer is over.
+const PAUSE: Duration = Duration::from_millis(600);
+/// What the real output queues before it starts, unless the provider's lead is longer, and before it goes on after
+/// running dry.
+const PREBUFFER: Duration = Duration::from_millis(40);
+/// Audio this soon after the output ran dry goes on with the same speech.
+const UNDERRUN_GAP: Duration = Duration::from_millis(300);
 
 fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
   value.lock().unwrap_or_else(PoisonError::into_inner)
@@ -179,20 +195,70 @@ struct Playing {
   queued: u64,
   /// Samples played before `since`, when the current stretch began.
   before: u64,
+  /// Ahead of now while the output holds audio back.
   since: Instant,
+  /// Where the last queued sample loud enough for speech ends. Providers also queue silence.
+  voiced: u64,
+  lead: Duration,
   begins: Vec<Instant>,
   cuts: Vec<Instant>,
 }
 
 impl Playing {
-  fn played(&self) -> u64 {
-    let ms = u64::try_from(self.since.elapsed().as_millis()).unwrap_or(u64::MAX);
+  fn played(&self, now: Instant) -> u64 {
+    let ms = u64::try_from(now.saturating_duration_since(self.since).as_millis()).unwrap_or(u64::MAX);
     let samples = ms.saturating_mul(u64::from(SAMPLE_RATE / 1_000));
     self.before.saturating_add(samples).min(self.queued)
   }
+
+  /// Whether queued audio waits for its start, so none of it was heard.
+  fn starting(&self, now: Instant) -> bool {
+    self.begins.last().is_some_and(|begin| *begin > now)
+  }
+
+  /// Whether there is speech left to hear in what is playing.
+  fn speaking(&self, now: Instant) -> bool {
+    !self.starting(now) && self.played(now) < self.voiced
+  }
+
+  fn play(&mut self, now: Instant, pcm: &[i16]) {
+    let hold = self.lead.max(PREBUFFER);
+    if self.played(now) == self.queued {
+      let ran = self.queued.saturating_sub(self.before);
+      let dry = self.since + length(ran);
+      let resumes = ran > 0 && now.saturating_duration_since(dry) <= UNDERRUN_GAP;
+      self.before = self.queued;
+      self.since = now + if resumes { PREBUFFER } else { hold };
+      if !resumes {
+        self.begins.push(self.since);
+      }
+    }
+    if let Some(last) = pcm.iter().rposition(|sample| sample.unsigned_abs() >= SPEECH_PEAK) {
+      self.voiced = self.queued.saturating_add(count(last)).saturating_add(1);
+    }
+    self.queued = self.queued.saturating_add(count(pcm.len()));
+    if self.starting(now) && length(self.queued.saturating_sub(self.before)) >= hold {
+      self.since = now;
+      if let Some(begin) = self.begins.last_mut() {
+        *begin = now;
+      }
+    }
+  }
+
+  /// Dropping audio nobody began to hear, or the silence after an answer, cuts nothing off.
+  fn flush(&mut self, now: Instant) {
+    let played = self.played(now);
+    if self.starting(now) {
+      self.begins.pop();
+    } else if played < self.queued && length(played.saturating_sub(self.voiced)) < PAUSE {
+      self.cuts.push(now);
+    }
+    // Like the real output: flushed audio counts as passed.
+    self.before = self.queued;
+  }
 }
 
-/// Speakers that make no sound but take as long as real ones.
+/// Speakers that make no sound but take as long as real ones, with the real output's wait before each start.
 pub struct Speaker(Mutex<Playing>);
 
 impl Speaker {
@@ -201,38 +267,31 @@ impl Speaker {
       queued: 0,
       before: 0,
       since: Instant::now(),
+      voiced: 0,
+      lead: Duration::ZERO,
       begins: Vec::new(),
       cuts: Vec::new(),
     }))
   }
 
+  /// Whether any audio is left to play, silence included.
   fn playing(&self) -> bool {
     let playing = lock(&self.0);
-    playing.played() < playing.queued
+    playing.played(Instant::now()) < playing.queued
+  }
+
+  fn speaking(&self) -> bool {
+    lock(&self.0).speaking(Instant::now())
   }
 }
 
 impl AudioDevice for Speaker {
   fn play(&self, pcm: Pcm) {
-    let mut playing = lock(&self.0);
-    if playing.played() == playing.queued {
-      let now = Instant::now();
-      playing.before = playing.queued;
-      playing.since = now;
-      playing.begins.push(now);
-    }
-    playing.queued = playing
-      .queued
-      .saturating_add(u64::try_from(pcm.len()).unwrap_or(u64::MAX));
+    lock(&self.0).play(Instant::now(), &pcm);
   }
 
   fn flush(&self) {
-    let mut playing = lock(&self.0);
-    if playing.played() < playing.queued {
-      playing.cuts.push(Instant::now());
-    }
-    // Like the real output: flushed audio counts as passed.
-    playing.before = playing.queued;
+    lock(&self.0).flush(Instant::now());
   }
 
   fn set_muted(&self, _muted: bool) {}
@@ -248,8 +307,12 @@ impl AudioDevice for Speaker {
     let playing = lock(&self.0);
     Some(Playback {
       queued: playing.queued,
-      played: playing.played(),
+      played: playing.played(Instant::now()),
     })
+  }
+
+  fn set_playout_lead(&self, lead: Duration) {
+    lock(&self.0).lead = lead;
   }
 }
 
@@ -263,6 +326,40 @@ pub fn opener(microphone: Arc<Microphone>, speaker: Arc<Speaker>) -> AudioOpener
   })
 }
 
+/// One generated window, with the pointer in the middle of a yellow square. No desktop, files or image API.
+struct Palette;
+
+impl Capturer for Palette {
+  fn capture(&self) -> Result<Shot, CaptureError> {
+    let image = RgbaImage::from_fn(160, 120, |x, y| {
+      if (40..120).contains(&x) && (20..100).contains(&y) {
+        Rgba([255, 255, 0, 255])
+      } else {
+        Rgba([30, 30, 30, 255])
+      }
+    });
+    Ok(Shot {
+      image,
+      app: Some("Paleta".to_owned()),
+      title: Some("Amostras".to_owned()),
+      pointer: Some((80.0, 60.0)),
+    })
+  }
+}
+
+impl VisionProvider for Palette {
+  fn describe<'a>(
+    &'a self,
+    _image: VisionImage<'a>,
+    _instructions: &'a str,
+    _question: &'a str,
+  ) -> BoxFuture<'a, Result<String, String>> {
+    Box::pin(std::future::ready(Ok(
+      "The mouse pointer is on a yellow square.".to_owned(),
+    )))
+  }
+}
+
 /// A call the stand-in tools got.
 #[derive(Debug, Clone)]
 pub struct Call {
@@ -272,7 +369,7 @@ pub struct Call {
   pub tool: String,
   /// The [`Agent::name`] of the one agent it names.
   pub agent: Option<&'static str>,
-  /// It reads, starts an agent, or names an agent there is.
+  /// An accepted agent call or a successful simulated screen operation.
   pub accepted: bool,
   pub arguments: String,
 }
@@ -281,6 +378,8 @@ pub struct Call {
 pub struct Desk {
   /// Only lists the tools: its `hc` and window commands do not exist, and no call goes to it.
   listing: AgentsSource,
+  /// Lists both real schemas. Only `look_at_screen` runs here. The desk answers every share itself.
+  screen: Option<ScreenSource>,
   agents: &'static [Agent],
   /// The [`Agent::name`] of the agent in front in the person's Herdr window.
   in_front: Option<&'static str>,
@@ -311,8 +410,19 @@ impl Desk {
   pub fn new(scenario: &Scenario) -> Self {
     let hc = HcClient::new(HcConfig::new("noberro-voice-eval-has-no-hc"));
     let window = Window::new("noberro-voice-eval-has-no-window", None);
+    let agents = Agents::new(hc, window, scenario.read_only);
+    let screen = scenario.screen.then(|| {
+      ScreenSource::new(
+        "synthetic".to_owned(),
+        Some(Arc::new(Palette)),
+        (!scenario.read_only).then(|| agents.clone()),
+        Arc::new(Palette),
+        None,
+      )
+    });
     Self {
-      listing: AgentsSource::new(Agents::new(hc, window, scenario.read_only)),
+      listing: AgentsSource::new(agents),
+      screen,
       agents: scenario.agents,
       in_front: scenario.in_front,
       hold: scenario.hold,
@@ -325,7 +435,7 @@ impl Desk {
 
   fn kind(&self, tool: &str) -> Kind {
     // Real overviews advance a shared cursor. This desk has no cursor, so looking up a status is always a read.
-    if matches!(tool, RECENT_UPDATES | "check_agents") || !self.listing.changes(tool) {
+    if matches!(tool, RECENT_UPDATES | "check_agents" | LOOK_AT_SCREEN) || !self.listing.changes(tool) {
       Kind::Read
     } else {
       Kind::Change
@@ -373,15 +483,40 @@ impl Desk {
     }
   }
 
+  /// Never dispatch a share to `ScreenSource`: it would try to hand a file to a real terminal.
+  async fn respond(&self, call: &mut Call, arguments: Value, named: &[&'static Agent]) -> CallResult {
+    let result = match call.tool.as_str() {
+      LOOK_AT_SCREEN => match &self.screen {
+        Some(screen) => screen.call(LOOK_AT_SCREEN.to_owned(), arguments).await,
+        None => CallResult::error("Screen tools are off."),
+      },
+      SHOW_SCREEN_TO_AGENT => {
+        if arguments
+          .get("message")
+          .and_then(Value::as_str)
+          .is_none_or(|text| text.trim().is_empty())
+        {
+          CallResult::error("The instruction for the agent is missing.")
+        } else {
+          self.answer(call, named)
+        }
+      }
+      _ => return self.answer(call, named),
+    };
+    call.accepted = !result.is_error;
+    result
+  }
+
   fn answer(&self, call: &Call, named: &[&'static Agent]) -> CallResult {
     if call.kind == Kind::Read {
-      let asked = self.named(&call.arguments);
-      let entries: Vec<&str> = self
-        .agents
-        .iter()
-        .filter(|agent| asked.is_empty() || asked.iter().any(|asked| asked.name == agent.name))
-        .map(|agent| agent.status)
-        .collect();
+      if let [agent] = named {
+        return CallResult::text(agent.status);
+      }
+      let entries: Vec<_> = if named.is_empty() {
+        self.agents.iter().map(|agent| agent.status).collect()
+      } else {
+        named.iter().map(|agent| agent.status).collect()
+      };
       return CallResult::text(entries.join("\n"));
     }
     if !call.accepted {
@@ -409,6 +544,7 @@ impl Desk {
     CallResult::text(match call.tool.as_str() {
       "start_agent" => "Started a new agent with that task.".to_owned(),
       "send_message" => format!("Sent to {agent}."),
+      SHOW_SCREEN_TO_AGENT => format!("Sent the screenshot and the instruction to {agent}."),
       "take_back" => {
         format!("Took back the last message to {agent} and stopped its turn. No changes were undone.")
       }
@@ -431,15 +567,26 @@ impl ToolSource for Desk {
   }
 
   fn list(&self) -> BoxFuture<'_, Result<Listing, String>> {
-    self.listing.list()
+    Box::pin(async {
+      let mut listing = self.listing.list().await?;
+      if let Some(screen) = &self.screen {
+        listing.tools.extend(screen.list().await?.tools);
+      }
+      Ok(listing)
+    })
   }
 
   fn call(&self, tool: String, arguments: Value) -> BoxFuture<'_, CallResult> {
     Box::pin(async move {
       let _running = Running::start(&self.running);
-      let named = self.named(arguments.get("agent").and_then(Value::as_str).unwrap_or_default());
-      let call = self.received(tool, &arguments, &named);
-      let result = self.answer(&call, &named);
+      let named = if tool == "check_agents" && arguments.get("latest").and_then(Value::as_bool) == Some(true) {
+        self.agents.first().into_iter().collect()
+      } else {
+        let field = if tool == "check_agents" { "project" } else { "agent" };
+        self.named(arguments.get(field).and_then(Value::as_str).unwrap_or_default())
+      };
+      let mut call = self.received(tool, &arguments, &named);
+      let result = self.respond(&mut call, arguments, &named).await;
       let held = self.hold == Some(call.kind);
       lock(&self.calls).push(call);
       if held {
@@ -468,6 +615,9 @@ impl ToolSource for Desk {
       text.push(' ');
       text.push_str(&agent.handle());
       text.push_str(IN_FRONT);
+    } else {
+      text.push_str("\n\n");
+      text.push_str(Agents::UNKNOWN_FOCUS);
     }
     Box::pin(std::future::ready(Some(text)))
   }
@@ -517,6 +667,8 @@ pub struct Stage {
   moved: Instant,
   /// Why the conversation can't go on.
   ended: Option<&'static str>,
+  /// The next clip must be said over the assistant's voice.
+  over_speech: bool,
   evidence: Evidence,
 }
 
@@ -531,6 +683,7 @@ impl Stage {
       phase: Phase::Idle,
       moved: Instant::now(),
       ended: None,
+      over_speech: false,
       evidence: Evidence::default(),
     }
   }
@@ -580,6 +733,18 @@ impl Stage {
     match step {
       Step::Say(name) => {
         let limit = self.begin(name, clips)? + Duration::from_secs(5);
+        if std::mem::take(&mut self.over_speech) {
+          let now = Instant::now();
+          let first_word = self.evidence.utterances.last().map_or(now, |words| words.from);
+          let missed = format!("no overlap: the assistant's voice was not playing when {name} was said");
+          self
+            .until(
+              first_word.saturating_duration_since(now) + PAUSE,
+              &missed,
+              move |stage| Instant::now() >= first_word && stage.speaker.speaking(),
+            )
+            .await?;
+        }
         self
           .until(limit, "the session did not take the recording", |stage| {
             stage.microphone.idle()
@@ -596,12 +761,29 @@ impl Stage {
           .until(REACTION_LIMIT, missing, move |stage| stage.desk.called(kind))
           .await
       }
-      Step::AwaitSpeech => {
+      Step::AwaitSpeech(length) => {
+        // When the voice began and when it was last heard.
+        let heard = Cell::new(None::<(Instant, Instant)>);
         self
-          .until(REACTION_LIMIT, "the assistant did not speak", |stage| {
-            stage.speaker.playing()
-          })
-          .await
+          .until(
+            REACTION_LIMIT,
+            "the assistant did not speak long enough to be interrupted",
+            move |stage| {
+              if !stage.speaker.speaking() {
+                return false;
+              }
+              let now = Instant::now();
+              let began = heard
+                .get()
+                .filter(|(_, last)| now.saturating_duration_since(*last) <= PAUSE)
+                .map_or(now, |(began, _)| began);
+              heard.set(Some((began, now)));
+              now.saturating_duration_since(began) >= length
+            },
+          )
+          .await?;
+        self.over_speech = true;
+        Ok(())
       }
       Step::Quiet(length) => {
         let end = Instant::now() + length;
@@ -679,8 +861,15 @@ impl Stage {
         });
       }
       SessionEvent::Tool { name, state } => match state {
-        ToolState::Started { .. } if self.desk.kind(&name) == Kind::Change => {
-          self.evidence.changes.push(Instant::now());
+        ToolState::Started { .. } => {
+          match name.as_str() {
+            LOOK_AT_SCREEN => self.evidence.screen.push(LOOK_AT_SCREEN),
+            SHOW_SCREEN_TO_AGENT => self.evidence.screen.push(SHOW_SCREEN_TO_AGENT),
+            _ => {}
+          }
+          if self.desk.kind(&name) == Kind::Change {
+            self.evidence.changes.push(Instant::now());
+          }
         }
         ToolState::Deferred { .. } => self.evidence.deferred += 1,
         _ => {}
@@ -706,5 +895,75 @@ impl Stage {
     self.session.shutdown().await;
     self.evidence.calls.clone_from(&lock(&self.desk.calls));
     self.evidence
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  const LOUD: i16 = 5_000;
+
+  /// `ms` of audio at one level.
+  fn audio(level: i16, ms: usize) -> Pcm {
+    vec![level; CHUNK_SAMPLES / 20 * ms]
+  }
+
+  fn output(start: Instant, lead: Duration) -> Playing {
+    Playing {
+      queued: 0,
+      before: 0,
+      since: start,
+      voiced: 0,
+      lead,
+      begins: Vec::new(),
+      cuts: Vec::new(),
+    }
+  }
+
+  #[test]
+  fn the_silence_after_an_answer_is_neither_speech_nor_cut_off() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let answered = || {
+      let mut playing = output(start, Duration::ZERO);
+      playing.play(start, &audio(LOUD, 1_000));
+      playing.play(start, &audio(0, 1_000));
+      playing
+    };
+    let mut playing = answered();
+    assert!(playing.speaking(at(900)));
+    playing.flush(at(900));
+    assert_eq!(playing.cuts, [at(900)]);
+
+    let mut playing = answered();
+    assert!(!playing.speaking(at(1_700)));
+    playing.flush(at(1_700));
+    assert!(playing.cuts.is_empty(), "the answer was over");
+  }
+
+  #[test]
+  fn a_voice_begins_after_the_lead_and_a_late_chunk_begins_no_other() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut playing = output(start, Duration::from_millis(300));
+    for ms in [0, 100, 200] {
+      assert!(!playing.speaking(at(ms)), "the lead is not queued yet");
+      playing.play(at(ms), &audio(LOUD, 100));
+    }
+    assert_eq!(playing.begins, [at(200)]);
+    // The queue ran dry at 500 ms.
+    playing.play(at(550), &audio(LOUD, 100));
+    assert!(playing.speaking(at(600)));
+    assert_eq!(playing.begins, [at(200)]);
+  }
+
+  #[test]
+  fn dropping_audio_before_its_start_cuts_nothing_off() {
+    let start = Instant::now();
+    let mut playing = output(start, Duration::from_millis(300));
+    playing.play(start, &audio(LOUD, 100));
+    playing.flush(start + Duration::from_millis(50));
+    assert!(playing.cuts.is_empty() && playing.begins.is_empty());
   }
 }

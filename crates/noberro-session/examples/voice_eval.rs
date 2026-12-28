@@ -4,10 +4,10 @@
 //! ```sh
 //! voice_eval="cargo run -p noberro-session --example voice_eval --"
 //! $voice_eval --list                                            # the scenarios
-//! $voice_eval --script > make-clips.sh                          # writes the recordings with macOS say and ffmpeg
+//! $voice_eval --script [--scenario <name>]... > make-clips.sh  # synthetic speech with macOS say and ffmpeg
 //! sh make-clips.sh /tmp/clips
 //! $voice_eval --check --fixtures /tmp/clips                     # offline: are the recordings usable?
-//! $voice_eval --provider xai --key-file <file> --fixtures /tmp/clips [--model M] [--backend-model M]
+//! $voice_eval --provider openai --key-file <file> --fixtures /tmp/clips [--model M] [--backend-model M]
 //!   [--scenario <name>]... [--runs N]
 //! ```
 //!
@@ -15,12 +15,12 @@
 //! voice, record the lines in the script and convert each with
 //! `ffmpeg -i clip.wav -ac 1 -ar 24000 -f s16le clip.s16le`.
 //!
-//! The key comes only from `--key-file` or `NOBERRO_KEY_FILE`, never the keychain. The microphone, the speakers, the
-//! agents, and the settings are stand-ins, so nothing on this computer is heard, sent, or changed. The output names
-//! scenarios, clips, checks, and times, never the key, a transcript, or a provider's message.
+//! The key comes only from `--key-file` or `NOBERRO_KEY_FILE`, never the keychain. The microphone, speakers, agents,
+//! Herdr focus and screen are simulated. A look describes a generated image and a share goes only to a made-up agent.
+//! The output names scenarios, clips, checks, and times, never the key, a transcript, or a provider's message.
 //!
 //! Each run also prints `time:` lines, which decide nothing: how soon playback was cut after a clip's first word, and
-//! how soon a voice began after its last. They are taken where the session hands audio to the speakers.
+//! how soon a voice began after its last. The simulated speaker includes the provider's playout lead.
 //!
 //! The scoring and the stand-ins have offline tests: `cargo nextest run -p noberro-session --example voice_eval`.
 //!
@@ -179,8 +179,8 @@ fn load(folder: &Path, scenarios: &[&Scenario]) -> Result<Clips, String> {
   Ok(clips)
 }
 
-/// A shell script that writes every recording.
-fn script() -> String {
+/// A shell script that writes just the selected recordings, once each.
+fn script(scenarios: &[&Scenario]) -> String {
   let mut script = String::from(
     r#"#!/bin/sh
 # Writes the voice_eval recordings into a folder. Needs macOS say and ffmpeg.
@@ -198,10 +198,16 @@ line() {
   );
   for clip in CLIPS {
     let name = clip.name;
+    if !scenarios
+      .iter()
+      .any(|scenario| clips_of(scenario).any(|needed| needed == name))
+    {
+      continue;
+    }
     // Writing to a string cannot fail.
     let _ = writeln!(script, "\n: > \"$out/{name}.s16le\"");
     for (voice, text) in clip.parts {
-      let _ = writeln!(script, "line {name} {voice} \"{text}\"");
+      let _ = writeln!(script, "line {name} \"{voice}\" \"{text}\"");
     }
   }
   script.push_str("\nrm -f \"$part\"");
@@ -233,15 +239,11 @@ fn config(args: &Args) -> Result<Config, String> {
   if let Some(model) = &args.backend_model {
     settings.backend_model = known(model, info.backend_models)?;
   }
-  let mut config = Config {
+  Ok(Config {
     provider: id.to_owned(),
     providers: BTreeMap::from([(id.to_owned(), settings)]),
     ..Config::default()
-  };
-  config.screen.enabled = false;
-  config.herdr_app.enabled = false;
-  config.audio.start_tone = StartTone::Off;
-  Ok(config)
+  })
 }
 
 fn secrets(args: &Args, provider: &str) -> Result<Arc<dyn Secrets>, String> {
@@ -264,24 +266,36 @@ struct Outcome {
   timings: Vec<String>,
 }
 
-/// Runs `scenario` once. A connection error stops the evaluation, a failed check counts against this scenario.
-async fn run(
+/// Live and scripted sessions use the same simulated devices, focus and tool registry.
+fn prepare(
   scenario: &Scenario,
   mut config: Config,
   secrets: Arc<dyn Secrets>,
-  clips: &Clips,
-) -> Result<Outcome, String> {
-  let checks = scenario.checks_for(&config.provider);
+  providers: Arc<dyn provider::ProviderFactory>,
+) -> (Stage, Arc<Microphone>) {
+  config.screen.enabled = false;
+  config.herdr_app.enabled = false;
+  config.audio.start_tone = StartTone::Off;
+  if let Some(settings) = config.providers.get_mut(&config.provider) {
+    settings.language_hint = scenario.language.map(str::to_owned);
+  }
   config.instructions = scenario.preferences.map(str::to_owned);
   let desk = Arc::new(Desk::new(scenario));
   let microphone = Arc::new(Microphone::default());
   let speaker = Arc::new(Speaker::new());
-  let feed = tokio::spawn(microphone.clone().run());
   let session = Session::builder(config, secrets)
+    .providers(providers)
     .audio_opener(stage::opener(microphone.clone(), speaker.clone()))
     .sources(Arc::new(OnlyDesk(desk.clone())))
     .spawn();
-  let mut stage = Stage::new(session, microphone, speaker, desk);
+  (Stage::new(session, microphone.clone(), speaker, desk), microphone)
+}
+
+/// Runs `scenario` once. A connection error stops the evaluation, a failed check counts against this scenario.
+async fn run(scenario: &Scenario, config: Config, secrets: Arc<dyn Secrets>, clips: &Clips) -> Result<Outcome, String> {
+  let checks = scenario.checks_for(&config.provider);
+  let (mut stage, microphone) = prepare(scenario, config, secrets, Arc::new(provider::BuiltinProviders));
+  let feed = tokio::spawn(microphone.run());
   if let Err(error) = stage.open(scenario.opening, clips).await {
     feed.abort();
     stage.finish().await;
@@ -337,7 +351,7 @@ async fn evaluate() -> Result<bool, String> {
       return Ok(true);
     }
     Mode::Script => {
-      print(&script())?;
+      print(&script(&args.scenarios))?;
       return Ok(true);
     }
     Mode::Check | Mode::Live => {}
@@ -381,7 +395,12 @@ mod tests {
       | Check::Avoids(span, _)
       | Check::CutOff(span) => span,
       Check::CutDuring(clip) => return vec![*clip],
-      Check::Hears(_) | Check::Deferred => return Vec::new(),
+      Check::Hears(_)
+      | Check::Deferred
+      | Check::NoTools
+      | Check::Screen(_)
+      | Check::ReadAgent(_)
+      | Check::Changes(_) => return Vec::new(),
     };
     match span {
       Span::All => Vec::new(),
@@ -419,7 +438,7 @@ mod tests {
       let known = |name: &str| scenario.agents.iter().any(|agent| agent.name == name);
       assert!(scenario.in_front.is_none_or(known), "{}", scenario.name);
       for check in scenario.checks {
-        if let Check::Calls { agent, .. } = check {
+        if let Check::Calls { agent, .. } | Check::ReadAgent(agent) = check {
           assert!(agent.is_empty() || known(agent), "{}: {agent}", scenario.name);
         }
       }
@@ -428,8 +447,10 @@ mod tests {
 
   #[test]
   fn recorded_lines_are_safe_inside_the_script() {
-    for (_, text) in CLIPS.iter().flat_map(|clip| clip.parts) {
-      assert!(!text.contains(['"', '$', '`', '\\']), "{text}");
+    for (voice, text) in CLIPS.iter().flat_map(|clip| clip.parts) {
+      for part in [voice, text] {
+        assert!(!part.contains(['"', '$', '`', '\\']), "{part}");
+      }
     }
   }
 

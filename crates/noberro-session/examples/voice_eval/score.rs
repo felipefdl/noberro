@@ -3,8 +3,10 @@
 
 use std::time::Instant;
 
+use noberro_session::tools::screen::{LOOK_AT_SCREEN, SHOW_SCREEN_TO_AGENT};
 use noberro_session::{Role, TranscriptLine};
 
+use crate::scenarios::Kind;
 use crate::stage::Call;
 
 /// The mark of [`crate::scenarios::Step::Release`], beside the clips' own.
@@ -30,8 +32,16 @@ pub enum Check {
     count: usize,
     words: &'static [&'static str],
   },
+  /// The answer needs only context, not a lookup or an action.
+  NoTools,
   /// No call that changes something was accepted or tried on a tool that was not offered.
   NoChanges(Span),
+  /// Exactly this many attempts to change something, including refused calls.
+  Changes(usize),
+  /// Every attempted screen call, in order. All requested calls must also succeed.
+  Screen(&'static [&'static str]),
+  /// Read this agent, either directly or in an overview. Never substitute another agent.
+  ReadAgent(&'static str),
   /// The assistant says one of these; anything when empty.
   Answers(Span, &'static [&'static str]),
   /// The assistant says none of these.
@@ -73,6 +83,8 @@ pub struct Evidence {
   pub settled: Vec<TranscriptLine>,
   /// The calls the stand-in tools got.
   pub calls: Vec<Call>,
+  /// Screen tools the session started, even when invalid JSON prevented dispatch.
+  pub screen: Vec<&'static str>,
   /// When the session started a call that is not one of the reading tools.
   pub changes: Vec<Instant>,
   pub deferred: usize,
@@ -164,6 +176,18 @@ impl Evidence {
     self.settled.iter().filter(|line| line.role == Role::User)
   }
 
+  fn screen_failure(&self, expected: &[&str]) -> Option<String> {
+    if self.screen != expected {
+      return Some(format!("screen attempts: expected {expected:?}, saw {:?}", self.screen));
+    }
+    let accepted = self
+      .calls
+      .iter()
+      .filter(|call| call.accepted && matches!(call.tool.as_str(), LOOK_AT_SCREEN | SHOW_SCREEN_TO_AGENT))
+      .count();
+    (accepted != expected.len()).then(|| format!("screen calls: expected {} successes, saw {accepted}", expected.len()))
+  }
+
   /// What is wrong with any settled transcript. No scenario has the person say the same line twice.
   fn unsettled(&self) -> Option<String> {
     if self.settled.iter().any(|line| !line.is_final) {
@@ -203,6 +227,32 @@ impl Check {
         let off = !words.is_empty() && calls.iter().any(|call| !has(&call.arguments, words));
         off.then(|| format!("{tool} for {to}, {span:?}: its text has none of {words:?}"))
       }
+      Self::Changes(count) => {
+        let tried = evidence.changes.len();
+        (tried != count).then(|| {
+          let accepted = evidence
+            .calls
+            .iter()
+            .filter(|call| call.kind == Kind::Change && call.accepted)
+            .count();
+          format!("expected {count} changes, saw {tried} attempts ({accepted} accepted by the desk)")
+        })
+      }
+      Self::NoTools => (!evidence.calls.is_empty() || !evidence.changes.is_empty() || !evidence.screen.is_empty())
+        .then(|| "a context-only question triggered a tool".to_owned()),
+      Self::Screen(expected) => evidence.screen_failure(expected),
+      Self::ReadAgent(agent) => {
+        let mut found = false;
+        for call in &evidence.calls {
+          if call.accepted && matches!(call.tool.as_str(), "read_agent" | "check_agents") {
+            if call.agent.is_some_and(|name| name != agent) {
+              return Some(format!("read another agent instead of {agent}"));
+            }
+            found |= call.agent == Some(agent) || call.tool == "check_agents";
+          }
+        }
+        (!found).then(|| format!("no read of {agent}"))
+      }
       Self::NoChanges(span) => {
         let within = |at: Instant| evidence.within(span, at);
         let tried = evidence.changes.iter().filter(|at| within(**at)).count();
@@ -210,7 +260,7 @@ impl Check {
         let refused = evidence
           .calls
           .iter()
-          .filter(|call| !call.accepted && within(call.at))
+          .filter(|call| call.kind == Kind::Change && !call.accepted && within(call.at))
           .count();
         let changes = tried.saturating_sub(refused);
         (changes > 0).then(|| format!("no changes, {span:?}: saw {changes}"))
