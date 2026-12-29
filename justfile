@@ -27,18 +27,13 @@ lints-inherit:
   done < <(find crates tailcat/helper -name Cargo.toml -print0)
   exit "$fail"
 
-# RUSTSEC-2026-0724: zbus backported the fix. Remove with the exception in deny.toml.
-_zbus-backport:
-  test "$(date -u +%Y%m%d)" -lt 20270111
-  test "$(awk -F '"' '/^name = "zbus"/ { getline; print $2 }' Cargo.lock)" = $'5.19.1\n6.9.0'
-
 # Advisories, licenses, bans, and sources.
-deny: _zbus-backport
+deny:
   cargo deny --locked check
 
 # Known vulnerabilities in the lockfile.
-audit: _zbus-backport
-  cargo audit --ignore RUSTSEC-2026-0724
+audit:
+  cargo audit
 
 # Unused dependencies.
 machete:
