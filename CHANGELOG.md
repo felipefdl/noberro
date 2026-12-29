@@ -2,6 +2,12 @@
 
 What changed in each release of Noberro, newest first, written for the people who use it. Each release has a `## <version> - <YYYY-MM-DD>` heading, then one `- ` line for each change. A change may start with a short `**title.**` in bold; the rest is plain text. A release's section opens its notes on GitHub.
 
+## 0.12.2 - 2026-12-28
+
+- Chat shows deeply nested Markdown as plain text instead of crashing the app.
+- Pasting several lines into a single-line field in Settings now puts a space between each line.
+- When Noberro closes a command connector, it also stops processes the connector started, even when the command runs through a shell.
+
 ## 0.12.1 - 2026-12-27
 
 - **Ask about the agent in front.** Noberro checks Herdr as soon as it hears speech and has clearer instructions to use that report instead of recent activity or a screenshot. It also accounts for Portuguese speech that sounds like "a gente" instead of "agente".
