@@ -424,7 +424,11 @@ fn reply(line: &TranscriptLine) -> TextView {
     .min_w_0()
     // Replies are untrusted. Show image alt text without fetching or decoding the supplied source.
     .markdown_extensions(MarkdownExtensions::default().raw_html(false))
-    .image_source(|_| ImageSource::Custom(Arc::new(|_, _| Some(Err(ImageCacheError::Asset("Images blocked".into()))))))
+    .image_source(|_| {
+      ImageSource::Custom(Arc::new(|_, _| {
+        Some(Err(ImageCacheError::Asset("Images blocked".into())))
+      }))
+    })
     .link(|link, _| web_url(&link.url).map(|url| link.clone().url(url)))
 }
 

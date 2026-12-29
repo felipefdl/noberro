@@ -192,7 +192,7 @@ The apps run on iOS 27 and watchOS 27 and are built from `apple/` with Xcode: se
 
 Tailcat is experimental and off by default. It lets an iPhone reach your Mac from another network without a VPN. Tailcat uses public relays to connect and can switch to a peer-to-peer path. Relays can see IP addresses and traffic timing, but they can't read your messages or listen to your audio.
 
-1. Build the Mac app with `just app` (stable Rust 1.100.1 or newer, CMake and `jq`). For iPhone, install Xcode and XcodeGen, run `just apple-gen`, then open `apple/Noberro.xcodeproj` in Xcode. Swift Package Manager downloads the Tailcat client. For a debug build of `noberro talk`, run `just tailcat` to put the helper next to the command.
+1. Build the Mac app with `just app` (stable Rust 1.101.0 or newer, CMake and `jq`). For iPhone, install Xcode and XcodeGen, run `just apple-gen`, then open `apple/Noberro.xcodeproj` in Xcode. Swift Package Manager downloads the Tailcat client. For a debug build of `noberro talk`, run `just tailcat` to put the helper next to the command.
 2. On the Mac, open **Settings > Devices**, turn on **Let paired devices connect** and **Tailcat (experimental)**, then wait for **Ready**.
 3. Click **Pair** and scan the code on your iPhone. Keep it private. It works once and expires after five minutes.
 
@@ -287,14 +287,14 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## Build from source
 
-You need stable Rust 1.100.1 or later, CMake with a C compiler (libopus, the audio codec of paired devices, is built from source), Xcode's command line tools, `jq`, and [just](https://github.com/casey/just).
+You need stable Rust 1.101.0 or later, CMake with a C compiler (libopus, the audio codec of paired devices, is built from source), Xcode's command line tools, `jq`, and [just](https://github.com/casey/just).
 
 On Linux, where the `noberro` command and the libraries build, install the development packages they link first (Debian and Ubuntu names):
 
 ```sh
 sudo apt-get install pkg-config clang libclang-dev libasound2-dev libgtk-3-dev libayatana-appindicator3-dev \
   libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libxcb-randr0-dev libxcb-render0-dev libxcb-shm0-dev \
-  libxcb-xfixes0-dev libwayland-dev libegl-dev libgbm-dev libdrm-dev libpipewire-0.3-dev libspa-0.2-dev \
+  libxcb-xfixes0-dev libwayland-dev libpipewire-0.3-dev libspa-0.2-dev \
   libfontconfig-dev libfreetype-dev libvulkan-dev
 ```
 

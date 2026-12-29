@@ -65,6 +65,7 @@ pub async fn ask_host(
     .await
     .map_err(|_| "Noberro did not return an answer in time. Check the conversation before trying again.")?
     .map_err(|_| "Couldn't get a reply. Check the shared conversation and access settings before trying again.")?;
+  drop(client);
   let Some(ContentBlock::Text(text)) = reply.content.into_iter().next() else {
     return Err("Noberro returned no text. Check the conversation before trying again.".to_owned());
   };

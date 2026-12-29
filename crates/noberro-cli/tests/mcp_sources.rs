@@ -40,6 +40,7 @@ async fn an_enabled_stdio_server_offers_nothing_until_tools_are_selected() {
   let empty = McpSource::new(config.clone(), BTreeMap::new());
   assert_eq!(empty.list().await.unwrap().tools, []);
   empty.close().await;
+  drop(empty);
 
   config.enabled_tools = vec!["list_agents".to_owned(), "watch_agents".to_owned()];
   let source = McpSource::new(config, BTreeMap::new());
@@ -54,6 +55,7 @@ async fn an_enabled_stdio_server_offers_nothing_until_tools_are_selected() {
   assert!(result.is_error, "no hc: {}", result.text);
   assert!(source.watch(None, Duration::from_secs(1)).await.is_err());
   source.close().await;
+  drop(source);
 }
 
 #[tokio::test]
@@ -67,6 +69,7 @@ async fn newly_available_stdio_tools_require_an_explicit_opt_in() {
     let source = McpSource::new(server, BTreeMap::new());
     assert_eq!(names(&source.list().await.unwrap().tools), ["list_agents"]);
     source.close().await;
+    drop(source);
   }
 
   config.all_tools = true;
@@ -83,6 +86,7 @@ async fn newly_available_stdio_tools_require_an_explicit_opt_in() {
   assert!(!tools.contains(&"wait_agent"), "the session never waits on an agent");
   assert!(listing.instructions.is_none());
   source.close().await;
+  drop(source);
 }
 
 #[tokio::test]
@@ -126,6 +130,7 @@ async fn a_partial_noberro_connector_only_mentions_what_it_offers() {
   assert!(find("correct_message").is_some(), "discovery ignores the selection");
   assert!(find("wait_agent").is_none() && find("skill").is_none() && find(ASK_NOBERRO).is_none());
   source.close().await;
+  drop(source);
 }
 
 #[tokio::test]
@@ -139,6 +144,7 @@ async fn ask_only_exposes_no_tools_to_the_session_itself() {
   assert!(listing.instructions.is_none());
   assert!(!source.watches());
   source.close().await;
+  drop(source);
 }
 
 #[tokio::test]
@@ -192,6 +198,7 @@ async fn a_session_cannot_ask_itself_through_a_builtin_or_authenticated_http_sou
     assert!(source.call(ASK_NOBERRO.to_owned(), request.clone()).await.is_error);
     assert!(source.call("skill".to_owned(), json!({})).await.is_error);
     source.close().await;
+    drop(source);
   }
   assert!(server("Bearer wrong".to_owned(), true, None).list().await.is_err());
 }

@@ -462,6 +462,7 @@ impl ToolSource for McpSource {
           return Err(error);
         }
       };
+      drop(client);
       if result.is_error == Some(true) {
         return Err(flatten(&result.content));
       }
@@ -569,6 +570,7 @@ mod tests {
     );
     assert_eq!(source.list().await, Err("it has no url".to_owned()));
     let result = source.call("t".to_owned(), json!({})).await;
+    drop(source);
     assert!(result.is_error);
   }
 
@@ -653,5 +655,6 @@ done
     assert!(source.call("read".to_owned(), json!({})).await.is_error);
     assert_eq!(made(), 3, "a read is tried once more");
     source.close().await;
+    drop(source);
   }
 }

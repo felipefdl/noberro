@@ -38,7 +38,7 @@ The iPhone app (with its CarPlay scene, Live Activity, and Control Center contro
 
 ## Tests
 
-Install Xcode and XcodeGen. The loopback tests also need CMake and Rust 1.100.1 or newer, and `just apple-loopback` uses `jq`. `just tailcat-test` opts into the live relay smoke test.
+Install Xcode and XcodeGen. The loopback tests also need CMake and Rust 1.101.0 or newer, and `just apple-loopback` uses `jq`. `just tailcat-test` opts into the live relay smoke test.
 
 - Unit and integration tests use Swift Testing with raw-identifier names; UI tests are XCTest (`XCUIApplication`). Time-dependent code takes a `Clock<Duration>`; tests drive it with `ManualClock` and the fakes in `NoberroKit/Tests/NoberroKitTests/Support/`.
 - `NoberroKit/Tests/NoberroKitTests/Loopback/` starts `noberro-remote`'s loopback listener (`target/debug/examples/loopback`, or `NOBERRO_LOOPBACK`) per test and drives the production pairing, transport, codec, and conversation code against it, with keys in `MemoryPairingStore` because `swift test` cannot reach the data protection keychain. Without the built listener they skip; `just apple-test` builds it first.

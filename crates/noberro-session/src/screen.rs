@@ -139,7 +139,7 @@ impl Capturer for SystemCapturer {
     let pointer = pointer::position();
     let failed = |error: xcap::XCapError| CaptureError::Failed(error.to_string());
     let windows = xcap::Window::all().map_err(failed)?;
-    // Front to back; the first usable window of the active application is the one in front.
+    // Prefer the first usable focused window. Not every Wayland compositor reports stacking order.
     let front = windows.into_iter().find(|window| {
       window.is_focused().unwrap_or(false)
         && !window.is_minimized().unwrap_or(false)

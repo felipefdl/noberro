@@ -12,6 +12,11 @@ allow-print-in-tests = true
 allow-indexing-slicing-in-tests = true
 allow-dbg-in-tests = true
 
+await-holding-invalid-types = [
+  { path = "tracing::span::Entered", reason = "use Span::in_scope or Instrument instead of holding a span across .await" },
+  { path = "tracing::span::EnteredSpan", reason = "use Span::in_scope or Instrument instead of holding a span across .await" },
+]
+
 disallowed-methods = [
   { path = "std::env::set_var", reason = "process-wide environment mutation is racy; pass configuration instead" },
   { path = "std::env::remove_var", reason = "process-wide environment mutation is racy; pass configuration instead" },

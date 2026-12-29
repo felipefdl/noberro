@@ -10,7 +10,7 @@
 mod orb;
 mod wave;
 
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
@@ -20,8 +20,8 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{Icon, StyledExt as _, box_shadow, h_flex, v_flex};
 use gpui_kit::{
-  AnyView, App, AppContext as _, Bounds, Context, DisplayId, Div, Entity, FontFeatures, HighlightStyle, Hsla,
-  InteractiveElement as _, IntoElement, MouseButton, MouseMoveEvent, ParentElement as _, Pixels, Point, Render,
+  AnyView, App, AppContext as _, Bounds, Context, DisplayId, Div, Entity, FontFeatureTag, FontFeatures, HighlightStyle,
+  Hsla, InteractiveElement as _, IntoElement, MouseButton, MouseMoveEvent, ParentElement as _, Pixels, Point, Render,
   Styled as _, StyledText, Subscription, Task, WeakEntity, Window, WindowAppearance, WindowBackgroundAppearance,
   WindowBounds, WindowHandle, WindowKind, WindowOptions, div, hsla, point, prelude::FluentBuilder as _, px, rgb, rgba,
   size, transparent_white,
@@ -887,7 +887,8 @@ fn voice_row(state: &AppState, voice: Voice, level: f32, t: f32, still: bool, pa
 /// Align the timer with the phase above it. The other readings stay in fixed slots as digits
 /// change, with room for a pause mark when the connection isn't being billed.
 fn meter_line(meter: Option<Meter>, palette: &Palette) -> Div {
-  static TABULAR: LazyLock<FontFeatures> = LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)])));
+  const TABULAR_NUMBERS: FontFeatureTag = FontFeatureTag::expect_valid(*b"tnum");
+  static TABULAR: LazyLock<FontFeatures> = LazyLock::new(|| FontFeatures::new([(TABULAR_NUMBERS, 1)]));
   let line = h_flex()
     .h(px(METER_LINE))
     .w_full()
@@ -953,7 +954,11 @@ fn phase_aside(state: &AppState, palette: &Palette) -> Div {
       Label::new(label)
         .text_xs()
         .font_medium()
-        .text_color(if matches!(state.phase, Phase::Error(_)) { palette.error } else { palette.dim }),
+        .text_color(if matches!(state.phase, Phase::Error(_)) {
+          palette.error
+        } else {
+          palette.dim
+        }),
     )
     // Watch stays visibly on during a session too.
     .when(state.watching(), |aside| {

@@ -11,7 +11,7 @@
 # which outlives the script, and ~/release-stage names the current step, or the one that failed.
 set -euo pipefail
 exec 3>&1 >/dev/null 2>&1
-export TZ=UTC CARGO_TERM_COLOR=never RUSTUP_TOOLCHAIN=1.100.1
+export TZ=UTC CARGO_TERM_COLOR=never RUSTUP_TOOLCHAIN=1.101.0
 
 ram="/Volumes/VMPalKeys"
 archive="$HOME/Desktop/signing.zip"

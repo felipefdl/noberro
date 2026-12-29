@@ -12,7 +12,7 @@ categories.workspace = true
 
 [dependencies]
 anyhow = "1"
-if-addrs = "0.15"
+if-addrs = "0.16"
 rustls.workspace = true
 rustversion.workspace = true
 serde = { version = "1", features = ["derive"] }

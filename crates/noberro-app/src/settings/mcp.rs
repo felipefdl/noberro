@@ -312,10 +312,9 @@ impl SettingsView {
       return;
     };
     match what {
-      Row::Header if index < editor.headers.len() => drop(editor.headers.remove(index)),
-      Row::Arg if index < editor.args.len() => drop(editor.args.remove(index)),
-      Row::Env if index < editor.env.len() => drop(editor.env.remove(index)),
-      _ => {}
+      Row::Header => drop(editor.headers.try_remove(index)),
+      Row::Arg => drop(editor.args.try_remove(index)),
+      Row::Env => drop(editor.env.try_remove(index)),
     }
     cx.notify();
   }
@@ -520,6 +519,7 @@ impl SettingsView {
       let source = McpSource::new(server, headers);
       let tools = source.discover().await;
       source.close().await;
+      drop(source);
       tools
     });
     editor.probe_task = Some(cx.spawn(async move |this, cx| {

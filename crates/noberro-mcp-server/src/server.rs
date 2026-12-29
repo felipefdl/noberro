@@ -107,7 +107,12 @@ pub async fn serve_live(
 
 /// Serves `server` on stdin and stdout until the client closes them.
 pub async fn serve_stdio(server: McpServer) -> io::Result<()> {
-  let running = server.serve(rmcp::transport::stdio()).await.map_err(io::Error::other)?;
-  running.waiting().await.map_err(io::Error::other)?;
-  Ok(())
+  server
+    .serve(rmcp::transport::stdio())
+    .await
+    .map_err(io::Error::other)?
+    .waiting()
+    .await
+    .map(|_| ())
+    .map_err(io::Error::other)
 }

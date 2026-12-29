@@ -84,7 +84,7 @@ impl Log {
   }
 
   /// Reserve a position, not a line: a missing transcript leaves no empty entry.
-  pub fn expect_user(&mut self, id: u64) {
+  pub const fn expect_user(&mut self, id: u64) {
     self.expected_user = Some((id, self.lines.len()));
   }
 
