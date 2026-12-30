@@ -1,4 +1,4 @@
-//! Background summaries use only the visible screen: reading history can scroll the person's window.
+//! Reports and timers use only the visible screen: reading history can scroll the person's window.
 
 use std::cmp::Reverse;
 
@@ -17,9 +17,9 @@ impl Agents {
     Ok(snapshot.agents.iter().map(Mention::of).collect())
   }
 
-  /// [`Self::agents_now`] without the ignored agents: those to summarize in the background. Ignores hold as they do
-  /// for `watch`: this neither ends one that ran out nor marks anything as reported.
-  pub async fn agents_to_digest(&self) -> Result<Vec<Mention>, String> {
+  /// Agents whose reports the conversation can keep. Apply Watch's exclusions without ending an expired
+  /// ignore or marking anything as reported.
+  pub async fn agents_for_reports(&self) -> Result<Vec<Mention>, String> {
     let Snapshot { core, agents, .. } = self.by_activity().await?;
     let memory = self.memory().load();
     let shown = agents

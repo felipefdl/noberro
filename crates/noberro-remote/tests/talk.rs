@@ -13,10 +13,24 @@ mod support;
 use std::time::Duration;
 
 use hyper::client::conn::http2::SendRequest;
-use noberro_remote::Conversation as _;
+use noberro_remote::{Conversation as _, Route};
+use noberro_session::RouteInfo;
 use serde_json::{Value, json};
 use support::device::{Body, Got, Talk};
 use support::rig::{Rig, WINDOW, rig};
+
+fn ready() -> Value {
+  json!({ "type": "ready", "protocol": 4, "server": "Studio", "profile": {"id": "coding", "name": "Coding"}, "buttons": [{"id":"summary","name":"Summary"}] })
+}
+
+fn home() -> RouteInfo {
+  RouteInfo {
+    profile: "home".into(),
+    name: "Home".into(),
+    buttons: Vec::new(),
+    generation: 2,
+  }
+}
 
 /// A paired device's open stream after `hello` with `start`, and its connection.
 async fn open(rig: &Rig, name: &str, start: &str) -> (Talk, SendRequest<Body>) {
@@ -96,11 +110,7 @@ async fn talk_opens_listens_and_answers_every_second_of_audio() {
   let opening = through_phase(&mut talk, "listening").await;
   assert_eq!(
     messages(&opening),
-    [
-      json!({ "type": "ready", "protocol": 3, "server": "Studio" }),
-      json!({ "type": "muted", "muted": false }),
-      phase("listening"),
-    ]
+    [ready(), json!({ "type": "muted", "muted": false }), phase("listening"),]
   );
 
   talk.microphone(24_000, 1_000);
@@ -159,18 +169,26 @@ async fn the_response_headers_come_before_the_device_sends_anything() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn brief_speaks_at_once() {
+async fn button_speaks_at_once() {
   let rig = rig().await;
-  let (mut talk, _talk_connection) = open(&rig, "Jordan's Watch", "brief").await;
+  let (mut talk, _talk_connection) = open(&rig, "Jordan's Watch", "button").await;
   let opening = answer(&mut talk).await;
   assert_eq!(
     messages(&opening)[..3],
-    [
-      json!({ "type": "ready", "protocol": 3, "server": "Studio" }),
-      json!({ "type": "muted", "muted": false }),
-      phase("speaking"),
-    ]
+    [ready(), json!({ "type": "muted", "muted": false }), phase("speaking"),]
   );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_button_cannot_take_over_a_call_even_when_other_buttons_exist() {
+  let rig = rig().await;
+  let (mut voice, mut connection) = open(&rig, "Jordan's iPhone", "talk").await;
+  until_phase(&mut voice, "listening").await;
+  let mut stale = Talk::open(&mut connection).await.unwrap();
+  stale.send(&json!({ "type": "hello", "protocol": 4, "start": "button", "button": "missing" }));
+  assert_eq!(stale.until("ended").await["reason"], "button_unavailable");
+  voice.microphone(24_000, 1_000);
+  assert!(audio(&answer(&mut voice).await) > 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -187,7 +205,7 @@ async fn unacceptable_hellos_end_with_a_reason() {
   );
 
   let mut talk = Talk::open(&mut send).await.unwrap();
-  talk.send(&json!({ "type": "hello", "protocol": 2, "start": "talk" }));
+  talk.send(&json!({ "type": "hello", "protocol": 3, "start": "talk" }));
   let ended = talk.until("ended").await;
   assert_eq!(ended["reason"], "error");
   assert!(
@@ -198,7 +216,7 @@ async fn unacceptable_hellos_end_with_a_reason() {
   );
 
   let mut talk = Talk::open(&mut send).await.unwrap();
-  talk.send(&json!({ "type": "hello", "protocol": 4, "start": "talk" }));
+  talk.send(&json!({ "type": "hello", "protocol": 5, "start": "talk" }));
   let ended = talk.until("ended").await;
   assert_eq!(ended["reason"], "error");
   assert!(
@@ -223,9 +241,67 @@ async fn unacceptable_hellos_end_with_a_reason() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_missing_button_is_refused_before_taking_audio() {
+  let rig = rig().await;
+  rig
+    .active
+    .select(Some(Route::new(home(), rig.conversation.clone(), rig.switch.clone())))
+    .await;
+  let paired = rig.device("Jordan's Watch").await;
+  let mut send = rig.connect(&paired).await;
+  let (status, metadata) = support::device::call(&mut send, http::Method::GET, "/v1/route", None).await;
+  assert_eq!(status, http::StatusCode::OK);
+  assert_eq!(
+    metadata,
+    json!({ "state": "available", "profile": {"id": "home", "name": "Home"}, "buttons": [] })
+  );
+  let mut talk = Talk::open(&mut send).await.unwrap();
+  talk.hello("button");
+  assert_eq!(talk.until("ended").await["reason"], "button_unavailable");
+  assert!(!rig.switch.is_remote() && !rig.conversation.phase().is_active());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_absent_or_unavailable_assistant_keeps_the_pairing_but_serves_no_conversation() {
+  let rig = rig().await;
+  let paired = rig.device("Jordan's iPhone").await;
+  let mut send = rig.connect(&paired).await;
+  let (mut chat, _) = connect_chat(&mut send).await;
+  rig.active.select(None).await;
+  assert_eq!(chat.until("ended").await["reason"], "profile_changed");
+  for state in ["no_assistant", "unavailable"] {
+    let (status, metadata) = support::device::call(&mut send, http::Method::GET, "/v1/route", None).await;
+    assert_eq!(status, http::StatusCode::OK);
+    assert_eq!(metadata["state"], state);
+    assert_eq!(metadata["buttons"], json!([]));
+    for start in ["chat", "talk", "button", "resume"] {
+      let mut stream = Talk::open(&mut send).await.unwrap();
+      stream.hello(start);
+      assert_eq!(
+        stream.until("ended").await["reason"],
+        if start == "button" { "button_unavailable" } else { state }
+      );
+    }
+    let (_, speed) = support::device::call(&mut send, http::Method::GET, "/v1/speed", None).await;
+    assert_eq!(speed["code"], state);
+    rig.active.select(Some(Route::unavailable(home()))).await;
+  }
+  rig
+    .active
+    .select(Some(Route::new(
+      support::scripted::agents(),
+      rig.conversation.clone(),
+      rig.switch.clone(),
+    )))
+    .await;
+  let (_, lines) = connect_chat(&mut send).await;
+  assert_eq!(lines.len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_tone_comes_through_opus_whole() {
   let rig = rig().await;
-  let (mut talk, _connection) = open(&rig, "Jordan's iPhone", "brief").await;
+  let (mut talk, _connection) = open(&rig, "Jordan's iPhone", "button").await;
   answer(&mut talk).await;
   let heard = &talk.heard;
   assert_eq!(heard.len(), 24_000, "exactly one second, 50 packets of 480");
@@ -281,11 +357,7 @@ async fn another_device_replaces_the_holder() {
   let opening = through_phase(&mut watch, "listening").await;
   assert_eq!(
     messages(&opening),
-    [
-      json!({ "type": "ready", "protocol": 3, "server": "Studio" }),
-      json!({ "type": "muted", "muted": false }),
-      phase("listening"),
-    ],
+    [ready(), json!({ "type": "muted", "muted": false }), phase("listening"),],
     "the open conversation, as it is"
   );
   assert!(rig.conversation.phase().is_active());
@@ -324,11 +396,7 @@ async fn a_dropped_stream_resumes_within_the_window() {
   let opening = through_phase(&mut again, "listening").await;
   assert_eq!(
     messages(&opening),
-    [
-      json!({ "type": "ready", "protocol": 3, "server": "Studio" }),
-      json!({ "type": "muted", "muted": false }),
-      phase("listening"),
-    ]
+    [ready(), json!({ "type": "muted", "muted": false }), phase("listening"),]
   );
   tokio::time::sleep(WINDOW + Duration::from_millis(300)).await;
   assert!(
@@ -363,7 +431,7 @@ async fn after_the_window_the_conversation_ends_and_resume_finds_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_end_at_the_computer_waits_for_the_audio_to_play() {
   let rig = rig().await;
-  let (mut talk, _talk_connection) = open(&rig, "Jordan's iPhone", "brief").await;
+  let (mut talk, _talk_connection) = open(&rig, "Jordan's iPhone", "button").await;
   answer(&mut talk).await;
   rig.conversation.goodbye().await;
   let early = tokio::time::timeout(Duration::from_millis(300), talk.next()).await;
@@ -380,7 +448,12 @@ async fn an_end_at_the_computer_waits_for_the_audio_to_play() {
 }
 
 async fn snapshot(chat: &mut Talk) -> Vec<Value> {
-  assert_eq!(chat.next().await, Some(Got::Message(json!({ "type": "clear" }))));
+  assert_eq!(
+    chat.next().await,
+    Some(Got::Message(
+      json!({ "type": "clear", "profile": {"id": "coding", "name": "Coding"} })
+    ))
+  );
   let mut lines = Vec::new();
   loop {
     let Some(Got::Message(message)) = chat.next().await else {
@@ -398,12 +471,7 @@ async fn snapshot(chat: &mut Talk) -> Vec<Value> {
 async fn connect_chat(send: &mut SendRequest<Body>) -> (Talk, Vec<Value>) {
   let mut chat = Talk::open(send).await.unwrap();
   chat.hello("chat");
-  assert_eq!(
-    chat.next().await,
-    Some(Got::Message(
-      json!({ "type": "ready", "protocol": 3, "server": "Studio" })
-    ))
-  );
+  assert_eq!(chat.next().await, Some(Got::Message(ready())));
   let lines = snapshot(&mut chat).await;
   (chat, lines)
 }
@@ -425,6 +493,100 @@ async fn final_line(chat: &mut Talk) -> Value {
       return message;
     }
   }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn button_add_rename_reorder_and_remove_refresh_both_streams_without_hanging_up() {
+  let rig = rig().await;
+  let (mut voice, mut connection) = open(&rig, "Jordan's iPhone", "talk").await;
+  until_phase(&mut voice, "listening").await;
+  let (mut chat, _) = connect_chat(&mut connection).await;
+  let mut info = support::scripted::agents();
+  info.name = "Studio".into();
+  let button = |id: &str, name: &str| noberro_session::ButtonInfo {
+    id: id.into(),
+    name: name.into(),
+  };
+  for buttons in [
+    vec![button("summary", "Summary"), button("lights", "Lights")],
+    vec![button("summary", "News"), button("lights", "Lights")],
+    vec![button("lights", "Lights"), button("summary", "News")],
+    vec![button("lights", "Lights")],
+    vec![],
+  ] {
+    info.buttons = buttons;
+    rig
+      .active
+      .select(Some(Route::new(
+        info.clone(),
+        rig.conversation.clone(),
+        rig.switch.clone(),
+      )))
+      .await;
+    for stream in [&mut voice, &mut chat] {
+      let route = stream.until("route").await;
+      assert_eq!(route["profile"], json!({ "id": "coding", "name": "Studio" }));
+      assert_eq!(route["buttons"], json!(info.buttons));
+    }
+    let (_, metadata) = support::device::call(&mut connection, http::Method::GET, "/v1/route", None).await;
+    assert_eq!(metadata["buttons"], json!(info.buttons));
+  }
+  let mut removed = Talk::open(&mut connection).await.unwrap();
+  removed.hello("button");
+  assert_eq!(removed.until("ended").await["reason"], "button_unavailable");
+  assert!(rig.switch.is_remote() && rig.conversation.phase().is_active());
+  voice.send(&json!({"type": "end"}));
+  assert_eq!(voice.until("ended").await["reason"], "hangup");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn profile_switch_retires_both_streams_and_only_a_fresh_hello_uses_the_new_conversation() {
+  let rig = rig().await;
+  let (mut phone, mut connection) = open(&rig, "Jordan's iPhone", "talk").await;
+  until_phase(&mut phone, "listening").await;
+  let (mut chat, _) = connect_chat(&mut connection).await;
+  let switch = noberro_remote::AudioSwitch::new(std::sync::Arc::new(|_| Err("no local audio".into())));
+  let next = support::scripted::Scripted::spawn(switch.opener());
+  rig
+    .active
+    .select(Some(Route::new(home(), next.clone(), switch.clone())))
+    .await;
+  assert_eq!(phone.until("ended").await["reason"], "profile_changed");
+  assert_eq!(chat.until("ended").await["reason"], "profile_changed");
+  assert!(!rig.switch.is_remote() && !rig.conversation.phase().is_active());
+  let mut resume = Talk::open(&mut connection).await.unwrap();
+  resume.hello("resume");
+  assert_eq!(resume.until("ended").await["reason"], "gone");
+  let mut chat = Talk::open(&mut connection).await.unwrap();
+  chat.hello("chat");
+  assert_eq!(chat.until("ready").await["profile"]["name"], "Home");
+  assert_eq!(chat.until("clear").await["profile"]["id"], "home");
+  assert_eq!(chat.until("chat_state").await["busy"], false);
+  chat.send(&json!({ "type": "text", "text": "Studio" }));
+  assert_eq!(chat.until("accepted").await["type"], "accepted");
+  assert_eq!(final_line(&mut chat).await["text"], "Studio");
+  assert_eq!(next.chat_state().borrow().lines.first().unwrap().text, "Studio");
+  assert_eq!(rig.conversation.chat_state().borrow().lines.len(), 0);
+  let mut call = Talk::open(&mut connection).await.unwrap();
+  call.hello("talk");
+  until_phase(&mut call, "listening").await;
+  assert!(next.phase().is_active() && switch.is_remote());
+  call.send(&json!({ "type": "end" }));
+  assert_eq!(call.until("ended").await["reason"], "hangup");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconnect_after_an_unread_acknowledgment_only_returns_the_existing_turn() {
+  let rig = rig().await;
+  let mut send = rig.connect(&rig.device("Studio").await).await;
+  let (sender, _) = connect_chat(&mut send).await;
+  let (mut observer, _) = connect_chat(&mut send).await;
+  sender.send(&json!({"type": "text", "text": "Check once."}));
+  let user = final_line(&mut observer).await;
+  let reply = final_line(&mut observer).await;
+  drop(sender);
+  let (_, lines) = connect_chat(&mut send).await;
+  assert_eq!(lines, [user, reply]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -455,7 +617,10 @@ async fn chat_observers_share_typed_turns_reconnect_and_start_over_together() {
   // A final busy change can follow the observer's last line. The reconnect has no pending updates.
   observer.send(&json!({ "type": "reset" }));
   assert_eq!(snapshot(&mut again).await.len(), 0);
-  assert_eq!(observer.until("clear").await, json!({ "type": "clear" }));
+  assert_eq!(
+    observer.until("clear").await,
+    json!({ "type": "clear", "profile": {"id": "coding", "name": "Coding"} })
+  );
   assert_eq!(observer.until("chat_state").await["busy"], false);
   again.send(&json!({ "type": "reset" }));
   assert!(

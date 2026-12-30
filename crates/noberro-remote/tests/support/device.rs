@@ -209,7 +209,11 @@ impl Talk {
   }
 
   pub fn hello(&self, start: &str) {
-    self.send(&json!({ "type": "hello", "protocol": noberro_remote::PROTOCOL, "start": start }));
+    let mut message = json!({ "type": "hello", "protocol": noberro_remote::PROTOCOL, "start": start });
+    if start == "button" {
+      message["button"] = json!("summary");
+    }
+    self.send(&message);
   }
 
   /// `samples` of microphone audio, in 20 ms frames.

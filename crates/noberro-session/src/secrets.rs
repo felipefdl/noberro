@@ -1,4 +1,4 @@
-//! Secrets: provider API keys and MCP header values, kept out of the config file.
+//! Provider keys, connector credentials and external app tokens, kept out of the config file.
 //!
 //! [`KeyringSecrets`] stores them in the OS credential store under the service [`SERVICE`], one entry per key from
 //! [`keys`]. [`MemorySecrets`] keeps them in memory (tests, one-off runs) and [`LayeredSecrets`] reads one store
@@ -7,6 +7,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
+mod credentials;
+mod endpoint;
+
+pub use credentials::CredentialEdits;
+pub use endpoint::EndpointToken;
 /// The credential store service name.
 pub const SERVICE: &str = "noberro";
 
@@ -17,9 +22,14 @@ pub mod keys {
     format!("api-key/{provider}")
   }
 
-  /// The value of one HTTP header sent to an MCP server: `mcp/<label>/<header>`, such as `mcp/home/Authorization`.
-  pub fn mcp_header(label: &str, header: &str) -> String {
-    format!("mcp/{label}/{header}")
+  /// The value of one HTTP header sent to an MCP server: `mcp/<id>/<header>`, such as `mcp/home/Authorization`.
+  pub fn mcp_header(id: &str, header: &str) -> String {
+    format!("mcp/{id}/{header}")
+  }
+
+  /// Bearer token for external apps using this assistant.
+  pub fn endpoint_token(id: &crate::ProfileId) -> String {
+    format!("endpoint/{id}")
   }
 }
 
@@ -37,6 +47,10 @@ pub struct SecretsError {
 pub trait Secrets: Send + Sync {
   /// The secret, or `None` when absent or unreadable.
   fn get(&self, key: &str) -> Option<String>;
+  /// Read without a process cache, distinguishing an absent credential from an inaccessible one.
+  fn read(&self, key: &str) -> Result<Option<String>, SecretsError> {
+    Ok(self.get(key))
+  }
   /// Stores `value`, or removes the key with `None`.
   fn set(&self, key: &str, value: Option<&str>) -> Result<(), SecretsError>;
 }
@@ -56,22 +70,27 @@ impl Secrets for KeyringSecrets {
     if let Some(value) = SEEN.lock().unwrap_or_else(PoisonError::into_inner).get(key) {
       return Some(value.clone());
     }
-    let entry = keyring::Entry::new(SERVICE, key)
-      .map_err(|error| tracing::warn!(key, %error, "credential store unavailable"))
-      .ok()?;
+    let value = self
+      .read(key)
+      .map_err(|error| tracing::warn!(%error, "could not read a secret"))
+      .ok()??;
+    SEEN
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .insert(key.to_owned(), value.clone());
+    Some(value)
+  }
+
+  fn read(&self, key: &str) -> Result<Option<String>, SecretsError> {
+    let failed = |error: keyring::Error| SecretsError {
+      key: key.to_owned(),
+      message: error.to_string(),
+    };
+    let entry = keyring::Entry::new(SERVICE, key).map_err(failed)?;
     match entry.get_password() {
-      Ok(value) => {
-        SEEN
-          .lock()
-          .unwrap_or_else(PoisonError::into_inner)
-          .insert(key.to_owned(), value.clone());
-        Some(value)
-      }
-      Err(keyring::Error::NoEntry) => None,
-      Err(error) => {
-        tracing::warn!(key, %error, "could not read a secret");
-        None
-      }
+      Ok(value) => Ok(Some(value)),
+      Err(keyring::Error::NoEntry) => Ok(None),
+      Err(error) => Err(failed(error)),
     }
   }
 
@@ -98,9 +117,15 @@ impl Secrets for KeyringSecrets {
 }
 
 /// Secrets in memory only.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct MemorySecrets {
   values: Mutex<HashMap<String, String>>,
+}
+
+impl std::fmt::Debug for MemorySecrets {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("MemorySecrets").finish_non_exhaustive()
+  }
 }
 
 impl MemorySecrets {
@@ -158,6 +183,12 @@ impl LayeredSecrets {
 impl Secrets for LayeredSecrets {
   fn get(&self, key: &str) -> Option<String> {
     self.top.get(key).or_else(|| self.base.get(key))
+  }
+  fn read(&self, key: &str) -> Result<Option<String>, SecretsError> {
+    self
+      .top
+      .read(key)?
+      .map_or_else(|| self.base.read(key), |value| Ok(Some(value)))
   }
 
   fn set(&self, key: &str, value: Option<&str>) -> Result<(), SecretsError> {

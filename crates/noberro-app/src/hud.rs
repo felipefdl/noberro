@@ -8,7 +8,9 @@
 //! collapsing the panel nor ending voice ends the conversation.
 
 mod orb;
+mod profiles;
 mod wave;
+mod writer;
 
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -95,6 +97,8 @@ pub struct Hud {
   model: WeakEntity<AppModel>,
   window: Option<WindowHandle<Root>>,
   chat: Option<Entity<Draft>>,
+  writer: Option<Entity<writer::Writing>>,
+  profile_float: Option<profiles::Flash>,
   minimized: bool,
   /// Chat was open when the panel became the orb.
   orb_from_chat: bool,
@@ -113,6 +117,8 @@ impl Hud {
       state,
       model,
       chat: None,
+      writer: None,
+      profile_float: None,
       minimized: false,
       orb_from_chat: false,
       orb_place: None,
@@ -129,7 +135,7 @@ impl Hud {
     self.wanted = visible;
     // A voice action may come from the panel itself. GPUI lends the window to that callback, so
     // probing it with another update here would mistake the open Chat panel for a closed one.
-    if self.chat.is_some() {
+    if self.chat.is_some() || self.writer.is_some() {
       return;
     }
     if visible {
@@ -153,15 +159,25 @@ impl Hud {
       self.restore(cx);
       return;
     }
-    if self.chat.is_none() && !self.wanted {
+    if self.chat.is_none() && self.writer.is_none() && !self.wanted {
       self.close(cx);
     } else if self.opening.is_none() && !self.update_chat(cx) {
       self.open(cx);
     }
   }
 
+  /// Replace an open chat's composer without opening a hidden one or expanding the orb.
+  pub fn switch_draft(&mut self, draft: Entity<Draft>, cx: &mut Context<Self>) {
+    if self.chat.is_some() {
+      self.chat = Some(draft);
+      if self.chat_visible() {
+        self.update_chat(cx);
+      }
+    }
+  }
+
   pub const fn chat_visible(&self) -> bool {
-    self.chat.is_some() && !self.minimized && self.window.is_some()
+    self.writer.is_none() && self.chat.is_some() && !self.minimized && self.window.is_some()
   }
 
   pub const fn is_minimized(&self) -> bool {
@@ -169,15 +185,10 @@ impl Hud {
   }
 
   pub fn minimize(&mut self, draft: Entity<Draft>, cx: &mut Context<Self>) {
-    if !self.minimized {
+    if !self.minimized && self.writer.is_none() {
       self.orb_from_chat = self.chat.is_some();
       self.chat = Some(draft);
-      self.close(cx);
-      self.minimized = true;
-      cx.notify();
-      if self.opening.is_none() {
-        self.open(cx);
-      }
+      self.set_minimized(true, cx);
     }
   }
 
@@ -191,8 +202,12 @@ impl Hud {
   }
 
   fn restore(&mut self, cx: &mut Context<Self>) {
+    self.set_minimized(false, cx);
+  }
+
+  fn set_minimized(&mut self, minimized: bool, cx: &mut Context<Self>) {
     self.close(cx);
-    self.minimized = false;
+    self.minimized = minimized;
     cx.notify();
     if self.opening.is_none() {
       self.open(cx);
@@ -204,7 +219,14 @@ impl Hud {
       handle
         .update(cx, |root, window, cx| {
           if let Ok(view) = root.view().clone().downcast::<HudView>() {
-            view.update(cx, |view, cx| view.set_chat(self.chat.as_ref(), window, cx));
+            view.update(cx, |view, cx| {
+              if let Some(writer) = &self.writer {
+                view.set_writer(writer, window, cx);
+              } else {
+                view.writer = None;
+                view.set_chat(self.chat.as_ref(), window, cx);
+              }
+            });
           }
         })
         .is_ok()
@@ -234,7 +256,15 @@ impl Hud {
     let bounds = if minimized {
       orb_bounds(area, origin)
     } else {
-      panel_bounds(area, origin, if self.chat.is_some() { chat_height } else { EXPANDED })
+      panel_bounds(
+        area,
+        origin,
+        if self.chat.is_some() || self.writer.is_some() {
+          chat_height
+        } else {
+          EXPANDED
+        },
+      )
     };
     let options = WindowOptions {
       window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -277,7 +307,7 @@ impl Hud {
           }
           Ok(window) => {
             hud.window = Some(window);
-            if !minimized && hud.chat.is_some() {
+            if !minimized && (hud.chat.is_some() || hud.writer.is_some()) {
               hud.update_chat(cx);
             } else if hud.chat.is_none() && !hud.wanted && hud.closing.is_none() {
               hud.close(cx);
@@ -290,6 +320,9 @@ impl Hud {
               hud.open(cx);
             } else {
               hud.chat = None;
+              if let Some(writer) = hud.writer.take() {
+                writer.read(cx).close();
+              }
             }
             tracing::warn!(%error, "could not open the panel");
           }
@@ -357,6 +390,7 @@ pub struct HudView {
   #[cfg(target_os = "macos")]
   controls: platform::PanelControls,
   chat: Option<Entity<ChatView>>,
+  writer: Option<writer::WriterPane>,
   chat_height: f32,
   tall_window: bool,
   /// Where the person dragged the panel. Chat can push the window up from there to fit; closing Chat brings it back.
@@ -385,6 +419,9 @@ impl HudView {
     cx: &mut Context<Self>,
   ) -> Self {
     let observe = cx.observe(&state, |_, _, cx| cx.notify());
+    if let Some(model) = model.upgrade() {
+      cx.observe(&model, |_, _, cx| cx.notify()).detach();
+    }
     let height = target_height(state.read(cx));
     Self {
       state,
@@ -392,6 +429,7 @@ impl HudView {
       #[cfg(target_os = "macos")]
       controls: platform::PanelControls::new(window),
       chat: None,
+      writer: None,
       chat_height,
       tall_window: window.viewport_size().height > px(EXPANDED + SHADOW_ROOM),
       place,
@@ -407,16 +445,22 @@ impl HudView {
     }
   }
 
+  fn activate(&mut self, window: &mut Window, cx: &Context<Self>) {
+    if !self.tall_window {
+      self.tall_window = true;
+      window.resize(window_size(self.chat_height));
+      self.fit(window, cx);
+    }
+    window.activate_window();
+  }
+
   fn set_chat(&mut self, draft: Option<&Entity<Draft>>, window: &mut Window, cx: &mut Context<Self>) {
     if let Some(draft) = draft {
       let Some(model) = self.model.upgrade() else { return };
-      if !self.tall_window {
-        self.tall_window = true;
-        window.resize(window_size(self.chat_height));
-        self.fit(window, cx);
-      }
-      window.activate_window();
-      if let Some(chat) = &self.chat {
+      self.activate(window, cx);
+      if let Some(chat) = &self.chat
+        && &chat.read(cx).draft == draft
+      {
         chat.update(cx, |view, cx| view.focus(window, cx));
       } else {
         self.chat = Some(cx.new(|cx| ChatView::new(model, draft.clone(), window, cx)));
@@ -478,14 +522,17 @@ impl HudView {
       .last_frame
       .map_or(0.0, |last| now.duration_since(last).as_secs_f32().min(MAX_STEP));
     self.last_frame = Some(now);
-    let (input, output) = match state.phase {
-      Phase::Listening | Phase::Thinking | Phase::Speaking if state.muted => (0.0, state.output_level),
-      Phase::Listening | Phase::Thinking | Phase::Speaking => (state.input_level, state.output_level),
-      _ => (0.0, 0.0),
-    };
+    let (input, output) = self.writer.as_ref().map_or(
+      match state.phase {
+        Phase::Listening | Phase::Thinking | Phase::Speaking if state.muted => (0.0, state.output_level),
+        Phase::Listening | Phase::Thinking | Phase::Speaking => (state.input_level, state.output_level),
+        _ => (0.0, 0.0),
+      },
+      |writer| (writer.levels.input, writer.levels.output),
+    );
     self.input.step(input, dt, LEVEL_RISE, LEVEL_FALL);
     self.output.step(output, dt, LEVEL_RISE, LEVEL_FALL);
-    let height = if self.chat.is_some() {
+    let height = if self.writer.is_some() || self.chat.is_some() {
       self.chat_height
     } else {
       target_height(state)
@@ -522,6 +569,10 @@ impl HudView {
       height,
       radius: 20.0,
     }
+  }
+
+  fn profile_label<'a>(&self, cx: &'a App) -> Option<&'a str> {
+    crate::app::profile_label(self.model.upgrade()?.read(cx).config())
   }
 
   fn buttons(&self, state: &AppState, palette: &Palette, cx: &App) -> Div {
@@ -738,7 +789,10 @@ impl Render for HudView {
   fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
     let state = self.state.read(cx);
     let easing = self.advance(state);
-    let voice = voice(state);
+    let voice = self
+      .writer
+      .as_ref()
+      .map_or_else(|| voice(state), writer::WriterPane::voice);
     let still = self.access.reduce_motion;
     // Every frame while anything moves: the bars move on their own while there is sound, not only when a level
     // sample arrives, so they never wait on the next event. At rest no frame is asked for, and the next event that
@@ -750,7 +804,7 @@ impl Render for HudView {
       self.started = Instant::now();
     }
     let shape = self.shape();
-    let expanded = self.chat.is_some();
+    let expanded = self.chat.is_some() || self.writer.is_some();
     if self.tall_window && !expanded && shape.height <= EXPANDED {
       self.tall_window = false;
       window.resize(window_size(EXPANDED));
@@ -776,10 +830,13 @@ impl Render for HudView {
       ),
     ));
     let panel = surface(shape, &palette);
-    let content = {
+    let content = if let Some(writer) = &self.writer {
+      self.writer_content(writer, &palette, cx)
+    } else {
       let t = self.started.elapsed().as_secs_f32();
       let level = self.level(voice);
       let buttons = self.buttons(state, &palette, cx);
+      let profile = self.profile_label(cx);
       let header = Self::draggable(h_flex(), cx)
         .relative()
         .group(TOP_ROW)
@@ -789,9 +846,18 @@ impl Render for HudView {
         .pr(px(12.0))
         .gap(px(16.0))
         .child(if expanded && !state.phase.is_active() {
-          h_flex().flex_1().child(Label::new("Noberro").font_semibold())
+          profile.map_or_else(
+            || h_flex().flex_1().child(Label::new("Noberro").font_semibold()),
+            |name| {
+              h_flex()
+                .flex_1()
+                .min_w_0()
+                .child(div().w(px(160.0)).truncate().font_semibold().child(name.to_owned()))
+            },
+          )
         } else {
-          voice_row(state, voice, level, t, still, &palette)
+          let wave = wave_row(voice, level, t, still, voice_color(state, voice, &palette), profile);
+          voice_row(state, wave, &palette)
         })
         .child(buttons)
         .child(self.minimize_button(&palette));
@@ -810,8 +876,13 @@ impl Render for HudView {
       }
     };
     let model = self.model.clone();
+    let writing = self.writer.as_ref().map(|writer| writer.writing.clone());
     div().size_full().child(panel.child(content)).when(expanded, |panel| {
       panel.capture_key_down(move |event, _, cx| {
+        if let Some(writing) = &writing {
+          writer::key(writing, event, cx);
+          return;
+        }
         let key = &event.keystroke;
         if key.key == "escape" || (key.key == "w" && key.modifiers.platform) {
           cx.stop_propagation();
@@ -847,21 +918,41 @@ const fn voice_color(state: &AppState, voice: Voice, palette: &Palette) -> Hsla 
   }
 }
 
-/// The top row: the bars on the left, and on the right the running tool as a chip, or the phase in a word.
-fn voice_row(state: &AppState, voice: Voice, level: f32, t: f32, still: bool, palette: &Palette) -> Div {
-  let color = voice_color(state, voice, palette);
+fn wave_row(voice: Voice, level: f32, t: f32, still: bool, color: Hsla, profile: Option<&str>) -> Div {
   let bars = wave::bars(voice, level, t, still);
-  let row = h_flex()
+  let height = if profile.is_some() { 18.0 } else { BAR_MAX };
+  let wave = h_flex()
     .flex_none()
     .gap(px(BAR_GAP))
-    .h(px(BAR_MAX))
+    .h(px(height))
     .children(bars.iter().map(|bar| {
       div()
         .w(px(BAR_WIDTH))
-        .h(px(bar.height.clamp(0.0, 1.0).mul_add(BAR_MAX - BAR_MIN, BAR_MIN)))
+        .h(px(bar.height.clamp(0.0, 1.0).mul_add(height - BAR_MIN, BAR_MIN)))
         .rounded(px(BAR_WIDTH / 2.0))
         .bg(color.opacity(bar.strength))
     }));
+  if let Some(name) = profile {
+    v_flex()
+      .flex_none()
+      .w(px(160.0))
+      .gap_1()
+      .child(
+        div()
+          .w_full()
+          .text_xs()
+          .font_semibold()
+          .truncate()
+          .child(name.to_owned()),
+      )
+      .child(wave)
+  } else {
+    wave
+  }
+}
+
+/// The top row: the bars on the left, and on the right the running tool as a chip, or the phase in a word.
+fn voice_row(state: &AppState, row: Div, palette: &Palette) -> Div {
   let top = h_flex().h(px(ASIDE_TOP));
   let top = if let Some(tool) = &state.tool {
     top.child(tool_chip(tool, palette))
@@ -966,20 +1057,22 @@ fn phase_aside(state: &AppState, palette: &Palette) -> Div {
     })
 }
 
+fn error_caption(message: &str) -> Div {
+  div()
+    .h(px(60.0))
+    .text_size(px(14.0))
+    .line_height(px(20.0))
+    .line_clamp(3)
+    .text_ellipsis()
+    .child(message.to_owned())
+}
+
 /// The captions under the voice: the person's last line, then the assistant's heard words, the newest strongest.
 /// Their boxes have fixed heights, so text arriving never moves anything; the panel's height reveals them.
 fn captions(state: &AppState, palette: &Palette) -> Div {
   let body = v_flex().w_full().px(px(18.0)).gap(px(4.0));
   if let Phase::Error(message) = &state.phase {
-    return body.child(
-      div()
-        .h(px(60.0))
-        .text_size(px(14.0))
-        .line_height(px(20.0))
-        .line_clamp(3)
-        .text_ellipsis()
-        .child(message.clone()),
-    );
+    return body.child(error_caption(message));
   }
   let caption = state.caption();
   let faded = caption.faded.min(caption.text.len());

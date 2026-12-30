@@ -7,7 +7,7 @@ use noberro_agents::{ASK_NOBERRO, Agents};
 use serde_json::Value;
 
 use super::{CallResult, Listing, Mention, SourceTool, ToolSource, WatchReply};
-use crate::config::{AgentsSettings, HerdrAppSettings};
+use crate::config::{HerdrAppSettings, ResolvedProfile};
 use crate::herdr_app;
 use crate::util::BoxFuture;
 
@@ -45,10 +45,16 @@ impl AgentsSource {
 
   /// Agents always start in the Herdr window. Enabling window integration also adds [`SHOW_AGENT`] and the
   /// agent in front to the session context.
-  pub fn from_settings(settings: &AgentsSettings, herdr_app: &HerdrAppSettings) -> Self {
-    let key = format!("agents:{settings:?}:window={herdr_app:?}");
-    let agents = settings.tools(herdr_app.window());
-    let window = herdr_app.enabled.then(|| herdr_app.clone());
+  pub fn from_settings(config: &ResolvedProfile) -> Self {
+    let settings = &config.profile.herdr;
+    let herdr_app = config.herdr_app();
+    let key = format!(
+      "agents:{}:{}:{}:{:?}:{:?}:window={herdr_app:?}",
+      config.profile.id, settings.hc, settings.read_only, settings.default_program, settings.project_folders
+    );
+    let memory = noberro_agents::memory::MemoryFile::default_location().for_profile(config.profile.id.as_str());
+    let agents = settings.tools().with_memory(memory);
+    let window = herdr_app.enabled.then_some(herdr_app);
     Self { agents, key, window }
   }
 
@@ -91,6 +97,8 @@ impl AgentsSource {
 /// The definition of [`SHOW_AGENT`].
 fn show_agent_tool() -> SourceTool {
   SourceTool {
+    read_only: None,
+    destructive: None,
     name: SHOW_AGENT.to_owned(),
     description: "Shows a live agent in the Herdr app window, the person's window of agents and terminals. Call it \
 only when the person asks to open, show, or go to an agent or a shell; never on your own, and never just to answer a \
@@ -277,6 +285,8 @@ impl ToolSource for AgentsSource {
       .into_iter()
       .filter(|tool| ![WATCH_TOOL, WAIT_TOOL, SKILL_TOOL, ASK_NOBERRO].contains(&tool.name))
       .map(|tool| SourceTool {
+        read_only: None,
+        destructive: None,
         name: tool.name.to_owned(),
         description: tool.description.to_owned(),
         parameters: tool.input_schema,
@@ -348,8 +358,8 @@ impl ToolSource for AgentsSource {
     Some(Box::pin(self.agents.agents_now()))
   }
 
-  fn agents_to_digest(&self) -> Option<BoxFuture<'_, Result<Vec<Mention>, String>>> {
-    Some(Box::pin(self.agents.agents_to_digest()))
+  fn agents_for_reports(&self) -> Option<BoxFuture<'_, Result<Vec<Mention>, String>>> {
+    Some(Box::pin(self.agents.agents_for_reports()))
   }
 
   fn digest_material<'a>(&'a self, address: &'a str) -> Option<BoxFuture<'a, Result<Option<String>, String>>> {
@@ -371,6 +381,8 @@ mod tests {
 
   fn tool(name: &str, description: &str, parameters: Value) -> SourceTool {
     SourceTool {
+      read_only: None,
+      destructive: None,
       name: name.to_owned(),
       description: description.to_owned(),
       parameters,

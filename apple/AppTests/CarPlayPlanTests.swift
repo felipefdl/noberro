@@ -15,7 +15,13 @@ struct CarPlayPlanTests {
   ) -> CarPlayPlan {
     CarPlayPlan(
       state: state, isMuted: muted, conversationComputer: "studio",
-      computers: ComputerList(links: paired ? [studio] : [], selectedID: "studio"), microphone: microphone)
+      computers: ComputerList(links: paired ? [studio] : [], selectedID: "studio"), microphone: microphone,
+      assistant: .available(
+        AssistantProfile(id: "coding", name: "Coding"),
+        buttons: [
+          AssistantButton(id: "summary", name: "Summary"), AssistantButton(id: "news", name: "News"),
+          AssistantButton(id: "schedule", name: "Schedule"),
+        ]))
   }
 
   @Test func `the voice control template and the audio session are up exactly while a conversation is open`() {
@@ -51,7 +57,7 @@ struct CarPlayPlanTests {
 
   @Test func `the list starts again and says why the last conversation ended`() {
     let ended = plan(.ended(ConversationEnd(reason: .connectionLost)))
-    #expect(ended.items.map(\.start) == [.talk, .brief])
+    #expect(ended.items.map(\.start) == [.talk, .button("summary"), .button("news"), .button("schedule")])
     #expect(ended.items.first?.detail == "The connection to Studio was lost.")
     #expect(plan(.ended(ConversationEnd(reason: .hangup))).items.first?.detail == nil)
   }
@@ -70,15 +76,28 @@ struct CarPlayPlanTests {
     #expect(plan(.idle, microphone: .undetermined).items.first?.detail == "Microphone not allowed")
   }
 
+  @Test func `profiles without buttons offer only Talk`() {
+    let list = ComputerList(links: [studio], selectedID: studio.id)
+    let home = CarPlayPlan(
+      state: .idle, isMuted: false, conversationComputer: nil, computers: list,
+      microphone: .granted, assistant: .available(AssistantProfile(id: "home", name: "Home"), buttons: []))
+    #expect(home.items.map(\.start) == [.talk])
+    let empty = CarPlayPlan(
+      state: .idle, isMuted: false, conversationComputer: nil, computers: list,
+      microphone: .granted, assistant: .noAssistant)
+    #expect(empty.items.first?.title == "No assistant")
+    #expect(empty.items.first?.enabled == false)
+  }
+
   @Test func `one computer lists no computers`() {
     #expect(plan(.idle).computers.isEmpty)
-    #expect(plan(.idle).items.first?.title == "Talk to Studio")
+    #expect(plan(.idle).items.first?.title == "Talk to Coding")
   }
 
   @Test func `two computers are listed with the selected one marked, and Talk goes to it`() {
     let plan = CarPlayPlan(
       state: .idle, isMuted: false, conversationComputer: nil,
-      computers: ComputerList(links: [office, studio], selectedID: "studio"), microphone: .granted)
+      computers: ComputerList(links: [office, studio], selectedID: "studio"), microphone: .granted, assistant: nil)
     #expect(plan.computers.map(\.title) == ["Office", "Studio"])
     #expect(plan.computers.map(\.isSelected) == [false, true])
     #expect(plan.items.first?.title == "Talk to Studio")
@@ -88,7 +107,7 @@ struct CarPlayPlanTests {
     let lost = ConversationState.ended(ConversationEnd(reason: .connectionLost))
     let plan = CarPlayPlan(
       state: lost, isMuted: false, conversationComputer: "studio",
-      computers: ComputerList(links: [office, studio], selectedID: "office"), microphone: .granted)
+      computers: ComputerList(links: [office, studio], selectedID: "office"), microphone: .granted, assistant: nil)
     #expect(plan.items.first?.title == "Talk to Office")
     #expect(plan.items.first?.detail == nil)
   }

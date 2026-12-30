@@ -13,6 +13,7 @@ struct TalkView: View {
         .layoutPriority(1)
       if showsChat {
         ChatTranscript(chat: model.chat)
+          .id(model.chat.assistant?.profile?.id)
           .scrollDismissesKeyboard(.interactively)
         ChatComposer(draft: model.draft)
           .fixedSize(horizontal: false, vertical: true)
@@ -63,83 +64,107 @@ private struct TalkHeader: View {
   @Environment(AppModel.self) private var model
   @Binding var showsChat: Bool
   @State private var showsSettings = false
-  @State private var resetting: PairedLink?
+  private struct ResetTarget {
+    let computer: PairedLink
+    let profile: AssistantProfile
+    let stream: UUID
+  }
+
+  @State private var resetting: ResetTarget?
 
   var body: some View {
     let isLive = model.conversation.state.isLive
     let chat = model.chat
-    HStack(spacing: 2) {
-      ComputerSwitcher()
-      Spacer(minLength: 4)
-      Button {
-        model.start(.brief)
-      } label: {
-        ViewThatFits(in: .horizontal) {
-          Text("Catch me up")
-            .font(.subheadline.weight(.medium))
-            .fixedSize()
-            .padding(.horizontal, 8)
-          Image(systemName: "text.bubble")
-            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-        }
-        .frame(minWidth: 44, minHeight: 44)
-        .contentShape(.rect)
-      }
-      .foregroundStyle(Palette.ink)
-      .opacity(isLive ? 0 : 1)
-      .allowsHitTesting(!isLive)
-      .accessibilityHidden(isLive)
-      .accessibilityLabel("Catch me up")
-      .accessibilityHint("Starts a conversation that begins with what happened while you were away.")
-      .accessibilityIdentifier("catch-up")
+    let buttons = model.assistant?.buttons ?? []
+    VStack(alignment: .leading, spacing: 0) {
+      HStack(spacing: 2) {
+        ComputerSwitcher()
+        Spacer(minLength: 4)
 
-      if showsChat {
-        Button {
-          resetting = model.selected
-        } label: {
-          Label("New conversation", systemImage: "square.and.pencil")
-            .labelStyle(.iconOnly)
-            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-            .frame(width: 44, height: 44)
-            .contentShape(.rect)
-        }
-        .disabled(!chat.isReady || model.draft.isSending)
-        .accessibilityIdentifier("new-conversation")
-        .confirmationDialog("Start a new conversation?", item: $resetting, titleVisibility: .visible) { computer in
-          Button("Start over", role: .destructive) {
-            guard computer.id == model.selected?.id, chat.isReady, !model.draft.isSending else { return }
-            chat.reset()
+        if showsChat {
+          Button {
+            if let computer = model.selected, let profile = chat.assistant?.profile, let stream = chat.streamID {
+              resetting = ResetTarget(computer: computer, profile: profile, stream: stream)
+            }
+          } label: {
+            Label("New conversation", systemImage: "square.and.pencil")
+              .labelStyle(.iconOnly)
+              .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+              .frame(width: 44, height: 44)
+              .contentShape(.rect)
           }
-          Button("Cancel", role: .cancel) {}
-        } message: { computer in
-          Text("This clears the conversation and its memory on \(computer.computerName) and all connected devices.")
+          .disabled(!chat.isReady || model.draft.isSending)
+          .accessibilityIdentifier("new-conversation")
+          .confirmationDialog("Start a new conversation?", item: $resetting, titleVisibility: .visible) { target in
+            Button("Start over", role: .destructive) {
+              guard target.computer.id == model.selected?.id, target.profile == chat.assistant?.profile,
+                target.stream == chat.streamID, chat.isReady, !model.draft.isSending
+              else { return }
+              chat.reset()
+            }
+            Button("Cancel", role: .cancel) {}
+          } message: { target in
+            Text(
+              "This clears the conversation and memory for \(target.profile.name) on \(target.computer.computerName) and all connected devices."
+            )
+          }
         }
-      }
 
-      Button {
-        showsSettings = true
-      } label: {
-        Label("Settings", systemImage: "gearshape")
-          .labelStyle(.iconOnly)
-          .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-          .frame(width: 44, height: 44)
-          .contentShape(.rect)
-      }
-      .accessibilityIdentifier("settings")
-
-      if showsChat {
         Button {
-          showsChat = false
+          showsSettings = true
         } label: {
-          Label("Back to voice", systemImage: "xmark")
+          Label("Settings", systemImage: "gearshape")
             .labelStyle(.iconOnly)
             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
             .frame(width: 44, height: 44)
             .contentShape(.rect)
         }
-        .accessibilityIdentifier("show-voice")
+        .accessibilityIdentifier("settings")
+
+        if showsChat {
+          Button {
+            showsChat = false
+          } label: {
+            Label("Back to voice", systemImage: "xmark")
+              .labelStyle(.iconOnly)
+              .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+              .frame(width: 44, height: 44)
+              .contentShape(.rect)
+          }
+          .accessibilityIdentifier("show-voice")
+        }
+      }
+      Text(model.assistant?.title ?? "")
+        .font(.subheadline)
+        .foregroundStyle(.secondary)
+        .lineLimit(1, reservesSpace: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityIdentifier("assistant-profile")
+      HStack(spacing: 6) {
+        ForEach(0..<3) { slot in
+          Color.clear
+            .frame(height: 44)
+            .overlay {
+              if !isLive, buttons.indices.contains(slot) {
+                let button = buttons[slot]
+                Button {
+                  model.start(.button(button.id))
+                } label: {
+                  Label(button.name, systemImage: "play.fill")
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .contentShape(.rect)
+                }
+                .foregroundStyle(Palette.ink)
+                .accessibilityIdentifier("button-\(button.id)")
+              }
+            }
+        }
       }
     }
+    .onChange(of: chat.streamID) { resetting = nil }
+    .onChange(of: chat.assistant?.profile) { resetting = nil }
     .font(.body)
     .buttonStyle(.plain)
     .sheet(isPresented: $showsSettings) {

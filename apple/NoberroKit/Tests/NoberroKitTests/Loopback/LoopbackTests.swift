@@ -83,7 +83,8 @@ struct LoopbackTests {
     let (conversation, transport, audio) = try await listening(store, with: link)
     #expect(
       transport.messages.prefix(3) == [
-        .ready(protocolVersion: remoteProtocolVersion, server: "Studio"), .muted(false), .phase(.listening),
+        .ready(protocolVersion: remoteProtocolVersion, server: "Studio", assistant: .coding), .muted(false),
+        .phase(.listening),
       ])
     #expect(conversation.computerName == "Studio")
     #expect(conversation.startedAt != nil)
@@ -165,11 +166,11 @@ struct LoopbackTests {
     }
   }
 
-  @Test func `brief starts with the spoken part`() async throws {
+  @Test func `a button starts with the spoken part`() async throws {
     let (store, link) = try await paired()
     let transport = RecordingTransport(store: store)
     let conversation = Conversation(transport: transport, audio: ScriptedAudio())
-    conversation.start(.brief, with: link)
+    conversation.start(.button("summary"), with: link)
     try await eventually("the tone") { transport.audioSamples == 24_000 }
     // Audio and messages travel separately, in either order.
     try await eventually("the speaking phase") { transport.messages.contains(.phase(.speaking)) }

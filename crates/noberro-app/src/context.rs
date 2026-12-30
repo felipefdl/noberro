@@ -79,10 +79,10 @@ impl ContextView {
     let mut chat = model.read(cx).controller().chat_state();
     let mut last = chat.borrow_and_update().lines.last().map(|line| line.id);
     let resets = cx.spawn_in(window, async move |this, cx| {
-      while chat.changed().await.is_ok() {
+      while let Ok(switched) = chat.changed().await {
         let replaced = {
           let state = chat.borrow_and_update();
-          let replaced = last.is_some_and(|id| state.lines.first().is_none_or(|line| line.id > id));
+          let replaced = switched || last.is_some_and(|id| state.lines.first().is_none_or(|line| line.id > id));
           last = state.lines.last().map(|line| line.id);
           replaced
         };

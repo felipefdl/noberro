@@ -5,7 +5,7 @@ The herdr-core agent tools with no transport. `Agents` (`src/tools.rs`) is the w
 ## Modules
 
 - `hc/`: the `HcClient` pool of `hc connect` children (`client.rs`, `conn.rs`), `HcError`, and the typed methods' params and results (`types.rs`).
-- `tools.rs` and `tools/`: `Agents`, its `dispatch`, the catalog of names, descriptions, schemas, and hints (`tools/catalog.rs`), the overview tools (`tools/checks.rs`), `watch_agents` (`tools/watch.rs`), and what the session's digests read (`tools/digests.rs`).
+- `tools.rs` and `tools/`: `Agents`, its `dispatch`, the catalog of names, descriptions, schemas, and hints (`tools/catalog.rs`), the overview tools (`tools/checks.rs`), `watch_agents` (`tools/watch.rs`), and the agent lists and visible screens for reports and timers (`tools/digests.rs`).
 - `shape.rs`: tool output, capped at `shape::MAX_CHARS`. `overview.rs`: `check_agents` text. `memory.rs`: the check and ignore state file. `names.rs`: misheard names to known ones. `voice.rs`: the wording check for direct MCP calls.
 - `window.rs`: `Window`, the only code that runs `herdr-app`.
 
@@ -13,15 +13,18 @@ The herdr-core agent tools with no transport. `Agents` (`src/tools.rs`) is the w
 
 - `HcClient` keeps one request in flight per child, because hc answers a connection's requests in order and a slow `terminal.wait` would hold up everything queued behind it. Concurrent calls take another child.
 - A tool is a catalog entry in `tools/catalog.rs` plus an arm in `Agents::dispatch`; its arguments are a `Deserialize + JsonSchema` struct beside its handler (`tools.rs` or `tools/`). Its `summary` is its line in what `skill` answers; `None` keeps it out of that list, as for `skill` itself.
-- `skill` answers `Agents::instructions` under a list of the tools, for a model whose client never showed it instructions. `Agents::intro` only sends the model to `skill`.
+- `Agents::with_memory` takes `MemoryFile::for_profile` for assistant tools. Direct MCP calls keep the default file. Never merge profiles' check baselines or ignore lists. Use a temporary directory for memory tests.
+- Build direct tools from the authorized profile's Herdr settings, not the foreground assistant. Keep endpoint tokens and profile selection in the host. `Agents::with_conversation` offers Ask only when writable. Read-only Ask alone offers no tools or guide, never direct access.
+- `without_assistant` applies the chosen direct access without a conversation. `without_conversation` strips Ask for a hosted connector without changing direct access.
+- When direct tools are offered, `Agents::intro` sends the model to `skill`. Its result lists the available tools and includes `Agents::instructions`. Keep external routing instructions out of the assistant's own guide.
 - Every text here that a model reads assumes no kind of client: the model may speak or type. See `docs/prompts.md` before changing a description, an argument doc, the guide, or a sentence in a tool result.
 - `send_message`'s description keeps its `wait_seconds` sentence last, starting ` With wait_seconds`: the voice session cuts the description there (`WAIT_SENTENCE` in `crates/noberro-session/src/tools/agents.rs`), and no test catches a reworded one.
 - An hc failure is a `ToolOutcome` with `is_error` and the `HcError` Display text, never a JSON-RPC or MCP error.
 - Waits are capped at `MAX_WAIT_SECONDS` (50 s) per call.
 - A new hc method gets typed params and results in `hc/types.rs` that keep only the fields read.
-- Every agent `start_agent` starts gets a tab in the Herdr window through `Window::start`, which opens the window when it is closed. When the window cannot be opened or `herdr-app` is missing, nothing starts and the tool says why; there is no detached start through hc, and `[herdr_app] enabled` does not change this.
+- Every agent `start_agent` starts gets a tab in the Herdr window through `Window::start`, which opens the window when it is closed. When the window cannot be opened or `herdr-app` is missing, nothing starts and the tool says why; there is no detached start through hc, and the profile preview and focus choices do not change this.
 - `window.rs` never talks to hc: callers pass hc's terminals in as `Place::workers`. Which space a start goes to is documented on `space_for`; an unmatched project name is an error, never a guess.
-- `tools/digests.rs` reads only an agent's visible screen, never its history: a background history read scrolls a full-screen program in the person's window. No model runs in this crate.
+- For reports and timers, `tools/digests.rs` reads only an agent's visible screen, never its history: a background history read scrolls a full-screen program in the person's window. No model runs in this crate.
 
 ## Tests
 

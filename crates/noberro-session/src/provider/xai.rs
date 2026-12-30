@@ -87,7 +87,10 @@ impl XaiProvider {
     let (commands, receiver) = mpsc::unbounded_channel();
     let client = Client::new(setup);
     let replies = Arc::clone(&client.replies);
-    tokio::spawn(run(client, receiver));
+    tokio::spawn(crate::logging::session_task(
+      client.setup.private,
+      run(client, receiver),
+    ));
     Self { commands, replies }
   }
 
@@ -1011,7 +1014,7 @@ fn session_payload(setup: &SessionSetup, history: Option<&str>, context: Option<
   json!({
     "voice": setup.voice,
     "instructions": instructions(setup, history, context),
-    "reasoning": {"effort": REPLY_EFFORT},
+    "reasoning": {"effort": setup.effort.as_deref().unwrap_or(REPLY_EFFORT)},
     "turn_detection": {"type": "server_vad"},
     "resumption": {"enabled": true},
     "audio": {
@@ -1414,12 +1417,14 @@ mod tests {
 
   fn setup(tools: Vec<ProviderTool>) -> SessionSetup {
     SessionSetup {
+      private: false,
       api_key: "k".to_owned(),
       model: "grok-voice-latest".to_owned(),
       voice: "eve".to_owned(),
       instructions: "Be brief.".to_owned(),
       language_hint: Some("pt-BR".to_owned()),
       reasoning: false,
+      effort: None,
       tools,
       speed: Speed::NORMAL,
       delegation: None,
@@ -1450,13 +1455,15 @@ mod tests {
   }
 
   #[test]
-  fn spoken_replies_always_use_high_reasoning() {
+  fn spoken_replies_default_to_high_unless_effort_is_explicit() {
     let mut setup = setup(Vec::new());
     for reasoning in [false, true] {
       setup.reasoning = reasoning;
       let payload = session_payload(&setup, None, None);
       assert_eq!(payload["reasoning"]["effort"], "high");
     }
+    setup.effort = Some("none".to_owned());
+    assert_eq!(session_payload(&setup, None, None)["reasoning"]["effort"], "none");
   }
 
   #[test]

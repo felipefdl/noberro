@@ -1,8 +1,8 @@
 //! Pausing other apps' media while a conversation is open (`[app] pause_media`), and resuming it after.
 //!
 //! The app follows the session's phase as [`crate::state::AppState`] sees it: leaving rest (Idle, Watching, an
-//! error) opens a conversation, whoever opened it (the person, or the session itself to announce an agent or give
-//! the brief); returning to rest ends it. Opening pauses only when another process plays audio, and only what the
+//! error) opens a conversation, whoever opened it (the person or the session itself to announce an agent).
+//! Returning to rest ends it. Opening pauses only when another process plays audio, and only what the
 //! play/pause media key stops; ending resumes only what the app paused, and only when nothing has started playing
 //! since.
 //!

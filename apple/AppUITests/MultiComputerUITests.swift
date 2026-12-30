@@ -96,7 +96,7 @@ final class MultiComputerUITests: XCTestCase {
     } else {
       app.buttons["end"].tap()
     }
-    XCTAssertTrue(app.buttons["catch-up"].waitForExistence(timeout: 20))
+    XCTAssertTrue(app.buttons["button-summary"].waitForExistence(timeout: 20))
     XCTAssertTrue(app.buttons["talk"].isEnabled)
     XCTAssertTrue(header.isEnabled)
     snap("multi-9-ended")

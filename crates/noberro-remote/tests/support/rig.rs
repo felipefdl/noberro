@@ -20,6 +20,7 @@ pub struct Rig {
   pub store: Store,
   pub listener: Listener,
   pub conversation: Arc<Scripted>,
+  pub active: noberro_remote::ActiveConversation,
   pub speed: Arc<MemorySpeed>,
   pub switch: AudioSwitch,
   _dir: tempfile::TempDir,
@@ -36,15 +37,14 @@ pub async fn rig() -> Rig {
   "Studio".clone_into(&mut options.name);
   options.hosts = vec!["127.0.0.1".to_owned()];
   options.resume_window = WINDOW;
-  let listener = Listener::bind(
-    store.clone(),
-    options,
+  let active = noberro_remote::ActiveConversation::new(Some(noberro_remote::Route::new(
+    super::scripted::agents(),
     conversation.clone(),
-    speed.clone(),
     switch.clone(),
-  )
-  .await
-  .unwrap();
+  )));
+  let listener = Listener::bind_active(store.clone(), options, active.clone(), speed.clone())
+    .await
+    .unwrap();
   tokio::spawn(listener.clone().serve());
   let port = listener.local_addr().unwrap().port();
   let ca = std::fs::read(store.dir().join("ca.der")).unwrap();
@@ -54,6 +54,7 @@ pub async fn rig() -> Rig {
     store,
     listener,
     conversation,
+    active,
     speed,
     switch,
     _dir: dir,

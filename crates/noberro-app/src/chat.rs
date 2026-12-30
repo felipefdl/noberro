@@ -24,8 +24,8 @@ use gpui_kit::{
 use noberro_session::{CHAT_TEXT_BYTES, ChatState, Role, TranscriptLine};
 
 use crate::app::AppModel;
+use crate::settings;
 use crate::settings::ui::{self, Tone};
-use crate::settings::{self, Focus};
 use crate::window::{accent, sync_appearance};
 
 /// The app owns the draft so collapsing chat during a send cannot discard a rejected message.
@@ -90,7 +90,7 @@ impl Draft {
 
 pub struct ChatView {
   model: Entity<AppModel>,
-  draft: Entity<Draft>,
+  pub(super) draft: Entity<Draft>,
   input: Entity<TextareaState>,
   state: ChatState,
   scroller: Entity<MessageScrollerState>,
@@ -174,9 +174,18 @@ impl ChatView {
       preview: None,
       tool: app_state.read(cx).tool.clone(),
       _updates: cx.spawn(async move |this, cx| {
-        while updates.changed().await.is_ok() {
+        while let Ok(switched) = updates.changed().await {
           let state = updates.borrow_and_update().clone();
-          if this.update(cx, |view, cx| view.receive(state, cx)).is_err() {
+          if this
+            .update(cx, |view, cx| {
+              if switched {
+                view.preview = None;
+                view.state = ChatState::default();
+              }
+              view.receive(state, cx);
+            })
+            .is_err()
+          {
             break;
           }
         }
@@ -368,11 +377,13 @@ fn chat_menu(model: Entity<AppModel>) -> impl IntoElement {
     .accessibility_label("Chat options")
     .tooltip("Chat options")
     .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+      let context = model.clone();
       let reset = model.clone();
       let minimize = model.clone();
       let settings = model.clone();
       menu
         .accessibility_label("Chat options")
+        .item(PopupMenuItem::new("Show context").on_click(move |_, _, cx| crate::context::open(context.clone(), cx)))
         .item(
           PopupMenuItem::new("New conversation")
             .icon(IconName::Plus)
@@ -388,7 +399,8 @@ fn chat_menu(model: Entity<AppModel>) -> impl IntoElement {
             .icon(IconName::Settings)
             .on_click(move |_, _, cx| {
               settings.update(cx, |model, cx| model.collapse_chat(cx));
-              settings::open(settings.clone(), Focus::Start, cx);
+              let target = settings::last_target(settings.read(cx).config(), cx);
+              crate::app::preferences::open_settings(settings.clone(), target, cx);
             }),
         )
     })

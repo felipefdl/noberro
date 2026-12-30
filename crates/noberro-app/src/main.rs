@@ -73,12 +73,15 @@ fn main() -> ExitCode {
       return ExitCode::FAILURE;
     }
   };
-  let (config, load_error) = match Config::load() {
-    Ok(config) => (config, None),
-    Err(error) => (Config::default(), Some(error.to_string())),
+  let config = match startup_config() {
+    Ok(config) => config,
+    Err(error) => {
+      platform::startup_error(&error.to_string());
+      return ExitCode::FAILURE;
+    }
   };
   logs::set_debug(config.app.debug_logs);
-  let secrets = match secrets(&config.provider) {
+  let secrets = match secrets(&config) {
     Ok(secrets) => secrets,
     Err(error) => {
       tracing::error!(%error, "could not read {KEY_FILE_ENV}");
@@ -86,13 +89,7 @@ fn main() -> ExitCode {
     }
   };
   let (ui, events) = mpsc::unbounded_channel();
-  let controller = Controller::start(
-    runtime.handle().clone(),
-    config.clone(),
-    secrets,
-    ui.clone(),
-    Config::path().with_file_name("conversation.json"),
-  );
+  let controller = Controller::start(runtime.handle().clone(), &config, secrets, ui.clone(), Config::path());
   #[cfg(target_os = "macos")]
   updater::start(&controller, ui.clone());
   // A panel demo's made-up phases never reach the media key, and Show context shows a made-up document.
@@ -111,7 +108,7 @@ fn main() -> ExitCode {
       gpui_kit::init(cx);
       cx.set_activation_policy(ActivationPolicy::Accessory);
       forward_native_events(&ui);
-      let model = cx.new(|cx| AppModel::new(config, load_error, controller, media, cx));
+      let model = cx.new(|cx| AppModel::new(config, controller, media, cx));
       model.update(cx, |model, cx| model.start(events, cx));
       cx.set_global(Root(model));
     });
@@ -135,10 +132,37 @@ fn forward_native_events(ui: &UiSender) {
   }));
 }
 
+fn startup_config() -> Result<Config, noberro_session::ConfigError> {
+  #[cfg(debug_assertions)]
+  if demo::active() {
+    return Ok(demo::profile_config());
+  }
+  let loaded = Config::load()?;
+  if loaded.kind != noberro_session::LoadKind::Loaded {
+    let path = Config::path();
+    loaded
+      .migrate_token(&path, &KeyringSecrets)
+      .map_err(|source| noberro_session::ConfigError::Io { path, source })?;
+    loaded.config.save()?;
+  }
+  Ok(loaded.config)
+}
+
 /// The keychain, with the key file from `NOBERRO_KEY_FILE` on top when it is set.
-fn secrets(provider: &str) -> std::io::Result<Arc<dyn Secrets>> {
+fn secrets(config: &Config) -> std::io::Result<Arc<dyn Secrets>> {
+  #[cfg(debug_assertions)]
+  if demo::active() {
+    return Ok(Arc::new(MemorySecrets::new()));
+  }
   let keychain: Arc<dyn Secrets> = Arc::new(KeyringSecrets);
   let Some(path) = std::env::var_os(KEY_FILE_ENV) else {
+    return Ok(keychain);
+  };
+  let Some(provider) = config
+    .active()
+    .map(|profile| &profile.provider)
+    .or_else(|| config.writers.first().map(|writer| &writer.provider))
+  else {
     return Ok(keychain);
   };
   let key = std::fs::read_to_string(path)?;

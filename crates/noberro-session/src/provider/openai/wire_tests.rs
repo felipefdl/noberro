@@ -1323,10 +1323,10 @@ async fn a_word_transcribed_after_its_answer_began_does_not_cut_that_answer() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_briefing_queued_before_the_connection_is_the_apps_and_answers_nobody() {
+async fn a_button_queued_before_the_connection_is_the_apps_and_answers_nobody() {
   let (dial, mut servers) = dialer();
   let provider = OpenAiProvider::with_dial(setup(Vec::new()), dial).unwrap();
-  provider.send_follow_up("[app] Brief the person.".to_owned());
+  provider.send_follow_up("Check the lights.".to_owned());
   let mut events = provider.connect();
   let mut server = servers.accept().await;
   assert_eq!(server.next().await["type"], "session.start");

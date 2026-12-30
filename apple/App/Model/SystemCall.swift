@@ -128,7 +128,7 @@ final class SystemCall: ConversationCall {
     } else {
       let ended: LiveCommunicationKit.Conversation.EndedReason =
         switch reason {
-        case .ended, .removed, .gone: .remoteEnded
+        case .ended, .removed, .gone, .profileChanged: .remoteEnded
         case .replaced: .joinedElsewhere
         default: .failed
         }

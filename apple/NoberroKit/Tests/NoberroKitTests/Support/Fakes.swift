@@ -3,6 +3,18 @@ import Synchronization
 
 @testable import NoberroKit
 
+extension AssistantProfile {
+  static let coding = Self(id: "coding", name: "Coding")
+}
+
+extension AssistantRoute {
+  static let coding = Self.available(.coding, buttons: [AssistantButton(id: "summary", name: "Summary")])
+}
+
+extension SpeedScope {
+  static let coding = Self(profile: "coding", provider: "xai")
+}
+
 /// A talk stream the test drives: it emits the computer's events and records what the device sent.
 final class FakeChannel: TalkChannel {
   let route: ConnectionRoute?

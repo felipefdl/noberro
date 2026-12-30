@@ -40,6 +40,10 @@ impl ChatTurn {
 
 impl Actor {
   pub(super) fn begin_chat(&mut self, text: String, reply: Option<ChatReply>) -> Result<(), String> {
+    // An authenticated external turn has a reply channel and does not need the foreground.
+    if self.presence == super::Presence::Background && reply.is_none() {
+      return Err("This assistant is no longer active.".to_owned());
+    }
     if self.chat.is_some() {
       return Err("Wait for the current reply before sending another message.".to_owned());
     }
@@ -50,7 +54,7 @@ impl Actor {
     let Some(key) = self.api_key() else {
       return Err(format!(
         "Add your {} API key before sending a message.",
-        self.config.provider
+        self.config.profile.provider
       ));
     };
     if active && matches!(self.turns.rest.state, RestState::Awake) {
@@ -110,7 +114,7 @@ impl Actor {
       chat.stop_voice();
     }
     self.feed.send_modify(super::Feed::detach);
-    self.turns.catch_up_queued = None;
+    self.turns.button_queued = None;
     if !self.config.audio.keep_ready {
       self.audio = None;
     }
@@ -165,6 +169,16 @@ impl Actor {
     self.turns.front_check = None;
     self.turns.front_again = false;
     let answer = self.close_open_line();
+    if self.presence == super::Presence::Background
+      && let Some(body) = &answer
+    {
+      self.emit(super::SessionEvent::AgentNotification(crate::AgentNotification {
+        id: self.next_line,
+        agent: None,
+        title: format!("{}: Reply", self.config.profile.name),
+        body: body.clone(),
+      }));
+    }
     if let Some(provider) = self.provider.take() {
       provider.close();
     }
@@ -207,8 +221,8 @@ impl Actor {
         provider.update_tools(self.tool_update());
         self.wake("the typed turn ended");
         self.schedule_updates();
-        if let Some(catch_up) = self.turns.catch_up_queued.take() {
-          self.ask_catch_up(catch_up);
+        if let Some(instruction) = self.turns.button_queued.take() {
+          self.ask_button(&instruction);
         }
       }
     }

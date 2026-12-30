@@ -20,7 +20,26 @@ final class AppModel {
   /// One voice connection for the app's lifetime, independent of the history stream.
   let conversation: Conversation
   let chat: Chat
-  private(set) var draft = ChatDraft()
+  var draft: ChatDraft { drafts.draft(computer: selected?.id, profile: chat.assistant?.profile?.id) }
+
+  var assistant: AssistantRoute? {
+    if conversation.state.isLive, let live = conversation.assistant { return live }
+    return chat.assistant
+  }
+
+  var assistantInactive: Bool { assistant == .noAssistant || assistant == .unavailable }
+
+  /// CarPlay can be the only visible scene, with no chat observer.
+  private var carAssistant: AssistantRoute?
+  var carRoute: AssistantRoute? { assistant ?? carAssistant }
+
+  func refreshCarAssistant() async {
+    guard let selected, !conversation.state.isLive else { return }
+    let route = try? await service.assistant(on: selected.id)
+    guard !Task.isCancelled, self.selected == selected, !conversation.state.isLive else { return }
+    carAssistant = route
+  }
+
   private(set) var savingConnection = false
   /// The selected computer's speaking speed, read when Settings opens; shared with the watch app.
   let speed: SpeedSetting
@@ -30,7 +49,7 @@ final class AppModel {
   @ObservationIgnored private let companion: CompanionLink
   @ObservationIgnored private let activities = ConversationActivities()
   @ObservationIgnored private var chatWindows: Set<UUID> = []
-  @ObservationIgnored private var otherDrafts: [PairedLink.ID: ChatDraft] = [:]
+  private let drafts = ChatDrafts()
   @ObservationIgnored private var lastOffer: PairingOffer?
   @ObservationIgnored private var termination: NotificationCenter.ObservationToken?
   private static let log = Logger(subsystem: "git.felipefdl.noberro", category: "app")
@@ -110,14 +129,12 @@ final class AppModel {
   private func refresh() {
     let read = Self.read(keychain)
     let listChanged = read.links.map(ComputerEntity.init) != computers.links.map(ComputerEntity.init)
-    if selected?.id != read.selected?.id {
-      if let id = selected?.id { otherDrafts[id] = draft }
-      draft = read.selected.flatMap { otherDrafts.removeValue(forKey: $0.id) } ?? ChatDraft()
-    }
-    if listChanged { otherDrafts = otherDrafts.filter { read.link($0.key) != nil } }
+    let selectionChanged = selected?.id != read.selected?.id
+    if selected != read.selected { carAssistant = nil }
+    if listChanged { drafts.retain(read) }
     computers = read
     syncChat()
-    if listChanged { NoberroShortcuts.updateAppShortcutParameters() }
+    if listChanged || selectionChanged { NoberroShortcuts.updateAppShortcutParameters() }
   }
 
   private static func read(_ keychain: DeviceKeychain) -> ComputerList {

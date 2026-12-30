@@ -4,6 +4,7 @@ import NoberroKit
 /// Why an intent could not run. The iPhone app and the watch app word it for their own device.
 nonisolated enum ConversationIntentError: Error, Equatable, CustomLocalizedStringResourceConvertible {
   case unavailable
+  case buttonUnavailable
   case notPaired
   /// The computer named was unpaired or forgotten.
   case computerNotPaired(String)
@@ -13,6 +14,7 @@ nonisolated enum ConversationIntentError: Error, Equatable, CustomLocalizedStrin
   var localizedStringResource: LocalizedStringResource {
     #if os(watchOS)
       switch self {
+      case .buttonUnavailable: "This button is no longer available on the active assistant."
       case .unavailable: "Open Noberro and try again."
       case .notPaired: "This watch is not paired with a computer yet. Open Noberro to pair."
       case .computerNotPaired(let name):
@@ -21,6 +23,7 @@ nonisolated enum ConversationIntentError: Error, Equatable, CustomLocalizedStrin
       }
     #else
       switch self {
+      case .buttonUnavailable: "This button is no longer available on the active assistant."
       case .unavailable: "Open Noberro and try again."
       case .notPaired: "Noberro is not paired with a computer yet. Open Noberro to pair."
       case .computerNotPaired(let name): "Noberro is no longer paired with \(name). Open Noberro to pair again."

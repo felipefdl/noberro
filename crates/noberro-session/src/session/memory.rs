@@ -13,7 +13,7 @@ use crate::session::Role;
 pub const MEMORY_CHARS: usize = 1_500;
 /// Maximum bytes of recent turns carried into a fresh provider connection.
 const TAIL_BYTES: usize = 12_000;
-/// After twelve hours of quiet, the prompt starts from live agent digests instead of old lines.
+/// After twelve hours of quiet, the prompt omits old conversation lines.
 /// The chat window still shows them.
 const QUIET_LIMIT: SignedDuration = SignedDuration::from_hours(12);
 /// Most characters kept from what the person or assistant said or typed, before an ellipsis.
@@ -517,21 +517,27 @@ impl Memory {
     (memory, turns)
   }
 
-  /// The summary and the recent exchanges before this connection opened.
+  #[cfg(test)]
   pub fn prompt_sections(&self) -> Option<String> {
+    self.prompt_sections_for(true)
+  }
+
+  /// The summary and the recent exchanges before this connection opened.
+  pub fn prompt_sections_for(&self, herdr: bool) -> Option<String> {
     let now = ZonedDateTime::now();
     let mut sections = Vec::new();
     if let Some(compacted) = &self.compacted {
       let age = age(&compacted.written, &now);
-      sections.push(prompts::memory_section(
+      sections.push(prompts::profile_memory_section(
         &day_and_clock(&now),
         &age,
         &compacted.text,
         self.rewritten(),
+        herdr,
       ));
     }
     if let Some(recent) = self.fresh_tail(&now) {
-      sections.push(prompts::transcript_tail_section(
+      sections.push(prompts::profile_tail_section(
         &age(&recent.last, &now),
         &recent
           .entries
@@ -539,6 +545,7 @@ impl Memory {
           .map(|entry| quoted(entry))
           .collect::<Vec<_>>()
           .join("\n"),
+        herdr,
       ));
     }
     (!sections.is_empty()).then(|| sections.join("\n\n"))

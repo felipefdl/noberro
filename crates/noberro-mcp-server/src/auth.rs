@@ -1,16 +1,9 @@
 //! Bearer token checks for the MCP routes: an `Authorization: Bearer` header, or the token as the last path segment
 //! for clients that cannot send a header.
 
-use std::sync::Arc;
-
 use axum::body::Body;
-use axum::extract::State;
-use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
-use axum::http::{Request, StatusCode};
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
-
-use crate::token::TokenFile;
+use axum::http::Request;
+use axum::http::header::AUTHORIZATION;
 
 /// True when both byte strings are equal, in time that depends only on their lengths.
 pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
@@ -34,40 +27,11 @@ fn path_token(path: &str) -> Option<&str> {
     .filter(|token| !token.is_empty() && !token.contains('/'))
 }
 
-/// Whether `request` carries `expected`, in its header or its path.
-pub fn is_authorized(request: &Request<Body>, expected: &str) -> bool {
-  let matches = |provided: &str| constant_time_eq(provided.as_bytes(), expected.as_bytes());
-  let header = request
-    .headers()
-    .get(AUTHORIZATION)
-    .and_then(|value| value.to_str().ok())
-    .and_then(bearer_token);
-  // Both are compared so neither form's presence changes the timing of the other's check.
-  let by_header = header.is_some_and(matches);
-  let by_path = path_token(request.uri().path()).is_some_and(matches);
-  by_header | by_path
-}
-
-/// Middleware: lets a request through only with the token as the file holds it now, so a rotation applies at once.
-/// Never logs the token or a path that holds one.
-pub async fn require_token(State(token): State<Arc<TokenFile>>, request: Request<Body>, next: Next) -> Response {
-  let expected = match token.load() {
-    Ok(expected) => expected,
-    Err(error) => {
-      tracing::error!(file = %token.path().display(), %error, "cannot read the token file");
-      return (StatusCode::SERVICE_UNAVAILABLE, "the token file cannot be read").into_response();
-    }
-  };
-  if is_authorized(&request, &expected) {
-    next.run(request).await
-  } else {
-    tracing::debug!(method = %request.method(), "rejected a request without a valid token");
-    (
-      StatusCode::UNAUTHORIZED,
-      [(WWW_AUTHENTICATE, "Bearer")],
-      "missing or invalid bearer token",
-    )
-      .into_response()
+/// Use a single credential for routing: a bearer header takes precedence over the path.
+pub(crate) fn request_token(request: &Request<Body>) -> Option<&str> {
+  match request.headers().get(AUTHORIZATION) {
+    Some(value) => bearer_token(value.to_str().ok()?),
+    None => path_token(request.uri().path()),
   }
 }
 
@@ -102,6 +66,7 @@ mod tests {
 
   #[test]
   fn header_or_path_authorizes_and_anything_else_does_not() {
+    let is_authorized = |request: &Request<Body>, expected: &str| request_token(request) == Some(expected);
     assert!(is_authorized(&request("/mcp", Some("Bearer tok")), "tok"));
     assert!(is_authorized(&request("/mcp/tok", None), "tok"));
     assert!(is_authorized(&request("/mcp/wrong", Some("Bearer tok")), "tok"));

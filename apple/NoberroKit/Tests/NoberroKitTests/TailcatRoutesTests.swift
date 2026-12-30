@@ -6,7 +6,7 @@
   @testable import NoberroKit
 
   private let speedReply = ScriptedComputer.Answer.json(
-    status: 200, body: #"{"speed":1,"presets":[1],"adjustable":true}"#)
+    status: 200, body: #"{"profile":"coding","provider":"xai","speed":1,"presets":[1],"adjustable":true}"#)
   private let reachable = ScriptedComputer.Answer.json(status: 204, body: "")
 
   private struct Forward: TailcatForward {
@@ -93,7 +93,9 @@
       let fixture = Fixture(direct: [reachable, speedReply, reachable, .refused])
       let id = try await fixture.pair(.studio, mode: .automatic)
       _ = try await fixture.speed.speed(of: id)
-      let error = await #expect(throws: SpeedError.self) { try await fixture.speed.setSpeed(2, for: id) }
+      let error = await #expect(throws: SpeedError.self) {
+        try await fixture.speed.setSpeed(2, scope: .coding, for: id)
+      }
       guard case .failed(.unreachable) = error else {
         Issue.record("Expected a failed direct write.")
         return
@@ -198,7 +200,9 @@
       let fixture = Fixture([speedReply, .json(status: 409, body: "{}"), .offer])
       let id = try await fixture.pair(.studio)
       _ = try await fixture.speed.speed(of: id)
-      await #expect(throws: SpeedError.notAdjustable) { _ = try await fixture.speed.setSpeed(2, for: id) }
+      await #expect(throws: SpeedError.notAdjustable) {
+        _ = try await fixture.speed.setSpeed(2, scope: .coding, for: id)
+      }
       _ = try await fixture.pairing.companionOfferURI(for: id)
 
       #expect(await fixture.requests.ports == [5000, 5000, 5000])
@@ -209,7 +213,9 @@
       let fixture = Fixture([speedReply, .refused, speedReply])
       let id = try await fixture.pair(.studio)
       _ = try await fixture.speed.speed(of: id)
-      let error = await #expect(throws: SpeedError.self) { try await fixture.speed.setSpeed(2, for: id) }
+      let error = await #expect(throws: SpeedError.self) {
+        try await fixture.speed.setSpeed(2, scope: .coding, for: id)
+      }
       guard case .failed(.unreachable) = error else {
         Issue.record("Expected an unreachable computer.")
         return

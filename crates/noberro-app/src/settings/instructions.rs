@@ -1,577 +1,459 @@
-//! The Instructions page: the texts a person can write, one tab each. The conversation's are preferences added to the
-//! built-in instructions; the catch-up's takes the place of the built-in text it starts from.
+//! The role and personal preferences belong to one assistant. A generated role is read-only until Use.
 
-use gpui_kit::component::input::{Editor, EditorState, InputEvent};
+mod references;
+pub(super) use references::References;
+
+use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::{
-  App, AppContext as _, Context, Div, Entity, ParentElement as _, SharedString, Styled as _, Subscription, WeakEntity,
-  Window, div, relative,
+  AppContext as _, Context, Div, Entity, ParentElement as _, Styled as _, Task, Window, div, px, relative,
 };
-use noberro_session::Config;
-use noberro_session::prompts::{AGENT_BRIEFING, is_instruction_template};
+use noberro_session::prompts::is_instruction_template;
+use noberro_session::{ProfileConfig, profile::ReferenceTool};
 
+use super::fields::Field;
 use super::ui::{self, Tone};
-use super::{Section, SettingsView};
+use super::{SettingsTarget, SettingsView};
+use crate::app::preferences::RoleProposal;
 use crate::platform;
 
-/// A text the page edits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Prompt {
-  /// What the person wants from every conversation, added to the built-in instructions.
-  Conversation,
-  /// How a catch-up is told.
-  CatchUp,
-}
+// Dropping a Tokio handle detaches its task. Stop must also prevent any later reference calls.
+struct CancelRequest(tokio::task::AbortHandle);
 
-impl Prompt {
-  const ALL: [Self; 2] = [Self::Conversation, Self::CatchUp];
-
-  const fn label(self) -> &'static str {
-    match self {
-      Self::Conversation => "Conversation",
-      Self::CatchUp => "Catch-up",
-    }
-  }
-
-  /// What the text is for and when an edit applies.
-  const fn help(self) -> &'static str {
-    match self {
-      Self::Conversation => {
-        "Your preferences for every conversation, such as tone, detail, or names. They save when you leave the \
-         editor. An open voice conversation follows them once it is quiet, and Chat from your next message."
-      }
-      Self::CatchUp => {
-        "What Brief me tells you, and in what order. It saves when you leave the editor and applies to the next \
-         catch-up."
-      }
-    }
-  }
-
-  /// What to know while writing.
-  const fn hint(self) -> &'static str {
-    match self {
-      Self::Conversation => {
-        "Use Markdown: # for a topic and - for a rule. Your preferences add to Noberro's built-in instructions, \
-         which always apply."
-      }
-      Self::CatchUp => {
-        "Use Markdown: # for a topic and - for a rule. Noberro always checks all your agents before it speaks, then \
-         follows this text. It never reads out IDs, greets you, or ends with a question. When it cannot check your \
-         agents, it gives a short built-in report instead."
-      }
-    }
-  }
-
-  /// What an empty editor shows.
-  const fn placeholder(self) -> &'static str {
-    match self {
-      Self::Conversation => "For example: Keep answers to one sentence.",
-      Self::CatchUp => "Leave this blank to use the built-in text.",
-    }
-  }
-
-  /// The text the editor starts from.
-  const fn built_in(self) -> &'static str {
-    match self {
-      Self::Conversation => "",
-      Self::CatchUp => AGENT_BRIEFING,
-    }
-  }
-
-  /// The label of the button that puts [`Self::built_in`] back.
-  const fn reset_label(self) -> &'static str {
-    match self {
-      Self::Conversation => "Clear",
-      Self::CatchUp => "Reset to default",
-    }
-  }
-
-  /// The person's text in `config`; `None` when absent or blank.
-  fn own(self, config: &Config) -> Option<&str> {
-    match self {
-      Self::Conversation => config.instructions.as_deref(),
-      Self::CatchUp => config.catch_up_instructions.as_deref(),
-    }
-    .filter(|text| !text.trim().is_empty())
-  }
-
-  fn set_own(self, config: &mut Config, text: Option<String>) {
-    match self {
-      Self::Conversation => config.instructions = text,
-      Self::CatchUp => config.catch_up_instructions = text,
-    }
-  }
-
-  /// The text the editor shows for `config`.
-  fn shown(self, config: &Config) -> &str {
-    self.own(config).unwrap_or_else(|| self.built_in())
-  }
-
-  /// What `text` in the editor saves as. Blank text, or the built-in one, is none of the person's own.
-  fn typed(self, text: &str) -> Option<String> {
-    let trimmed = text.trim();
-    (!trimmed.is_empty() && trimmed != self.built_in().trim()).then(|| text.to_owned())
-  }
-
-  /// Whether `own` is a copy of the built-in instructions, which the session leaves out until it is edited down.
-  fn needs_review(self, own: Option<&str>) -> bool {
-    self == Self::Conversation && own.is_some_and(is_instruction_template)
+impl Drop for CancelRequest {
+  fn drop(&mut self) {
+    self.0.abort();
   }
 }
 
-/// Where an editor's text stands against the settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Standing {
-  /// The settings have it.
-  Current,
-  /// The settings changed and nothing typed is lost by showing them.
-  Outdated,
-  /// Typed and not saved.
-  Edited,
-  /// Typed and not saved, and the settings changed since: the person picks one of the two.
-  Conflict,
+struct Review {
+  proposal: RoleProposal,
+  editor: Entity<EditorState>,
+  proposed: bool,
 }
 
-/// What an editor last took from the settings or saved to them.
-struct Loaded {
-  own: Option<String>,
-  /// The editor's text at that moment.
-  text: SharedString,
-  /// See [`Prompt::needs_review`].
-  review: bool,
-}
-
-impl Loaded {
-  fn new(prompt: Prompt, own: Option<String>, text: SharedString) -> Self {
-    let review = prompt.needs_review(own.as_deref());
-    Self { own, text, review }
-  }
-
-  /// Where `text` in the editor stands when the settings hold `saved`.
-  fn standing(&self, prompt: Prompt, text: &str, saved: Option<&str>) -> Standing {
-    match (self.text != *text, saved != self.own.as_deref()) {
-      (false, false) => Standing::Current,
-      (false, true) => Standing::Outdated,
-      (true, false) => Standing::Edited,
-      (true, true) if prompt.typed(text).as_deref() == saved => Standing::Outdated,
-      (true, true) => Standing::Conflict,
-    }
-  }
-}
-
-/// A replacement the person confirms first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Replace {
-  /// The built-in text over the person's.
-  BuiltIn,
-  /// The settings file's text over the typed one.
-  File,
-  /// The typed text over the settings file's.
-  Typed,
-}
-
-impl Replace {
-  /// The alert's title, detail, and button.
-  const fn question(self, prompt: Prompt) -> (&'static str, &'static str, &'static str) {
-    match (self, prompt) {
-      (Self::BuiltIn, Prompt::Conversation) => (
-        "Clear your preferences?",
-        "Noberro goes back to its built-in instructions alone. You cannot undo it.",
-        "Clear",
-      ),
-      (Self::BuiltIn, Prompt::CatchUp) => (
-        "Replace your catch-up instructions?",
-        "The built-in text takes the place of yours. You cannot undo it.",
-        "Replace",
-      ),
-      (Self::File, _) => (
-        "Use the text in the settings file?",
-        "It takes the place of the text you typed here. You cannot undo it.",
-        "Replace",
-      ),
-      (Self::Typed, _) => (
-        "Keep the text you typed?",
-        "It takes the place of the text in the settings file. You cannot undo it.",
-        "Replace",
-      ),
-    }
-  }
-}
-
-/// One text's editor.
-struct PromptEditor {
-  text: Entity<EditorState>,
-  loaded: Loaded,
-  standing: Standing,
-}
-
-/// The page's own state.
-pub struct InstructionsPane {
-  open: Prompt,
-  conversation: PromptEditor,
-  catch_up: PromptEditor,
+#[derive(Default)]
+pub(super) struct InstructionsPane {
+  prompt: Option<Field>,
+  brief: Option<Entity<InputState>>,
+  generating: Option<Task<()>>,
+  review: Option<Review>,
+  error: Option<String>,
 }
 
 impl InstructionsPane {
-  pub fn new(config: &Config, window: &mut Window, cx: &mut Context<SettingsView>) -> Self {
-    let mut editor = |prompt: Prompt| {
-      let text = cx.new(|cx| {
-        EditorState::new(window, cx)
-          .language("markdown")
-          .line_number(false)
-          .folding(false)
-          .soft_wrap(true)
-          .placeholder(prompt.placeholder())
-          .default_value(prompt.shown(config).to_owned())
-      });
-      let value = text.read(cx).value();
-      PromptEditor {
-        text,
-        loaded: Loaded::new(prompt, prompt.own(config).map(str::to_owned), value),
-        standing: Standing::Current,
-      }
-    };
-    Self {
-      open: Prompt::Conversation,
-      conversation: editor(Prompt::Conversation),
-      catch_up: editor(Prompt::CatchUp),
+  pub(super) fn invalidate(&mut self) {
+    if self.generating.take().is_some() || self.review.take().is_some() {
+      self.error = Some("The role or tools changed. Generate a new role.".into());
     }
   }
 
-  const fn editor(&self, prompt: Prompt) -> &PromptEditor {
-    match prompt {
-      Prompt::Conversation => &self.conversation,
-      Prompt::CatchUp => &self.catch_up,
-    }
+  pub(super) const fn reviewing(&self) -> bool {
+    self.review.is_some()
   }
 
-  const fn editor_mut(&mut self, prompt: Prompt) -> &mut PromptEditor {
-    match prompt {
-      Prompt::Conversation => &mut self.conversation,
-      Prompt::CatchUp => &mut self.catch_up,
-    }
+  pub(super) const fn pending(&self) -> bool {
+    self.review.is_some() || self.generating.is_some()
   }
 }
 
-/// Saves a text when its editor loses focus and when the app quits, never while it is being typed.
-pub fn subscribe(pane: &InstructionsPane, window: &Window, cx: &mut Context<SettingsView>) -> Vec<Subscription> {
-  let mut subscriptions = vec![cx.on_app_quit(|view, cx| {
-    view.commit_instructions(cx);
-    std::future::ready(())
-  })];
-  subscriptions.extend(Prompt::ALL.map(|prompt| {
-    cx.subscribe_in(
-      &pane.editor(prompt).text,
-      window,
-      move |view, _, event: &InputEvent, _, cx| match event {
-        InputEvent::Blur => view.commit_prompt(prompt, cx),
-        InputEvent::Change => view.update_standing(prompt, cx),
-        _ => {}
-      },
-    )
-  }));
-  subscriptions
+fn same_revision(proposal: &RoleProposal, target: &SettingsTarget, revision: Option<u64>) -> bool {
+  matches!(target, SettingsTarget::Profile { id, tab: super::ProfileTab::Instructions } if *id == proposal.profile)
+    && revision == Some(proposal.revision)
+}
+
+fn current(proposal: &RoleProposal, target: &SettingsTarget, revision: Option<u64>, picks: &[ReferenceTool]) -> bool {
+  same_revision(proposal, target, revision) && proposal.picks == picks
+}
+
+fn role_mismatch(profile: &ProfileConfig) -> bool {
+  let Some(labels) = &profile.role_connectors else {
+    return false;
+  };
+  let mut assigned = profile.connectors.iter().filter(|server| server.enabled);
+  assigned.clone().count() != labels.len() || assigned.any(|server| !labels.contains(&server.label))
 }
 
 impl SettingsView {
-  /// Saves every edited text.
-  pub(super) fn commit_instructions(&mut self, cx: &mut Context<Self>) {
-    for prompt in Prompt::ALL {
-      self.commit_prompt(prompt, cx);
-    }
+  pub(super) fn start_instructions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    self.instructions.brief =
+      Some(cx.new(|cx| InputState::new(window, cx).placeholder("What should this assistant do?")));
   }
 
-  /// Saves the edited `prompt`. An editor nobody typed in saves nothing, whatever the settings hold by now.
-  fn commit_prompt(&mut self, prompt: Prompt, cx: &mut Context<Self>) {
-    let editor = self.instructions.editor(prompt);
-    let text = editor.text.read(cx).value();
-    if text != editor.loaded.text {
-      let own = prompt.typed(&text);
-      if self.save_prompt(prompt, own.clone(), cx) {
-        self.instructions.editor_mut(prompt).loaded = Loaded::new(prompt, own, text);
-        cx.notify();
-      }
-    }
-    self.update_standing(prompt, cx);
-  }
-
-  /// Saves `own` as `prompt`, or returns false and changes nothing when the settings file has an error or holds a
-  /// text this editor did not start from.
-  fn save_prompt(&self, prompt: Prompt, own: Option<String>, cx: &mut Context<Self>) -> bool {
-    let base = self.instructions.editor(prompt).loaded.own.as_deref();
-    self.model.update(cx, |model, cx| {
-      model.follow_file(cx);
-      let save = model.writable() && prompt.own(model.config()) == base;
-      if save {
-        model.edit(|config| prompt.set_own(config, own), cx);
-      }
-      save
-    })
-  }
-
-  fn update_standing(&mut self, prompt: Prompt, cx: &mut Context<Self>) {
-    let editor = self.instructions.editor(prompt);
-    let saved = prompt.own(self.model.read(cx).config());
-    let standing = editor.loaded.standing(prompt, &editor.text.read(cx).value(), saved);
-    if standing != editor.standing {
-      self.instructions.editor_mut(prompt).standing = standing;
-      cx.notify();
-    }
-  }
-
-  /// Shows the settings' text for `prompt`, in place of the editor's.
-  fn load_prompt(&mut self, prompt: Prompt, window: &mut Window, cx: &mut Context<Self>) {
-    let config = self.model.read(cx).config();
-    let own = prompt.own(config).map(str::to_owned);
-    let shown = prompt.shown(config).to_owned();
-    let editor = self.instructions.editor_mut(prompt);
-    let value = editor.text.update(cx, |text, cx| {
-      if text.value() != shown {
-        text.set_value(shown, window, cx);
-      }
-      text.value()
-    });
-    editor.loaded = Loaded::new(prompt, own, value);
-    editor.standing = Standing::Current;
-    cx.notify();
-  }
-
-  /// Follows the texts when they change outside their editors. Typed text stays: the page asks which one to keep.
-  pub(super) fn sync_instructions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-    for prompt in Prompt::ALL {
-      self.update_standing(prompt, cx);
-      if self.instructions.editor(prompt).standing == Standing::Outdated {
-        self.load_prompt(prompt, window, cx);
-      }
-    }
-  }
-
-  /// Makes the replacement once the person confirms.
-  fn confirm_replace(&self, prompt: Prompt, replace: Replace, window: &Window, cx: &Context<Self>) {
-    let (title, detail, action) = replace.question(prompt);
-    // The answer is about the text the settings hold now: a later one asks again.
-    let seen = prompt.own(self.model.read(cx).config()).map(str::to_owned);
-    // The alert runs a nested event loop: ask from a task, outside this update.
-    cx.spawn_in(window, async move |this, cx| {
-      if platform::confirm(title, detail, action, "Cancel") {
-        let _ = this.update_in(cx, |view, window, cx| match replace {
-          Replace::BuiltIn => {
-            if view.save_prompt(prompt, None, cx) {
-              view.load_prompt(prompt, window, cx);
-            }
-          }
-          Replace::File => view.load_prompt(prompt, window, cx),
-          Replace::Typed => {
-            view.instructions.editor_mut(prompt).loaded.own = seen;
-            view.commit_prompt(prompt, cx);
-          }
-        });
-      }
-    })
-    .detach();
-  }
-
-  /// Whether the window may close after its fields were saved. A typed text that could not be saved shows, and closes
-  /// with the window only once the person agrees to lose it.
-  pub(super) fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-    let unsaved = Prompt::ALL.into_iter().find(|prompt| {
-      matches!(
-        self.instructions.editor(*prompt).standing,
-        Standing::Edited | Standing::Conflict
+  pub(super) fn sync_instructions(&mut self, cx: &Context<Self>) {
+    if let Some(review) = &self.instructions.review
+      && !current(
+        &review.proposal,
+        &self.target,
+        self.model.read(cx).role_revision(&review.proposal.profile),
+        self.references.picks(&review.proposal.profile),
       )
-    });
-    let Some(prompt) = unsaved else {
-      return true;
+    {
+      self.instructions.invalidate();
+    }
+  }
+
+  fn generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    if self.instructions.pending() || !self.commit_field(Field::Role, Some(window), cx) {
+      return;
+    }
+    let (SettingsTarget::Profile { id, .. }, Some(brief)) = (&self.target, &self.instructions.brief) else {
+      return;
     };
-    self.instructions.open = prompt;
-    self.show(Section::Instructions, window, cx);
+    let description = brief.read(cx).value();
+    if description.trim().is_empty() {
+      brief.update(cx, |input, cx| input.focus(window, cx));
+      self.instructions.error = Some("Describe what this assistant should do first.".into());
+      cx.notify();
+      return;
+    }
+    self.model.update(cx, crate::app::AppModel::follow_file);
+    let picks = self.references.picks(id).to_vec();
+    let request = match self
+      .model
+      .read(cx)
+      .request_role(id, description.to_string(), picks.clone())
+    {
+      Ok(request) => request,
+      Err(error) => {
+        self.instructions.error = Some(error);
+        cx.notify();
+        return;
+      }
+    };
+    self.instructions.error = None;
+    let cancel = CancelRequest(request.abort_handle());
+    self.instructions.generating = Some(cx.spawn_in(window, async move |this, cx| {
+      let _cancel = cancel;
+      let result = request
+        .await
+        .map_err(|_| "Role generation stopped. Try again.".to_owned())
+        .flatten();
+      let _ = this.update_in(cx, |view, window, cx| {
+        view.instructions.generating = None;
+        view.model.update(cx, crate::app::AppModel::follow_file);
+        match result {
+          Ok(proposal)
+            if view.references.picks(&proposal.profile) == picks
+              && same_revision(
+                &proposal,
+                &view.target,
+                view.model.read(cx).role_revision(&proposal.profile),
+              ) =>
+          {
+            view.references.set(&proposal.profile, proposal.picks.clone());
+            let editor = cx.new(|cx| {
+              EditorState::new(window, cx)
+                .language("markdown")
+                .line_number(false)
+                .folding(false)
+                .soft_wrap(true)
+                .default_value(proposal.text.clone())
+            });
+            view.instructions.review = Some(Review {
+              proposal,
+              editor,
+              proposed: true,
+            });
+          }
+          Ok(_) => view.instructions.error = Some("The role or tools changed. Generate a new role.".into()),
+          Err(error) => view.instructions.error = Some(error),
+        }
+        cx.notify();
+      });
+    }));
     cx.notify();
+  }
+
+  fn review_role(&mut self, use_text: bool, window: &mut Window, cx: &mut Context<Self>) {
+    let Some(review) = &self.instructions.review else {
+      return;
+    };
+    self.error = None;
+    if use_text
+      && !current(
+        &review.proposal,
+        &self.target,
+        self.model.read(cx).role_revision(&review.proposal.profile),
+        self.references.picks(&review.proposal.profile),
+      )
+    {
+      self.instructions.error = Some("The role or tools changed. Generate a new role.".into());
+    } else if use_text && let Err(error) = self.model.update(cx, |model, cx| model.use_role(&review.proposal, cx)) {
+      self.instructions.error = Some(error);
+    } else {
+      self.instructions.review = None;
+      self.instructions.error = None;
+      self.sync_fields(window, cx);
+    }
+    cx.notify();
+  }
+
+  fn reset_prompt(&self, field: Field, window: &Window, cx: &Context<Self>) {
+    let SettingsTarget::Profile { id, .. } = &self.target else {
+      return;
+    };
+    let id = id.clone();
+    let Some(original) = self.model.read(cx).config().profile(&id).cloned() else {
+      return;
+    };
+    let question = match field {
+      Field::Role => "Reset this role to its template?",
+      Field::Preferences => "Clear these preferences?",
+      _ => return,
+    };
     cx.spawn_in(window, async move |this, cx| {
-      if platform::confirm(
-        "Close without saving?",
-        "The text you typed in Instructions could not be saved. Closing Settings discards it.",
-        "Discard",
+      if !platform::confirm(
+        question,
+        "This replaces the current text. You cannot undo it.",
+        "Replace",
         "Cancel",
       ) {
-        let _ = this.update_in(cx, |_, window, _| window.remove_window());
+        return;
       }
+      let _ = this.update_in(cx, |view, window, cx| {
+        if !matches!(&view.target, SettingsTarget::Profile { id: selected, .. } if *selected == id) {
+          return;
+        }
+        let result = view.model.update(cx, |model, cx| {
+          model.edit(
+            |config| {
+              let profile = config.profile_mut(&id)?;
+              if *profile != original {
+                return Err(noberro_session::EditError::Invalid(
+                  "The profile changed. Review its text before resetting.".into(),
+                ));
+              }
+              match field {
+                Field::Role => {
+                  profile.role = None;
+                  profile.role_connectors = None;
+                }
+                Field::Preferences => profile.instructions = None,
+                _ => return Ok(()),
+              }
+              Ok(())
+            },
+            cx,
+          )
+        });
+        view.instructions.error = result.err();
+        if view.instructions.error.is_none() {
+          view.load_fields(window, cx);
+        }
+        cx.notify();
+      });
     })
     .detach();
-    false
   }
 
-  /// The line that says which text is in use and whether the editor's is saved.
-  fn prompt_status(&self, prompt: Prompt, cx: &App) -> Div {
-    let editor = self.instructions.editor(prompt);
-    let (text, tone) = match editor.standing {
-      _ if !self.model.read(cx).writable() => (
-        "Cannot save: the settings file has an error. Fix the file, then save again.",
-        Tone::Bad,
-      ),
-      Standing::Conflict => (
-        "Not saved: the settings file changed while you were typing. Choose which text to keep.",
-        Tone::Bad,
-      ),
-      Standing::Edited => ("Not saved yet.", Tone::Muted),
-      Standing::Current | Standing::Outdated if editor.loaded.review => (
-        "Not in use: this is a copy of the built-in instructions. Delete it and keep only your own preferences.",
-        Tone::Bad,
-      ),
-      Standing::Current | Standing::Outdated => (
-        match (prompt, editor.loaded.own.is_some()) {
-          (Prompt::Conversation, true) => "Your preferences are in use.",
-          (Prompt::Conversation, false) => "No preferences yet.",
-          (Prompt::CatchUp, true) => "Your text is in use.",
-          (Prompt::CatchUp, false) => "The built-in text is in use.",
-        },
-        Tone::Muted,
-      ),
-    };
-    ui::status(text, tone, cx)
+  pub(super) fn instructions_page(&self, profile: &ProfileConfig, cx: &Context<Self>) -> Vec<Div> {
+    let field = self.instructions.prompt.unwrap_or(Field::Role);
+    let line = Self::instruction_segments(field, cx);
+    self.prompt_editor(profile, field, line, cx)
   }
 
-  /// The buttons for `prompt`: which text to keep in a conflict, else reset and save.
-  fn prompt_actions(&self, this: &WeakEntity<Self>, prompt: Prompt, cx: &App) -> Div {
-    let editor = self.instructions.editor(prompt);
-    let writable = self.model.read(cx).writable();
-    let replace = |id: &'static str, label: &'static str, replace: Replace| {
-      let this = this.clone();
-      ui::button(id, label)
-        .disabled(!writable)
-        .on_click(move |_, window, cx| {
-          let _ = this.update(cx, |view, cx| view.confirm_replace(prompt, replace, window, cx));
-        })
-    };
-    let actions = h_flex().flex_none().gap_2();
-    if editor.standing == Standing::Conflict {
-      return actions
-        .child(replace("instructions-use-file", "Use file text", Replace::File))
-        .child(replace("instructions-keep-typed", "Keep my text", Replace::Typed));
-    }
-    let edited = editor.standing == Standing::Edited;
-    let custom = edited || editor.loaded.own.is_some() || editor.loaded.text.trim() != prompt.built_in().trim();
-    let this = this.clone();
-    actions
-      .child(replace("instructions-reset", prompt.reset_label(), Replace::BuiltIn).disabled(!writable || !custom))
-      .child(
-        ui::button("instructions-save", "Save")
-          .disabled(!writable || !edited)
-          .on_click(move |_, _, cx| {
-            let _ = this.update(cx, |view, cx| view.commit_prompt(prompt, cx));
-          }),
-      )
-  }
-
-  pub(super) fn instructions_page(&self, this: &WeakEntity<Self>, cx: &App) -> Vec<Div> {
-    let prompt = self.instructions.open;
-    let tabs = ui::segmented(
+  fn instruction_segments(field: Field, cx: &Context<Self>) -> Div {
+    let this = cx.weak_entity();
+    let segments = ui::segmented(
       "prompt",
-      &Prompt::ALL.map(|prompt| (prompt.label(), prompt)),
-      prompt,
-      {
-        let this = this.clone();
-        move |prompt, cx| {
-          let _ = this.update(cx, |view, cx| {
-            view.commit_instructions(cx);
-            view.instructions.open = prompt;
+      &[("Role", Field::Role), ("Preferences", Field::Preferences)],
+      field,
+      move |next, cx| {
+        let _ = this.update(cx, |view, cx| {
+          if next != field && view.commit_field(field, None, cx) {
+            view.instructions.prompt = Some(next);
             cx.notify();
-          });
-        }
+          }
+        });
       },
       cx,
     );
-    // The help has the whole width, so it wraps the same whichever buttons show.
-    let toolbar = h_flex()
+    h_flex()
+      .justify_between()
       .items_center()
-      .gap_3()
-      .child(div().flex_1().min_w_0().child(self.prompt_status(prompt, cx)))
-      .child(self.prompt_actions(this, prompt, cx));
+      .h(px(34.0))
+      .flex_none()
+      .child(segments)
+  }
+
+  fn prompt_editor(&self, profile: &ProfileConfig, field: Field, line: Div, cx: &Context<Self>) -> Vec<Div> {
+    let reset = if field == Field::Role {
+      "Reset role to template"
+    } else {
+      "Clear preferences"
+    };
+    let line = line.child(
+      ui::button("reset-prompt", reset)
+        .disabled(self.instructions.pending())
+        .on_click(cx.listener(move |view, _, window, cx| {
+          if view.commit_fields(Some(window), cx) {
+            view.reset_prompt(field, window, cx);
+          }
+        })),
+    );
+    let review = self.instructions.review.as_ref().filter(|_| field == Field::Role);
+    let tools = self.prompt_tools(field, review, cx);
+    let status = match (self.instructions.error.as_ref(), review) {
+      (Some(error), _) => ui::status(error.clone(), Tone::Bad, cx),
+      (None, Some(review)) if !review.proposal.warnings.is_empty() => {
+        ui::status(review.proposal.warnings.join(" "), Tone::Warning, cx)
+      }
+      (None, _) if self.instructions.generating.is_some() => {
+        ui::status("Checking tools and writing the role...", Tone::Muted, cx)
+      }
+      (None, _) if field == Field::Role && role_mismatch(profile) => {
+        ui::status("This role was written for different connectors.", Tone::Warning, cx)
+      }
+      (None, _)
+        if field == Field::Preferences && profile.instructions.as_deref().is_some_and(is_instruction_template) =>
+      {
+        ui::status(
+          "The built-in instructions are ignored here. Keep only your preferences.",
+          Tone::Warning,
+          cx,
+        )
+      }
+      (None, _) => ui::status("", Tone::Muted, cx),
+    };
+    let text = review.filter(|review| review.proposed).map_or_else(
+      || self.text_area(field, cx),
+      |review| {
+        v_flex()
+          .flex_1()
+          .min_h_0()
+          .child(
+            Editor::new(&review.editor)
+              .aria_label("Proposed role")
+              .readonly(true)
+              .h(relative(1.0)),
+          )
+          .child(ui::status("", Tone::Muted, cx))
+      },
+    );
     vec![
       v_flex()
         .flex_1()
         .min_h_0()
-        .gap_3()
-        .child(h_flex().child(tabs))
-        .child(ui::help(prompt.help(), cx))
-        .child(toolbar)
-        .child(
-          v_flex().flex_1().min_h_0().child(
-            Editor::new(&self.instructions.editor(prompt).text)
-              .aria_label(prompt.label())
-              .h(relative(1.0)),
-          ),
-        )
-        .child(ui::help(prompt.hint(), cx)),
+        .gap_2()
+        .child(line)
+        .child(tools)
+        .child(status)
+        .child(text),
     ]
+  }
+
+  fn prompt_tools(&self, field: Field, review: Option<&Review>, cx: &Context<Self>) -> Div {
+    let mut tools = h_flex().flex_none().h(px(34.0)).gap_2().items_center();
+    if let Some(review) = review {
+      let this = cx.weak_entity();
+      tools = tools
+        .child(ui::segmented(
+          "compare-role",
+          &[("Original", false), ("Proposed", true)],
+          review.proposed,
+          move |proposed, cx| {
+            let _ = this.update(cx, |view, cx| {
+              if let Some(review) = &mut view.instructions.review {
+                review.proposed = proposed;
+                cx.notify();
+              }
+            });
+          },
+          cx,
+        ))
+        .child(div().flex_1())
+        .child(
+          ui::button("discard-role", "Discard")
+            .on_click(cx.listener(|view, _, window, cx| view.review_role(false, window, cx))),
+        )
+        .child(
+          ui::button("use-role", "Use").on_click(cx.listener(|view, _, window, cx| view.review_role(true, window, cx))),
+        );
+    } else if field == Field::Role
+      && let Some(brief) = &self.instructions.brief
+    {
+      let running = self.instructions.generating.is_some();
+      let action = ui::button("generate-role", if running { "Stop" } else { "Generate" }).on_click(cx.listener(
+        move |view, _, window, cx| {
+          if running {
+            view.instructions.generating = None;
+            view.error = None;
+            cx.notify();
+          } else {
+            view.generate(window, cx);
+          }
+        },
+      ));
+      let count = self.reference_count();
+      let count = if count == 0 {
+        "None".to_owned()
+      } else {
+        count.to_string()
+      };
+      tools = tools
+        .child(
+          div()
+            .flex_1()
+            .min_w_0()
+            .child(Input::new(brief).aria_label("Describe the role").disabled(running)),
+        )
+        .child(
+          ui::button("reference-tools", format!("Reference tools: {count}"))
+            .w(px(178.0))
+            .disabled(running)
+            .on_click(cx.listener(|view, _, window, cx| view.show_references(window, cx))),
+        )
+        .child(h_flex().justify_end().w(px(100.0)).child(action));
+    } else {
+      tools = tools.child(ui::help(
+        "Add preferences for this assistant. Use # for a topic and - for a rule.",
+        cx,
+      ));
+    }
+    tools
   }
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
-
-  fn loaded(prompt: Prompt, config: &Config) -> Loaded {
-    Loaded::new(
-      prompt,
-      prompt.own(config).map(str::to_owned),
-      prompt.shown(config).to_owned().into(),
-    )
-  }
+  use crate::app::preferences::ProfileTab;
+  use noberro_session::{Config, Preset};
 
   #[test]
-  fn preferences_start_empty_and_a_catch_up_from_the_built_in_text() {
+  fn generated_text_is_discarded_after_a_tool_edit_profile_switch_or_removal() {
     let mut config = Config::default();
-    assert_eq!(Prompt::Conversation.shown(&config), "");
-    assert_eq!(Prompt::CatchUp.shown(&config), AGENT_BRIEFING);
-    config.instructions = Some(" \n".to_owned());
-    config.catch_up_instructions = Some(" \n".to_owned());
-    assert_eq!(Prompt::Conversation.shown(&config), "");
-    assert_eq!(Prompt::CatchUp.shown(&config), AGENT_BRIEFING);
-    config.instructions = Some("- Be brief.\n".to_owned());
-    assert_eq!(Prompt::Conversation.shown(&config), "- Be brief.\n");
-  }
-
-  #[test]
-  fn blank_and_built_in_text_save_as_none() {
-    for prompt in Prompt::ALL {
-      assert_eq!(prompt.typed(" \n"), None);
-      assert_eq!(prompt.typed(&format!("{}\n", prompt.built_in())), None);
-      assert_eq!(prompt.typed("- Be brief.\n").as_deref(), Some("- Be brief.\n"));
-    }
-  }
-
-  #[test]
-  fn an_outside_edit_replaces_only_text_nobody_typed() {
-    let prompt = Prompt::Conversation;
-    let config = Config {
-      instructions: Some("- Be brief.".to_owned()),
-      ..Config::default()
+    let profile = config.active().unwrap().id.clone();
+    let second = config.add_profile(Preset::General).unwrap();
+    let target = SettingsTarget::Profile {
+      id: profile.clone(),
+      tab: ProfileTab::Instructions,
     };
-    let loaded = loaded(prompt, &config);
-    let standing = |text, saved| loaded.standing(prompt, text, saved);
-    assert_eq!(standing("- Be brief.", Some("- Be brief.")), Standing::Current);
-    assert_eq!(standing("- Be brief.", Some("- Be funny.")), Standing::Outdated);
-    assert_eq!(standing("- Be brief.", None), Standing::Outdated);
-    assert_eq!(standing("- Be brief. And", Some("- Be brief.")), Standing::Edited);
-    assert_eq!(standing("- Be brief. And", Some("- Be funny.")), Standing::Conflict);
-    assert_eq!(standing("- Be brief. And", None), Standing::Conflict);
-    assert_eq!(standing("", Some("- Be funny.")), Standing::Conflict);
-  }
-
-  #[test]
-  fn the_same_edit_on_both_sides_is_no_conflict() {
-    let prompt = Prompt::CatchUp;
-    let loaded = loaded(
-      prompt,
-      &Config {
-        catch_up_instructions: Some("- Failures first.".to_owned()),
-        ..Config::default()
-      },
-    );
-    assert_eq!(
-      loaded.standing(prompt, "- One sentence.", Some("- One sentence.")),
-      Standing::Outdated
-    );
-    assert_eq!(loaded.standing(prompt, "", None), Standing::Outdated);
+    let proposal = RoleProposal {
+      profile,
+      revision: 7,
+      text: "Plan the next session.".into(),
+      connectors: vec!["studio".into()],
+      picks: Vec::new(),
+      warnings: Vec::new(),
+    };
+    assert!(current(&proposal, &target, Some(7), &[]));
+    assert!(!current(
+      &proposal,
+      &target,
+      Some(7),
+      &[ReferenceTool {
+        connector: "studio".into(),
+        name: "lights".into()
+      }]
+    ));
+    assert!(!current(&proposal, &target, Some(8), &[]));
+    assert!(!current(&proposal, &target, None, &[]));
+    let switched = SettingsTarget::Profile {
+      id: second,
+      tab: ProfileTab::Instructions,
+    };
+    assert!(!current(&proposal, &switched, Some(7), &[]));
   }
 }

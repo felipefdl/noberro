@@ -97,7 +97,7 @@ struct ConversationCallTests {
     let first = transport.willOpen()
     let conversation = start()
     await settle()
-    first.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio"))
+    first.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio", assistant: .coding))
     first.emit(.muted(false))
     first.emit(.muted(true))
     await settle()
@@ -106,7 +106,7 @@ struct ConversationCallTests {
     let second = transport.willOpen()
     first.drop()
     await settle()
-    second.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio"))
+    second.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio", assistant: .coding))
     second.emit(.muted(true))
     await settle()
     #expect(call.starts == [false])
@@ -124,7 +124,7 @@ struct ConversationCallTests {
     conversation.setMuted(true)
     await settle()
     #expect(call.starts == [true])
-    channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio"))
+    channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio", assistant: .coding))
     await settle()
     conversation.setMuted(true)
     conversation.setMuted(false)
@@ -149,7 +149,9 @@ struct ConversationCallTests {
     #expect(transport.connects == 1)
     #expect(startup.outcome == .waiting)
 
-    let becomeReady = { channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio")) }
+    let becomeReady = {
+      channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio", assistant: .coding))
+    }
     if audioFirst { conversation.callAudioActivated() } else { becomeReady() }
     await settle()
     #expect(startup.outcome == .waiting)
@@ -170,7 +172,7 @@ struct ConversationCallTests {
     let startup = waitForStartup(of: conversation)
     await settle()
     #expect(startup.outcome == .waiting)
-    channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio"))
+    channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio", assistant: .coding))
     await settle()
     #expect(startup.outcome == .started)
   }
@@ -207,7 +209,7 @@ struct ConversationCallTests {
     let startup = waitForStartup(of: conversation)
     await settle()
     // The computer accepts the stream at the same moment.
-    channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio"))
+    channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio", assistant: .coding))
     conversation.callAudioFailed(EngineError())
     await settle()
     #expect(conversation.state == .ended(Self.engineFailure))
@@ -224,7 +226,7 @@ struct ConversationCallTests {
     let conversation = start()
     let startup = waitForStartup(of: conversation)
     await settle()
-    channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio"))
+    channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio", assistant: .coding))
     await settle()
     conversation.callAudioFailed(EngineError())
     conversation.callAudioFailed(CocoaError(.featureUnsupported))
@@ -247,7 +249,7 @@ struct ConversationCallTests {
     conversation.start(with: .studio)
     let restart = waitForStartup(of: conversation)
     await settle()
-    next.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio"))
+    next.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio", assistant: .coding))
     await settle()
     #expect(restart.outcome == .waiting)
     conversation.callAudioActivated()
@@ -265,7 +267,7 @@ struct ConversationCallTests {
     let channel = transport.willOpen()
     let conversation = start()
     await settle()
-    channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio"))
+    channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio", assistant: .coding))
     await settle()
     if audioFailed { conversation.callAudioFailed(EngineError()) } else { conversation.end() }
     channel.emit(.ended(ConversationEnd(reason: .removed)))

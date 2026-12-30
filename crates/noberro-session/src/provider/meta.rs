@@ -77,11 +77,12 @@ pub struct MetaProvider {
 impl MetaProvider {
   /// Set up a speaker and backend. Opening the socket waits for [`VoiceProvider::connect`].
   pub fn new(setup: SessionSetup) -> Result<Self, String> {
+    let private = setup.private;
     let client = Client::new(setup)?;
     let (commands, rx) = mpsc::unbounded_channel();
     Ok(Self {
       commands,
-      _task: Task::spawn(client.run(rx)),
+      _task: Task::spawn(crate::logging::session_task(private, client.run(rx))),
     })
   }
 

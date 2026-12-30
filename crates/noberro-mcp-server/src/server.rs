@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::Request;
-use axum::middleware::from_fn_with_state;
+use axum::http::StatusCode;
+use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
+use axum::response::IntoResponse as _;
 use axum::routing::{any, get};
 use noberro_agents::SESSION_HEADER;
 use rmcp::ServiceExt;
@@ -15,56 +17,66 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-use crate::auth::require_token;
+use crate::auth::request_token;
 use crate::mcp::McpServer;
-use crate::token::TokenFile;
 
-/// The HTTP routes: `/health` in the open, and the MCP endpoint at `/mcp` and `/mcp/{token}` behind the token.
-///
-/// The MCP endpoint is stateless and answers in plain JSON: a client needs no session id. Host checks are off
-/// because a bound LAN address must work and the token, not the Host header, guards every MCP route.
-pub fn router(server: McpServer, token: TokenFile) -> Router {
-  let direct = server.direct_only();
-  routes(token, move |hosted| {
-    Ok(if hosted { direct.clone() } else { server.clone() })
-  })
+type Resolve = dyn Fn(&str) -> Option<McpServer> + Send + Sync;
+
+/// The host's enabled profiles. Resolve credentials anew for every request, including on persistent connections.
+#[derive(Clone)]
+pub struct Endpoints(Arc<Resolve>);
+
+impl Endpoints {
+  /// The resolver runs on a blocking worker. Return no server for an unknown, revoked or disabled token.
+  pub fn new(resolve: impl Fn(&str) -> Option<McpServer> + Send + Sync + 'static) -> Self {
+    Self(Arc::new(resolve))
+  }
 }
 
-#[expect(
-  clippy::literal_string_with_formatting_args,
-  reason = "`{token}` is axum's path parameter syntax"
-)]
-fn routes(token: TokenFile, server: impl Fn(bool) -> io::Result<McpServer> + Clone + Send + Sync + 'static) -> Router {
+/// Public health check and stateless, bearer-authenticated MCP routes. Host checks are off for LAN binds.
+pub fn router(endpoints: Endpoints) -> Router {
   let config = StreamableHttpServerConfig::default()
     .with_legacy_session_mode(false)
     .with_json_response(true)
     .with_sse_keep_alive(None)
     .disable_allowed_hosts();
-  let service = |hosted| {
-    let server = server.clone();
-    StreamableHttpService::new(
-      move || server(hosted),
-      Arc::new(NeverSessionManager::default()),
-      config.clone(),
-    )
-  };
-  let direct = service(true);
-  let shared = service(false);
-  // Provider-hosted connectors discover tools remotely. Strip only the conversation at every step,
-  // including tools/call, even if the provider cached a tool list from another connection.
-  let mcp = any(move |request: Request| async move {
-    let service = if request.headers().contains_key(SESSION_HEADER) {
-      direct
-    } else {
-      shared
+  let mcp = any(move |mut request: Request| async move {
+    let Some(token) = request_token(&request).map(str::to_owned) else {
+      return unauthorized();
     };
-    service.handle(request).await
+    let resolved = tokio::task::spawn_blocking(move || (endpoints.0)(&token)).await;
+    let mut server = match resolved {
+      Ok(Some(server)) => server,
+      Ok(None) => return unauthorized(),
+      Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    // Never forward a credential to the MCP handler, even in request metadata.
+    request.headers_mut().remove(AUTHORIZATION);
+    *request.uri_mut() = axum::http::Uri::from_static("/mcp");
+    request.extensions_mut().clear();
+    if request.headers().contains_key(SESSION_HEADER) {
+      server = server.direct_only();
+    }
+    let service = StreamableHttpService::new(
+      move || Ok(server.clone()),
+      Arc::new(NeverSessionManager::default()),
+      config,
+    );
+    service.handle(request).await.into_response()
   });
-  let protected = Router::new()
+  Router::new()
+    .route("/health", get(|| async { "ok" }))
     .route("/mcp", mcp.clone())
     .route("/mcp/{token}", mcp)
-    .layer(from_fn_with_state(Arc::new(token), require_token));
-  Router::new().route("/health", get(|| async { "ok" })).merge(protected)
+}
+
+fn unauthorized() -> axum::response::Response {
+  (
+    StatusCode::UNAUTHORIZED,
+    [(WWW_AUTHENTICATE, "Bearer")],
+    "missing or invalid bearer token",
+  )
+    .into_response()
 }
 
 /// Serves `router` on `listener` until Ctrl+C.
@@ -80,22 +92,27 @@ pub async fn serve_http(listener: TcpListener, router: Router) -> io::Result<()>
 /// `bind` is the requested address, before the OS assigns a port for a port-zero bind.
 pub async fn serve_live(
   listener: TcpListener,
-  token: TokenFile,
   bind: SocketAddr,
-  mut updates: watch::Receiver<Option<(SocketAddr, McpServer)>>,
+  mut updates: watch::Receiver<Option<(SocketAddr, Endpoints)>>,
 ) -> io::Result<()> {
   let current = updates.clone();
-  let app = routes(token, move |hosted| {
-    // A closed watch still retains its last value. Don't serve it while connections drain.
-    current.has_changed().map_err(io::Error::other)?;
-    let server = current
+  let app = router(Endpoints::new(move |token| {
+    // A closed watch retains its last value. Retire it even while accepted connections drain.
+    current.has_changed().ok()?;
+    let endpoints = current
       .borrow()
       .as_ref()
-      .filter(|(address, _)| *address == bind)
-      .map(|(_, server)| server.clone())
-      .ok_or_else(|| io::Error::other("MCP endpoint stopped"))?;
-    Ok(if hosted { server.direct_only() } else { server })
-  });
+      .filter(|(address, _)| *address == bind)?
+      .1
+      .clone();
+    let server = (endpoints.0)(token)?;
+    current.has_changed().ok()?;
+    current
+      .borrow()
+      .as_ref()
+      .is_some_and(|(address, active)| *address == bind && Arc::ptr_eq(&active.0, &endpoints.0))
+      .then_some(server)
+  }));
   axum::serve(listener, app)
     .with_graceful_shutdown(async move {
       let _ = updates

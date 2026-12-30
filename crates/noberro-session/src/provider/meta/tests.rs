@@ -116,12 +116,14 @@ fn speaker_only_advertises_offered_capabilities() {
 
 fn setup() -> SessionSetup {
   SessionSetup {
+    private: false,
     api_key: String::new(),
     model: VOICE_MODEL.to_owned(),
     voice: DEFAULT_VOICE.to_owned(),
     instructions: String::new(),
     language_hint: None,
     reasoning: false,
+    effort: None,
     tools: Vec::new(),
     speed: crate::config::Speed::NORMAL,
     delegation: Some(crate::provider::Delegation {

@@ -11,7 +11,6 @@ use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig
 use serde_json::{Map, Value};
 
 use crate::mcp::IMPLEMENTATION_NAME;
-use crate::token::TokenFile;
 
 const UNAVAILABLE: &str = "Can't reach the shared conversation. Open Noberro or run noberro talk with sharing on.";
 
@@ -19,7 +18,7 @@ const UNAVAILABLE: &str = "Can't reach the shared conversation. Open Noberro or 
 pub async fn ask_host(
   mut address: SocketAddr,
   listening: Option<SocketAddr>,
-  token: &TokenFile,
+  token: &str,
   request: String,
 ) -> Result<String, String> {
   if address.ip().is_unspecified() {
@@ -34,7 +33,6 @@ pub async fn ask_host(
   {
     return Err("Use Noberro's own MCP endpoint for chat. This port is serving standalone tools.".to_owned());
   }
-  let token = token.load().map_err(|_| UNAVAILABLE)?;
   // The configured address is a bind address on this machine. Never send the token via a proxy, redirect or
   // nonlocal interface, even if the configuration names an address the computer no longer owns.
   let http = reqwest::Client::builder()
@@ -46,7 +44,7 @@ pub async fn ask_host(
     .build()
     .map_err(|_| UNAVAILABLE)?;
   let config = StreamableHttpClientTransportConfig::with_uri(format!("http://{address}/mcp"))
-    .auth_header(token)
+    .auth_header(token.to_owned())
     .reinit_on_expired_session(false);
   let transport = StreamableHttpClientTransport::with_client(http, config);
   let client = tokio::time::timeout(Duration::from_secs(8), ().serve(transport))

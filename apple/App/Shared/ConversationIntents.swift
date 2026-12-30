@@ -68,24 +68,21 @@ struct StartConversationIntent: AudioRecordingIntent, LiveActivityIntent {
   }
 }
 
-/// Opens a conversation that begins with a spoken catch-up, with the computer last used unless one is named.
-struct CatchUpIntent: AudioRecordingIntent, LiveActivityIntent {
-  static let title: LocalizedStringResource = "Catch me up"
-  static let description = IntentDescription(
-    "Starts a conversation in which your computer first tells you what happened while you were away. Without a computer, it is the one you used last."
-  )
+struct RunButtonIntent: AudioRecordingIntent, LiveActivityIntent {
+  static let title: LocalizedStringResource = "Run assistant button"
+  static let description = IntentDescription("Starts a conversation with a button on the selected computer.")
   static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
   static var allowedExecutionTargets: IntentExecutionTargets { .main }
   static var parameterSummary: some ParameterSummary {
-    Summary("Catch me up on \(\.$computer)")
+    Summary("Run \(\.$button)")
   }
 
-  @Parameter(title: "Computer", description: "Leave empty for the computer you used last.")
-  var computer: ComputerEntity?
+  @Parameter(title: "Button")
+  var button: ButtonEntity
 
   @MainActor
   func perform() async throws -> some IntentResult {
-    try await ConversationStarter.start(.brief, with: computer, from: self)
+    try await ConversationStarter.start(.button(button.id), with: nil, from: self)
     return .result()
   }
 }
@@ -129,7 +126,7 @@ struct SetMutedIntent: SetValueIntent, LiveActivityIntent {
   }
 }
 
-/// The start shared by the talk and catch-up intents: in the background when it can, else through the app.
+/// The start shared by the Talk and Run assistant button intents: in the background when it can, else through the app.
 @MainActor
 private enum ConversationStarter {
   static func start(_ mode: ConversationStart, with computer: ComputerEntity?, from intent: some AppIntent)

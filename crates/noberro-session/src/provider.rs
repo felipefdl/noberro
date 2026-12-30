@@ -10,6 +10,7 @@ pub mod meta;
 pub mod openai;
 mod responses;
 mod sample;
+mod writer;
 pub mod xai;
 
 pub use sample::{ENGLISH, SampleText, VoiceSamples, sample_text};
@@ -97,7 +98,7 @@ pub enum ProviderTool {
 }
 
 /// A replacement tool list and the prompts written for it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ToolUpdate {
   /// Every tool still on offer, including credentials for remote MCP servers.
   pub tools: Vec<ProviderTool>,
@@ -108,8 +109,10 @@ pub struct ToolUpdate {
 }
 
 /// What a conversation is set up with.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SessionSetup {
+  /// Suppress conversation and wire logs, including in detailed logging mode.
+  pub private: bool,
   /// The API key.
   pub api_key: String,
   /// The realtime model.
@@ -121,8 +124,10 @@ pub struct SessionSetup {
   pub instructions: String,
   /// A BCP-47 language code that biases transcription.
   pub language_hint: Option<String>,
-  /// Let the model reason before answering. xAI always uses high effort.
+  /// Let the model reason before answering. xAI defaults to high effort regardless of this switch.
   pub reasoning: bool,
+  /// Explicit effort for the model doing the work. Otherwise use the role's reasoning setting.
+  pub effort: Option<String>,
   /// The tools.
   pub tools: Vec<ProviderTool>,
   /// How fast the voice speaks; normal is left out of the provider's settings.
@@ -133,13 +138,37 @@ pub struct SessionSetup {
 }
 
 /// How a voice model that only converses is paired with the backend model that reasons and calls the tools.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Delegation {
   /// The backend model; it gets [`SessionSetup::instructions`] and the tools.
   pub backend_model: String,
   /// The voice model's own short prompt: how to speak and when to delegate
   /// ([`crate::prompts::voice_instructions`]).
   pub voice_instructions: String,
+}
+
+// Prompts can contain private drafts and clipboard text. Tools and setup also carry credentials.
+impl std::fmt::Debug for ToolUpdate {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("ToolUpdate").finish_non_exhaustive()
+  }
+}
+
+impl std::fmt::Debug for SessionSetup {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("SessionSetup")
+      .field("model", &self.model)
+      .field("voice", &self.voice)
+      .finish_non_exhaustive()
+  }
+}
+
+impl std::fmt::Debug for Delegation {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("Delegation")
+      .field("backend_model", &self.backend_model)
+      .finish_non_exhaustive()
+  }
 }
 
 /// What a connection reports.
@@ -233,7 +262,7 @@ pub trait VoiceProvider: Send + Sync {
   }
   /// A typed user turn.
   fn send_text(&self, text: String);
-  /// App context (a late tool result, a catch-up, agent updates) the model should answer.
+  /// App context (a late tool result, a button request, agent updates) the model should answer.
   fn send_follow_up(&self, text: String);
   /// App context the model takes in without answering it (the agent the person put in front): nothing is spoken for
   /// it, and the answers that follow have it.
@@ -281,6 +310,16 @@ pub trait TextProvider: Send + Sync {
   fn complete<'a>(&'a self, instructions: &'a str, input: &'a str) -> BoxFuture<'a, Result<String, String>>;
 }
 
+/// Speech-to-text for a finished recording.
+pub trait Transcriber: Send + Sync {
+  /// The words in `audio` (24 kHz mono PCM), with an optional BCP-47 hint.
+  fn transcribe<'a>(
+    &'a self,
+    audio: &'a [i16],
+    language_hint: Option<&'a str>,
+  ) -> BoxFuture<'a, Result<String, String>>;
+}
+
 /// An encoded image for [`VisionProvider::describe`].
 #[derive(Debug, Clone, Copy)]
 pub struct VisionImage<'a> {
@@ -312,6 +351,47 @@ pub trait ProviderFactory: Send + Sync {
     let _ = (provider, api_key);
     None
   }
+
+  /// Transcribe one finished recording.
+  fn transcriber(&self, provider: &str, api_key: String) -> Option<Arc<dyn Transcriber>> {
+    let _ = (provider, api_key);
+    None
+  }
+
+  /// Write a free-text draft with `model` at the chosen effort.
+  fn writer_text(
+    &self,
+    provider: &str,
+    api_key: String,
+    model: String,
+    effort: Option<String>,
+  ) -> Option<Arc<dyn TextProvider>> {
+    let _ = (provider, api_key, model, effort);
+    None
+  }
+}
+
+/// The efforts `model` of `provider` accepts, lowest first; empty when there is no choice.
+pub fn efforts(provider: &str, model: &str) -> &'static [&'static str] {
+  match provider {
+    // <https://docs.x.ai/developers/model-capabilities/audio/voice-agent>
+    "xai" if xai::VOICE_MODELS.contains(&model) => &["none", "high"],
+    // <https://docs.x.ai/developers/model-capabilities/text/reasoning#summary-table>
+    "xai" if model.contains("non-reasoning") => &[],
+    "xai" if model.starts_with("grok-4.3") => &["none", "low", "medium"],
+    "xai" if model.starts_with("grok-4.5") => &["low", "medium", "high"],
+    "xai" => &["low", "medium", "high", "xhigh"],
+    // <https://developers.openai.com/api/docs/guides/reasoning#reasoning-effort>
+    // <https://developers.openai.com/api/docs/guides/deployment-checklist#set-up-reasoningeffort>
+    "openai" if openai::backend_effort(false, model) == "none" => &["none", "low", "medium", "high", "xhigh", "max"],
+    "openai" => &["low", "medium", "high", "xhigh", "max"],
+    // <https://dev.meta.ai/docs/reasoning>
+    "meta" if matches!(model, "muse-spark-1.0" | "muse-spark-1.1" | "muse-spark-1.2") => {
+      &["minimal", "low", "medium", "high", "xhigh"]
+    }
+    "meta" => &["minimal", "low", "medium", "high", "xhigh", "max"],
+    _ => &[],
+  }
 }
 
 /// A voice provider the session can use, as settings list it.
@@ -321,7 +401,7 @@ pub trait ProviderFactory: Send + Sync {
   reason = "independent capabilities, each read on its own"
 )]
 pub struct ProviderInfo {
-  /// The id in [`crate::Config::provider`] and the key of its settings.
+  /// The id in [`crate::ProfileConfig::provider`] and the key of its settings.
   pub id: &'static str,
   /// The name people see.
   pub name: &'static str,
@@ -490,12 +570,7 @@ impl ProviderFactory for BuiltinProviders {
   }
 
   fn open_chat(&self, provider: &str, setup: SessionSetup) -> Result<Arc<dyn VoiceProvider>, String> {
-    let api = match provider {
-      "xai" => chat::Api::Xai,
-      "openai" => chat::Api::OpenAi,
-      "meta" => chat::Api::Meta,
-      other => return Err(format!("unknown chat provider {other}")),
-    };
+    let api = chat::Api::for_provider(provider).ok_or_else(|| format!("unknown chat provider {provider}"))?;
     Ok(Arc::new(chat::Chat::new(api, setup)))
   }
 
@@ -519,12 +594,34 @@ impl ProviderFactory for BuiltinProviders {
       _ => None,
     }
   }
+
+  fn transcriber(&self, provider: &str, api_key: String) -> Option<Arc<dyn Transcriber>> {
+    Some(Arc::new(writer::Recording {
+      api: chat::Api::for_provider(provider)?,
+      api_key,
+    }))
+  }
+
+  fn writer_text(
+    &self,
+    provider: &str,
+    api_key: String,
+    model: String,
+    effort: Option<String>,
+  ) -> Option<Arc<dyn TextProvider>> {
+    Some(Arc::new(writer::WriterText {
+      api: chat::Api::for_provider(provider)?,
+      api_key,
+      model,
+      effort,
+    }))
+  }
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::config::Config;
+  use crate::config::ProviderSettings;
 
   #[test]
   fn a_rejected_handshake_reports_the_provider_and_status_without_echoing_the_key() {
@@ -540,22 +637,20 @@ mod tests {
   #[tokio::test]
   async fn every_listed_provider_opens_and_has_a_default_model() {
     for provider in PROVIDERS {
-      let config = Config {
-        provider: provider.id.to_owned(),
-        ..Config::default()
-      };
-      let settings = config.provider_settings();
+      let settings = ProviderSettings::default_for(provider.id);
       let setup = SessionSetup {
+        private: false,
         api_key: String::new(),
         model: settings.model.clone(),
         voice: settings.voice,
         instructions: String::new(),
         language_hint: None,
         reasoning: false,
+        effort: None,
         tools: Vec::new(),
         speed: crate::config::Speed::NORMAL,
         delegation: (!provider.backend_models.is_empty()).then(|| Delegation {
-          backend_model: settings.backend_model,
+          backend_model: settings.backend_model.clone(),
           voice_instructions: String::new(),
         }),
       };
@@ -572,13 +667,13 @@ mod tests {
       assert!(BuiltinProviders.text(provider.id, String::new()).is_some());
       assert_eq!(
         provider.voice_models.first().copied(),
-        Some(config.provider_settings().model.as_str()),
+        Some(settings.model.as_str()),
         "{} defaults to its first model",
         provider.id
       );
       assert_eq!(
         provider.backend_models.first().copied().unwrap_or_default(),
-        config.provider_settings().backend_model,
+        settings.backend_model,
         "{} defaults to its first backend model",
         provider.id
       );

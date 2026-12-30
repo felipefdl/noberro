@@ -11,6 +11,14 @@ enum Messages {
       "Another device took over the conversation."
     case .removed:
       "\(computer) unpaired this watch. Pair again through your iPhone."
+    case .profileChanged:
+      "The active assistant changed on \(computer)."
+    case .noAssistant:
+      "No assistant on \(computer). Add a profile there to start a conversation."
+    case .unavailable:
+      "The assistant on \(computer) is unavailable."
+    case .buttonUnavailable:
+      "This button is no longer available on the active assistant."
     case .gone:
       "The conversation had already ended on \(computer)."
     case .error:

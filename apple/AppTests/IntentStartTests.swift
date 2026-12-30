@@ -49,6 +49,22 @@ struct IntentStartTests {
       requested.map(ComputerEntity.init), computers: computers, selected: selected ?? computers.first, live: live)
   }
 
+  @Test func `button suggestions keep profile order and saved ids use the current names`() async throws {
+    let query = ButtonQuery {
+      [
+        AssistantButton(id: "news", name: "Daily news"), AssistantButton(id: "lights", name: "Lights"),
+        AssistantButton(id: "music", name: "Music"),
+      ]
+    }
+    #expect(try await query.suggestedEntities().map(\.id) == ["news", "lights", "music"])
+    #expect(try await query.entities(for: ["music", "news"]).map(\.name) == ["Music", "Daily news"])
+    let empty = ButtonQuery { [] }
+    #expect(try await empty.suggestedEntities().isEmpty)
+    await #expect(throws: ConversationIntentError.buttonUnavailable) {
+      try await empty.entities(for: ["news"])
+    }
+  }
+
   @Test func `no computer named starts with the one last used`() throws {
     #expect(try choose(nil, selected: studio) == .start(studio))
   }
@@ -92,6 +108,11 @@ struct IntentStartTests {
     saved.computer = ComputerEntity(office)
     _ = try await saved.perform()
     #expect(phone.calls.dropFirst() == [.init(mode: .talk, computer: office)])
+
+    let run = RunButtonIntent()
+    run.button = ButtonEntity(AssistantButton(id: "summary", name: "Summary"))
+    _ = try await run.perform()
+    #expect(phone.calls.last == .init(mode: .button("summary"), computer: studio))
   }
 
   @Test func `Talk is an audio call to Noberro without being asked`() {

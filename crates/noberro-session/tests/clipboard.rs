@@ -8,7 +8,7 @@
 use std::sync::{Arc, Mutex};
 
 use noberro_session::MemorySecrets;
-use noberro_session::config::Config;
+use noberro_session::config::{Config, ResolvedProfile};
 use noberro_session::provider::BuiltinProviders;
 use noberro_session::tools::clipboard::Clipboard;
 use noberro_session::tools::{DefaultSources, SourceFactory, ToolSource};
@@ -22,6 +22,10 @@ struct FakeClipboard {
 }
 
 impl Clipboard for FakeClipboard {
+  fn get_text(&self) -> Option<String> {
+    self.copied.lock().unwrap().last().cloned()
+  }
+
   fn set_text(&self, text: &str) -> Result<(), String> {
     if self.refuse {
       return Err("no clipboard owner is reachable".to_owned());
@@ -37,15 +41,15 @@ impl FakeClipboard {
   }
 }
 
-fn base_config() -> Config {
-  let mut config = Config::default();
+fn base_config() -> ResolvedProfile {
+  let mut config = Config::default().resolve(&"coding".into()).unwrap();
   // Never the person's real Herdr window.
-  config.herdr_app.enabled = false;
+  config.profile.herdr.previews = false;
   config
 }
 
 /// The clipboard source `config` builds over `clipboard`.
-fn source(config: &Config, clipboard: &Arc<FakeClipboard>) -> Arc<dyn ToolSource> {
+fn source(config: &ResolvedProfile, clipboard: &Arc<FakeClipboard>) -> Arc<dyn ToolSource> {
   let secrets = MemorySecrets::with([("api-key/xai", "k")]);
   DefaultSources::new(Arc::new(BuiltinProviders))
     .with_clipboard(clipboard.clone())
@@ -74,8 +78,8 @@ async fn the_clipboard_tool_is_always_offered() {
     ["copy_to_clipboard"]
   );
   let mut bare = base_config();
-  bare.agents.enabled = false;
-  bare.screen.enabled = false;
+  bare.profile.herdr.enabled = false;
+  bare.profile.screen = false;
   assert_eq!(tool_names(&source(&bare, &clipboard)).await, ["copy_to_clipboard"]);
 }
 

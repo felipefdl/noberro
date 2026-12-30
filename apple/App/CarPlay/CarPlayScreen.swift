@@ -18,6 +18,7 @@ final class CarPlayScreen: NSObject, CPInterfaceControllerDelegate {
   /// The person closed the template, and its conversation is still ending: it does not bring the template back.
   private var isClosing = false
   private var following: Task<Void, Never>?
+  private var routeUpdates: Task<Void, Never>?
   private var drawn: CarPlayPlan?
 
   private static let log = Logger(subsystem: "git.felipefdl.noberro", category: "carplay")
@@ -49,6 +50,11 @@ final class CarPlayScreen: NSObject, CPInterfaceControllerDelegate {
       start(.talk)
     }
     let model = model
+    routeUpdates = Task {
+      for await id in Observations({ model.conversation.state.isLive ? nil : model.selected?.id }) {
+        if id != nil { await model.refreshCarAssistant() }
+      }
+    }
     following = Task { [weak self] in
       for await plan in Observations({ Self.plan(for: model) }) {
         self?.draw(plan)
@@ -57,6 +63,8 @@ final class CarPlayScreen: NSObject, CPInterfaceControllerDelegate {
   }
 
   func disconnect() {
+    routeUpdates?.cancel()
+    routeUpdates = nil
     following?.cancel()
     following = nil
     starting = nil
@@ -65,7 +73,8 @@ final class CarPlayScreen: NSObject, CPInterfaceControllerDelegate {
   private static func plan(for model: AppModel) -> CarPlayPlan {
     CarPlayPlan(
       state: model.conversation.state, isMuted: model.conversation.isMuted,
-      conversationComputer: model.conversation.computerID, computers: model.computers, microphone: microphone)
+      conversationComputer: model.conversation.computerID, computers: model.computers, microphone: microphone,
+      assistant: model.carRoute)
   }
 
   private static var microphone: CarPlayPlan.Microphone {
@@ -96,6 +105,7 @@ final class CarPlayScreen: NSObject, CPInterfaceControllerDelegate {
   private func drawList(_ items: [CarPlayPlan.Item], computers: [CarPlayPlan.Computer]) {
     let rows = items.map { item in
       let row = CPListItem(text: item.title, detailText: item.detail, image: UIImage(systemName: item.symbol))
+      row.isEnabled = item.enabled
       row.handler = { [weak self] _, completion in
         self?.start(item.start)
         completion()
@@ -123,6 +133,10 @@ final class CarPlayScreen: NSObject, CPInterfaceControllerDelegate {
   /// Puts the voice control template up for a conversation, which starts once CarPlay shows it: recording is allowed
   /// only with the template on screen.
   private func start(_ mode: ConversationStart) {
+    guard model.carRoute != .noAssistant, model.carRoute != .unavailable else { return }
+    if case .button(let id) = mode {
+      guard model.carRoute?.buttons.contains(where: { $0.id == id }) == true else { return }
+    }
     guard voice == nil, CarPlayPlan.canStart(isPaired: model.isPaired, microphone: Self.microphone) else { return }
     starting = mode
     _ = presentVoice()

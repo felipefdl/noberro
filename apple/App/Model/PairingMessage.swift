@@ -37,7 +37,7 @@ enum PairingMessage {
       "Tailcat isn't ready on your Mac. Wait a moment and try again."
     case .rejected(404, _), .invalidResponse:
       String(localized: "Update Noberro on your Mac and try again.")
-    case .rejected:
+    case .rejected, .routeConflict:
       String(localized: "Your Mac refused Tailcat setup. Try again later.")
     }
   }

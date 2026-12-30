@@ -27,7 +27,7 @@ impl ImportedServer {
   /// Stores the header values under [`keys::mcp_header`].
   pub fn store_headers(&self, secrets: &dyn Secrets) -> Result<(), SecretsError> {
     for (name, value) in &self.header_values {
-      secrets.set(&keys::mcp_header(&self.config.label, name), Some(value))?;
+      secrets.set(&keys::mcp_header(&self.config.id, name), Some(value))?;
     }
     Ok(())
   }
@@ -109,7 +109,7 @@ fn server(name: &str, value: &Value) -> Result<ImportedServer, String> {
   }
   let config = McpServerConfig {
     label: name.to_owned(),
-    ..McpServerConfig::default()
+    ..McpServerConfig::new()
   };
   if is_command {
     return command_server(config, entry);
@@ -261,7 +261,7 @@ mod tests {
       .collect();
     assert_eq!(names, ["docs", "files", "home"]);
     for server in &imported.servers {
-      assert!(!server.config.enabled);
+      assert_ne!(server.config.id, "");
       assert!(!server.config.all_tools);
       assert_eq!(server.config.enabled_tools, Vec::<String>::new());
       assert_eq!(server.config.hosted_approved, Vec::<String>::new());
@@ -276,7 +276,12 @@ mod tests {
     assert_eq!(files.env["LEVEL"], "2");
     let secrets = MemorySecrets::new();
     home.store_headers(&secrets).unwrap();
-    assert_eq!(secrets.get("mcp/home/Authorization").as_deref(), Some("Bearer t"));
+    assert_eq!(
+      secrets
+        .get(&keys::mcp_header(&home.config.id, "Authorization"))
+        .as_deref(),
+      Some("Bearer t")
+    );
   }
 
   #[test]

@@ -27,27 +27,28 @@ struct StartConversationIntent: AppIntent {
   }
 }
 
-/// Opens Noberro and starts a conversation that begins with a spoken catch-up, with the computer last used unless
-/// one is named.
-struct CatchUpIntent: AppIntent {
-  static let title: LocalizedStringResource = "Catch up with your computer"
-  static let description = IntentDescription(
-    "Opens Noberro and starts a conversation in which your computer first tells you what happened. Without a computer, it is the one you used last."
-  )
+struct RunButtonIntent: AppIntent {
+  static let title: LocalizedStringResource = "Run assistant button"
+  static let description = IntentDescription("Starts a conversation with a button on the selected computer.")
   static var supportedModes: IntentModes { .foreground(.immediate) }
   static var allowedExecutionTargets: IntentExecutionTargets { .main }
   static var parameterSummary: some ParameterSummary {
-    Summary("Catch up with \(\.$computer)")
+    Summary("Run \(\.$button)")
   }
 
-  @Parameter(title: "Computer", description: "Leave empty for the computer you used last.")
-  var computer: ComputerEntity?
+  @Parameter(title: "Button")
+  var button: ButtonEntity
 
   @Dependency private var model: WatchModel
 
   @MainActor
   func perform() async throws -> some IntentResult {
-    try model.start(.brief, requested: computer)
+    guard !model.isLive else { return .result() }
+    guard model.selected != nil else { throw ConversationIntentError.notPaired }
+    try model.start(.button(button.id), requested: nil)
+    if let end = try await model.conversation.waitForStartup(), end.reason == .buttonUnavailable {
+      throw ConversationIntentError.buttonUnavailable
+    }
     return .result()
   }
 }

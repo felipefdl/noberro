@@ -118,9 +118,14 @@ async fn run() -> Result<(), String> {
   options.hosts = args.hosts;
   options.tailcat = args.tailcat;
   let speed = Arc::new(speed::MemorySpeed::default());
-  let listener = Listener::bind(store, options, conversation.clone(), speed, switch)
-    .await
-    .map_err(|error| error.to_string())?;
+  let listener = Listener::bind(
+    store,
+    options,
+    noberro_remote::Route::new(scripted::agents(), conversation.clone(), switch),
+    speed,
+  )
+  .await
+  .map_err(|error| error.to_string())?;
   if args.tailcat {
     let mut status = listener.tailcat_status();
     // A live test needs a bounded startup even though the production listener retries indefinitely.

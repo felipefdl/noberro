@@ -17,7 +17,7 @@ use jiff::tz::TimeZone;
 use noberro_remote::{Device, OfferState, QrMatrix, TailcatStatus};
 
 use super::ui::{self, Tone};
-use super::{Section, SettingsView};
+use super::{AppPage, SettingsView};
 use crate::app::RemoteStatus;
 use crate::platform;
 
@@ -60,7 +60,7 @@ pub struct DevicesPane {
   pairing: Pairing,
   pair_task: Option<Task<()>>,
   remove_task: Option<Task<()>>,
-  remove_error: Option<String>,
+  remove_error: Option<(String, String)>,
 }
 
 impl DevicesPane {
@@ -93,7 +93,7 @@ pub fn subscribe(devices: &DevicesPane, window: &Window, cx: &mut Context<Settin
 impl SettingsView {
   /// Reads the paired devices every few seconds while the Devices page shows, and stops otherwise.
   pub(super) fn sync_devices(&mut self, cx: &Context<Self>) {
-    if self.section != Section::Devices {
+    if !self.app_page_selected(AppPage::Devices) {
       self.devices.poll = None;
       return;
     }
@@ -135,46 +135,55 @@ impl SettingsView {
   }
 
   /// Adds the address typed in the field to `[remote] hosts`; blank adds nothing.
-  pub(super) fn commit_host(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+  pub(super) fn commit_host(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) -> bool {
     let text = self.devices.host_input.read(cx).value().trim().to_owned();
     if text.is_empty() {
       self.devices.host_error = None;
-      cx.notify();
-      return;
+      return true;
     }
     if text.contains(char::is_whitespace) || text.contains('/') {
-      self.devices.host_error = Some(format!("{text} is not an address or host name."));
+      self.devices.host_error = Some("Enter an address or host name without spaces or slashes.".into());
       cx.notify();
-      return;
+      return false;
     }
-    self.devices.host_error = None;
-    if let Some(window) = window {
+    let result = self.model.update(cx, |model, cx| {
+      model.edit(
+        |config| {
+          if !config.remote.hosts.iter().any(|host| host.eq_ignore_ascii_case(&text)) {
+            config.remote.hosts.push(text);
+          }
+          Ok(())
+        },
+        cx,
+      )
+    });
+    self.devices.host_error = result.err();
+    if self.devices.host_error.is_none()
+      && let Some(window) = window
+    {
       self
         .devices
         .host_input
         .update(cx, |input, cx| input.set_value("", window, cx));
     }
-    let known = self
-      .model
-      .read(cx)
-      .config()
-      .remote
-      .hosts
-      .iter()
-      .any(|host| host.eq_ignore_ascii_case(&text));
-    if !known {
-      self
-        .model
-        .update(cx, |model, cx| model.edit(|config| config.remote.hosts.push(text), cx));
-    }
     cx.notify();
+    self.devices.host_error.is_none()
   }
 
-  fn remove_host(&self, host: &str, cx: &mut Context<Self>) {
-    let host = host.to_owned();
-    self.model.update(cx, |model, cx| {
-      model.edit(|config| config.remote.hosts.retain(|known| *known != host), cx);
-    });
+  fn remove_host(&mut self, host: &str, cx: &mut Context<Self>) {
+    self.devices.host_error = self
+      .model
+      .update(cx, |model, cx| {
+        model.edit(
+          |config| {
+            config.remote.hosts.retain(|known| known != host);
+            Ok(())
+          },
+          cx,
+        )
+      })
+      .err();
+    cx.notify();
   }
 
   /// A code made before a listener restart can name the wrong addresses or lack the new Tailcat invitation.
@@ -262,12 +271,14 @@ impl SettingsView {
         return;
       }
       let removed = controller
-        .remove_device(id)
+        .remove_device(id.clone())
         .await
         .map_err(|error| error.to_string())
         .and_then(|removed| removed);
       let _ = this.update(cx, |view, cx| {
-        view.devices.remove_error = removed.err().map(|error| format!("Could not remove {name}: {error}"));
+        view.devices.remove_error = removed
+          .err()
+          .map(|error| (id, format!("Could not remove {name}: {error}")));
         view.reload_devices(cx);
         cx.notify();
       });
@@ -284,17 +295,49 @@ impl SettingsView {
       (true, RemoteStatus::Listening(address)) => (format!("Devices reach this Mac at {address}.").into(), Tone::Good),
       (true, RemoteStatus::Failed(error)) => (format!("Cannot listen: {error}").into(), Tone::Bad),
     };
-    let switch_model = self.model.clone();
-    let connect = ui::row(
+    let remote = this.clone();
+    let connect = ui::row_with_error(
       "Let paired devices connect",
       Some(ui::status(text, tone, cx)),
       ui::switch("remote", "Let paired devices connect", enabled, true, move |on, cx| {
-        switch_model.update(cx, |model, cx| model.edit(|config| config.remote.enabled = on, cx));
+        let _ = remote.update(cx, |view, cx| {
+          view.save(
+            "remote",
+            |config| {
+              config.remote.enabled = on;
+              Ok(())
+            },
+            cx,
+          );
+        });
       }),
+      self.problem("remote", cx),
     );
+    let tailcat = self.tailcat_row(this, cx);
+    let listening = matches!(model.remote_status(), RemoteStatus::Listening(_));
+    let connection = ui::group("Remote access", None, vec![connect, tailcat], cx);
+    let pair = self.pair_block(this, enabled, listening, cx);
+    let paired = ui::group(
+      "Paired devices",
+      Some(
+        "With Tailcat off, pair over your local network or VPN. Apple Watch always connects directly.\n\n\
+         Paired devices can read and clear the shared conversation and use all of Noberro's tools."
+          .into(),
+      ),
+      self.device_rows(pair, this, cx),
+      cx,
+    );
+    let addresses = ui::group("Network", None, vec![self.hosts_block(this, cx)], cx);
+    vec![connection, paired, addresses]
+  }
+
+  fn tailcat_row(&self, this: &WeakEntity<Self>, cx: &App) -> AnyElement {
+    let model = self.model.read(cx);
+    let config = model.config();
+    let enabled = config.remote.enabled;
     let (status, tone) = match (enabled, config.remote.tailcat, model.remote_status()) {
-      (false, _, _) => ("Turn on paired devices first.", Tone::Muted),
-      (_, false, _) => ("Off", Tone::Muted),
+      (_, false, _) => ("", Tone::Muted),
+      (false, true, _) => ("Turn on paired devices first.", Tone::Muted),
       (_, _, RemoteStatus::Failed(_)) => ("Unavailable until this Mac can listen.", Tone::Bad),
       _ => match model.tailcat_status() {
         TailcatStatus::Off => ("Starting", Tone::Muted),
@@ -306,7 +349,7 @@ impl SettingsView {
         ),
       },
     };
-    let tailcat_model = self.model.clone();
+    let tailcat_view = this.clone();
     let learn_more = Link::new("tailcat-learn-more")
       .href("https://tailscale.com/tailcat")
       .open_with(|url, _, _, cx| cx.open_url(url))
@@ -316,24 +359,16 @@ impl SettingsView {
       .text_decoration_1()
       .cursor_pointer()
       .child("Learn more");
-    let tailcat = ui::row(
+    ui::row_with_error(
       "Tailcat (experimental)",
       Some(
-        v_flex()
-          .child(ui::help(
-            "Use Noberro on your iPhone from anywhere, without opening ports or setting up a VPN.",
-            cx,
-          ))
-          .child(
-            h_flex()
-              .gap_1()
-              .child(ui::help(
-                "Tailcat uses Tailscale's public relays to connect your devices securely.",
-                cx,
-              ))
-              .child(learn_more),
-          )
-          .child(ui::status(status, tone, cx)),
+        h_flex()
+          .items_center()
+          .gap_1()
+          .text_xs()
+          .text_color(cx.theme().muted_foreground)
+          .child("Connect your iPhone from anywhere through Tailscale's relays.")
+          .child(learn_more),
       ),
       ui::switch(
         "tailcat",
@@ -341,25 +376,22 @@ impl SettingsView {
         config.remote.tailcat,
         enabled,
         move |on, cx| {
-          tailcat_model.update(cx, |model, cx| model.edit(|config| config.remote.tailcat = on, cx));
+          let _ = tailcat_view.update(cx, |view, cx| {
+            view.save(
+              "tailcat",
+              |config| {
+                config.remote.tailcat = on;
+                Ok(())
+              },
+              cx,
+            );
+          });
         },
       ),
-    );
-    let listening = matches!(model.remote_status(), RemoteStatus::Listening(_));
-    let connection = ui::group(
-      "Remote access",
-      Some("With Tailcat off, pair over your local network or VPN. Apple Watch always connects directly.".into()),
-      vec![connect, tailcat, self.pair_block(this, enabled, listening, cx)],
-      cx,
-    );
-    let addresses = ui::group("Network", None, vec![self.hosts_block(this, cx)], cx);
-    let paired = ui::group(
-      "Paired devices",
-      Some("Paired devices can read and clear the shared conversation and use all of Noberro's tools.".into()),
-      self.device_rows(this, cx),
-      cx,
-    );
-    vec![connection, paired, addresses]
+      self
+        .problem("tailcat", cx)
+        .or_else(|| (!status.is_empty()).then(|| ui::status(status, tone, cx))),
+    )
   }
 
   fn hosts_block(&self, this: &WeakEntity<Self>, cx: &App) -> AnyElement {
@@ -455,38 +487,48 @@ impl SettingsView {
     }
   }
 
-  fn device_rows(&self, this: &WeakEntity<Self>, cx: &App) -> Vec<AnyElement> {
-    let mut rows = match &self.devices.devices {
-      None => vec![ui::note_row("Reading the paired devices", cx)],
-      Some(Err(error)) => vec![ui::note_row(format!("Could not read the paired devices: {error}"), cx)],
-      Some(Ok(devices)) if devices.is_empty() => vec![ui::note_row("No devices are paired yet.", cx)],
-      Some(Ok(devices)) => devices
-        .iter()
-        .map(|device| {
-          let paired = device
-            .paired_at
-            .to_zoned_datetime(TimeZone::system())
-            .strftime("%b %-d, %Y")
-            .to_string();
-          let detail = format!("{}, paired {paired}", device.platform.label());
-          let this = this.clone();
-          let target = device.clone();
-          ui::row(
-            device.name.clone(),
-            Some(ui::status(detail, Tone::Muted, cx)),
-            ui::button(SharedString::from(format!("remove-device-{}", device.id)), "Remove")
-              .w(px(BUTTON_WIDTH))
-              .on_click(move |_, _, cx| {
-                let _ = this.update(cx, |view, cx| view.confirm_remove(&target, cx));
-              }),
-          )
-        })
-        .collect(),
-    };
-    if let Some(error) = &self.devices.remove_error {
-      rows.push(ui::row("Remove", Some(ui::status(error.clone(), Tone::Bad, cx)), div()));
+  fn device_rows(&self, pair: AnyElement, this: &WeakEntity<Self>, cx: &App) -> Vec<AnyElement> {
+    let mut rows = vec![pair];
+    match &self.devices.devices {
+      None => rows.push(ui::note_row("Reading the paired devices", cx)),
+      Some(Err(error)) => rows.push(ui::note_row(format!("Could not read the paired devices: {error}"), cx)),
+      Some(Ok(devices)) if devices.is_empty() => rows.push(ui::note_row("No devices are paired yet.", cx)),
+      Some(Ok(devices)) => rows.extend(devices.iter().map(|device| {
+        let paired = device
+          .paired_at
+          .to_zoned_datetime(TimeZone::system())
+          .strftime("%b %-d, %Y")
+          .to_string();
+        let detail = device_detail(&device.name, device.platform.label(), &paired);
+        let error = self
+          .devices
+          .remove_error
+          .as_ref()
+          .filter(|(id, _)| id == &device.id)
+          .map(|(_, message)| ui::status(message.clone(), Tone::Bad, cx));
+        let this = this.clone();
+        let target = device.clone();
+        ui::row_with_error(
+          device.name.clone(),
+          Some(ui::help(detail, cx)),
+          ui::button(SharedString::from(format!("remove-device-{}", device.id)), "Remove")
+            .w(px(BUTTON_WIDTH))
+            .on_click(move |_, _, cx| {
+              let _ = this.update(cx, |view, cx| view.confirm_remove(&target, cx));
+            }),
+          error,
+        )
+      })),
     }
     rows
+  }
+}
+
+fn device_detail(name: &str, kind: &str, date: &str) -> String {
+  if name.trim().eq_ignore_ascii_case(kind) {
+    format!("Paired {date}")
+  } else {
+    format!("{kind} · Paired {date}")
   }
 }
 
@@ -540,4 +582,16 @@ fn paired_mark(name: &str, cx: &App) -> Div {
 /// A module count as pixels' arithmetic: a QR code has at most 177 modules a side, exact in `f32`.
 fn count(modules: usize) -> f32 {
   u16::try_from(modules).map_or(f32::MAX, f32::from)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::device_detail;
+
+  #[test]
+  fn pairing_details_omit_the_kind_only_when_the_name_already_identifies_it() {
+    let date = "Dec 19, 2026";
+    assert_eq!(device_detail("iPhone", "iPhone", date), "Paired Dec 19, 2026");
+    assert_eq!(device_detail("Studio", "iPhone", date), "iPhone · Paired Dec 19, 2026");
+  }
 }

@@ -95,6 +95,23 @@ final class WatchModel {
   /// The selected computer, nil when the watch shows pairing.
   var selected: PairedLink? { computers.selected }
 
+  private var idleAssistant: AssistantRoute?
+
+  var assistant: AssistantRoute? {
+    if isLive, let live = conversation.assistant { return live }
+    return idleAssistant
+  }
+
+  /// The watch doesn't open a chat stream. Read the route before showing assistant buttons.
+  func refreshAssistant() async {
+    guard !isLive, let selected else { return }
+    let route = try? await client.assistant(on: selected.id)
+    guard !Task.isCancelled, self.selected == selected, !isLive else { return }
+    let buttonsChanged = idleAssistant?.buttons != route?.buttons
+    idleAssistant = route
+    if buttonsChanged { computersChanged() }
+  }
+
   /// A conversation is open or opening.
   var isLive: Bool { conversation.state.isLive }
 
@@ -140,8 +157,10 @@ final class WatchModel {
       read = ComputerList()
     }
     let listChanged = read.links.map(ComputerEntity.init) != computers.links.map(ComputerEntity.init)
+    let selectionChanged = selected?.id != read.selected?.id
+    if selectionChanged { idleAssistant = nil }
     computers = read
-    if listChanged { computersChanged() }
+    if listChanged || selectionChanged { computersChanged() }
   }
 
   // MARK: Talking
@@ -189,6 +208,12 @@ final class WatchModel {
   /// forgotten; with other computers left the talk screen stays with the next one selected.
   func conversationChanged(_ state: ConversationState) {
     guard case .ended(let end) = state else { return }
+    switch end.reason {
+    case .noAssistant: idleAssistant = .noAssistant
+    case .unavailable: idleAssistant = .unavailable
+    case .profileChanged, .buttonUnavailable: idleAssistant = nil
+    default: break
+    }
     let computer = conversation.computerName ?? computerName
     guard Messages.unpairs(end) else {
       endNotice = Messages.ending(end, computer: computer)

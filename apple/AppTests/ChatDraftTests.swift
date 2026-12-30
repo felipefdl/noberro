@@ -4,6 +4,21 @@ import Testing
 @testable import Noberro
 
 struct ChatDraftTests {
+  @Test func `drafts stay on the original computer and profile across an unconfirmed send`() async {
+    let drafts = ChatDrafts()
+    let coding = drafts.draft(computer: "studio", profile: "coding")
+    coding.text = "Check the build"
+    await coding.send { _ in
+      let home = drafts.draft(computer: "studio", profile: "home")
+      #expect(home.text.isEmpty)
+      home.text = "Turn on the lights"
+      throw URLError(.networkConnectionLost)
+    }
+    #expect(drafts.draft(computer: "office", profile: "coding").text.isEmpty)
+    #expect(drafts.draft(computer: "studio", profile: "coding").text == "Check the build")
+    #expect(drafts.draft(computer: "studio", profile: "home").text == "Turn on the lights")
+  }
+
   @Test func `an acknowledgment never erases edits made while waiting for it`() async {
     let draft = ChatDraft()
     draft.text = "Check the agents"

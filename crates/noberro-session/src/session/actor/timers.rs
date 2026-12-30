@@ -242,7 +242,6 @@ impl Actor {
         name,
         arguments,
         background: false,
-        launched: self.background.now(),
         _task: task,
         deadline: None,
       },
@@ -351,7 +350,7 @@ impl Actor {
     let token = timer.token;
     let internal = self.internal.clone();
     let model = self.text_model();
-    let language = self.config.provider_settings().language_hint;
+    let language = self.config.profile.provider_settings().language_hint;
     let task = Task::spawn(async move {
       let review = timer.review(source.as_ref(), model.as_deref(), language.as_deref());
       let result = timeout(REVIEW_TIMEOUT, review).await.unwrap_or(Err("review timed out"));

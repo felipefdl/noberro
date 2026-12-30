@@ -13,9 +13,10 @@ use std::time::Duration;
 use noberro_agents::hc::{HcClient, HcConfig};
 use noberro_agents::{Agents, ExternalTools, Pace, SESSION_HEADER, Window};
 use noberro_mcp_server::McpServer;
+use noberro_mcp_server::server::Endpoints;
 use noberro_mcp_server::server::{router, serve_http, serve_live};
-use noberro_mcp_server::token::TokenFile;
 use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -25,7 +26,7 @@ const FAKE_APP: &str = env!("CARGO_BIN_EXE_fake-herdr-app-for-server");
 struct Server {
   address: SocketAddr,
   token: String,
-  file: TokenFile,
+  current: Arc<Mutex<Option<String>>>,
   dir: tempfile::TempDir,
 }
 
@@ -70,19 +71,22 @@ fn test_agents(dir: &tempfile::TempDir, read_only: bool) -> Agents {
 
 async fn start_with(read_only: bool, configure: impl FnOnce(Agents) -> Agents) -> Server {
   let dir = tempfile::tempdir().unwrap();
-  let file = TokenFile::new(dir.path().join("token"));
-  let token = file.load_or_create().unwrap();
+  let token = "first".to_owned();
+  let current = Arc::new(Mutex::new(Some(token.clone())));
   let agents = configure(test_agents(&dir, read_only));
   assert!(!agents.instructions().contains("ask_noberro"));
   let tools = McpServer::new(agents);
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let address = listener.local_addr().unwrap();
-  let app = router(tools, file.clone());
+  let active = current.clone();
+  let app = router(Endpoints::new(move |presented| {
+    (active.lock().unwrap().as_deref() == Some(presented)).then(|| tools.clone())
+  }));
   tokio::spawn(async move { serve_http(listener, app).await });
   Server {
     address,
     token,
-    file,
+    current,
     dir,
   }
 }
@@ -163,19 +167,20 @@ fn initialize() -> Value {
 async fn standalone_requests_reach_one_host_and_follow_token_rotation() {
   use noberro_mcp_server::conversation::ask_host;
 
-  let host = start_external(false, ExternalTools::Ask).await;
+  let mut host = start_external(false, ExternalTools::Ask).await;
   let request = || "Did it finish?".to_owned();
   let wildcard = SocketAddr::from(([0, 0, 0, 0], host.address.port()));
-  let answer = ask_host(wildcard, None, &host.file, request()).await.unwrap();
+  let answer = ask_host(wildcard, None, &host.token, request()).await.unwrap();
   assert_eq!(answer, "Studio finished the build.");
-  host.file.rotate().unwrap();
-  let busy = ask_host(host.address, None, &host.file, "Tell it to stop.".to_owned()).await;
+  host.token = "second".to_owned();
+  *host.current.lock().unwrap() = Some(host.token.clone());
+  let busy = ask_host(host.address, None, &host.token, "Tell it to stop.".to_owned()).await;
   assert_eq!(busy.unwrap_err(), "Chat is busy.");
-  let own = ask_host(host.address, Some(wildcard), &host.file, request()).await;
+  let own = ask_host(host.address, Some(wildcard), &host.token, request()).await;
   assert!(own.unwrap_err().contains("standalone"));
   let read_only = start_external(true, ExternalTools::Ask).await;
   assert!(
-    ask_host(read_only.address, None, &read_only.file, request())
+    ask_host(read_only.address, None, &read_only.token, request())
       .await
       .is_err()
   );
@@ -207,6 +212,23 @@ async fn a_hosted_connector_cannot_route_the_session_back_to_itself() {
   let (error, reply) = call(&server, "ask_noberro", &json!({"request":"Did it finish?"})).await;
   assert!(!error);
   assert_eq!(reply, "Studio finished the build.");
+}
+
+#[tokio::test]
+async fn no_assistant_removes_ask_without_granting_direct_tools() {
+  for read_only in [true, false] {
+    let server = start_with(read_only, |agents| agents.without_assistant(ExternalTools::Ask)).await;
+    let listed = mcp(&server, &rpc(2, "tools/list", &json!({}))).await;
+    assert_eq!(listed["result"]["tools"], json!([]));
+    for name in ["ask_noberro", "list_agents", "skill"] {
+      assert_refused(&mcp(&server, &tool_call(name, &json!({}))).await);
+    }
+    let direct = start_with(read_only, |agents| agents.without_assistant(ExternalTools::All)).await;
+    let listed = mcp(&direct, &rpc(2, "tools/list", &json!({}))).await;
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|tool| tool["name"] == "list_agents"));
+    assert!(!tools.iter().any(|tool| tool["name"] == "ask_noberro"));
+  }
 }
 
 #[tokio::test]
@@ -324,40 +346,43 @@ async fn persistent_mcp(stream: &mut BufReader<TcpStream>, bearer: &str, message
 #[tokio::test]
 async fn live_tools_change_on_the_same_connection_and_disable_releases_the_listener() {
   let dir = tempfile::tempdir().unwrap();
-  let file = TokenFile::new(dir.path().join("token"));
-  let bearer = format!("Bearer {}", file.load_or_create().unwrap());
+  let bearer = "Bearer first";
   let agents = test_agents(&dir, false);
   let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
   let setting = |tools| {
     let agents = agents
       .clone()
       .with_conversation(tools, |_| async { Ok("Answered.".into()) });
-    Some((bind, McpServer::new(agents)))
+    let server = McpServer::new(agents);
+    Some((
+      bind,
+      Endpoints::new(move |token| (token == "first").then(|| server.clone())),
+    ))
   };
   let listener = TcpListener::bind(bind).await.unwrap();
   let address = listener.local_addr().unwrap();
   let (settings, updates) = tokio::sync::watch::channel(setting(ExternalTools::All));
-  let task = tokio::spawn(serve_live(listener, file, bind, updates));
+  let task = tokio::spawn(serve_live(listener, bind, updates));
   let mut stream = BufReader::new(TcpStream::connect(address).await.unwrap());
   let list = rpc(2, "tools/list", &json!({}));
   let ask = tool_call("ask_noberro", &json!({"request": "Did it finish?"}));
-  let reply = persistent_mcp(&mut stream, &bearer, &ask).await;
+  let reply = persistent_mcp(&mut stream, bearer, &ask).await;
   assert_eq!(reply["result"]["content"][0]["text"], "Answered.");
 
   settings.send(setting(ExternalTools::Agents)).unwrap();
-  let listed = persistent_mcp(&mut stream, &bearer, &list).await;
+  let listed = persistent_mcp(&mut stream, bearer, &list).await;
   let tools = listed["result"]["tools"].as_array().unwrap();
   assert!(tools.iter().any(|tool| tool["name"] == "skill"));
   assert!(!tools.iter().any(|tool| tool["name"] == "ask_noberro"));
-  assert_refused(&persistent_mcp(&mut stream, &bearer, &ask).await);
+  assert_refused(&persistent_mcp(&mut stream, bearer, &ask).await);
 
   settings.send(setting(ExternalTools::Ask)).unwrap();
-  let listed = persistent_mcp(&mut stream, &bearer, &list).await;
+  let listed = persistent_mcp(&mut stream, bearer, &list).await;
   let [ask] = listed["result"]["tools"].as_array().unwrap().as_slice() else {
     panic!("expected only ask_noberro");
   };
   assert_ask_schema(ask);
-  assert_refused(&persistent_mcp(&mut stream, &bearer, &tool_call("skill", &json!({}))).await);
+  assert_refused(&persistent_mcp(&mut stream, bearer, &tool_call("skill", &json!({}))).await);
 
   settings.send(None).unwrap();
   tokio::time::timeout(Duration::from_secs(2), task)
@@ -410,8 +435,8 @@ async fn mcp_routes_need_the_token_in_the_header_or_the_path() {
 async fn a_rotated_token_applies_at_once() {
   let mut server = start(false).await;
   let old = server.token.clone();
-  server.file.rotate().unwrap();
-  server.token = server.file.load().unwrap();
+  server.token = "second".to_owned();
+  *server.current.lock().unwrap() = Some(server.token.clone());
   let stale = exchange(
     server.address,
     "POST",
@@ -422,6 +447,16 @@ async fn a_rotated_token_applies_at_once() {
   .await;
   assert_eq!(stale.status, 401);
   mcp(&server, &initialize()).await;
+  *server.current.lock().unwrap() = None;
+  let revoked = exchange(
+    server.address,
+    "POST",
+    "/mcp",
+    &[("Authorization", &format!("Bearer {}", server.token))],
+    Some(&initialize()),
+  )
+  .await;
+  assert_eq!(revoked.status, 401);
 }
 
 #[tokio::test]
@@ -630,7 +665,13 @@ async fn tools_shape_hc_answers_and_report_hc_errors_as_tool_errors() {
 
 #[tokio::test]
 async fn read_only_offers_only_the_list_and_read_tools() {
-  for mode in ExternalTools::ALL {
+  let ask = start_external(true, ExternalTools::Ask).await;
+  let listed = mcp(&ask, &rpc(2, "tools/list", &json!({}))).await;
+  assert_eq!(listed["result"]["tools"], json!([]));
+  for tool in ["ask_noberro", "list_agents", "skill"] {
+    assert_refused(&mcp(&ask, &tool_call(tool, &json!({}))).await);
+  }
+  for mode in [ExternalTools::All, ExternalTools::Agents] {
     assert_read_only(mode).await;
   }
 }

@@ -32,6 +32,8 @@ public enum PairingError: Error, Equatable, LocalizedError {
   case untrustedComputer
   /// The computer answered with an error status.
   case rejected(status: Int, message: String?)
+  /// A paired request named a route that changed or is not available.
+  case routeConflict(String)
   /// The computer's answer was not what the protocol says.
   case invalidResponse
   /// None of the hosts could be reached.
@@ -53,6 +55,7 @@ public enum PairingError: Error, Equatable, LocalizedError {
     case .rejected(403, _): "The pairing code has expired or was already used. Make a new one."
     case .rejected(401, _): "The computer no longer knows this device. Pair again."
     case .rejected(_, let message): message ?? "The computer refused the request."
+    case .routeConflict: "The assistant changed or is unavailable."
     case .invalidResponse: "The computer answered in a way this app does not understand."
     case .unreachable(let message): message
     case .localNetworkDenied: Self.localNetworkHelp
@@ -272,6 +275,22 @@ public struct PairingService: Sendable {
     return uri
   }
 
+  /// Reads the selected assistant before a voice-only client offers its buttons.
+  public func assistant(on id: PairedLink.ID) async throws(PairingError) -> AssistantRoute {
+    guard let pairing = try store.pairing(id) else { throw .notPaired }
+    let data = try await pairing.send(
+      method: "GET", path: "/v1/route", body: nil, store: store, requester: requester, localNetwork: localNetwork)
+    guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw .invalidResponse }
+    switch object["state"] as? String {
+    case "available":
+      guard let route = AssistantRoute.available(in: object) else { throw .invalidResponse }
+      return route
+    case "no_assistant": return .noAssistant
+    case "unavailable": return .unavailable
+    default: throw .invalidResponse
+    }
+  }
+
   /// Unpairs this device at one computer, then removes that pairing here. A computer that no longer knows this
   /// device counts as unpaired.
   public func unpair(_ id: PairedLink.ID) async throws(PairingError) {
@@ -448,6 +467,11 @@ enum HTTPExchange {
         }
         guard let http = response as? HTTPURLResponse else { throw .invalidResponse }
         guard (200..<300).contains(http.statusCode) else {
+          if http.statusCode == 409, let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let code = object["code"] as? String
+          {
+            throw .routeConflict(code)
+          }
           throw .rejected(status: http.statusCode, message: HTTPExchange.errorMessage(data))
         }
         #if !os(watchOS)

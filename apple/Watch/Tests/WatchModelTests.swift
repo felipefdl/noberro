@@ -6,6 +6,19 @@ import Testing
 
 @MainActor
 struct WatchModelTests {
+  @Test func `the watch reads assistant buttons before opening voice and forgets it on selection`() async {
+    let client = FakePairingClient([Sample.studio, Sample.office], selected: Sample.studio)
+    let model = Sample.model(client: client)
+    await model.refreshAssistant()
+    #expect(model.assistant?.buttons == [AssistantButton(id: "summary", name: "Summary")])
+    model.select(Sample.office.id)
+    #expect(model.assistant == nil)
+    client.route = .noAssistant
+    await model.refreshAssistant()
+    #expect(model.assistant == .noAssistant)
+    #expect(!model.isLive && model.selected == Sample.office)
+  }
+
   // MARK: Pairing the first computer
 
   @Test func `pairing through the iPhone stores the computer and selects it`() async {
@@ -593,7 +606,7 @@ struct WatchModelTests {
     let transport = SilentTransport()
     let model = Sample.model(client: client, transport: transport)
 
-    try model.start(.brief, requested: ComputerEntity(Sample.office))
+    try model.start(.talk, requested: ComputerEntity(Sample.office))
     try await waitUntil { !transport.computers.isEmpty }
 
     #expect(model.selected == Sample.office)

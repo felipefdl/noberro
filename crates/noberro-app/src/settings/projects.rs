@@ -11,8 +11,9 @@ use gpui_kit::{
   StatefulInteractiveElement as _, Styled as _, Task, WeakEntity, div,
 };
 
-use super::SettingsView;
 use super::ui::{self, Tone};
+use super::{SettingsTarget, SettingsView};
+use noberro_session::ProfileConfig;
 
 pub(super) struct ProjectsPane {
   home: Option<PathBuf>,
@@ -67,10 +68,14 @@ impl SettingsView {
       prompt: Some("Add".into()),
     });
     self.projects.message = None;
+    let target = self.target.clone();
     self.projects.picker = Some(cx.spawn(async move |this, cx| {
       let result = selection.await;
       let _ = this.update(cx, |view, cx| {
         view.projects.picker = None;
+        if view.target != target {
+          return;
+        }
         match result {
           Ok(Ok(Some(paths))) => view.add_project_folders(&paths, cx),
           Ok(Ok(None)) => {}
@@ -85,33 +90,59 @@ impl SettingsView {
   }
 
   fn add_project_folders(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
-    let folders = &self.model.read(cx).config().agents.project_folders;
-    match self.projects.additions(folders, paths) {
+    let SettingsTarget::Herdr(id) = &self.target else {
+      return;
+    };
+    let Some(profile) = self.model.read(cx).config().profile(id) else {
+      return;
+    };
+    let current = &profile.herdr.project_folders;
+    match self.projects.additions(current, paths) {
       Err(error) => self.projects.message = Some((error, Tone::Bad)),
       Ok(added) if added.is_empty() => self.projects.message = Some(("Already in the list.", Tone::Muted)),
-      Ok(added) => self.model.update(cx, |model, cx| {
-        model.edit(|config| config.agents.project_folders.extend(added), cx);
-      }),
+      Ok(added) => {
+        let id = id.clone();
+        self.save(
+          "folders",
+          |config| {
+            config.profile_mut(&id)?.herdr.project_folders.extend(added);
+            Ok(())
+          },
+          cx,
+        );
+      }
     }
   }
 
   fn remove_project_folder(&mut self, folder: &str, cx: &mut Context<Self>) {
     self.projects.message = None;
-    let key = self.projects.key(Path::new(folder));
-    self.model.update(cx, |model, cx| {
+    let SettingsTarget::Herdr(id) = &self.target else {
+      return;
+    };
+    let projects = &self.projects;
+    let key = projects.key(Path::new(folder));
+    let result = self.model.update(cx, |model, cx| {
       model.edit(
         |config| {
           config
-            .agents
+            .profile_mut(id)?
+            .herdr
             .project_folders
-            .retain(|known| self.projects.key(Path::new(known)) != key);
+            .retain(|known| projects.key(Path::new(known)) != key);
+          Ok(())
         },
         cx,
-      );
+      )
     });
+    if let Err(error) = result {
+      self.problems.insert("folders".into(), error);
+    } else {
+      self.problems.remove("folders");
+    }
+    cx.notify();
   }
 
-  pub(super) fn projects_page(&self, this: &WeakEntity<Self>, cx: &App) -> Vec<Div> {
+  pub(super) fn projects_page(&self, profile: &ProfileConfig, this: &WeakEntity<Self>, cx: &App) -> Vec<Div> {
     let (status, tone) = self
       .projects
       .message
@@ -124,13 +155,14 @@ impl SettingsView {
           let _ = this.update(cx, Self::choose_project_folders);
         }
       });
-    let mut rows = vec![ui::row(
+    let mut rows = vec![ui::row_with_error(
       "Start an agent by project name",
       Some(ui::status(status, tone, cx)),
       add,
+      self.problem("folders", cx),
     )];
     let mut seen = HashSet::new();
-    for folder in &self.model.read(cx).config().agents.project_folders {
+    for folder in &profile.herdr.project_folders {
       if !seen.insert(self.projects.key(Path::new(folder))) {
         continue;
       }

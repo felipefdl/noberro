@@ -281,7 +281,10 @@ impl OpenAiProvider {
       .take()
       .ok_or("OpenAI voice needs a backend model: the setup has no delegation")?;
     let (commands, receiver) = mpsc::unbounded_channel();
-    tokio::spawn(run(Client::new(setup, delegation, dial, judge), receiver));
+    tokio::spawn(crate::logging::session_task(
+      setup.private,
+      run(Client::new(setup, delegation, dial, judge), receiver),
+    ));
     Ok(Self { commands })
   }
 
@@ -870,7 +873,7 @@ impl Client {
           self.emit(ProviderEvent::Ready);
           self.send_all(out);
           if !self.sequencer.is_idle() {
-            // Work queued before the session was ready, such as the opening briefing, starts now.
+            // Work queued before the session was ready, such as an opening button request, starts now.
             self.turn_open = true;
             self.set_working(true);
           }
@@ -1138,7 +1141,8 @@ fn session_payload(setup: &SessionSetup, delegation: &Delegation, record: &Recor
       "responses": {
         "model": delegation.backend_model,
         "instructions": backend_instructions(setup, record),
-        "reasoning": {"effort": backend_effort(setup.reasoning, &delegation.backend_model)},
+        "reasoning": {"effort": setup.effort.as_deref()
+          .unwrap_or_else(|| backend_effort(setup.reasoning, &delegation.backend_model))},
         "tools": tools_payload(&setup.tools),
         "tool_choice": "auto",
         "parallel_tool_calls": true,
@@ -1664,12 +1668,14 @@ mod tests {
 
   pub(super) fn setup(tools: Vec<ProviderTool>) -> SessionSetup {
     SessionSetup {
+      private: false,
       api_key: "k".to_owned(),
       model: "gpt-live-1.1".to_owned(),
       voice: "marin".to_owned(),
       instructions: "Backend prompt.".to_owned(),
       language_hint: Some("pt-BR".to_owned()),
       reasoning: false,
+      effort: None,
       tools,
       speed: Speed::new(1.5),
       delegation: Some(Delegation {
@@ -1717,6 +1723,11 @@ mod tests {
       ..setup(Vec::new())
     });
     assert_eq!(careful["delegation"]["responses"]["reasoning"]["effort"], "high");
+    normal.effort = Some("medium".to_owned());
+    assert_eq!(
+      payload(&normal)["delegation"]["responses"]["reasoning"]["effort"],
+      "medium"
+    );
     // Without it, the lowest effort the backend model takes: every second of reasoning is silence.
     for (model, effort) in [
       ("gpt-6.3-astra", "low"),

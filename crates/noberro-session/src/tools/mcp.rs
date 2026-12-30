@@ -236,6 +236,8 @@ impl McpSource {
           && !watch_only(&client, &tool.name)
       })
       .map(|tool| SourceTool {
+        read_only: tool.annotations.as_ref().and_then(|hints| hints.read_only_hint),
+        destructive: tool.annotations.as_ref().and_then(|hints| hints.destructive_hint),
         description: description(&tool),
         name: tool.name.into_owned(),
         parameters: Value::Object((*tool.input_schema).clone()),
@@ -437,6 +439,19 @@ impl ToolSource for McpSource {
     })
   }
 
+  fn reference(&self, tool: String, limit: usize) -> BoxFuture<'_, Option<String>> {
+    Box::pin(async move {
+      let client = self.client().await.ok()?;
+      // No retries, transport error logs, structured data or media placeholders for role references.
+      let result = self.call_for_model(&client, &tool, Map::new()).await.ok()?;
+      drop(client);
+      if result.is_error == Some(true) {
+        return None;
+      }
+      Some(reference_text(&result.content, limit))
+    })
+  }
+
   fn watches(&self) -> bool {
     self.watch_listed.load(Ordering::Relaxed)
   }
@@ -498,10 +513,46 @@ fn watch_reply(result: &CallToolResult) -> Option<WatchReply> {
     _ => None,
   })
 }
+fn reference_text(content: &[ContentBlock], limit: usize) -> String {
+  let mut text = String::new();
+  for block in content {
+    if let ContentBlock::Text(part) = block {
+      if !text.is_empty() {
+        text.push('\n');
+      }
+      if text.len() > limit {
+        break;
+      }
+      let available = limit + 1 - text.len();
+      text.push_str(
+        part
+          .text
+          .get(..part.text.ceil_char_boundary(available))
+          .unwrap_or(&part.text),
+      );
+      if text.len() > limit {
+        break;
+      }
+    }
+  }
+  text
+}
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn references_skip_images_and_stop_after_the_first_over_budget_character() {
+    let blocks = [
+      ContentBlock::text("a"),
+      ContentBlock::image("AA==", "image/png"),
+      ContentBlock::text("ébc"),
+    ];
+    assert!(matches!(reference_text(&blocks, 10).as_str(), "a\nébc"));
+    assert!(matches!(reference_text(&blocks, 3).as_str(), "a\né"));
+    assert_eq!(reference_text(&blocks[1..2], 10).len(), 0);
+  }
 
   #[test]
   fn watch_replies_come_from_structured_content_or_text() {
@@ -641,6 +692,8 @@ done
     );
     let made = || std::fs::read_to_string(&calls).unwrap_or_default().lines().count();
     let listing = source.list().await.unwrap();
+    let read = listing.tools.iter().find(|tool| tool.name == "read").unwrap();
+    assert_eq!((read.read_only, read.destructive), (Some(true), None));
     assert_eq!(listing.instructions, None, "a server's own text is not trusted");
     assert!(source.changes("unmarked") && source.changes("unlisted") && !source.changes("read"));
 

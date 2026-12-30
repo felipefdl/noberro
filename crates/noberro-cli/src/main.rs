@@ -11,13 +11,13 @@ use std::process::ExitCode;
 
 use clap::builder::PossibleValuesParser;
 use clap::{Args, Parser, Subcommand};
-use noberro_agents::hc::{HcClient, HcConfig};
-use noberro_agents::{Agents, ExternalTools, Window};
+use noberro_agents::ExternalTools;
+use noberro_mcp_server::auth::constant_time_eq;
 use noberro_mcp_server::conversation::ask_host;
 use noberro_mcp_server::setup::{DEFAULT_ENDPOINT, Harness};
-use noberro_mcp_server::token::TokenFile;
 use noberro_mcp_server::{McpServer, server};
-use noberro_session::Config;
+use noberro_session::secrets::EndpointToken;
+use noberro_session::{Config, KeyringSecrets, ProfileConfig, ProfileId};
 use tracing_subscriber::EnvFilter;
 
 /// Talk to your coding agents or connect an MCP client to Noberro's conversation and agent tools.
@@ -45,6 +45,9 @@ enum Command {
   },
   /// Show the bearer token, or replace it.
   Token {
+    /// Assistant name, or the active profile if omitted.
+    #[arg(long, global = true)]
+    profile: Option<String>,
     #[command(subcommand)]
     action: Option<TokenAction>,
   },
@@ -66,9 +69,11 @@ enum Command {
     #[command(flatten)]
     key: voice::KeyArgs,
   },
-  /// Listen to a spoken catch-up of where your agents stand, and exit when it has played.
-  Brief {
-    /// Open no microphone or speakers: print the catch-up only.
+  /// Run a profile button and exit after the spoken reply.
+  Button {
+    /// Button name or id on the selected profile.
+    button: String,
+    /// Open no microphone or speakers: print the reply only.
     #[arg(long)]
     no_audio: bool,
     #[command(flatten)]
@@ -92,6 +97,9 @@ enum Command {
   },
   /// Print the command that adds this server to an agent harness; without one, list them all.
   Setup {
+    /// Assistant name, or the active profile if omitted.
+    #[arg(long)]
+    profile: Option<String>,
     /// The harness.
     #[arg(value_parser = PossibleValuesParser::new(Harness::ALL.map(Harness::id)))]
     harness: Option<String>,
@@ -103,6 +111,9 @@ enum Command {
 
 #[derive(Debug, Args)]
 struct ToolArgs {
+  /// Assistant name, or the active profile if omitted.
+  #[arg(long)]
+  profile: Option<String>,
   /// Override Settings > External apps: ask (shared chat), all (both), or agents (direct tools only).
   #[arg(long, value_parser = parse_tools, conflicts_with = "read_only")]
   tools: Option<ExternalTools>,
@@ -110,8 +121,8 @@ struct ToolArgs {
   #[arg(long)]
   read_only: bool,
   /// The hc executable.
-  #[arg(long = "hc", env = "NOBERRO_HC", default_value = "hc")]
-  hc: OsString,
+  #[arg(long = "hc", env = "NOBERRO_HC")]
+  hc: Option<OsString>,
 }
 
 fn parse_tools(value: &str) -> Result<ExternalTools, &'static str> {
@@ -172,20 +183,11 @@ fn run(command: Command) -> io::Result<()> {
     }
     Command::Stdio { tools } => {
       init_logs("warn");
-      runtime()?.block_on(async { server::serve_stdio(standalone(tools, None).await?).await })
+      runtime()?.block_on(async { server::serve_stdio(standalone(&selected(&tools)?, None)).await })
     }
-    Command::Talk { key } => {
-      init_logs(&voice_log_filter());
-      runtime()?.block_on(voice::talk(&key))
-    }
-    Command::Say { turns, no_audio, key } => {
-      init_logs(&voice_log_filter());
-      runtime()?.block_on(voice::say(turns, no_audio, &key))
-    }
-    Command::Brief { no_audio, key } => {
-      init_logs(&voice_log_filter());
-      runtime()?.block_on(voice::brief(no_audio, &key))
-    }
+    Command::Talk { key } => runtime()?.block_on(voice::talk(&key)),
+    Command::Say { turns, no_audio, key } => runtime()?.block_on(voice::say(turns, no_audio, &key)),
+    Command::Button { button, no_audio, key } => runtime()?.block_on(voice::button(&button, no_audio, &key)),
     Command::Pair { hosts } => {
       init_logs("warn");
       runtime()?.block_on(remote::pair(&hosts))
@@ -198,8 +200,16 @@ fn run(command: Command) -> io::Result<()> {
       KeyAction::Set { provider } => voice::key_set(&provider),
       KeyAction::Clear { provider } => voice::key_clear(&provider),
     },
-    Command::Token { action } => token(action.unwrap_or(TokenAction::Show)),
-    Command::Setup { harness, endpoint } => setup(harness.as_deref().and_then(Harness::from_id), &endpoint),
+    Command::Token { action, profile } => token(action.unwrap_or(TokenAction::Show), profile.as_deref()),
+    Command::Setup {
+      harness,
+      endpoint,
+      profile,
+    } => setup(
+      harness.as_deref().and_then(Harness::from_id),
+      &endpoint,
+      profile.as_deref(),
+    ),
   }
 }
 
@@ -207,11 +217,13 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
   tokio::runtime::Builder::new_multi_thread().enable_all().build()
 }
 
-/// The filter of the voice commands: warnings, and the detailed log of the workspace's crates while the settings
-/// file has `[app] debug_logs` on, as in the app.
-fn voice_log_filter() -> String {
-  let debug_logs = noberro_session::Config::load().is_ok_and(|config| config.app.debug_logs);
-  noberro_session::logging::directives("warn", debug_logs)
+fn load_settings() -> io::Result<Config> {
+  let loaded = Config::load().map_err(io::Error::other)?;
+  if loaded.kind != noberro_session::LoadKind::Loaded {
+    loaded.migrate_token(&Config::path(), &KeyringSecrets)?;
+    loaded.config.save().map_err(io::Error::other)?;
+  }
+  Ok(loaded.config)
 }
 
 /// Logs go to stderr, so stdout stays the MCP channel in stdio mode. `NOBERRO_LOG` overrides the level.
@@ -224,81 +236,125 @@ fn init_logs(default: &str) {
     .init();
 }
 
-/// Standalone transports inherit the app's selection unless given their own explicit access mode.
-async fn standalone(args: ToolArgs, listening: Option<SocketAddr>) -> io::Result<McpServer> {
-  let (tools, read_only) = match (args.read_only, args.tools) {
-    (true, _) => (ExternalTools::Agents, true),
-    (false, Some(tools)) => (tools, false),
-    (false, None) => {
-      let config = Config::load().map_err(io::Error::other)?;
-      (config.endpoint.tools, config.agents.read_only)
-    }
-  };
-  let hc = HcClient::new(HcConfig::new(args.hc));
-  if read_only {
-    tracing::info!("read-only: only the list and read tools are offered");
+/// Standalone transports pin the selected identity even when the active profile changes.
+fn selected(args: &ToolArgs) -> io::Result<ProfileConfig> {
+  let config = load_settings()?;
+  let id = voice::resolve_profile(&config, args.profile.as_deref())?;
+  let mut profile = config
+    .profiles
+    .into_iter()
+    .find(|profile| profile.id == id)
+    .ok_or_else(|| io::Error::other("The profile no longer exists."))?;
+  apply_overrides(&mut profile, args)?;
+  Ok(profile)
+}
+
+fn apply_overrides(profile: &mut ProfileConfig, args: &ToolArgs) -> io::Result<()> {
+  if let Some(hc) = &args.hc {
+    hc.to_str()
+      .ok_or_else(|| io::Error::other("Invalid hc command."))?
+      .clone_into(&mut profile.herdr.hc);
   }
-  if listening.is_some() && (read_only || tools != ExternalTools::Ask) {
-    match hc.server_status().await {
-      Ok(status) => tracing::info!(version = %status.version, live = status.live, "herdr-core is reachable"),
-      Err(error) => tracing::warn!(%error, "herdr-core is not reachable yet; tool calls retry it"),
-    }
+  if args.read_only {
+    profile.endpoint.tools = ExternalTools::Agents;
+    profile.endpoint.read_only = true;
+  } else if let Some(tools) = args.tools {
+    profile.endpoint.tools = tools;
   }
-  // Resolve the host for each turn so the person can start it or change its address after launching the client.
-  let agents = Agents::new(hc, Window::default(), read_only).with_conversation(tools, move |request| async move {
-    let config = Config::load().map_err(|_| "Couldn't read Noberro's settings.")?;
-    if !config.endpoint.enabled {
-      return Err(
-        "Turn on Enable MCP server in Noberro's Settings > External apps to share the conversation.".to_owned(),
-      );
+  Ok(())
+}
+
+fn standalone(profile: &ProfileConfig, listening: Option<SocketAddr>) -> McpServer {
+  let id = profile.id.clone();
+  McpServer::new(profile.external_tools(move |request| {
+    let id = id.clone();
+    async move {
+      let (bind, token) = tokio::task::spawn_blocking(move || host_access(&id))
+        .await
+        .map_err(|_| "Could not read the external app settings.")??;
+      ask_host(bind, listening, token.expose(), request).await
     }
-    if config.agents.read_only || config.endpoint.tools == ExternalTools::Agents {
-      return Err("Noberro isn't sharing its conversation. Check Settings > External apps.".to_owned());
-    }
-    let token = TokenFile::default_location().map_err(|_| "Couldn't locate Noberro's MCP token.")?;
-    ask_host(config.endpoint.bind, listening, &token, request).await
-  });
-  Ok(McpServer::new(agents))
+  }))
+}
+
+fn host_access(id: &ProfileId) -> Result<(SocketAddr, EndpointToken), &'static str> {
+  let config = Config::load().map_err(|_| "Couldn't read Noberro's settings.")?.config;
+  if !config
+    .profile(id)
+    .is_some_and(|profile| profile.endpoint.enabled && profile.offers_ask())
+  {
+    return Err("This profile isn't sharing its conversation. Check External apps in Settings.");
+  }
+  let token = EndpointToken::load(&KeyringSecrets, id)
+    .ok()
+    .flatten()
+    .ok_or("The profile token is unavailable.")?;
+  Ok((config.endpoint.bind, token))
 }
 
 async fn serve(bind: SocketAddr, args: ToolArgs) -> io::Result<()> {
-  let token = TokenFile::default_location()?;
-  token.load_or_create()?;
-  tracing::info!(file = %token.path().display(), "bearer token ready");
+  let profile = selected(&args)?;
+  if !profile.endpoint.enabled {
+    return Err(io::Error::other(
+      "Enable External apps for this profile in Settings first.",
+    ));
+  }
+  EndpointToken::load_or_create(&KeyringSecrets, &profile.id).map_err(io::Error::other)?;
   let listener = tokio::net::TcpListener::bind(bind).await?;
   let address = listener.local_addr()?;
+  let tools = standalone(&profile, Some(address));
+  let endpoints = server::Endpoints::new(move |presented| {
+    let config = Config::load().ok()?.config;
+    let mut current = config.profiles.into_iter().find(|current| current.id == profile.id)?;
+    if !current.endpoint.enabled {
+      return None;
+    }
+    let token = EndpointToken::load(&KeyringSecrets, &profile.id).ok()??;
+    if !constant_time_eq(token.expose().as_bytes(), presented.as_bytes()) {
+      return None;
+    }
+    apply_overrides(&mut current, &args).ok()?;
+    Some(
+      if current.herdr == profile.herdr && current.endpoint == profile.endpoint {
+        tools.clone()
+      } else {
+        standalone(&current, Some(address))
+      },
+    )
+  });
   tracing::info!("listening on http://{address}/mcp");
-  let tools = standalone(args, Some(address)).await?;
-  server::serve_http(listener, server::router(tools, token)).await
+  server::serve_http(listener, server::router(endpoints)).await
 }
 
-fn token(action: TokenAction) -> io::Result<()> {
-  let file = TokenFile::default_location()?;
+fn token(action: TokenAction, profile: Option<&str>) -> io::Result<()> {
+  let id = voice::resolve_profile(&load_settings()?, profile)?;
   let mut stdout = io::stdout().lock();
   match action {
-    TokenAction::Show => writeln!(stdout, "{}", file.load_or_create()?),
+    TokenAction::Show => {
+      let token = EndpointToken::load_or_create(&KeyringSecrets, &id).map_err(io::Error::other)?;
+      writeln!(stdout, "{}", token.expose())
+    }
     TokenAction::Rotate => {
-      file.rotate()?;
+      EndpointToken::rotate(&KeyringSecrets, &id).map_err(io::Error::other)?;
       writeln!(
         stdout,
-        "Wrote a new token to {}. Running servers accept only the new one from now on: run `noberro setup` again \
-         for each client.",
-        file.path().display()
+        "The previous token no longer works. Set up each client again for this profile."
       )
     }
   }
 }
 
-fn setup(harness: Option<Harness>, endpoint: &str) -> io::Result<()> {
-  let token = TokenFile::default_location()?.load_or_create()?;
+fn setup(harness: Option<Harness>, endpoint: &str, profile: Option<&str>) -> io::Result<()> {
+  let id = voice::resolve_profile(&load_settings()?, profile)?;
+  let token = EndpointToken::load_or_create(&KeyringSecrets, &id).map_err(io::Error::other)?;
   let mut stdout = io::stdout().lock();
   if let Some(harness) = harness {
-    return writeln!(stdout, "{}", harness.setup(endpoint, &token));
+    return writeln!(stdout, "{}", harness.setup(endpoint, token.expose()));
   }
   for harness in Harness::ALL {
     writeln!(stdout, "{} ({})", harness.label(), harness.id())?;
     writeln!(stdout, "  {}", harness.note())?;
-    for line in harness.setup(endpoint, &token).lines() {
+    for line in harness.setup(endpoint, token.expose()).lines() {
       writeln!(stdout, "  {line}")?;
     }
     writeln!(stdout)?;
@@ -325,7 +381,7 @@ mod tests {
     };
     assert_eq!(bind, "127.0.0.1:3040".parse().unwrap());
     assert!(tools.read_only);
-    assert_eq!(tools.hc, "/opt/hc");
+    assert_eq!(tools.hc.as_deref(), Some(std::ffi::OsStr::new("/opt/hc")));
   }
 
   #[test]

@@ -82,7 +82,7 @@ impl Harness {
         "Run it in a terminal. It adds the server for every project."
       }
       Self::Hermes => {
-        "Run it in a terminal. Hermes then asks for the token: paste the one `noberro token show` prints."
+        "Run it in a terminal. When Hermes asks for the token, copy it from this profile's External apps tab."
       }
       Self::Omp => "Type it in omp. It adds the server for every project.",
       Self::Json => "Merge it into the client's MCP configuration file.",

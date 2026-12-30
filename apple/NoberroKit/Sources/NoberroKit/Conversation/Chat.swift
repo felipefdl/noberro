@@ -8,6 +8,9 @@ public final class Chat {
   public private(set) var lines: [TranscriptLine] = []
   /// The computer has sent a complete snapshot and can accept requests.
   public private(set) var isReady = false
+  public private(set) var assistant: AssistantRoute?
+  /// Confirmation belongs to one stream, even across a switch away and back to the same profile.
+  public private(set) var streamID: UUID?
   /// The current stream's route, from the computer's ready message until the stream closes.
   public private(set) var activeRoute: ConnectionRoute?
   public private(set) var isBusy = false
@@ -54,6 +57,7 @@ public final class Chat {
     channel?.close()
     closeStream()
     computer = nil
+    assistant = nil
     lines = []
     error = nil
     removedComputerID = nil
@@ -116,15 +120,25 @@ public final class Chat {
 
   private func apply(_ message: ServerMessage, on opened: any TalkChannel) throws {
     switch message {
-    case .ready(let version, _):
+    case .ready(let version, _, let route):
       guard version == remoteProtocolVersion else { throw ChatError.unsupported }
+      if assistant?.profile?.id != route.profile?.id { lines = [] }
+      assistant = route
+      streamID = UUID()
       channel = opened
+    case .route(let route):
+      guard route.profile?.id == assistant?.profile?.id else { throw ChatError.profileChanged }
+      assistant = route
     case .ended(let end):
+      if end.reason == .profileChanged { throw ChatError.profileChanged }
+      if end.reason == .noAssistant { throw ChatError.inactive(.noAssistant) }
+      if end.reason == .unavailable { throw ChatError.inactive(.unavailable) }
       if end.reason == .removed { throw ChatError.removed }
       guard channel != nil else { throw ChatError.unsupported }
       throw ChatError.message(end.message ?? "The computer closed the chat.")
-    case .clear:
+    case .clear(let profile):
       guard channel != nil else { throw ChatError.unsupported }
+      guard profile.id == assistant?.profile?.id else { throw ChatError.profileChanged }
       isReady = false
       snapshot = []
     case .transcript(let line):
@@ -156,6 +170,7 @@ public final class Chat {
 
   private func closeStream() {
     channel = nil
+    streamID = nil
     task = nil
     watchdog = nil
     snapshot = nil
@@ -170,6 +185,15 @@ public final class Chat {
     closeStream()
     error = failure.localizedDescription
     switch failure {
+    case ChatError.profileChanged:
+      lines = []
+      assistant = nil
+      error = nil
+      open(id, after: .zero)
+      return
+    case ChatError.inactive(let route):
+      lines = []
+      assistant = route
     case ChatError.removed, TalkError.rejected(status: 401, _):
       lines = []
       removedComputerID = id
@@ -192,12 +216,16 @@ public final class Chat {
 }
 
 private enum ChatError: LocalizedError {
+  case profileChanged
+  case inactive(AssistantRoute)
   case unsupported
   case removed
   case message(String)
 
   var errorDescription: String? {
     switch self {
+    case .profileChanged: nil
+    case .inactive(let route): route.title
     case .unsupported: "Update Noberro on the computer and this device to use chat."
     case .removed: "The computer no longer knows this device. Pair again."
     case .message(let message): message

@@ -1,6 +1,6 @@
 # Noberro
 
-Noberro coordinates coding agents under herdr-core (`hc`) by voice and chat. The computer owns one conversation across devices. Ending voice leaves the shared transcript, context, and agent monitoring intact. Only an explicit reset starts over. The same tools are served to other agent harnesses over MCP. Pre-1.0.
+Noberro coordinates coding agents under herdr-core (`hc`) by voice and chat. The computer owns one conversation per profile across devices. Ending voice leaves the shared transcript, context, and agent monitoring intact. Only an explicit reset starts over. The same tools are served to other agent harnesses over MCP. Pre-1.0.
 
 Product intent: [`VISION.md`](VISION.md). Read it before changing product behavior; keep confirmed product decisions there and detailed specs separate.
 
@@ -24,7 +24,7 @@ Dependencies point one way: `noberro-agents` and `noberro-audio` depend on no wo
 - Tools never expose hc's `machine.exec`, `file.*`, or `on` (other machines).
 - Tool names, argument shapes, and output formats change by clean cutover: rename or reshape in place and update the tests and the README tool table in the same change.
 - Text a model reads (a prompt, a tool description or argument doc, the `skill` guide, an instruction inside a tool result) states the same rules in several places for different readers. Read `docs/prompts.md` before changing any of it: it lists every place each rule is stated, and all of them are re-checked in the same change.
-- Use a heading per topic and one direct rule per bullet for the editable catch-up and the fixed rules around personal preferences. Keep the provider-specific headings and order in `docs/prompts.md`. Never save a generated prompt as the person's preferences.
+- Use a heading per topic and one direct rule per bullet for the editable button instructions and the fixed rules around personal preferences. Keep the provider-specific headings and order in `docs/prompts.md`. Never save built-in or generated text as personal preferences. Save a generated profile role only when the person asked for it, reviewed it and chose to save it.
 - `docs/remote-protocol.md` is the contract between `noberro-remote` and the Apple apps. A change to it, the Rust side, and the Swift side land together.
 - Secrets reach no log, test output, or report: the MCP bearer token (nor a request path that contains it), provider API keys, a pairing token, an offer URI, a private key.
 - `just check` passes on macOS, Linux, and Windows for the whole workspace, `noberro-app` included (CI runs all three). Platform-only code sits behind `cfg` with a working path elsewhere; Unix file modes behind `cfg(unix)`.

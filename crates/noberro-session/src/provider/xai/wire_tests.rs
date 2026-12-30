@@ -21,12 +21,14 @@ struct Wire {
 impl Wire {
   fn open() -> Self {
     let mut client = Client::new(SessionSetup {
+      private: false,
       api_key: "k".to_owned(),
       model: "grok-voice-latest".to_owned(),
       voice: "eve".to_owned(),
       instructions: "Be brief.".to_owned(),
       language_hint: None,
       reasoning: false,
+      effort: None,
       tools: Vec::new(),
       speed: Speed::NORMAL,
       delegation: None,

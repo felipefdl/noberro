@@ -195,7 +195,12 @@ mod tests {
   use tokio::net::TcpStream;
   use tokio::time::sleep;
 
-  use super::support::{device, rig::rig, scripted::Scripted, speed::MemorySpeed};
+  use super::support::{
+    device,
+    rig::rig,
+    scripted::{self, Scripted},
+    speed::MemorySpeed,
+  };
   use super::*;
   use crate::tailcat::Tailcat;
   use crate::{AudioSwitch, ListenerOptions, Store};
@@ -292,9 +297,8 @@ mod tests {
       let mut listener = Listener::bind(
         store.clone(),
         ListenerOptions::new((Ipv4Addr::LOCALHOST, 0).into()),
-        Scripted::spawn(switch.opener()),
+        crate::Route::new(scripted::agents(), Scripted::spawn(switch.opener()), switch),
         Arc::new(MemorySpeed::default()),
-        switch,
       )
       .await
       .unwrap();

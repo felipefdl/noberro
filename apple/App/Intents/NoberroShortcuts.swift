@@ -1,8 +1,6 @@
 import AppIntents
 
-/// The intents as App Shortcuts: Siri phrases, Spotlight, and the Action button. Talk and Catch me up use the
-/// computer last used; their per-computer shortcuts come once for each paired computer, and the app refreshes them
-/// with `updateAppShortcutParameters()` whenever the list of computers changes.
+/// Talk can name a computer. Assistant buttons come from the selected computer's active profile.
 struct NoberroShortcuts: AppShortcutsProvider {
   static var appShortcuts: [AppShortcut] {
     AppShortcut(
@@ -29,26 +27,15 @@ struct NoberroShortcuts: AppShortcutsProvider {
           OptionsCollection(ComputerQuery(), title: "Computers", systemImageName: "desktopcomputer")
         }))
     AppShortcut(
-      intent: CatchUpIntent(),
-      phrases: [
-        "Catch me up with \(.applicationName)",
-        "What did I miss in \(.applicationName)",
-      ],
-      shortTitle: "Catch me up",
-      systemImageName: "text.bubble")
-    AppShortcut(
-      intent: CatchUpIntent(),
-      phrases: [
-        "Catch me up on \(\.$computer) with \(.applicationName)",
-        "What did I miss on \(\.$computer) in \(.applicationName)",
-      ],
-      shortTitle: "Catch me up on a computer",
-      systemImageName: "text.bubble",
+      intent: RunButtonIntent(),
+      phrases: ["Run \(\.$button) with \(.applicationName)"],
+      shortTitle: "Run assistant button",
+      systemImageName: "play.fill",
       parameterPresentation: ParameterPresentation(
-        for: \.$computer,
-        summary: Summary("Catch me up on \(\.$computer)"),
+        for: \.$button,
+        summary: Summary("Run \(\.$button)"),
         optionsCollections: {
-          OptionsCollection(ComputerQuery(), title: "Computers", systemImageName: "desktopcomputer")
+          OptionsCollection(ButtonQuery(), title: "Buttons", systemImageName: "play.fill")
         }))
     AppShortcut(
       intent: EndConversationIntent(),

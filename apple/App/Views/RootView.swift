@@ -1,3 +1,4 @@
+import AppIntents
 import SwiftUI
 
 /// Pairing until a computer is paired or while pairing another, then the conversation.
@@ -17,6 +18,9 @@ struct RootView: View {
     .onChange(of: phase, initial: true) {
       // System alerts briefly make the scene inactive, including the first microphone prompt.
       if phase != .inactive { model.setChatVisible(phase == .active, in: window) }
+    }
+    .onChange(of: model.assistant?.buttons) {
+      NoberroShortcuts.updateAppShortcutParameters()
     }
     .onDisappear { model.setChatVisible(false, in: window) }
   }

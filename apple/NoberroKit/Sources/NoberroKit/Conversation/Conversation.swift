@@ -13,6 +13,7 @@ public final class Conversation {
   public private(set) var state: ConversationState = .idle
   /// The ready voice stream's network route. A resume may take a different route.
   public private(set) var activeRoute: ConnectionRoute?
+  public private(set) var assistant: AssistantRoute?
   /// The microphone's state: the device's last request, until the computer changes it from its side. A conversation
   /// starts unmuted.
   public private(set) var isMuted = false
@@ -101,6 +102,7 @@ public final class Conversation {
     output = nil
     activeTool = nil
     notice = nil
+    assistant = nil
     transcript = []
     caption = nil
     receivedSamples = 0
@@ -294,12 +296,16 @@ public final class Conversation {
         case .message(.ready) where isEnding:
           // The stream became ready just after this device gave up on it.
           break
-        case .message(.ready(let version, let server)):
+        case .message(.ready(let version, let server, let route)):
           guard version == remoteProtocolVersion else {
             return .ended(
               ConversationEnd(
                 reason: .error, message: "The computer speaks protocol \(version), not \(remoteProtocolVersion)."))
           }
+          if let assistant, assistant.profile?.id != route.profile?.id {
+            return .ended(ConversationEnd(reason: .profileChanged))
+          }
+          assistant = route
           wasReady = true
           becomeReady(opened, server: server)
         case .message(.muted) where !wasReady:
@@ -388,6 +394,9 @@ public final class Conversation {
           caption = line
         }
       }
+    case .route(let route):
+      guard route.profile?.id == assistant?.profile?.id else { return ConversationEnd(reason: .profileChanged) }
+      assistant = route
     case .clear:
       transcript = []
       stopCaption()

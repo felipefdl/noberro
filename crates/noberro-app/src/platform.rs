@@ -7,6 +7,21 @@ use gpui_kit::Window;
 #[cfg(target_os = "macos")]
 pub use panel::PanelControls;
 
+/// The operating system displayed and copied in About.
+#[cfg(target_os = "macos")]
+pub fn os_version() -> String {
+  let version = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
+  format!(
+    "macOS {}.{}.{}",
+    version.majorVersion, version.minorVersion, version.patchVersion
+  )
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn os_version() -> String {
+  std::env::consts::OS.to_owned()
+}
+
 /// Keep the compact panel click-through except for its top row, which holds its controls and drags it. When Chat
 /// expands, accept input over the whole conversation, but never over the invisible space reserved for the shadow.
 #[cfg(target_os = "macos")]
@@ -988,8 +1003,20 @@ pub const MEDIA_PAUSE_AVAILABLE: bool = cfg!(target_os = "macos");
 /// answered; call it outside any GPUI update, since GPUI work queued meanwhile waits for the answer. `true` when
 /// confirmed.
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code, reason = "NSAlert has no binding in the features this crate uses")]
 pub fn confirm(message: &str, detail: &str, confirm: &str, cancel: &str) -> bool {
+  alert(message, detail, confirm, Some(cancel))
+}
+
+pub fn startup_error(detail: &str) {
+  #[cfg(target_os = "macos")]
+  alert("Noberro could not load Settings", detail, "Quit", None);
+  #[cfg(not(target_os = "macos"))]
+  tracing::error!(%detail, "Noberro could not load Settings");
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "NSAlert has no binding in the features this crate uses")]
+fn alert(message: &str, detail: &str, confirm: &str, cancel: Option<&str>) -> bool {
   use objc2::rc::Retained;
   use objc2::runtime::{AnyObject, Bool};
   use objc2::{class, msg_send};
@@ -1012,8 +1039,10 @@ pub fn confirm(message: &str, detail: &str, confirm: &str, cancel: &str) -> bool
     let _: () = msg_send![&*alert, setInformativeText: &*NSString::from_str(detail)];
     let yes: *mut AnyObject = msg_send![&*alert, addButtonWithTitle: &*NSString::from_str(confirm)];
     // A button titled Cancel takes Escape on its own.
-    let _: *mut AnyObject = msg_send![&*alert, addButtonWithTitle: &*NSString::from_str(cancel)];
-    if !yes.is_null() {
+    if let Some(cancel) = cancel {
+      let _: *mut AnyObject = msg_send![&*alert, addButtonWithTitle: &*NSString::from_str(cancel)];
+    }
+    if cancel.is_some() && !yes.is_null() {
       // The first button takes Return by default: a destructive one must not.
       let _: () = msg_send![yes, setHasDestructiveAction: Bool::YES];
       let _: () = msg_send![yes, setKeyEquivalent: &*NSString::from_str("")];

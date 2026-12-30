@@ -55,8 +55,11 @@ struct MessageTests {
     func object(_ message: DeviceMessage) throws -> NSDictionary {
       try #require(try JSONSerialization.jsonObject(with: message.payload) as? NSDictionary)
     }
-    #expect(try object(.hello(.brief)) == ["type": "hello", "protocol": 3, "start": "brief"])
-    #expect(try object(.hello(.chat)) == ["type": "hello", "protocol": 3, "start": "chat"])
+    #expect(
+      try object(.hello(.button("summary"))) == [
+        "type": "hello", "protocol": 4, "start": "button", "button": "summary",
+      ])
+    #expect(try object(.hello(.chat)) == ["type": "hello", "protocol": 4, "start": "chat"])
     #expect(try object(.text("Check my agents")) == ["type": "text", "text": "Check my agents"])
     #expect(try object(.reset) == ["type": "reset"])
     #expect(try object(.mute(true)) == ["type": "mute", "muted": true])
@@ -73,9 +76,16 @@ struct MessageTests {
   }
 
   @Test func `decodes every computer message`() {
+    let fields = #""profile":{"id":"coding","name":"Coding"},"buttons":[{"id":"summary","name":"Summary"}]"#
     #expect(
-      Self.decode(#"{"type":"ready","protocol":3,"server":"Studio"}"#) == .ready(protocolVersion: 3, server: "Studio"))
-    #expect(Self.decode(#"{"type":"clear"}"#) == .clear)
+      Self.decode(#"{"type":"ready","protocol":4,"server":"Studio",\#(fields)}"#)
+        == .ready(protocolVersion: 4, server: "Studio", assistant: .coding))
+    #expect(Self.decode(#"{"type":"clear","profile":{"id":"coding","name":"Coding"}}"#) == .clear(.coding))
+    #expect(Self.decode(#"{"type":"route",\#(fields)}"#) == .route(.coding))
+    for reason: EndReason in [.profileChanged, .noAssistant, .unavailable, .buttonUnavailable] {
+      #expect(
+        Self.decode(#"{"type":"ended","reason":"\#(reason.rawValue)"}"#) == .ended(ConversationEnd(reason: reason)))
+    }
     #expect(Self.decode(#"{"type":"chat_state","busy":true}"#) == .chatState(busy: true, error: nil))
     #expect(
       Self.decode(#"{"type":"chat_state","busy":false,"error":"No provider"}"#)

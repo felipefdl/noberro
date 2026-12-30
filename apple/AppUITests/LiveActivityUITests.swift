@@ -27,8 +27,8 @@ final class LiveActivityUITests: XCTestCase {
 
   func testEndOnTheLockScreenEndsTheConversation() throws {
     try launchPaired()
-    // A catch-up speaks before it listens, so the activity has been updated before End.
-    app.buttons["catch-up"].tap()
+    // A button speaks before it listens, so the activity has been updated before End.
+    app.buttons["button-summary"].tap()
     allowMicrophoneIfAsked()
     poll(phase, label: "Listening", timeout: 30)
     XCUIDevice.shared.press(.home)
@@ -175,7 +175,7 @@ final class LiveActivityUITests: XCTestCase {
   }
 
   private func assertReadyToTalk(file: StaticString = #filePath, line: UInt = #line) {
-    XCTAssertTrue(app.buttons["catch-up"].waitForExistence(timeout: 10), file: file, line: line)
+    XCTAssertTrue(app.buttons["button-summary"].waitForExistence(timeout: 10), file: file, line: line)
     XCTAssertTrue(app.buttons["talk"].isEnabled, file: file, line: line)
   }
 

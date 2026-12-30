@@ -68,11 +68,11 @@ struct TalkLookTests {
     #expect(look.meter(1).glow == 0)
   }
 
-  @Test func `the catch-up button shows only while no conversation is open`() {
-    #expect(look(TalkStatus(.idle)).showsCatchUp)
-    #expect(look(TalkStatus(.ended(ConversationEnd(reason: .gone)))).showsCatchUp)
-    #expect(!look(TalkStatus(.connecting)).showsCatchUp)
-    #expect(!look(live).showsCatchUp)
+  @Test func `assistant buttons show only while no conversation is open`() {
+    #expect(look(TalkStatus(.idle)).showsButtons)
+    #expect(look(TalkStatus(.ended(ConversationEnd(reason: .gone)))).showsButtons)
+    #expect(!look(TalkStatus(.connecting)).showsButtons)
+    #expect(!look(live).showsButtons)
   }
 
   @Test func `the volume control shows while the crown turns, or under VoiceOver, never in Always On`() {

@@ -71,10 +71,8 @@ tailcat:
 [working-directory: 'tailcat']
 tailcat-check:
   cargo fmt --all --check
-  # RUSTSEC-2026-0620: see deny.toml. The helper enforces stable Rust at compile time.
-  test "$(cargo tree --workspace --locked -i curve25519-dalek --depth 0 --prefix none)" = "curve25519-dalek v4.1.3"
   cargo deny --workspace --locked check
-  cargo audit --ignore RUSTSEC-2026-0620
+  cargo audit
   cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
   TZ=UTC cargo nextest run --workspace --locked --config-file ../.config/nextest.toml
 

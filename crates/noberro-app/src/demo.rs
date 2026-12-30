@@ -5,15 +5,20 @@
 //! (turn after turn, in Portuguese and English, with long answers whose audio outlasts the turn). Every scene with
 //! a conversation open reports made-up usage once a second; some start just before a number grows a digit (`9:59`,
 //! `$9.99`, `59:59`, `999`), so the panel can be watched not moving when it does.
+//! Writer scenes: `writer-discuss`, `writer-recording`, `writer-transcribing`, `writer-written`,
+//! `writer-edited`, `writer-retry`, `writer-error`, `writer-one-shot`, `writer-writing`, `writer-handoff`,
+//! `zero-profiles` and `zero-writers`. Pass `--demo <scene>` or use the environment variable.
+//! `profiles` opens Settings with two profiles; `profile-cycle` switches between them on the listening panel.
 
 use std::time::Duration;
 
 use noberro_session::audio::Levels;
 use noberro_session::{AgentNotification, Phase, Role, SessionEvent, ToolState, TranscriptLine, Usage};
+use noberro_session::{Author, WriterMode, WriterPhase, WriterState};
 use tokio::runtime::Handle;
 use tray_icon::menu::{MenuEvent, MenuId};
 
-use crate::controller::{UiEvent, UiSender};
+use crate::controller::{UiEvent, UiSender, WriterEvent};
 
 /// The environment variable that names the scene.
 const SCENE_ENV: &str = "NOBERRO_PANEL_DEMO";
@@ -25,12 +30,87 @@ const QUESTION: &str = "How are my agents doing?";
 const ANSWER: &str = "Three agents finished their work. The parser agent is still running its tests, and the docs \
                       agent is waiting for you to review a change.";
 
+fn scene() -> Option<&'static str> {
+  static SCENE: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+      if arg == "--demo" {
+        return args.next().and_then(|arg| arg.into_string().ok());
+      }
+      if let Some(name) = arg.to_str().and_then(|arg| arg.strip_prefix("--demo=")) {
+        return Some(name.to_owned());
+      }
+    }
+    std::env::var(SCENE_ENV).ok()
+  });
+  SCENE.as_deref()
+}
+
+pub fn active() -> bool {
+  scene().is_some()
+}
+
+pub fn profile_config() -> noberro_session::Config {
+  let mut config = noberro_session::Config::default();
+  if let Some(writer) = config.writers.first_mut() {
+    writer.id = "studio".into();
+    writer.one_shot_hotkey = "Ctrl+Alt+J".into();
+    writer.discuss_hotkey = "Ctrl+Alt+K".into();
+  }
+  config.remote.enabled = false;
+  config.audio.keep_ready = false;
+  let mut home = noberro_session::ProfileConfig::preset_defaults(noberro_session::Preset::Home);
+  home.id = "deadbeef".into();
+  home.role = Some("## Studio\n- Use the person's room names when controlling the lights.".into());
+  home.role_connectors = Some(vec!["studio".into()]);
+  if scene() == Some("profiles") {
+    home.buttons.push(noberro_session::ButtonConfig {
+      id: "fadedcab".into(),
+      name: "Check the lights".into(),
+      instruction: "Tell me which lights are on in the studio.".into(),
+      shortcut: String::new(),
+    });
+  }
+  match scene() {
+    Some("zero-profiles") => {
+      config.profiles.clear();
+      config.active_profile = None;
+    }
+    Some("zero-writers") => config.writers.clear(),
+    Some("profiles" | "profile-cycle") => config.profiles.push(home),
+    _ => {}
+  }
+  for profile in &mut config.profiles {
+    profile.endpoint.enabled = false;
+    profile.herdr.enabled = matches!(scene(), Some("profiles" | "watching"));
+    profile.herdr.previews = false;
+    if scene() == Some("profiles") {
+      let mut server = noberro_session::config::McpServerConfig::new();
+      server.label = if profile.id.as_str() == "coding" {
+        "projects"
+      } else {
+        "studio"
+      }
+      .into();
+      server.url = Some(format!("https://{}.example.com/mcp", server.label));
+      profile.connectors.push(server);
+    }
+  }
+  config
+}
+
 /// Starts the scene named in the environment, if any; `true` when one plays.
 pub fn start(runtime: &Handle, ui: UiSender) -> bool {
-  let Ok(scene) = std::env::var(SCENE_ENV) else {
+  let Some(scene) = scene() else {
     return false;
   };
   tracing::info!(scene, "panel demo");
+  if matches!(scene, "profiles" | "zero-profiles" | "zero-writers") {
+    let _ = ui.send(UiEvent::Menu(MenuEvent {
+      id: MenuId::new("settings"),
+    }));
+    return true;
+  }
   runtime.spawn(async move {
     tokio::time::sleep(Duration::from_secs(1)).await;
     let mut demo = Demo {
@@ -39,6 +119,21 @@ pub fn start(runtime: &Handle, ui: UiSender) -> bool {
       line: 10,
       opened: 0,
     };
+    if scene == "profile-cycle" {
+      loop {
+        for name in ["deadbeef", "coding"] {
+          let _ = demo.ui.send(UiEvent::Profile {
+            id: name.into(),
+            talk: false,
+          });
+          demo.play("listening", 4).await;
+        }
+      }
+    }
+    if let Some(stage) = scene.strip_prefix("writer-") {
+      demo.writer(stage).await;
+      return;
+    }
     if scene == "notifications" {
       demo.notifications().await;
       return;
@@ -63,7 +158,7 @@ pub fn start(runtime: &Handle, ui: UiSender) -> bool {
       }
     }
     loop {
-      demo.play(&scene, 20).await;
+      demo.play(scene, 20).await;
     }
   });
   true
@@ -80,6 +175,97 @@ struct Demo {
 impl Demo {
   fn send(&self, event: SessionEvent) {
     let _ = self.ui.send(UiEvent::Session(event));
+  }
+
+  async fn writer(&mut self, scene: &str) {
+    let phase = match scene {
+      "recording" | "one-shot" => WriterPhase::Recording,
+      "writing" => WriterPhase::Writing,
+      "handoff" | "transcribing" => WriterPhase::Transcribing,
+      "written" | "edited" => WriterPhase::Written,
+      "retry" => WriterPhase::Error("The connection closed while writing. Your transcript is below.".into()),
+      "error" => WriterPhase::Error("The selected model does not support this effort.".to_owned()),
+      _ => WriterPhase::Listening,
+    };
+    let discuss = phase == WriterPhase::Listening;
+    let mode = if discuss || scene == "handoff" {
+      WriterMode::Discuss
+    } else {
+      WriterMode::OneShot
+    };
+    let _ = self.ui.send(UiEvent::Writing(WriterEvent::Opened(
+      0,
+      "studio".into(),
+      "Better Prompt".to_owned(),
+      mode,
+      (scene == "recording").then(|| {
+        noberro_session::WriterClipboard::capture(
+          "Studio review on Friday at 10. Bring the revised mockups and a list of open questions.",
+        )
+      }),
+    )));
+    let mut state = WriterState {
+      writer: "studio".into(),
+      mode,
+      generation: u64::from(scene == "handoff"),
+      copy: phase == WriterPhase::Written,
+      phase,
+      ..WriterState::default()
+    };
+    if discuss || state.phase == WriterPhase::Written {
+      state.draft.author = Author::Agent;
+      state.draft.revision = 1;
+      state.can_undo = true;
+      "Ask for a short review before merging.".clone_into(&mut state.caption);
+      "Review the parser changes before merging. Identify any regressions and suggest a focused test for each one."
+        .clone_into(&mut state.draft.text);
+    }
+    if scene == "retry" {
+      state.can_retry = true;
+      state.draft.author = Author::Person;
+      state.draft.revision = 1;
+      "Ask for a short review before merging.".clone_into(&mut state.draft.text);
+    }
+    let _ = self.ui.send(UiEvent::Writing(WriterEvent::State(0, state.clone())));
+    if scene == "edited" {
+      state.copy = false;
+      state.draft.revision += 1;
+      state.draft.author = Author::Person;
+      state.draft.text.push_str(" Keep the review under 200 words.");
+      let _ = self.ui.send(UiEvent::Writing(WriterEvent::State(0, state)));
+      return;
+    }
+    if !discuss && state.phase != WriterPhase::Recording {
+      return;
+    }
+    loop {
+      self.tick += 1;
+      if discuss && self.tick == 3 * USAGE_TICKS {
+        state.draft.revision += 1;
+        state.phase = WriterPhase::Speaking;
+        "I added a limit to the review. Does that work?".clone_into(&mut state.caption);
+        state
+          .draft
+          .text
+          .push_str("\n\nKeep the review under 200 words. Start with the most serious regression.");
+        let _ = self.ui.send(UiEvent::Writing(WriterEvent::State(0, state.clone())));
+      }
+      let level = self.speech();
+      let (input, output) = if state.phase == WriterPhase::Speaking {
+        (0.0, level)
+      } else {
+        (level, 0.0)
+      };
+      let levels = Levels {
+        input,
+        output,
+        input_ungated: input,
+      };
+      if self.ui.send(UiEvent::Writing(WriterEvent::Levels(0, levels))).is_err() {
+        return;
+      }
+      tokio::time::sleep(TICK).await;
+    }
   }
 
   async fn notifications(&self) {

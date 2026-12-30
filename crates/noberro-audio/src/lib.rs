@@ -40,9 +40,13 @@ mod route;
 use serde::{Deserialize, Serialize};
 
 pub use clip::Clip;
+/// Convert between 16-bit PCM and the float samples the resampler uses.
+pub use convert::{sample_from_i16, sample_to_i16};
 pub use devices::{DeviceInfo, Devices, devices};
 pub use filter::{MicrophoneFilter, pcm_level};
 pub use io::{AudioIo, AudioStats};
+/// Resample a finished recording in fixed-size output blocks.
+pub use resample::PullResampler;
 
 /// Sample rate of every PCM boundary, in Hz: what the microphone yields and what [`AudioIo::play`] takes.
 pub const SAMPLE_RATE: u32 = 24_000;

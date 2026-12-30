@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use noberro_session::provider::{ProviderEvent, ProviderFactory, Record, SessionSetup, ToolUpdate, VoiceProvider};
 use noberro_session::secrets::Secrets;
 use noberro_session::tools::{SourceFactory, ToolSource};
-use noberro_session::{Config, MemorySecrets, Phase, Session};
+use noberro_session::{Config, MemorySecrets, Phase, ResolvedProfile, Session};
 
 use super::*;
 use crate::frame::MESSAGE;
@@ -244,7 +244,7 @@ impl VoiceProvider for FakeVoice {
 struct NoSources;
 
 impl SourceFactory for NoSources {
-  fn build(&self, _config: &Config, _secrets: &dyn Secrets) -> Vec<Arc<dyn ToolSource>> {
+  fn build(&self, _config: &ResolvedProfile, _secrets: &dyn Secrets) -> Vec<Arc<dyn ToolSource>> {
     Vec::new()
   }
 }
@@ -312,8 +312,10 @@ fn rig(keep_ready: bool) -> Rig {
 }
 
 fn rig_with(keep_ready: bool, speech_gate: bool) -> Rig {
-  let mut config = Config::default();
-  config.herdr_app.enabled = false;
+  let file = Config::default();
+  let mut config = file.resolve(&file.active().unwrap().id).unwrap();
+  config.profile.herdr.previews = false;
+  "xai".clone_into(&mut config.profile.provider);
   config.audio.keep_ready = keep_ready;
   config.audio.io.speech_gate = speech_gate;
   let local = Arc::new(Local::default());

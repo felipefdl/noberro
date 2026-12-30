@@ -24,13 +24,15 @@ base64.workspace = true
 dirs.workspace = true
 fast_image_resize.workspace = true
 futures-util.workspace = true
+getrandom.workspace = true
+hound.workspace = true
 noberro-agents.workspace = true
 noberro-audio.workspace = true
 http.workspace = true
 image.workspace = true
 jiff.workspace = true
 keyring.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["multipart"] }
 rmcp = { workspace = true, features = [
   "client",
   "reqwest",
@@ -45,6 +47,7 @@ tokio = { workspace = true, features = ["macros"] }
 tokio-tungstenite.workspace = true
 toml.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 xcap.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -57,6 +60,7 @@ windows.workspace = true
 xcb.workspace = true
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 
 [lints]

@@ -6,7 +6,7 @@ import Testing
 /// A speed client the test answers for, holding reads until it releases them.
 @MainActor
 final class FakeSpeedClient: SpeedClient {
-  static let studioSpeed = SpeakingSpeed(speed: 1, presets: [0.75, 1, 1.25, 1.5], adjustable: true)
+  static let studioSpeed = SpeakingSpeed(scope: .coding, speed: 1, presets: [0.75, 1, 1.25, 1.5], adjustable: true)
 
   var speedResult: Result<SpeakingSpeed, SpeedError> = .success(studioSpeed)
   var saveError: SpeedError?
@@ -22,10 +22,12 @@ final class FakeSpeedClient: SpeedClient {
     return try speedResult.get()
   }
 
-  func setSpeed(_ speed: Double, for computer: PairedLink.ID) async throws(SpeedError) -> SpeakingSpeed {
+  func setSpeed(_ speed: Double, scope: SpeedScope, for computer: PairedLink.ID) async throws(SpeedError)
+    -> SpeakingSpeed
+  {
     if let saveError { throw saveError }
     saved.append(speed)
-    let answer = SpeakingSpeed(speed: speed, presets: Self.studioSpeed.presets, adjustable: true)
+    let answer = SpeakingSpeed(scope: .coding, speed: speed, presets: Self.studioSpeed.presets, adjustable: true)
     speedResult = .success(answer)
     return answer
   }
@@ -79,7 +81,7 @@ struct SpeedSettingTests {
   }
 
   @Test func `a voice the computer reports as fixed cannot be changed`() async {
-    client.speedResult = .success(SpeakingSpeed(speed: 1, presets: [1], adjustable: false))
+    client.speedResult = .success(SpeakingSpeed(scope: .coding, speed: 1, presets: [1], adjustable: false))
     let setting = SpeedSetting(client: client)
 
     await setting.load(.studio)
@@ -151,7 +153,7 @@ struct SpeedSettingTests {
     let stale = Task { await setting.load(.studio) }
     await settle()
     client.holds = false
-    client.speedResult = .success(SpeakingSpeed(speed: 1.5, presets: [1, 1.5], adjustable: true))
+    client.speedResult = .success(SpeakingSpeed(scope: .coding, speed: 1.5, presets: [1, 1.5], adjustable: true))
     await setting.load(.office)
     #expect(client.reads == [PairedLink.studio.id, PairedLink.office.id])
 

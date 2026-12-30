@@ -89,6 +89,7 @@ private struct VoiceDisc: View {
           .contentShape(.circle)
         }
         .buttonStyle(.plain)
+        .disabled(model.assistantInactive)
         .accessibilityLabel("Talk")
         .accessibilityHint("Starts voice with \(model.computerName).")
         .accessibilityIdentifier("talk")
@@ -175,7 +176,7 @@ struct VoiceControl: View {
       .contentShape(.circle)
     }
     .buttonStyle(.plain)
-    .disabled(state.isLive)
+    .disabled(state.isLive || model.assistantInactive)
     .accessibilityLabel(state.isLive ? "Voice" : "Talk")
     .accessibilityValue(
       state.isLive ? ConversationWording.phase(state, isMuted: conversation.isMuted, tool: conversation.activeTool) : ""

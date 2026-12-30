@@ -1,9 +1,6 @@
-//! The pieces every Settings page is built from: a titled group around a card of rows, a row with its title and one
-//! line of help or status on the left and its control on the right, and the controls (switch, menu, segmented
-//! choice). Sizes follow one scale, so every page reads alike.
+//! Shared flat rows, one-line status messages and controls for Settings.
 
 use gpui_kit::component::button::{Button, ButtonGroup};
-use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::separator::Separator;
@@ -12,12 +9,14 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Selectable as _, h_flex, v_flex};
 use gpui_kit::{
   AnyElement, App, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-  StatefulInteractiveElement as _, StyleRefinement, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+  StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px, relative,
 };
 
+/// More space before a new section than between settings within it.
+pub(super) const SECTION_GAP: f32 = 40.0;
 /// Height of a status line: one line, reserved whether or not it has text, so a message never moves the rows below.
 const STATUS_HEIGHT: f32 = 16.0;
-/// Width of a menu's button, so a row's control column lines up with the rows above and below.
+/// Maximum width of a menu in the control column.
 pub const MENU_WIDTH: f32 = 220.0;
 /// Width of a text field next to its title.
 pub const FIELD_WIDTH: f32 = 220.0;
@@ -31,6 +30,8 @@ pub enum Tone {
   Muted,
   /// Something worked.
   Good,
+  /// A setting may need review.
+  Warning,
   /// Something is wrong or needs doing.
   Bad,
 }
@@ -40,46 +41,52 @@ fn tone_color(tone: Tone, cx: &App) -> gpui_kit::Hsla {
     Tone::Muted => cx.theme().muted_foreground,
     Tone::Good => crate::window::accent(cx),
     Tone::Bad => cx.theme().danger,
+    Tone::Warning => cx.theme().warning,
   }
 }
 
-/// A group: its title over a card holding `rows`, with a hairline between rows. `note` is one sentence about the
-/// whole group, under the card.
+pub(super) fn section_title(title: impl Into<SharedString>, cx: &App) -> Label {
+  Label::new(title)
+    .text_xs()
+    .font_weight(FontWeight::MEDIUM)
+    .text_color(cx.theme().muted_foreground)
+}
+
+/// A heading followed by flat rows, with hairlines between them.
 pub fn group(title: impl Into<SharedString>, note: Option<SharedString>, rows: Vec<AnyElement>, cx: &App) -> Div {
   let title = title.into();
-  let mut group = GroupBox::new()
-    .id(title.clone())
-    .fill()
-    .title(
-      Label::new(title)
-        .text_sm()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(cx.theme().foreground),
-    )
-    .content_style(StyleRefinement::default().px_5().py_0().gap_0())
-    .when_some(note, |group, note| {
-      group.footer(Label::new(note).text_xs().text_color(cx.theme().muted_foreground))
-    });
+  let mut group = v_flex()
+    .flex_none()
+    .w_full()
+    .when(!title.is_empty(), |group| group.child(section_title(title, cx)));
   for (ix, row) in rows.into_iter().enumerate() {
     group = group
       .when(ix > 0, |group| group.child(Separator::horizontal()))
       .child(row);
   }
-  div().flex_none().child(group)
+  group.children(note.map(|note| {
+    div()
+      .pt_2()
+      .w(relative(0.58))
+      .max_w(px(440.0))
+      .text_size(px(11.0))
+      .line_height(px(16.0))
+      .text_color(cx.theme().muted_foreground)
+      .child(note)
+  }))
 }
 
-/// Help under a title: wraps, for text that never changes while the window is open.
+/// Keep help on one line at minimum width. Hover to read the full sentence.
 pub fn help(text: impl Into<SharedString>, cx: &App) -> Div {
-  div()
-    .text_xs()
-    .text_color(cx.theme().muted_foreground)
-    .child(text.into())
+  status(text, Tone::Muted, cx)
 }
 
-/// Status under a title: one line of fixed height, cut with an ellipsis, for text that changes. An error also shows
-/// whole in a tooltip, since its end often says what to do.
+/// Full text is available even when the control column leaves little room.
 pub fn status(text: impl Into<SharedString>, tone: Tone, cx: &App) -> Div {
   let text = text.into();
+  if text.is_empty() {
+    return div().h(px(STATUS_HEIGHT)).w_full();
+  }
   let line = div()
     .id(text.clone())
     .w_full()
@@ -87,19 +94,31 @@ pub fn status(text: impl Into<SharedString>, tone: Tone, cx: &App) -> Div {
     .text_color(tone_color(tone, cx))
     .truncate()
     .child(text.clone())
-    .when(tone == Tone::Bad, |line| {
-      line.tooltip(move |window, cx| {
-        let text = text.clone();
-        Tooltip::element(move |_, _| div().max_w(px(TOOLTIP_WIDTH)).child(text.clone())).build(window, cx)
-      })
+    .tooltip(move |window, cx| {
+      let text = text.clone();
+      Tooltip::element(move |_, _| div().max_w(px(TOOLTIP_WIDTH)).child(text.clone())).build(window, cx)
     });
   div().h(px(STATUS_HEIGHT)).w_full().child(line)
 }
 
 /// A row: the title with its help or status on the left, the control on the right, vertically centered.
 pub fn row(title: impl Into<SharedString>, detail: Option<Div>, control: impl IntoElement) -> AnyElement {
-  row_header(title, detail, Some(control.into_any_element()))
-    .py_3p5()
+  row_with_error(title, detail, control, None)
+}
+
+/// Errors occupy their own line across both columns. Its height is reserved even when the input is valid.
+pub fn row_with_error(
+  title: impl Into<SharedString>,
+  detail: Option<Div>,
+  control: impl IntoElement,
+  error: Option<Div>,
+) -> AnyElement {
+  v_flex()
+    .w_full()
+    .flex_none()
+    .pt_2p5()
+    .child(row_header(title, detail, Some(control.into_any_element())).min_h(px(38.0)))
+    .child(div().h(px(STATUS_HEIGHT)).w_full().children(error))
     .into_any_element()
 }
 
@@ -112,8 +131,8 @@ fn row_header(title: impl Into<SharedString>, detail: Option<Div>, control: Opti
       v_flex()
         .flex_1()
         .min_w_0()
-        .gap_1()
-        .child(div().text_sm().child(title.into()))
+        .gap_0p5()
+        .child(div().text_sm().truncate().child(title.into()))
         .children(detail),
     )
     .children(control.map(|control| h_flex().flex_none().gap_2().items_center().child(control)))
@@ -129,17 +148,20 @@ pub fn block(
 ) -> AnyElement {
   v_flex()
     .w_full()
-    .py_3p5()
+    .pt_2p5()
+    .pb_4()
     .gap_3()
     .child(row_header(title, detail, aside))
     .child(body)
     .into_any_element()
 }
 
-/// A plain line in a card, for an empty list or a note.
+/// A plain line for an empty list or a note.
 pub fn note_row(text: impl Into<SharedString>, cx: &App) -> AnyElement {
   div()
-    .py_3p5()
+    .min_h(px(64.0))
+    .flex()
+    .items_center()
     .text_sm()
     .text_color(cx.theme().muted_foreground)
     .child(text.into())
@@ -166,7 +188,7 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Butto
   Button::new(id).label(label).outline()
 }
 
-/// A menu of `options` (value, label) showing the label of `current`, at [`MENU_WIDTH`]; picking one calls `pick`
+/// A menu of `options` (value, label) showing the label of `current`, capped at [`MENU_WIDTH`]; picking one calls `pick`
 /// with the window, for a pick that moves focus.
 pub fn menu(
   id: impl Into<ElementId>,
@@ -178,7 +200,7 @@ pub fn menu(
   sized_menu(MENU_WIDTH, id, title, options, current, pick)
 }
 
-/// A [`menu`] `width` wide, for a row that puts a button beside it within [`MENU_WIDTH`].
+/// A [`menu`] with room left for an adjacent control.
 pub fn sized_menu(
   width: f32,
   id: impl Into<ElementId>,
@@ -200,7 +222,7 @@ pub fn sized_menu(
     .tooltip(shown)
     .dropdown_caret(true)
     .outline()
-    .w(px(width))
+    .max_w(px(width))
     .dropdown_menu(move |menu, _, _| {
       let menu = options.iter().fold(menu, |menu, (value, label)| {
         let pick = pick.clone();

@@ -1,9 +1,8 @@
-//! What the background context about agents takes at a provider: the digests and the reviews of agent updates,
-//! apart from voice, chat, and every other text task.
+//! Provider usage for agent update reviews, apart from voice, chat, and every other text task.
 //!
 //! Each request leaves exactly one INFO event, [`EVENT`], so its fields add up over a log:
 //!
-//! - `provider`, `model`, and `task` (`digest`, `update_review`, or `notification_review`).
+//! - `provider`, `model`, and `task` (`update_review` or `notification_review`).
 //! - `outcome`: `answered` (a response came, a cut or refused one included), `failed`, or `cancelled` (dropped before
 //!   its response). The last two may still be billed, so their usage is unknown, not zero.
 //! - `usage`: `reported` when the provider gave the input and output tokens, else `unknown`.
@@ -122,7 +121,6 @@ impl Tokens {
 /// answer, and memory compaction are other work.
 fn task(instructions: &str) -> Option<&'static str> {
   match instructions {
-    prompts::DIGEST_INSTRUCTIONS => Some("digest"),
     prompts::UPDATE_INSTRUCTIONS => Some("update_review"),
     prompts::NOTIFICATION_INSTRUCTIONS => Some("notification_review"),
     _ => None,
@@ -287,7 +285,7 @@ mod tests {
     let log = Log::default();
     let _guard = tracing::subscriber::set_default(log.clone());
     let base = answering("200 OK", openai_response()).await;
-    let body = request("gpt-6-luna", prompts::DIGEST_INSTRUCTIONS);
+    let body = request("gpt-6-luna", prompts::UPDATE_INSTRUCTIONS);
     send(&base, "OpenAI", &body).await.unwrap();
     // The whole event: nothing else about the request may reach the log.
     assert_eq!(
@@ -296,7 +294,7 @@ mod tests {
         ("message", EVENT),
         ("provider", "OpenAI"),
         ("model", "gpt-6-luna"),
-        ("task", "digest"),
+        ("task", "update_review"),
         ("outcome", "answered"),
         ("usage", "reported"),
         ("input_tokens", "2000"),

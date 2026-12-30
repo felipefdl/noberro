@@ -52,6 +52,15 @@ pub(super) enum Api {
 }
 
 impl Api {
+  pub(super) fn for_provider(provider: &str) -> Option<Self> {
+    match provider {
+      "xai" => Some(Self::Xai),
+      "openai" => Some(Self::OpenAi),
+      "meta" => Some(Self::Meta),
+      _ => None,
+    }
+  }
+
   fn tools(self, tools: &[ProviderTool]) -> Vec<Value> {
     match self {
       Self::Xai => xai::tools_payload(tools),
@@ -71,12 +80,16 @@ impl Api {
     }
   }
 
-  async fn post(self, key: &str, body: Vec<u8>) -> Result<Vec<u8>, String> {
-    let (base, name) = match self {
+  pub(super) const fn endpoint(self) -> (&'static str, &'static str) {
+    match self {
       Self::Xai => (xai::API_BASE, "xAI"),
       Self::OpenAi => (openai::API_BASE, "OpenAI"),
       Self::Meta => (responses::META_API_BASE, "Meta"),
-    };
+    }
+  }
+
+  async fn post(self, key: &str, body: Vec<u8>) -> Result<Vec<u8>, String> {
+    let (base, name) = self.endpoint();
     responses::fetch(base, name, "chat", key, body, Duration::from_secs(90)).await
   }
 }
@@ -97,7 +110,10 @@ impl Chat {
 
   pub(super) fn with_post(api: Api, setup: SessionSetup, post: impl Fn(Vec<u8>) -> Reply + Send + 'static) -> Self {
     let (commands, receiver) = mpsc::unbounded_channel();
-    let task = Task::spawn(run(Client::new(api, setup), receiver, post));
+    let task = Task::spawn(crate::logging::session_task(
+      setup.private,
+      run(Client::new(api, setup), receiver, post),
+    ));
     Self { commands, _task: task }
   }
 
@@ -196,14 +212,14 @@ struct Request<'a> {
   store: bool,
   include: [&'static str; 1],
   max_output_tokens: u32,
-  reasoning: Reasoning,
+  reasoning: Reasoning<'a>,
   tools: &'a [Value],
   input: Vec<&'a Value>,
 }
 
 #[derive(Serialize)]
-struct Reasoning {
-  effort: &'static str,
+struct Reasoning<'a> {
+  effort: &'a str,
 }
 
 impl Client {
@@ -279,7 +295,9 @@ impl Client {
       store: false,
       include: ["reasoning.encrypted_content"],
       max_output_tokens: 8_192,
-      reasoning: Reasoning { effort },
+      reasoning: Reasoning {
+        effort: self.setup.effort.as_deref().unwrap_or(effort),
+      },
       tools: &self.tools,
       input,
     })

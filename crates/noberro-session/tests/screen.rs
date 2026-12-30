@@ -100,7 +100,7 @@ async fn screen_tools(config: &Config) -> Option<Vec<String>> {
       }),
       None,
     )
-    .build(config, &secrets);
+    .build(&config.resolve(&"coding".into()).unwrap(), &secrets);
   let screen = sources.iter().find(|source| source.label() == "screen")?;
   Some(tool_names(screen).await)
 }
@@ -113,13 +113,13 @@ async fn the_config_decides_which_screen_tools_are_offered() {
     ["look_at_screen", "show_screen_to_agent"]
   );
   let mut read_only = Config::default();
-  read_only.agents.read_only = true;
+  read_only.profiles[0].herdr.read_only = true;
   assert_eq!(screen_tools(&read_only).await.unwrap(), ["look_at_screen"]);
   let mut no_agents = Config::default();
-  no_agents.agents.enabled = false;
+  no_agents.profiles[0].herdr.enabled = false;
   assert_eq!(screen_tools(&no_agents).await.unwrap(), ["look_at_screen"]);
   let mut off = Config::default();
-  off.screen.enabled = false;
+  off.profiles[0].screen = false;
   assert_eq!(screen_tools(&off).await, None);
 }
 

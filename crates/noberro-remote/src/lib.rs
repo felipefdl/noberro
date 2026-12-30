@@ -33,7 +33,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 pub use conversation::Conversation;
-pub use listener::{Listener, ListenerOptions, RESUME_WINDOW};
+pub use listener::{ActiveConversation, Listener, ListenerOptions, RESUME_WINDOW, Route};
 pub use offer::{Offer, OfferState, OfferTarget, PROTOCOL, QrMatrix, computer_name, offer_hosts};
 pub use speed::{SpeedError, SpeedSetting, SpeedState};
 pub use store::{Device, OFFER_LIFETIME, Pairing, Platform, Store};

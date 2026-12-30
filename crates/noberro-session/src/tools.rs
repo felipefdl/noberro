@@ -24,7 +24,7 @@ use tokio::task::JoinSet;
 
 use self::clipboard::{Clipboard, ClipboardSource, SystemClipboard};
 use self::screen::ScreenSource;
-use crate::config::{Config, McpKind, McpRoute, McpServerConfig};
+use crate::config::{McpKind, McpRoute, McpServerConfig, ResolvedProfile};
 use crate::provider::{FunctionSpec, ProviderFactory, ProviderTool};
 use crate::screen::{Capturer, SystemCapturer};
 use crate::secrets::{Secrets, keys};
@@ -45,6 +45,10 @@ pub struct SourceTool {
   pub name: String,
   /// What it does.
   pub description: String,
+  /// Read-only hint reported by the server, if any.
+  pub read_only: Option<bool>,
+  /// Destructive hint reported by the server, if any.
+  pub destructive: Option<bool>,
   /// JSON Schema of its arguments.
   pub parameters: Value,
 }
@@ -122,7 +126,7 @@ pub struct WatchReply {
   /// `updates` without the agent's program and session title, in the same order, when the source has them.
   #[serde(skip)]
   pub plain: Vec<String>,
-  /// Local work that just started. Refresh the context silently, never treat it as news.
+  /// Local work that just started invalidates the previous answer. It is not news.
   #[serde(skip)]
   pub started: Vec<Mention>,
 }
@@ -174,6 +178,13 @@ pub trait ToolSource: Send + Sync {
   fn list(&self) -> BoxFuture<'_, Result<Listing, String>>;
   /// Calls `tool` (its own name) with JSON object `arguments`.
   fn call(&self, tool: String, arguments: Value) -> BoxFuture<'_, CallResult>;
+  /// Read text only, keeping one character beyond the budget to detect shortening.
+  fn reference(&self, tool: String, _limit: usize) -> BoxFuture<'_, Option<String>> {
+    Box::pin(async move {
+      let result = self.call(tool, Value::Object(Map::new())).await;
+      (!result.is_error).then_some(result.text)
+    })
+  }
   /// Whether [`ToolSource::watch`] works.
   fn watches(&self) -> bool;
   /// Waits up to `wait` for updates since `cursor`.
@@ -206,8 +217,8 @@ pub trait ToolSource: Send + Sync {
     None
   }
 
-  /// Agents eligible for automatic background reads. Explicit timer checks use the complete list instead.
-  fn agents_to_digest(&self) -> Option<BoxFuture<'_, Result<Vec<Mention>, String>>> {
+  /// Agents whose report context can be kept. Explicit timers use the complete list instead.
+  fn agents_for_reports(&self) -> Option<BoxFuture<'_, Result<Vec<Mention>, String>>> {
     self.agents_now()
   }
 
@@ -221,7 +232,7 @@ pub trait ToolSource: Send + Sync {
 /// Builds the sources a config asks for.
 pub trait SourceFactory: Send + Sync {
   /// The sources of `config`, in order. The registry keeps already connected sources with the same key.
-  fn build(&self, config: &Config, secrets: &dyn Secrets) -> Vec<Arc<dyn ToolSource>>;
+  fn build(&self, config: &ResolvedProfile, secrets: &dyn Secrets) -> Vec<Arc<dyn ToolSource>>;
 }
 
 /// The built-in agent and screen tools (each when enabled), the clipboard tool, and enabled local MCP connectors
@@ -259,25 +270,30 @@ impl DefaultSources {
     self
   }
 
-  fn screen(&self, config: &Config, secrets: &dyn Secrets, agents: Option<&agents::AgentsSource>) -> ScreenSource {
+  fn screen(
+    &self,
+    config: &ResolvedProfile,
+    secrets: &dyn Secrets,
+    agents: Option<&agents::AgentsSource>,
+  ) -> ScreenSource {
     let api_key = secrets
-      .get(&keys::api_key(&config.provider))
+      .get(&keys::api_key(&config.profile.provider))
       .map(|key| key.trim().to_owned())
       .filter(|key| !key.is_empty());
-    let model = config.vision_model();
+    let model = config.profile.vision_model();
     let mut hasher = DefaultHasher::new();
     api_key.hash(&mut hasher);
     let handoff = agents.filter(|source| !source.agents().read_only());
     let key = format!(
       "screen:{}:{}:{:x}:{}",
-      config.provider,
+      config.profile.provider,
       model.as_deref().unwrap_or_default(),
       hasher.finish(),
       handoff.map_or("", |source| source.key())
     );
     let vision = api_key
       .zip(model)
-      .and_then(|(api_key, model)| self.providers.vision(&config.provider, api_key, model));
+      .and_then(|(api_key, model)| self.providers.vision(&config.profile.provider, api_key, model));
     ScreenSource::new(
       key,
       vision,
@@ -297,13 +313,14 @@ impl fmt::Debug for DefaultSources {
 }
 
 impl SourceFactory for DefaultSources {
-  fn build(&self, config: &Config, secrets: &dyn Secrets) -> Vec<Arc<dyn ToolSource>> {
+  fn build(&self, config: &ResolvedProfile, secrets: &dyn Secrets) -> Vec<Arc<dyn ToolSource>> {
     let mut sources: Vec<Arc<dyn ToolSource>> = Vec::new();
     let agents = config
-      .agents
+      .profile
+      .herdr
       .enabled
-      .then(|| agents::AgentsSource::from_settings(&config.agents, &config.herdr_app));
-    if config.screen.enabled {
+      .then(|| agents::AgentsSource::from_settings(config));
+    if config.profile.screen {
       sources.push(Arc::new(self.screen(config, secrets, agents.as_ref())));
     }
     if let Some(agents) = agents {
@@ -311,7 +328,10 @@ impl SourceFactory for DefaultSources {
     }
     sources.push(Arc::new(ClipboardSource::new(self.clipboard.clone())));
     for server in config
-      .enabled_servers()
+      .profile
+      .connectors
+      .iter()
+      .filter(|server| server.enabled)
       .filter(|server| server.route == McpRoute::Local)
       .filter(|server| server.all_tools || !server.enabled_tools.is_empty() || server.watch_tool.is_some())
     {
@@ -330,7 +350,7 @@ pub fn header_values(server: &McpServerConfig, secrets: &dyn Secrets) -> BTreeMa
     .headers
     .iter()
     .filter_map(|name| {
-      let value = secrets.get(&keys::mcp_header(&server.label, name));
+      let value = secrets.get(&keys::mcp_header(&server.id, name));
       if value.is_none() {
         tracing::warn!(server = %server.label, header = %name, "no stored value for this header; it is not sent");
       }
@@ -342,18 +362,21 @@ pub fn header_values(server: &McpServerConfig, secrets: &dyn Secrets) -> BTreeMa
 /// Searches and approved MCP tools the provider can run itself.
 ///
 /// Skip servers with no [`McpServerConfig::hosted_tools`] and capabilities the provider lacks.
-pub fn hosted_tools(config: &Config, secrets: &dyn Secrets) -> Vec<ProviderTool> {
-  let settings = config.provider_settings();
-  let info = crate::provider::info(&config.provider);
+pub fn hosted_tools(config: &ResolvedProfile, secrets: &dyn Secrets) -> Vec<ProviderTool> {
+  let settings = config.profile.provider_settings();
+  let info = crate::provider::info(&config.profile.provider);
   let runs_servers = info.is_none_or(crate::provider::ProviderInfo::supports_remote_mcp);
   let mut tools: Vec<ProviderTool> = config
-    .enabled_servers()
+    .profile
+    .connectors
+    .iter()
+    .filter(|server| server.enabled)
     .filter(|server| server.route == McpRoute::Provider && server.kind == McpKind::Http)
     .filter_map(|server| {
       if !runs_servers {
         tracing::warn!(
           server = %server.label,
-          provider = %config.provider,
+          provider = %config.profile.provider,
           "the voice provider cannot run connectors; this one is not offered"
         );
         return None;
@@ -417,6 +440,8 @@ struct Route {
   source: Arc<dyn ToolSource>,
   tool: String,
   spec: FunctionSpec,
+  read_only: Option<bool>,
+  destructive: Option<bool>,
 }
 
 #[derive(Default)]
@@ -557,6 +582,62 @@ impl Registry {
       .collect()
   }
 
+  /// The routed names and server hints, without argument schemas or credentials.
+  pub(crate) fn summaries(&self, profile: &crate::ProfileConfig) -> Vec<crate::profile::ToolSummary> {
+    self
+      .lock()
+      .routes
+      .values()
+      .map(|route| {
+        let no_arguments = route
+          .spec
+          .parameters
+          .get("required")
+          .is_none_or(|names| names.as_array().is_some_and(Vec::is_empty));
+        let reference = profile
+          .connectors
+          .iter()
+          .find(|server| {
+            no_arguments
+              && route.destructive != Some(true)
+              && route.source.prefixed()
+              && server.enabled
+              && server.route == McpRoute::Local
+              && server.label == route.source.label()
+              && server.offers_local_tool(&route.tool)
+          })
+          .map(|server| crate::profile::ReferenceTool {
+            connector: server.id.clone(),
+            name: route.tool.clone(),
+          });
+        crate::profile::ToolSummary {
+          no_arguments,
+          reference,
+          source: route.source.label().to_owned(),
+          name: route.spec.name.clone(),
+          description: if !profile.herdr.enabled
+            && let Some(text) = crate::prompts::profile::tool_description(&route.spec.name)
+          {
+            text.to_owned()
+          } else {
+            route.spec.description.clone()
+          },
+          read_only: route.read_only,
+          destructive: route.destructive,
+        }
+      })
+      .collect()
+  }
+  /// The private role registry is never resynced between checking the listing and reading a pick.
+  pub(crate) async fn reference(&self, name: &str, limit: usize) -> Option<String> {
+    let (source, tool) = self
+      .lock()
+      .routes
+      .get(name)
+      .map(|route| (route.source.clone(), route.tool.clone()))?;
+    source.reference(tool, limit).await
+  }
+
   /// The functions to offer the model, by name.
   pub fn specs(&self) -> Vec<FunctionSpec> {
     self.lock().routes.values().map(|route| route.spec.clone()).collect()
@@ -629,9 +710,9 @@ impl Registry {
     None
   }
   /// The built-in agents source applies the same exclusions here as it does for Watch.
-  pub(crate) async fn agents_to_digest(&self) -> Option<Result<Vec<Mention>, String>> {
+  pub(crate) async fn agents_for_reports(&self) -> Option<Result<Vec<Mention>, String>> {
     let source = self.source("check_agents")?;
-    Some(source.agents_to_digest()?.await)
+    Some(source.agents_for_reports()?.await)
   }
 
   /// Digest material for the agent at `address`, from the first connected source that has agents
@@ -731,6 +812,8 @@ fn routes(sources: &[Connected]) -> BTreeMap<String, Route> {
         name,
         Route {
           source: connected.source.clone(),
+          read_only: tool.read_only,
+          destructive: tool.destructive,
           tool: tool.name.clone(),
           spec,
         },
@@ -836,6 +919,8 @@ mod tests {
             .tools
             .iter()
             .map(|name| SourceTool {
+              read_only: None,
+              destructive: None,
               name: (*name).to_owned(),
               description: String::new(),
               parameters: json!({"$schema": "x", "type": "object"}),
@@ -997,7 +1082,7 @@ mod tests {
 
   #[test]
   fn local_connectors_only_start_for_selected_tools_or_a_watch() {
-    let config = Config::parse(
+    let config = crate::Config::parse(
       r#"
         agents.enabled = false
         screen.enabled = false
@@ -1012,6 +1097,9 @@ mod tests {
         ]
       "#,
     )
+    .unwrap()
+    .config
+    .resolve(&"coding".into())
     .unwrap();
     let factory = DefaultSources::new(Arc::new(crate::provider::BuiltinProviders));
     let sources = factory.build(&config, &MemorySecrets::new());
@@ -1025,8 +1113,9 @@ mod tests {
 
   #[test]
   fn hosted_tools_follow_the_config_and_carry_header_secrets() {
-    let mut config = Config::default();
-    config.mcp_servers.push(McpServerConfig {
+    let mut config = crate::Config::default().resolve(&"coding".into()).unwrap();
+    config.profile.connectors.push(McpServerConfig {
+      enabled: true,
       label: "docs".to_owned(),
       url: Some("https://docs.example.com/mcp".to_owned()),
       headers: vec![
@@ -1035,47 +1124,39 @@ mod tests {
         "X-Noberro-Session".to_owned(),
       ],
       route: McpRoute::Provider,
-      enabled: true,
+      id: "original".to_owned(),
       enabled_tools: ["search", "fetch", "ask.noberro"].map(str::to_owned).to_vec(),
       hosted_approved: ["search", "fetch", "ask.noberro"].map(str::to_owned).to_vec(),
       ..McpServerConfig::default()
     });
-    config.mcp_servers.push(McpServerConfig {
+    config.profile.connectors.push(McpServerConfig {
+      enabled: true,
       label: "local".to_owned(),
       url: Some("http://10.0.0.2/mcp".to_owned()),
-      enabled: true,
       all_tools: true,
       ..McpServerConfig::default()
     });
-    config.mcp_servers.push(McpServerConfig {
-      label: "off".to_owned(),
-      url: Some("https://off.example.com/mcp".to_owned()),
-      route: McpRoute::Provider,
-      enabled_tools: vec!["read".to_owned()],
-      hosted_approved: vec!["read".to_owned()],
-      ..McpServerConfig::default()
-    });
-    config.mcp_servers.push(McpServerConfig {
+    config.profile.connectors.push(McpServerConfig {
+      enabled: true,
       label: "partial".to_owned(),
       url: Some("https://partial.example.com/mcp".to_owned()),
       route: McpRoute::Provider,
-      enabled: true,
       enabled_tools: vec!["read".to_owned()],
       ..McpServerConfig::default()
     });
-    config.mcp_servers.push(McpServerConfig {
+    config.profile.connectors.push(McpServerConfig {
+      enabled: true,
       label: "everything".to_owned(),
       url: Some("https://everything.example.com/mcp".to_owned()),
       route: McpRoute::Provider,
-      enabled: true,
       all_tools: true,
       enabled_tools: vec!["read".to_owned()],
       hosted_approved: vec!["read".to_owned()],
       ..McpServerConfig::default()
     });
     let secrets = MemorySecrets::with([
-      ("mcp/docs/Authorization", "Bearer t"),
-      ("mcp/docs/X-Noberro-Session", "0"),
+      ("mcp/original/Authorization", "Bearer t"),
+      ("mcp/original/X-Noberro-Session", "0"),
     ]);
     let tools = hosted_tools(&config, &secrets);
     assert_eq!(
@@ -1098,14 +1179,18 @@ mod tests {
 
   #[test]
   fn muse_gets_no_hosted_connector_and_no_x_search_even_when_the_settings_ask() {
-    let mut config = Config::parse("provider = \"meta\"\n[providers.meta]\nx_search = true").unwrap();
-    config.agents.enabled = false;
-    config.screen.enabled = false;
-    config.mcp_servers.push(McpServerConfig {
+    let mut config = crate::Config::parse("provider = \"meta\"\n[providers.meta]\nx_search = true")
+      .unwrap()
+      .config
+      .resolve(&"coding".into())
+      .unwrap();
+    config.profile.herdr.enabled = false;
+    config.profile.screen = false;
+    config.profile.connectors.push(McpServerConfig {
+      enabled: true,
       label: "docs".to_owned(),
       url: Some("https://docs.example.com/mcp".to_owned()),
       route: McpRoute::Provider,
-      enabled: true,
       enabled_tools: vec!["search".to_owned()],
       hosted_approved: vec!["search".to_owned()],
       ..McpServerConfig::default()
@@ -1118,7 +1203,7 @@ mod tests {
       "the connector does not move to the local route"
     );
 
-    "openai".clone_into(&mut config.provider);
+    "openai".clone_into(&mut config.profile.provider);
     assert!(
       matches!(
         hosted_tools(&config, &secrets).as_slice(),

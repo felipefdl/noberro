@@ -2,7 +2,7 @@
 //! (audio: one Opus packet, 20 ms of 24 kHz mono; message: one JSON object with a `type`).
 
 use bytes::{Buf as _, BufMut as _, Bytes, BytesMut};
-use noberro_session::{Role, TranscriptLine};
+use noberro_session::{ButtonInfo, Role, TranscriptLine};
 use serde::{Deserialize, Serialize};
 
 /// Audio frame type.
@@ -40,6 +40,7 @@ pub enum DeviceMessage {
     /// The protocol version.
     protocol: u32,
     /// How the conversation starts.
+    #[serde(flatten)]
     start: Start,
   },
   /// A typed turn on a chat stream.
@@ -116,17 +117,37 @@ pub enum InputMode {
 }
 
 /// How a `hello` starts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "start", rename_all = "snake_case")]
 pub enum Start {
   /// Observes the transcript and accepts typed turns without taking the audio.
   Chat,
   /// Opens a conversation or takes over the open one.
   Talk,
-  /// The same, with a spoken catch-up.
-  Brief,
+  /// The same, running a saved spoken request.
+  Button {
+    /// Stable id within the current profile.
+    button: String,
+  },
   /// Continues the conversation this device held when its last stream dropped.
   Resume,
+}
+
+/// Only the public identity of the assistant crosses the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Profile<'a> {
+  id: &'a str,
+  #[serde(serialize_with = "serialize_text")]
+  name: &'a str,
+}
+
+impl<'a> From<&'a noberro_session::RouteInfo> for Profile<'a> {
+  fn from(info: &'a noberro_session::RouteInfo) -> Self {
+    Self {
+      id: info.profile.as_str(),
+      name: &info.name,
+    }
+  }
 }
 
 /// What the computer says.
@@ -140,9 +161,16 @@ pub enum ServerMessage<'a> {
     /// The computer's name.
     #[serde(serialize_with = "serialize_text")]
     server: &'a str,
+    profile: Profile<'a>,
+    buttons: &'a [ButtonInfo],
+  },
+  /// An in-place rename or a change to the list of buttons.
+  Route {
+    profile: Profile<'a>,
+    buttons: &'a [ButtonInfo],
   },
   /// The following transcript replaces what the device has.
-  Clear,
+  Clear { profile: Profile<'a> },
   /// Completes a chat snapshot or updates the status of a typed turn.
   ChatState {
     /// A typed turn is in progress.
@@ -250,6 +278,14 @@ fn serialize_text<S: serde::Serializer>(text: &str, serializer: S) -> Result<S::
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EndReason {
+  /// The stream's profile is no longer active.
+  ProfileChanged,
+  /// No assistant is configured.
+  NoAssistant,
+  /// The selected assistant has no usable session.
+  Unavailable,
+  /// The requested button cannot run on the current route.
+  ButtonUnavailable,
   /// The conversation ended.
   Ended,
   /// The answer to the device's `end`.
@@ -347,7 +383,7 @@ mod tests {
   fn frames_split_anywhere_decode_in_order_and_unknown_types_are_skipped() {
     let mut bytes = raw(AUDIO, &[1, 0, 0xff]);
     bytes.extend(raw(0x7f, b"later versions"));
-    bytes.extend(raw(MESSAGE, br#"{"type":"hello","protocol":3,"start":"resume"}"#));
+    bytes.extend(raw(MESSAGE, br#"{"type":"hello","protocol":4,"start":"resume"}"#));
     bytes.extend(raw(MESSAGE, br#"{"type":"wave","hand":"left"}"#));
     bytes.extend(raw(MESSAGE, br#"{"type":"played","position":480}"#));
     bytes.extend(raw(
@@ -372,7 +408,7 @@ mod tests {
       [
         Frame::Audio(Bytes::from_static(&[1, 0, 0xff])),
         Frame::Message(DeviceMessage::Hello {
-          protocol: 3,
+          protocol: 4,
           start: Start::Resume
         }),
         Frame::Message(DeviceMessage::Unknown),
@@ -399,9 +435,18 @@ mod tests {
     let mut decoder = Decoder::default();
     for (json, command) in [
       (
-        r#"{"type":"hello","protocol":3,"start":"chat"}"#,
+        r#"{"type":"hello","protocol":4,"start":"button","button":"lights"}"#,
         DeviceMessage::Hello {
-          protocol: 3,
+          protocol: 4,
+          start: Start::Button {
+            button: "lights".into(),
+          },
+        },
+      ),
+      (
+        r#"{"type":"hello","protocol":4,"start":"chat"}"#,
+        DeviceMessage::Hello {
+          protocol: 4,
           start: Start::Chat,
         },
       ),
@@ -476,7 +521,23 @@ mod tests {
       r#"{"type":"ended","reason":"gone"}"#
     );
     assert_eq!(json(&ServerMessage::Flush), r#"{"type":"flush"}"#);
-    assert_eq!(json(&ServerMessage::Clear), r#"{"type":"clear"}"#);
+    let profile = Profile {
+      id: "home",
+      name: "Home",
+    };
+    assert_eq!(
+      json(&ServerMessage::Clear { profile }),
+      r#"{"type":"clear","profile":{"id":"home","name":"Home"}}"#
+    );
+    assert_eq!(
+      json(&ServerMessage::Ready {
+        protocol: 4,
+        server: "Studio",
+        profile,
+        buttons: &[]
+      }),
+      r#"{"type":"ready","protocol":4,"server":"Studio","profile":{"id":"home","name":"Home"},"buttons":[]}"#
+    );
     assert_eq!(json(&ServerMessage::Accepted), r#"{"type":"accepted"}"#);
     assert_eq!(
       json(&ServerMessage::Rejected { message: "Busy" }),

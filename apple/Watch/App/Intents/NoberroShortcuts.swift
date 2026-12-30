@@ -1,8 +1,6 @@
 import AppIntents
 
-/// The App Shortcuts, available without setup in Siri, Spotlight, the Shortcuts app, and the Action button settings.
-/// Talk and Catch up use the computer last used; their per-computer shortcuts come once for each paired computer,
-/// and the model refreshes them with `updateAppShortcutParameters()` whenever the list of computers changes.
+/// Talk can name a computer. Assistant buttons come from the selected computer's active profile.
 nonisolated struct NoberroShortcuts: AppShortcutsProvider {
   static var appShortcuts: [AppShortcut] {
     AppShortcut(
@@ -30,28 +28,15 @@ nonisolated struct NoberroShortcuts: AppShortcutsProvider {
         })
     )
     AppShortcut(
-      intent: CatchUpIntent(),
-      phrases: [
-        "Catch me up with \(.applicationName)",
-        "Get a briefing from \(.applicationName)",
-      ],
-      shortTitle: "Catch up",
-      systemImageName: "text.bubble"
-    )
-    AppShortcut(
-      intent: CatchUpIntent(),
-      phrases: [
-        "Catch me up on \(\.$computer) with \(.applicationName)",
-        "Get a briefing from \(\.$computer) in \(.applicationName)",
-      ],
-      shortTitle: "Catch up with a computer",
-      systemImageName: "text.bubble",
+      intent: RunButtonIntent(),
+      phrases: ["Run \(\.$button) with \(.applicationName)"],
+      shortTitle: "Run assistant button",
+      systemImageName: "play.fill",
       parameterPresentation: ParameterPresentation(
-        for: \.$computer,
-        summary: Summary("Catch up with \(\.$computer)"),
+        for: \.$button,
+        summary: Summary("Run \(\.$button)"),
         optionsCollections: {
-          OptionsCollection(ComputerQuery(), title: "Computers", systemImageName: "desktopcomputer")
-        })
-    )
+          OptionsCollection(ButtonQuery(), title: "Buttons", systemImageName: "play.fill")
+        }))
   }
 }

@@ -20,22 +20,15 @@ pub(super) static HTTP: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLo
     .unwrap_or_default()
 });
 
-/// Send a serialized Responses request. The caller chooses whether to read an error body: one for a chat
+/// Build a serialized Responses request. The caller chooses whether to read an error body: one for a chat
 /// request can echo a tool credential or the person's message.
-async fn post(
-  base: &str,
-  api_key: &str,
-  body: Vec<u8>,
-  timeout: std::time::Duration,
-) -> Result<reqwest::Response, reqwest::Error> {
+pub(super) fn post(base: &str, api_key: &str, body: Vec<u8>, timeout: std::time::Duration) -> reqwest::RequestBuilder {
   HTTP
     .post(format!("{base}/responses"))
     .bearer_auth(api_key)
     .header(reqwest::header::CONTENT_TYPE, "application/json")
     .body(body)
     .timeout(timeout)
-    .send()
-    .await
 }
 
 /// The answer's bytes, or a failure in the app's own words that names `provider` and the `task` (`chat`): an error
@@ -48,7 +41,7 @@ pub(super) async fn fetch(
   body: Vec<u8>,
   timeout: std::time::Duration,
 ) -> Result<Vec<u8>, String> {
-  let mut response = post(base, api_key, body, timeout).await.map_err(|error| {
+  let mut response = post(base, api_key, body, timeout).send().await.map_err(|error| {
     if error.is_timeout() {
       format!("The {task} request to {provider} timed out.")
     } else {
@@ -93,27 +86,29 @@ pub(super) async fn create(
   timeout: std::time::Duration,
 ) -> Result<Vec<u8>, String> {
   let meter = Meter::start(provider, body);
-  let result = send(base, provider, api_key, body, timeout).await;
+  let request = post(base, api_key, body.to_string().into_bytes(), timeout);
+  let result = send(request, provider, api_key).await;
   if let Some(meter) = meter {
     meter.finish(&result);
   }
   result
 }
 
-async fn send(
-  base: &str,
-  provider: &str,
-  api_key: &str,
-  body: &Value,
-  timeout: std::time::Duration,
-) -> Result<Vec<u8>, String> {
-  let response = post(base, api_key, body.to_string().into_bytes(), timeout)
-    .await
-    .map_err(|error| error.to_string())?;
+pub(super) async fn send(request: reqwest::RequestBuilder, provider: &str, api_key: &str) -> Result<Vec<u8>, String> {
+  let response = request.send().await.map_err(|error| error.to_string())?;
+  answer(response, provider, api_key).await
+}
+
+/// A provider can repeat a rejected bearer token even in a JSON error message.
+pub(super) async fn answer(response: reqwest::Response, provider: &str, api_key: &str) -> Result<Vec<u8>, String> {
   let status = response.status();
   let bytes = response.bytes().await.map_err(|error| error.to_string())?;
   if !status.is_success() {
-    return Err(format!("{provider} {}: {}", status.as_u16(), api_message(&bytes)));
+    let mut message = api_message(&bytes);
+    if !api_key.is_empty() && message.contains(api_key) {
+      message = message.replace(api_key, "[redacted]");
+    }
+    return Err(format!("{provider} {}: {message}", status.as_u16()));
   }
   Ok(bytes.to_vec())
 }
@@ -297,7 +292,6 @@ mod tests {
       assert_eq!(required, fields);
     }
     assert_eq!(format_for(prompts::COMPACT_INSTRUCTIONS), None);
-    assert_eq!(format_for(prompts::DIGEST_INSTRUCTIONS), None);
   }
 
   #[test]

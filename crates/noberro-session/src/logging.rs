@@ -10,6 +10,18 @@
 
 use serde_json::Value;
 
+/// A spawned task does not inherit the caller's tracing dispatcher. Silence the writer's
+/// actor and each provider loop independently, including wire events and tool arguments.
+pub(crate) async fn session_task(private: bool, task: impl Future<Output = ()>) {
+  use tracing::instrument::WithSubscriber as _;
+
+  if private {
+    task.with_subscriber(tracing::Dispatch::none()).await;
+  } else {
+    task.await;
+  }
+}
+
 /// The crates whose DEBUG lines `[app] debug_logs` turns on.
 const CRATES: [&str; 7] = [
   "noberro_agents",

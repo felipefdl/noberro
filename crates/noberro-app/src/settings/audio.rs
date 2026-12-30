@@ -21,8 +21,7 @@ use noberro_audio::{
 use tokio::sync::{mpsc, oneshot};
 
 use super::ui::{self, Tone};
-use super::{Section, SettingsView};
-use crate::app::AppModel;
+use super::{AppPage, SettingsView};
 use crate::controller::Controller;
 
 /// How often the page lists the devices and reads microphone access again.
@@ -101,7 +100,7 @@ impl AudioPane {
 impl SettingsView {
   /// Runs the monitor and the device poll while the Audio page shows, and stops them otherwise.
   pub(super) fn sync_audio(&mut self, cx: &mut Context<Self>) {
-    if self.section != Section::Audio {
+    if !self.app_page_selected(AppPage::Audio) {
       self.audio.poll = None;
       self.close_monitor(cx);
       return;
@@ -242,38 +241,121 @@ impl SettingsView {
     self.sync_audio(cx);
   }
 
-  pub(super) fn audio_page(&self, this: &WeakEntity<Self>, cx: &App) -> Vec<Div> {
-    let model = &self.model;
-    let audio = &model.read(cx).config().audio;
-    let devices = ui::group(
+  pub(super) fn audio_page(&self, cx: &Context<Self>) -> Vec<Div> {
+    vec![self.audio_devices(cx), self.voice_processing(cx)]
+  }
+
+  fn audio_devices(&self, cx: &Context<Self>) -> Div {
+    let audio = &self.model.read(cx).config().audio;
+    let this = &cx.weak_entity();
+    ui::group(
       "Input and output",
       None,
       vec![
         self.access_row(this, cx),
         device_row(
-          model,
+          self,
           true,
           &self.audio.devices.inputs,
           self.audio.devices_error.as_deref(),
           cx,
         ),
-        device_row(model, false, &self.audio.devices.outputs, None, cx),
+        device_row(self, false, &self.audio.devices.outputs, None, cx),
         self.level_row(this, cx),
-        ui::row(
+        self.start_tone_row(cx),
+        self.toggle(
           "Keep the microphone ready",
-          Some(ui::help(
-            "Start voice faster. The microphone indicator stays on while Noberro runs.",
-            cx,
-          )),
-          ui::switch("keep-ready", "Keep the microphone ready", audio.keep_ready, true, {
-            let model = model.clone();
-            move |on, cx| model.update(cx, |model, cx| model.edit(|config| config.audio.keep_ready = on, cx))
-          }),
+          "Start faster. The microphone indicator stays on.",
+          (audio.keep_ready, true),
+          |config, on| {
+            config.audio.keep_ready = on;
+            Ok(())
+          },
+          cx,
         ),
       ],
       cx,
+    )
+  }
+
+  fn voice_processing(&self, cx: &Context<Self>) -> Div {
+    let io = &self.model.read(cx).config().audio.io;
+    let choices = ENGINES
+      .iter()
+      .map(|&(engine, label, _)| (label, engine))
+      .collect::<Vec<_>>();
+    let help = ENGINES
+      .iter()
+      .find(|(engine, _, _)| *engine == io.engine)
+      .map_or("", |(_, _, help)| *help);
+    let change = cx.weak_entity();
+    let engine = ui::segmented(
+      "engine",
+      &choices,
+      io.engine,
+      move |engine, cx| {
+        let _ = change.update(cx, |view, cx| {
+          view.save(
+            "Engine",
+            |config| {
+              config.audio.io.engine = engine;
+              Ok(())
+            },
+            cx,
+          );
+        });
+      },
+      cx,
     );
-    vec![devices, processing_group(model, &audio.io, cx)]
+    let neural = io.noise_suppression && io.engine.resolve() == Engine::WebRtc;
+    let processing = vec![
+      self.setting("Engine", help, engine, cx),
+      self.toggle(
+        "Noise suppression",
+        "Reduce steady background noise.",
+        (io.noise_suppression, true),
+        |config, on| {
+          config.audio.io.noise_suppression = on;
+          Ok(())
+        },
+        cx,
+      ),
+      self.toggle(
+        "Remove typing and clicks",
+        if neural {
+          "Reduce sharp sounds like keystrokes."
+        } else {
+          "Needs noise suppression and WebRTC."
+        },
+        (io.neural_noise_suppression, neural),
+        |config, on| {
+          config.audio.io.neural_noise_suppression = on;
+          Ok(())
+        },
+        cx,
+      ),
+      self.toggle(
+        "Echo cancellation",
+        "Keep speaker audio out of the microphone.",
+        (io.echo_cancellation, true),
+        |config, on| {
+          config.audio.io.echo_cancellation = on;
+          Ok(())
+        },
+        cx,
+      ),
+      self.toggle(
+        "Automatic volume",
+        "Keep your voice at a steady level.",
+        (io.auto_gain, true),
+        |config, on| {
+          config.audio.io.auto_gain = on;
+          Ok(())
+        },
+        cx,
+      ),
+    ];
+    ui::group("Voice processing", None, processing, cx)
   }
 
   fn access_row(&self, this: &WeakEntity<Self>, cx: &App) -> AnyElement {
@@ -342,117 +424,14 @@ impl SettingsView {
   }
 }
 
-/// The engine and the processing switches.
-fn processing_group(model: &Entity<AppModel>, io: &AudioConfig, cx: &App) -> Div {
-  let engine_help = ENGINES
-    .iter()
-    .find(|(engine, _, _)| *engine == io.engine)
-    .map_or("", |(_, _, help)| help);
-  let neural_applies = io.noise_suppression && io.engine.resolve() == Engine::WebRtc;
-  ui::group(
-    "Voice processing",
-    None,
-    vec![
-      ui::row(
-        "Engine",
-        Some(ui::status(engine_help, Tone::Muted, cx)),
-        ui::segmented(
-          "engine",
-          &ENGINES
-            .iter()
-            .map(|&(engine, label, _)| (label, engine))
-            .collect::<Vec<_>>(),
-          io.engine,
-          {
-            let model = model.clone();
-            move |engine, cx| model.update(cx, |model, cx| model.edit(|config| config.audio.io.engine = engine, cx))
-          },
-          cx,
-        ),
-      ),
-      audio_switch(
-        model,
-        "noise",
-        "Noise suppression",
-        "Reduce steady background noise.",
-        io.noise_suppression,
-        true,
-        |io| &mut io.noise_suppression,
-        cx,
-      ),
-      audio_switch(
-        model,
-        "neural",
-        "Remove typing and clicks",
-        if neural_applies {
-          "Reduce sharp sounds like keystrokes. Adds about 4 ms."
-        } else {
-          "Needs noise suppression and the WebRTC engine."
-        },
-        io.neural_noise_suppression,
-        neural_applies,
-        |io| &mut io.neural_noise_suppression,
-        cx,
-      ),
-      audio_switch(
-        model,
-        "echo",
-        "Echo cancellation",
-        "Keep speaker audio out of the microphone.",
-        io.echo_cancellation,
-        true,
-        |io| &mut io.echo_cancellation,
-        cx,
-      ),
-      audio_switch(
-        model,
-        "gain",
-        "Automatic volume",
-        "Keep your voice at a steady level.",
-        io.auto_gain,
-        true,
-        |io| &mut io.auto_gain,
-        cx,
-      ),
-    ],
-    cx,
-  )
-}
-
-/// A switch row over one audio processing setting.
-#[expect(clippy::too_many_arguments, reason = "one row's id, texts, state, and field")]
-fn audio_switch(
-  model: &Entity<AppModel>,
-  id: &'static str,
-  title: &'static str,
-  detail: &'static str,
-  on: bool,
-  enabled: bool,
-  field: fn(&mut AudioConfig) -> &mut bool,
-  cx: &App,
-) -> AnyElement {
-  let model = model.clone();
-  ui::row(
-    title,
-    Some(ui::help(detail, cx)),
-    ui::switch(id, title, on, enabled, move |on, cx| {
-      model.update(cx, |model, cx| {
-        model.edit(|config| *field(&mut config.audio.io) = on, cx);
-      });
-    }),
-  )
-}
-
-/// The input or output picker: the system default, every connected device, and a configured one that is not
-/// connected.
 fn device_row(
-  model: &Entity<AppModel>,
+  view: &SettingsView,
   input: bool,
   listed: &[DeviceInfo],
   error: Option<&str>,
-  cx: &App,
+  cx: &Context<SettingsView>,
 ) -> AnyElement {
-  let io = &model.read(cx).config().audio.io;
+  let io = &view.model.read(cx).config().audio.io;
   let chosen = if input {
     io.input_device.as_deref()
   } else {
@@ -491,32 +470,31 @@ fn device_row(
     None if chosen.is_some() => ui::status("Not connected.", Tone::Bad, cx),
     None => ui::status("Follow the system default.", Tone::Muted, cx),
   };
-  let model = model.clone();
-  ui::row(
+  let this = cx.weak_entity();
+  let menu = ui::menu(
+    if input { "input-device" } else { "output-device" },
     title,
-    Some(detail),
-    ui::menu(
-      if input { "input-device" } else { "output-device" },
-      title,
-      options,
-      connected.map_or_else(|| chosen.unwrap_or_default(), |device| device.name.as_str()),
-      move |name, _, cx| {
-        let device = (!name.is_empty()).then(|| name.to_string());
-        model.update(cx, |model, cx| {
-          model.edit(
-            |config| {
-              if input {
-                config.audio.io.input_device = device;
-              } else {
-                config.audio.io.output_device = device;
-              }
-            },
-            cx,
-          );
-        });
-      },
-    ),
-  )
+    options,
+    connected.map_or_else(|| chosen.unwrap_or_default(), |device| device.name.as_str()),
+    move |name, _, cx| {
+      let _ = this.update(cx, |view, cx| {
+        view.save(
+          title,
+          |config| {
+            let device = (!name.is_empty()).then(|| name.to_string());
+            if input {
+              config.audio.io.input_device = device;
+            } else {
+              config.audio.io.output_device = device;
+            }
+            Ok(())
+          },
+          cx,
+        );
+      });
+    },
+  );
+  ui::row_with_error(title, Some(detail), menu, view.problem(title, cx))
 }
 
 /// The live input level: a bar that redraws itself while a monitor runs, apart from the rest of the window.

@@ -12,8 +12,10 @@
 
 pub mod audio;
 pub mod config;
+mod draft;
 pub mod herdr_app;
 pub mod logging;
+pub mod profile;
 pub mod prompts;
 pub mod provider;
 pub mod screen;
@@ -22,11 +24,18 @@ pub mod session;
 pub mod tone;
 pub mod tools;
 mod util;
+mod writer;
 
-pub use config::{Config, ConfigError};
+pub use config::{
+  ButtonConfig, ButtonInfo, Config, ConfigError, ConfigLoad, Confirmation, EditError, LoadKind, MAX_BUTTONS,
+  PROFILE_TEMPLATES, Preset, ProfileConfig, ProfileId, ResolvedProfile, RouteInfo, ShortcutTarget, WRITER_TEMPLATES,
+  WriterConfig, WriterId, WriterMode, WriterResolved, WriterTemplate,
+};
+pub use draft::Author;
 pub use secrets::{KeyringSecrets, LayeredSecrets, MemorySecrets, Secrets, SecretsError};
 pub use session::{
   AgentNotification, CHAT_LINES, CHAT_TEXT_BYTES, ChatState, Phase, Role, Session, SessionBuilder, SessionEvent,
   ToolState, TranscriptLine, Usage,
 };
 pub use util::BoxFuture;
+pub use writer::{WriterClipboard, WriterCommand, WriterDraft, WriterPhase, WriterSession, WriterStart, WriterState};

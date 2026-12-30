@@ -12,7 +12,7 @@ struct CarPlayPlan: Equatable {
   /// The list under it, to start a conversation. Empty when no computer is paired, which the list's empty view says.
   var items: [Item]
   /// With two or more computers, the list's second section: every computer, the selected one marked. Choosing one
-  /// selects it for Talk and Catch me up. Empty with one computer or none.
+  /// selects it for Talk and assistant buttons. Empty with one computer or none.
   var computers: [Computer]
 
   enum Button: Equatable {
@@ -42,6 +42,7 @@ struct CarPlayPlan: Equatable {
     var detail: String?
     var symbol: String
     var start: ConversationStart
+    var enabled = true
   }
 
   struct Computer: Equatable {
@@ -69,7 +70,7 @@ struct CarPlayPlan: Equatable {
   /// computer is still the selected one.
   init(
     state: ConversationState, isMuted: Bool, conversationComputer: PairedLink.ID?, computers list: ComputerList,
-    microphone: Microphone
+    microphone: Microphone, assistant: AssistantRoute?
   ) {
     voice = state.isLive ? CarPlayVoiceState(state, isMuted: isMuted) : nil
     guard let selected = list.selected else {
@@ -88,10 +89,15 @@ struct CarPlayPlan: Equatable {
     } else if case .ended(let end) = state, conversationComputer == selected.id {
       detail = ConversationWording.endReason(end, computerName: computerName)
     }
-    items = [
-      Item(title: "Talk to \(computerName)", detail: detail, symbol: "waveform", start: .talk),
-      Item(title: "Catch me up", detail: nil, symbol: "text.bubble", start: .brief),
-    ]
+    if let assistant, assistant.profile == nil {
+      items = [Item(title: assistant.title, detail: computerName, symbol: "waveform", start: .talk, enabled: false)]
+      return
+    }
+    let name = assistant?.profile?.name ?? computerName
+    items = [Item(title: "Talk to \(name)", detail: detail, symbol: "waveform", start: .talk)]
+    for button in assistant?.buttons ?? [] {
+      items.append(Item(title: button.name, detail: nil, symbol: "play.fill", start: .button(button.id)))
+    }
   }
 
   /// Whether the audio session belongs to an open conversation, the only time the category allows it.

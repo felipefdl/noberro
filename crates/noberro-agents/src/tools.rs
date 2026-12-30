@@ -897,13 +897,20 @@ impl Agents {
   where
     F: Future<Output = Result<String, String>> + Send + 'static,
   {
-    self.direct_tools = self.read_only || tools != ExternalTools::Ask;
+    self.direct_tools = tools != ExternalTools::Ask;
     self.conversation = if self.read_only || tools == ExternalTools::Agents {
       None
     } else {
       Some(Arc::new(move |request| Box::pin(ask(request))))
     };
     self
+  }
+
+  /// Select direct tools when there is no assistant to attach. Ask alone never grants direct access.
+  #[must_use]
+  pub fn without_assistant(mut self, tools: ExternalTools) -> Self {
+    self.direct_tools = tools != ExternalTools::Ask;
+    self.without_conversation()
   }
 
   /// Remove the route back to Noberro's own conversation without granting access to any other tools.

@@ -10,12 +10,14 @@ type Exchange = (Value, oneshot::Sender<Result<Vec<u8>, String>>);
 
 fn setup() -> SessionSetup {
   SessionSetup {
+    private: false,
     api_key: String::new(),
     model: "voice-model".to_owned(),
     voice: "voice".to_owned(),
     instructions: "Chat with memory".to_owned(),
     language_hint: None,
     reasoning: true,
+    effort: None,
     tools: vec![
       ProviderTool::Function(FunctionSpec {
         name: "read_agent".to_owned(),
@@ -58,6 +60,21 @@ fn call(id: &str) -> Value {
 
 fn message(text: &str) -> Value {
   json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]})
+}
+
+#[tokio::test]
+async fn explicit_effort_reaches_chat_and_the_muse_backend() {
+  for api in [Api::Xai, Api::OpenAi, Api::Meta] {
+    let mut setup = setup();
+    setup.effort = Some("medium".to_owned());
+    let (chat, mut requests) = fake(api, setup);
+    let mut events = chat.connect();
+    assert_eq!(events.recv().await, Some(ProviderEvent::Ready));
+    chat.send_text("Revise it.".to_owned());
+    let (body, reply) = requests.recv().await.unwrap();
+    assert_eq!(body["reasoning"]["effort"], "medium");
+    reply.send(Ok(response(json!([message("Done.")])))).unwrap();
+  }
 }
 
 #[tokio::test]

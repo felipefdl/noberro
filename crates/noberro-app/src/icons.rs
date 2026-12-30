@@ -32,6 +32,7 @@ icon_assets!(
     FolderOpen,
     Globe,
     Info,
+    KeyRound,
     Loader,
     MessageCircle,
     Mic,
@@ -40,10 +41,12 @@ icon_assets!(
     Minus,
     Network,
     PanelTop,
+    Pen,
     PhoneOff,
     Play,
     Plus,
     RefreshCw,
+    RotateCcw,
     Search,
     Settings,
     Square,
@@ -51,10 +54,16 @@ icon_assets!(
   ]
 );
 
+/// Bundle artwork, also available when running without a bundle.
+pub const APP_ICON: &str = "assets/icon.png";
+
 pub struct AppAssets;
 
 impl AssetSource for AppAssets {
   fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
+    if path == APP_ICON {
+      return Ok(Some(Cow::Borrowed(include_bytes!("../../../assets/icon.png"))));
+    }
     WindowIcons
       .load(path)?
       .map_or_else(|| Assets.load(path), |bytes| Ok(Some(bytes)))
@@ -63,6 +72,9 @@ impl AssetSource for AppAssets {
   fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
     let mut paths = Assets.list(path)?;
     paths.extend(WindowIcons.list(path)?);
+    if APP_ICON.starts_with(path) {
+      paths.push(APP_ICON.into());
+    }
     paths.sort_unstable();
     paths.dedup();
     Ok(paths)

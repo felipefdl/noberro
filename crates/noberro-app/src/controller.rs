@@ -6,20 +6,28 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub use self::voice::{Control, WriterEvent};
+use self::voice::{Request, Voice};
 use global_hotkey::GlobalHotKeyEvent;
-use noberro_mcp_server::token::TokenFile;
-use noberro_mcp_server::{McpServer, server};
 use noberro_remote::{
-  AudioSwitch, Device, Listener, ListenerOptions, OfferState, PairingCode, RemoteError, SpeedError, SpeedSetting,
-  SpeedState, Store, TailcatStatus, offer_hosts,
+  ActiveConversation, Device, Listener, ListenerOptions, OfferState, PairingCode, RemoteError, SpeedError,
+  SpeedSetting, SpeedState, Store, TailcatStatus, offer_hosts,
 };
+
+mod endpoint;
+mod profiles;
+pub use profiles::route_info;
+mod voice;
+
 use noberro_session::audio::{self, system_audio};
 use noberro_session::config::{HerdrAppSettings, RemoteSettings, Speed};
 use noberro_session::provider::{PROVIDERS, VoiceSamples};
 use noberro_session::secrets::keys;
-use noberro_session::{AgentNotification, BoxFuture, ChatState, Config, Secrets, Session, SessionEvent, herdr_app};
+use noberro_session::{
+  AgentNotification, BoxFuture, Config, ProfileId, Secrets, Session, SessionEvent, WriterId, WriterMode, herdr_app,
+};
 use tokio::runtime::Handle;
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tray_icon::TrayIconEvent;
 use tray_icon::menu::MenuEvent;
@@ -32,7 +40,12 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 /// Something for the main thread.
 #[derive(Debug)]
 pub enum UiEvent {
-  /// The session reported something.
+  /// A live profile reported something. A delayed event still belongs to the original profile.
+  ProfileEvent {
+    profile: Arc<str>,
+    event: SessionEvent,
+  },
+  #[cfg(debug_assertions)]
   Session(SessionEvent),
   /// A native banner was opened or one of its actions was chosen.
   Notification(NotificationAction, u64),
@@ -42,14 +55,30 @@ pub enum UiEvent {
   Menu(MenuEvent),
   /// A global shortcut was pressed or released.
   Hotkey(GlobalHotKeyEvent),
+  /// A writer's shortcut or menu item was chosen.
+  Writer(WriterId, WriterMode),
+  /// The menu selects a profile; its global shortcut also toggles voice.
+  Profile {
+    id: ProfileId,
+    talk: bool,
+  },
+  /// A writer opened, changed its state or levels, or ended.
+  Writing(WriterEvent),
   /// A session was asked for, but the provider has no API key.
-  NeedsKey,
+  NeedsKey(String),
   /// The built-in providers with an API key in the secrets store.
   Keys(Vec<&'static str>),
-  /// The person picked `provider` from the menu; `ready` says whether it has an API key.
-  ProviderChosen { provider: &'static str, ready: bool },
   /// Something to show in the menu.
   Notice(String),
+  Endpoint {
+    bind: SocketAddr,
+    listening: Result<SocketAddr, String>,
+  },
+  TokenAccess {
+    id: ProfileId,
+    ok: bool,
+  },
+  EndpointStopped(SocketAddr),
   /// Where the app's own update stands now.
   #[cfg(target_os = "macos")]
   Update(crate::state::Update),
@@ -60,11 +89,14 @@ pub enum UiEvent {
     listening: Result<String, String>,
   },
   /// The optional Tailcat route for this start of the listener.
-  Tailcat { generation: u64, status: TailcatStatus },
+  Tailcat {
+    generation: u64,
+    status: TailcatStatus,
+  },
   /// A paired device reads the speaking speed (`change` is `None`) or sets it, as the Settings menu's speed row
   /// does. `reply` gets the speed in effect once the change has been applied, or why it was not.
   Speed {
-    change: Option<Speed>,
+    change: Option<(ProfileId, String, Speed)>,
     reply: oneshot::Sender<Result<SpeedState, SpeedError>>,
   },
 }
@@ -72,7 +104,6 @@ pub enum UiEvent {
 /// Sends [`UiEvent`]s to the main thread.
 pub type UiSender = mpsc::UnboundedSender<UiEvent>;
 
-type Endpoint = Option<(SocketAddr, McpServer)>;
 type Remote = Option<(u64, RemoteSettings)>;
 type CodeReply = oneshot::Sender<Result<PairingCode, String>>;
 
@@ -80,10 +111,11 @@ type CodeReply = oneshot::Sender<Result<PairingCode, String>>;
 #[derive(Clone)]
 pub struct Controller {
   runtime: Handle,
-  session: Session,
+  selected: watch::Receiver<Option<Session>>,
+  voice: mpsc::UnboundedSender<Request>,
+  sharing: endpoint::Sharing,
   secrets: Arc<dyn Secrets>,
   ui: UiSender,
-  endpoint: watch::Sender<Endpoint>,
   remote: watch::Sender<Remote>,
   codes: mpsc::Sender<CodeReply>,
   samples: Arc<VoiceSamples>,
@@ -93,43 +125,49 @@ pub struct Controller {
 }
 
 impl Controller {
-  /// Starts the session on `runtime` with the system's audio, which a paired device takes while it holds the
-  /// microphone, and forwards its events to `ui`. The shared conversation is saved at `history`.
-  pub fn start(runtime: Handle, config: Config, secrets: Arc<dyn Secrets>, ui: UiSender, history: PathBuf) -> Self {
-    let switch = AudioSwitch::new(audio::opener(system_audio()));
-    let session = {
-      let _entered = runtime.enter();
-      Session::builder(config, secrets.clone())
-        .history(history)
-        .audio_opener(switch.opener())
-        .spawn()
-    };
-    let mut events = session.events();
-    let forward = ui.clone();
-    runtime.spawn(async move {
-      loop {
-        match events.recv().await {
-          Ok(event) => {
-            if forward.send(UiEvent::Session(event)).is_err() {
-              return;
-            }
-          }
-          Err(broadcast::error::RecvError::Lagged(skipped)) => tracing::debug!(skipped, "session events lagged"),
-          Err(broadcast::error::RecvError::Closed) => return,
-        }
-      }
-    });
-    let (endpoint, changes) = watch::channel(None);
-    runtime.spawn(serve_endpoints(changes, ui.clone()));
+  /// Dispatch both ways of choosing a writer through the same event.
+  pub fn choose_writer(&self, id: WriterId, mode: WriterMode) {
+    let _ = self.ui.send(UiEvent::Writer(id, mode));
+  }
+
+  pub fn choose_profile(&self, id: ProfileId, talk: bool) {
+    let _ = self.ui.send(UiEvent::Profile { id, talk });
+  }
+
+  /// Starts the profile sessions, their voice queue and the shared endpoints on `runtime`.
+  pub fn start(runtime: Handle, config: &Config, secrets: Arc<dyn Secrets>, ui: UiSender, history: PathBuf) -> Self {
+    let audio = audio::opener(system_audio());
     let (remote, changes) = watch::channel(None);
     let (codes, requests) = mpsc::channel(1);
-    runtime.spawn(serve_devices(changes, session.clone(), switch, ui.clone(), requests));
+    let (voice, commands) = mpsc::unbounded_channel();
+    let config = Arc::new(config.clone());
+    let (profiles, sharing) = {
+      let _entered = runtime.enter();
+      let sharing = endpoint::Sharing::start(&voice, secrets.clone(), ui.clone());
+      sharing.update(config.clone());
+      let profiles = profiles::Profiles::new(config, history, secrets.clone(), audio.clone(), ui.clone());
+      (profiles, sharing)
+    };
+    let selected = profiles.selected.subscribe();
+    runtime.spawn(serve_devices(changes, profiles.devices.clone(), ui.clone(), requests));
+    runtime.spawn(
+      Voice::new(
+        profiles,
+        secrets.clone(),
+        audio,
+        Arc::new(noberro_session::provider::BuiltinProviders),
+        Arc::new(noberro_session::tools::clipboard::SystemClipboard::default()),
+        ui.clone(),
+      )
+      .run(commands),
+    );
     Self {
       runtime,
-      session,
+      selected,
+      voice,
+      sharing,
       secrets,
       ui,
-      endpoint,
       remote,
       codes,
       samples: Arc::default(),
@@ -141,37 +179,32 @@ impl Controller {
   /// Starts or joins voice without hanging up on a second click. Without an API key for `provider` it sends
   /// [`UiEvent::NeedsKey`] instead.
   pub fn talk(&self, provider: &str, update: Option<AgentNotification>) {
-    let session = self.session.clone();
-    let secrets = self.secrets.clone();
-    let ui = self.ui.clone();
-    let key = keys::api_key(provider);
-    self.runtime.spawn(async move {
-      if has_key(secrets, key).await {
-        if let Some(update) = update {
-          session.talk_about(update).await;
-        } else {
-          session.talk().await;
-        }
-      } else {
-        let _ = ui.send(UiEvent::NeedsKey);
-      }
-    });
+    let _ = self.voice.send(Request::Talk(provider.to_owned(), update));
   }
 
   /// Starts a session when none is open and stops the open one. Without an API key for `provider` it sends
   /// [`UiEvent::NeedsKey`] instead of failing.
   pub fn toggle(&self, provider: &str) {
-    let session = self.session.clone();
-    let secrets = self.secrets.clone();
-    let ui = self.ui.clone();
-    let key = keys::api_key(provider);
-    self.runtime.spawn(async move {
-      if !session.phase().is_active() && !has_key(secrets, key).await {
-        let _ = ui.send(UiEvent::NeedsKey);
-        return;
-      }
-      session.toggle().await;
-    });
+    let _ = self.voice.send(Request::Toggle(provider.to_owned()));
+  }
+
+  pub fn delete_history(&self, id: ProfileId) {
+    let _ = self.voice.send(Request::DeleteHistory(id));
+  }
+
+  /// Start the named writer or finish its current run.
+  pub fn writer(&self, id: WriterId, mode: WriterMode, config: &Config) {
+    let _ = self.voice.send(Request::Writer(id, mode, Box::new(config.clone())));
+  }
+
+  /// Apply a control only to the writer panel that sent it.
+  pub fn control_writer(&self, id: u64, action: Control) {
+    #[cfg(debug_assertions)]
+    if id == 0 && matches!(action, Control::Close | Control::Finish) {
+      let _ = self.ui.send(UiEvent::Writing(WriterEvent::Closed(id)));
+      return;
+    }
+    let _ = self.voice.send(Request::Control(id, action));
   }
 
   /// The secrets store the session reads its keys from.
@@ -194,20 +227,17 @@ impl Controller {
     self.runtime.spawn_blocking(work)
   }
 
-  /// Asks for a spoken catch-up ([`Session::brief`]). Without an API key for `provider` it sends
-  /// [`UiEvent::NeedsKey`] instead.
-  pub fn brief(&self, provider: &str) {
-    let session = self.session.clone();
-    let secrets = self.secrets.clone();
-    let ui = self.ui.clone();
-    let key = keys::api_key(provider);
-    self.runtime.spawn(async move {
-      if has_key(secrets, key).await {
-        session.brief().await;
-      } else {
-        let _ = ui.send(UiEvent::NeedsKey);
-      }
-    });
+  /// Settings transactions are synchronous. Keep Keychain calls on the blocking pool.
+  pub fn finish_save<T>(&self, work: JoinHandle<Result<T, String>>) -> Result<T, String> {
+    self
+      .runtime
+      .block_on(work)
+      .map_err(|_| "Could not save the settings.".to_owned())?
+  }
+
+  /// Resolve the button on the voice queue so a stale menu item cannot take the microphone.
+  pub fn run_button(&self, profile: ProfileId, id: String) {
+    let _ = self.voice.send(Request::Button(profile, id));
   }
 
   /// Native callbacks share the same event queue as session and menu events.
@@ -232,8 +262,7 @@ impl Controller {
 
   /// Enabling agent notifications does not start voice or require a voice provider key.
   pub fn set_watch(&self, on: bool) {
-    let session = self.session.clone();
-    self.runtime.spawn(async move { session.set_watch(on).await });
+    let _ = self.voice.send(Request::Watch(on));
   }
 
   /// Reads which built-in providers have an API key and reports them with [`UiEvent::Keys`].
@@ -251,38 +280,28 @@ impl Controller {
     });
   }
 
-  /// Checks whether `provider`, picked from the menu, has an API key and reports it with
-  /// [`UiEvent::ProviderChosen`].
-  pub fn choose_provider(&self, provider: &'static str) {
-    let secrets = self.secrets.clone();
-    let ui = self.ui.clone();
-    self.runtime.spawn(async move {
-      let ready = has_key(secrets, keys::api_key(provider)).await;
-      let _ = ui.send(UiEvent::ProviderChosen { provider, ready });
-    });
-  }
-
   /// Ends voice without touching the shared chat.
   pub fn stop(&self) {
-    let session = self.session.clone();
-    self.runtime.spawn(async move { session.stop().await });
+    let _ = self.voice.send(Request::Stop);
   }
 
   /// Mutes or unmutes the microphone.
   pub fn set_muted(&self, muted: bool) {
-    let session = self.session.clone();
-    self.runtime.spawn(async move { session.set_muted(muted).await });
+    let _ = self.voice.send(Request::Mute(muted));
   }
 
   /// The latest shared transcript and turn status, including changes made on paired devices.
-  pub fn chat_state(&self) -> watch::Receiver<ChatState> {
-    self.session.chat_state()
+  pub fn chat_state(&self) -> profiles::ChatFeed {
+    profiles::ChatFeed::new(self.selected.clone())
   }
 
   /// Waits only for admission. The reply arrives through [`Self::chat_state`].
   pub fn chat(&self, text: String) -> JoinHandle<Result<(), String>> {
-    let session = self.session.clone();
-    self.runtime.spawn(async move { session.chat(text).await })
+    let (reply, result) = oneshot::channel();
+    let _ = self.voice.send(Request::Chat(text, reply));
+    self
+      .runtime
+      .spawn(async move { result.await.map_err(|_| "The conversation ended.".to_owned())? })
   }
 
   /// What the model holds of the conversation, as Markdown for a person ([`Session::context`]).
@@ -291,18 +310,14 @@ impl Controller {
     if let Some(text) = self.demo_context {
       return self.runtime.spawn(async move { text.to_owned() });
     }
-    let session = self.session.clone();
-    self.runtime.spawn(async move { session.context().await })
+    let (reply, result) = oneshot::channel();
+    let _ = self.voice.send(Request::Context(reply));
+    self.runtime.spawn(async move { result.await.unwrap_or_default() })
   }
 
   /// Starts the context over ([`Session::reset_context`]), then says so with a [`UiEvent::Notice`].
   pub fn reset_context(&self) {
-    let session = self.session.clone();
-    let ui = self.ui.clone();
-    self.runtime.spawn(async move {
-      session.reset_context().await;
-      let _ = ui.send(UiEvent::Notice("Started a new conversation.".to_owned()));
-    });
+    let _ = self.voice.send(Request::Reset);
   }
 
   /// Shows `text` as the context while a panel demo plays, which has no real conversation.
@@ -314,18 +329,17 @@ impl Controller {
 
   /// Applies changed settings to the session.
   pub fn reload(&self, config: Config) {
-    let session = self.session.clone();
-    self.runtime.spawn(async move { session.reload(config).await });
+    let config = Arc::new(config);
+    let _ = self.voice.send(Request::Reload(config.clone()));
+    self.sharing.update(config);
   }
 
-  /// The listener stays on the same socket when only the available tools change.
-  pub fn configure_endpoint(&self, config: &Config) {
-    let endpoint = config.endpoint.enabled.then(|| {
-      let agents = config.agents.tools(config.herdr_app.window());
-      let tools = self.session.external_tools(agents, config.endpoint.tools);
-      (config.endpoint.bind, McpServer::new(tools))
-    });
-    let _ = self.endpoint.send(endpoint);
+  pub fn refresh_tools(&self, id: ProfileId) {
+    let _ = self.voice.send(Request::RefreshTools(id));
+  }
+
+  pub fn credentials(&self) -> Arc<tokio::sync::Mutex<()>> {
+    self.sharing.credentials.clone()
   }
 
   /// Replaces the paired-device listener, tagging its reports with `generation`.
@@ -365,13 +379,14 @@ impl Controller {
 
   /// Ends the session and waits for it to close, at most a few seconds.
   pub async fn shutdown(&self) {
-    let _ = self.endpoint.send(None);
+    self.sharing.stop();
     let _ = self.remote.send(None);
-    let session = self.session.clone();
-    let done = self
+    let (done, closed) = oneshot::channel();
+    let _ = self.voice.send(Request::Shutdown(done));
+    let wait = self
       .runtime
-      .spawn(async move { tokio::time::timeout(SHUTDOWN_TIMEOUT, session.shutdown()).await });
-    if !matches!(done.await, Ok(Ok(()))) {
+      .spawn(async move { tokio::time::timeout(SHUTDOWN_TIMEOUT, closed).await });
+    if !matches!(wait.await, Ok(Ok(Ok(())))) {
       tracing::warn!("the session did not close in time");
     }
   }
@@ -392,8 +407,7 @@ fn store() -> Result<Store, String> {
 /// Drop the previous listener before binding the next, even when several edits arrive together.
 async fn serve_devices(
   mut changes: watch::Receiver<Remote>,
-  session: Session,
-  switch: AudioSwitch,
+  active: ActiveConversation,
   ui: UiSender,
   mut codes: mpsc::Receiver<CodeReply>,
 ) {
@@ -405,7 +419,7 @@ async fn serve_devices(
     let mut stop = changes.clone();
     let result = tokio::select! {
       _ = stop.changed() => continue,
-      result = listen(&remote, session.clone(), switch.clone(), ui.clone()) => result,
+      result = listen(&remote, active.clone(), ui.clone()) => result,
     };
     match result {
       Ok((listener, address)) => {
@@ -462,15 +476,14 @@ async fn serve_listener(listener: Listener, generation: u64, ui: &UiSender, code
 /// pairing code names. Devices read and set the speaking speed through the main thread, over `ui`.
 async fn listen(
   remote: &RemoteSettings,
-  session: Session,
-  switch: AudioSwitch,
+  active: ActiveConversation,
   ui: UiSender,
 ) -> Result<(Listener, String), String> {
   let mut options = ListenerOptions::new(remote.bind);
   options.tailcat = remote.tailcat;
   options.hosts.clone_from(&remote.hosts);
   let store = store()?;
-  let listener = Listener::bind(store, options, Arc::new(session), Arc::new(DeviceSpeed { ui }), switch)
+  let listener = Listener::bind_active(store, options, active, Arc::new(DeviceSpeed { ui }))
     .await
     .map_err(|error| error.to_string())?;
   let port = listener.local_addr().map_err(|error| error.to_string())?.port();
@@ -491,7 +504,7 @@ struct DeviceSpeed {
 }
 
 impl DeviceSpeed {
-  fn ask(&self, change: Option<Speed>) -> BoxFuture<'_, Result<SpeedState, SpeedError>> {
+  fn ask(&self, change: Option<(ProfileId, String, Speed)>) -> BoxFuture<'_, Result<SpeedState, SpeedError>> {
     let (reply, answer) = oneshot::channel();
     // A send that fails drops `reply`, which the answer reports.
     let _ = self.ui.send(UiEvent::Speed { change, reply });
@@ -508,28 +521,12 @@ impl SpeedSetting for DeviceSpeed {
     self.ask(None)
   }
 
-  fn set_speed(&self, speed: Speed) -> BoxFuture<'_, Result<SpeedState, SpeedError>> {
-    self.ask(Some(speed))
+  fn set_speed(
+    &self,
+    profile: ProfileId,
+    provider: String,
+    speed: Speed,
+  ) -> BoxFuture<'_, Result<SpeedState, SpeedError>> {
+    self.ask(Some((profile, provider, speed)))
   }
-}
-
-/// One task owns the listener so a new bind can never race the previous one closing.
-async fn serve_endpoints(mut changes: watch::Receiver<Endpoint>, ui: UiSender) {
-  while changes.changed().await.is_ok() {
-    let Some(bind) = changes.borrow_and_update().as_ref().map(|(bind, _)| *bind) else {
-      continue;
-    };
-    if let Err(error) = serve(bind, changes.clone()).await {
-      tracing::warn!(%error, "the MCP endpoint stopped");
-      let _ = ui.send(UiEvent::Notice(format!("The MCP server on {bind} stopped: {error}")));
-    }
-  }
-}
-
-async fn serve(bind: SocketAddr, changes: watch::Receiver<Endpoint>) -> std::io::Result<()> {
-  let token = TokenFile::default_location()?;
-  token.load_or_create()?;
-  let listener = tokio::net::TcpListener::bind(bind).await?;
-  tracing::info!("MCP endpoint at http://{}/mcp", listener.local_addr()?);
-  server::serve_live(listener, token, bind, changes).await
 }

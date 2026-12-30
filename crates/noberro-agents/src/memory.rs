@@ -102,6 +102,12 @@ impl MemoryFile {
     Self::new(base.join("noberro").join("state.json"))
   }
 
+  /// Keep the direct MCP file untouched. A validated profile id selects a sibling file.
+  #[must_use]
+  pub fn for_profile(&self, id: &str) -> Self {
+    Self::new(self.path.with_file_name(format!("state-{id}.json")))
+  }
+
   /// Where it lives.
   pub fn path(&self) -> &Path {
     &self.path
@@ -188,6 +194,13 @@ mod tests {
     memory.ignored.insert("c/t2".into(), Ignore::Forever);
     file.save(&memory).unwrap();
     assert_eq!(file.load(), memory);
+    let first = file.for_profile("coding");
+    let second = file.for_profile("studio");
+    assert_eq!(first.load(), Memory::default());
+    first.save(&memory).unwrap();
+    assert_eq!(second.load(), Memory::default());
+    file.save(&Memory::default()).unwrap();
+    assert_eq!(first.load(), memory);
     fs::write(file.path(), "not json").unwrap();
     assert_eq!(file.load(), Memory::default());
   }

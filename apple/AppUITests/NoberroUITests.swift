@@ -1,7 +1,7 @@
 import XCTest
 
 /// Drives the app in the simulator against `noberro-remote`'s loopback listener: pairs through a `noberro://pair`
-/// link, starts with a catch-up, mutes and ends from the app and from the Live Activity, unpairs, and then shows the
+/// link, starts with a button, mutes and ends from the app and from the Live Activity, unpairs, and then shows the
 /// error for the used code. `LiveActivityUITests` covers the activity in depth.
 ///
 /// Skipped unless `NOBERRO_UI_LOOPBACK_URI` holds an unused offer from the listener (pass it to `xcodebuild test`
@@ -74,7 +74,7 @@ final class NoberroUITests: XCTestCase {
     XCTAssertTrue(reply.waitForExistence(timeout: 5))
     XCTAssertEqual(app.staticTexts["user-message"].label, "You: Check billing")
 
-    app.buttons["catch-up"].tap()
+    app.buttons["button-summary"].tap()
     allowMicrophoneIfAsked()
     poll(phase, label: "Listening", timeout: 30)
     let spoken = app.staticTexts.matching(identifier: "assistant-message").element(boundBy: 1)
@@ -101,7 +101,7 @@ final class NoberroUITests: XCTestCase {
     XCTAssertTrue(shipping.waitForExistence(timeout: 10))
     snap("chat-with-voice")
     app.buttons["end"].tap()
-    XCTAssertTrue(app.buttons["catch-up"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.buttons["button-summary"].waitForExistence(timeout: 10))
     XCTAssertTrue(app.buttons["talk"].isEnabled)
     XCTAssertTrue(shipping.exists)
 
@@ -159,9 +159,9 @@ final class NoberroUITests: XCTestCase {
     assertVoiceHome()
     snap("paired")
 
-    // A catch-up speaks at once, then listens. Speaking lasts about a second, shorter than the app takes to settle
+    // A button speaks at once, then listens. Speaking lasts about a second, shorter than the app takes to settle
     // for a query while the meter moves, so the transcript is the proof it spoke.
-    app.buttons["catch-up"].tap()
+    app.buttons["button-summary"].tap()
     allowMicrophoneIfAsked()
     poll(phase, label: "Listening", timeout: 30)
     let caption = app.staticTexts["caption"]
@@ -195,9 +195,9 @@ final class NoberroUITests: XCTestCase {
     end.tap()
     XCTAssertTrue(end.waitForNonExistence(timeout: 5), "End removes the Live Activity")
     app.activate()
-    XCTAssertTrue(app.buttons["catch-up"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.buttons["button-summary"].waitForExistence(timeout: 10))
     XCTAssertTrue(app.buttons["talk"].isEnabled)
-    XCTAssertTrue(app.buttons["catch-up"].isHittable)
+    XCTAssertTrue(app.buttons["button-summary"].isHittable)
     snap("ended")
 
     unpair()
@@ -215,7 +215,7 @@ final class NoberroUITests: XCTestCase {
   private func assertVoiceHome(file: StaticString = #filePath, line: UInt = #line) {
     XCTAssertTrue(app.buttons["open-chat"].waitForExistence(timeout: 20), file: file, line: line)
     XCTAssertTrue(app.buttons["talk"].isEnabled, file: file, line: line)
-    XCTAssertTrue(app.buttons["catch-up"].isHittable, file: file, line: line)
+    XCTAssertTrue(app.buttons["button-summary"].isHittable, file: file, line: line)
     XCTAssertFalse(app.textFields["message"].exists, file: file, line: line)
     XCTAssertFalse(app.buttons["end"].exists, file: file, line: line)
     XCTAssertFalse(springboard.alerts.buttons["Allow"].firstMatch.exists, file: file, line: line)

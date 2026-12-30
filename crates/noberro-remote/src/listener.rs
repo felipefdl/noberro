@@ -19,14 +19,17 @@ use hyper::server::conn::http2;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use noberro_session::config::Speed;
+use noberro_session::{ButtonInfo, ProfileId, RouteInfo};
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
 use crate::conversation::Conversation;
+use crate::frame::{EndReason, Profile};
 use crate::offer::{Offer, OfferTarget, computer_name, offer_hosts};
 use crate::speed::{SpeedError, SpeedSetting};
 use crate::store::{Platform, Store, TailcatGrant};
@@ -84,6 +87,123 @@ impl ListenerOptions {
   }
 }
 
+/// Switch profiles without rebinding the listener or forgetting pairings.
+#[derive(Clone)]
+pub struct ActiveConversation(watch::Sender<Option<Route>>);
+
+/// An assistant configured on the computer, with its live session when available.
+pub struct Route(Result<Arc<Binding>, RouteInfo>);
+
+/// Voice commands, the microphone and a pending resume belong to one generation of one profile.
+pub struct Binding {
+  pub info: watch::Sender<RouteInfo>,
+  pub conversation: Arc<dyn Conversation>,
+  pub switch: AudioSwitch,
+  pub hub: Mutex<Hub>,
+  // A late voice start must finish before retirement stops the session.
+  pub starting: tokio::sync::Mutex<()>,
+}
+
+impl Route {
+  /// The switch must be the one used by this conversation's audio opener.
+  pub fn new(info: RouteInfo, conversation: Arc<dyn Conversation>, switch: AudioSwitch) -> Self {
+    Self(Ok(Arc::new(Binding {
+      info: watch::channel(info).0,
+      conversation,
+      switch,
+      hub: Mutex::new(Hub::default()),
+      starting: tokio::sync::Mutex::new(()),
+    })))
+  }
+
+  /// The selected assistant has no usable session.
+  pub const fn unavailable(info: RouteInfo) -> Self {
+    Self(Err(info))
+  }
+}
+
+impl ActiveConversation {
+  /// `None` keeps the listener available for pairing without an assistant.
+  pub fn new(route: Option<Route>) -> Self {
+    Self(watch::channel(route).0)
+  }
+
+  /// Reusing the profile id and generation updates its name and buttons in place.
+  /// A new generation retires the old session and its resume lease before another voice start.
+  pub async fn select(&self, route: Option<Route>) {
+    let previous = self.binding().ok();
+    if let Some(old) = previous {
+      if let Some(Route(Ok(next))) = &route {
+        let info = next.info.borrow();
+        let same = {
+          let current = old.info.borrow();
+          current.profile == info.profile && current.generation == info.generation
+        };
+        if same {
+          old.info.send_if_modified(|current| {
+            if current.name == info.name && current.buttons == info.buttons {
+              return false;
+            }
+            current.clone_from(&info);
+            true
+          });
+          return;
+        }
+      }
+      crate::switch::lock(&old.hub).retire();
+      let _start = old.starting.lock().await;
+      if old.conversation.phase().is_active() {
+        old.conversation.stop().await;
+      }
+      old.switch.detach();
+    }
+    self.0.send_replace(route);
+  }
+
+  pub(super) fn subscribe(&self) -> watch::Receiver<Option<Route>> {
+    self.0.subscribe()
+  }
+
+  pub(super) fn binding(&self) -> Result<Arc<Binding>, EndReason> {
+    let active = self.0.borrow();
+    let route = active.as_ref().ok_or(EndReason::NoAssistant)?;
+    let binding = route.0.as_ref().map_err(|_| EndReason::Unavailable)?.clone();
+    drop(active);
+    if crate::switch::lock(&binding.hub).retired {
+      return Err(EndReason::ProfileChanged);
+    }
+    Ok(binding)
+  }
+
+  fn metadata(&self) -> Response<Body> {
+    #[derive(Serialize)]
+    struct Metadata<'a> {
+      state: &'static str,
+      profile: Option<Profile<'a>>,
+      buttons: &'a [ButtonInfo],
+    }
+
+    let answer = |state, info: Option<&RouteInfo>| {
+      json(
+        StatusCode::OK,
+        &Metadata {
+          state,
+          profile: info.map(Profile::from),
+          buttons: match (state, info) {
+            ("available", Some(info)) => &info.buttons,
+            _ => &[],
+          },
+        },
+      )
+    };
+    match self.0.borrow().as_ref().map(|route| &route.0) {
+      None => answer("no_assistant", None),
+      Some(Err(info)) => answer("unavailable", Some(info)),
+      Some(Ok(binding)) => answer("available", Some(&binding.info.borrow())),
+    }
+  }
+}
+
 /// What every connection shares.
 pub struct Shared {
   pub store: Store,
@@ -93,10 +213,8 @@ pub struct Shared {
   pub bind: std::net::IpAddr,
   pub hosts: Vec<String>,
   pub resume_window: Duration,
-  pub conversation: Arc<dyn Conversation>,
+  pub active: ActiveConversation,
   pub speed: Arc<dyn SpeedSetting>,
-  pub switch: AudioSwitch,
-  pub hub: Mutex<Hub>,
   pub(crate) tailcat: Option<Weak<Tailcat>>,
   streams: AtomicU64,
 }
@@ -128,14 +246,22 @@ pub struct Listener {
 
 impl Listener {
   /// Prepares the store's identity (the CA and the listener's certificate, made or renewed as needed) and binds.
-  /// The conversation is driven through `conversation`, whose audio must come from `switch`'s opener; devices read
-  /// and change the speaking speed through `speed`.
+  /// Serve a single profile with the speaking speed supplied by the host.
   pub async fn bind(
     store: Store,
     options: ListenerOptions,
-    conversation: Arc<dyn Conversation>,
+    route: Route,
     speed: Arc<dyn SpeedSetting>,
-    switch: AudioSwitch,
+  ) -> Result<Self, RemoteError> {
+    Self::bind_active(store, options, ActiveConversation::new(Some(route)), speed).await
+  }
+
+  /// Bind once and follow profile changes through `active`.
+  pub async fn bind_active(
+    store: Store,
+    options: ListenerOptions,
+    active: ActiveConversation,
+    speed: Arc<dyn SpeedSetting>,
   ) -> Result<Self, RemoteError> {
     let acceptor = tls(&store)?;
     let listen = |source| RemoteError::Listen {
@@ -156,10 +282,8 @@ impl Listener {
         bind: local.ip(),
         hosts: options.hosts,
         resume_window: options.resume_window,
-        conversation,
+        active,
         speed,
-        switch,
-        hub: Mutex::new(Hub::default()),
         tailcat: tailcat.as_ref().map(Arc::downgrade),
         streams: AtomicU64::new(0),
       }),
@@ -286,6 +410,7 @@ fn methods(path: &str, pairing_only: bool) -> Option<&'static [Method]> {
     "/v1/pairings" | "/v1/talk" => Some(POST),
     "/v1/device" => Some(DELETE),
     "/v1/tailcat" => Some(PUT),
+    "/v1/route" => Some(&[Method::GET]),
     "/v1/speed" => Some(GET_PUT),
     _ => None,
   }
@@ -335,7 +460,20 @@ async fn route(
       Ok(()) => empty(StatusCode::NO_CONTENT),
       Err(failure) => store_failure(&failure),
     },
-    "/v1/speed" if method == Method::GET => speed_answer(shared.speed.speed().await, "read"),
+    "/v1/route" => shared.active.metadata(),
+    "/v1/speed" if method == Method::GET => {
+      let result = match shared.active.binding() {
+        Ok(route) => shared.speed.speed().await.and_then(|state| {
+          if state.profile == route.info.borrow().profile {
+            Ok(state)
+          } else {
+            Err(SpeedError::StaleRoute)
+          }
+        }),
+        Err(reason) => Err(speed_failure(reason)),
+      };
+      speed_answer(result, "read")
+    }
     "/v1/speed" => set_speed(&shared, request.into_body()).await,
     _ => talk::open(shared, device, request.into_body()),
   }
@@ -388,21 +526,45 @@ async fn enroll_tailcat(shared: &Shared, id: String, body: Incoming) -> Response
   }
 }
 
-/// `PUT /v1/speed`: the body is an object with a numeric `speed`, clamped to the computer's range.
+const fn speed_failure(reason: EndReason) -> SpeedError {
+  match reason {
+    EndReason::NoAssistant => SpeedError::NoAssistant,
+    EndReason::ProfileChanged => SpeedError::StaleRoute,
+    _ => SpeedError::Unavailable,
+  }
+}
+
+#[derive(Deserialize)]
+struct SpeedRequest {
+  profile: ProfileId,
+  provider: String,
+  speed: f64,
+}
+
 async fn set_speed(shared: &Shared, body: Incoming) -> Response<Body> {
-  let speed = Limited::new(body, SPEED_BODY)
-    .collect()
-    .await
-    .ok()
-    .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body.to_bytes()).ok())
-    .and_then(|request| request.as_object()?.get("speed")?.as_f64());
-  let Some(speed) = speed else {
-    return error(
-      StatusCode::BAD_REQUEST,
-      "A speed request is an object with a numeric speed, such as {\"speed\": 1.25}.",
-    );
+  let request = Limited::new(body, SPEED_BODY).collect().await.ok().and_then(|body| {
+    let bytes = body.to_bytes();
+    // Serde also accepts positional arrays for structs. This endpoint requires named fields.
+    bytes
+      .trim_ascii_start()
+      .starts_with(b"{")
+      .then(|| serde_json::from_slice::<SpeedRequest>(&bytes).ok())?
+  });
+  let Some(request) = request else {
+    return error(StatusCode::BAD_REQUEST, "Send a profile, provider and numeric speed.");
   };
-  speed_answer(shared.speed.set_speed(Speed::new(speed)).await, "save")
+  match shared.active.binding() {
+    Err(reason) => return speed_answer(Err(speed_failure(reason)), "save"),
+    Ok(route) if route.info.borrow().profile != request.profile => {
+      return speed_answer(Err(SpeedError::StaleRoute), "save");
+    }
+    Ok(_) => {}
+  }
+  let result = shared
+    .speed
+    .set_speed(request.profile, request.provider, Speed::new(request.speed))
+    .await;
+  speed_answer(result, "save")
 }
 
 /// The answer to `/v1/speed`: the speed in effect, or why it could not be had (`doing` is "read" or "save").
@@ -411,11 +573,24 @@ fn speed_answer(result: Result<crate::speed::SpeedState, SpeedError>, doing: &st
     Ok(state) => json(
       StatusCode::OK,
       &SpeedResponse {
+        profile: state.profile,
+        provider: state.provider,
         speed: state.speed,
         presets: Speed::PRESETS,
         adjustable: state.adjustable,
       },
     ),
+    Err(reason @ (SpeedError::StaleRoute | SpeedError::NoAssistant | SpeedError::Unavailable)) => {
+      let code = match reason {
+        SpeedError::StaleRoute => "stale_route",
+        SpeedError::NoAssistant => "no_assistant",
+        _ => "unavailable",
+      };
+      json(
+        StatusCode::CONFLICT,
+        &serde_json::json!({ "error": reason.to_string(), "code": code }),
+      )
+    }
     Err(SpeedError::NotAdjustable) => error(
       StatusCode::CONFLICT,
       "The voice this computer uses cannot change its speed.",
@@ -432,6 +607,8 @@ fn speed_answer(result: Result<crate::speed::SpeedState, SpeedError>, doing: &st
 
 #[derive(Serialize)]
 struct SpeedResponse {
+  profile: ProfileId,
+  provider: String,
   speed: Speed,
   presets: [Speed; 4],
   adjustable: bool,
@@ -581,7 +758,14 @@ mod tests {
   #[test]
   fn bootstrap_allows_only_the_pairing_post_even_with_a_client_certificate() {
     assert_eq!(methods("/v1/pair", true), Some(POST));
-    for path in ["/v1/pairings", "/v1/talk", "/v1/speed", "/v1/device", "/v1/tailcat"] {
+    for path in [
+      "/v1/pairings",
+      "/v1/talk",
+      "/v1/route",
+      "/v1/speed",
+      "/v1/device",
+      "/v1/tailcat",
+    ] {
       assert!(methods(path, true).is_none());
     }
   }

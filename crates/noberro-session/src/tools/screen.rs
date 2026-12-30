@@ -239,6 +239,8 @@ impl ToolSource for ScreenSource {
 
   fn list(&self) -> BoxFuture<'_, Result<Listing, String>> {
     let mut tools = vec![SourceTool {
+      read_only: None,
+      destructive: None,
       name: LOOK_AT_SCREEN.to_owned(),
       description: prompts::LOOK_AT_SCREEN_DESCRIPTION.to_owned(),
       parameters: json!({
@@ -254,6 +256,8 @@ impl ToolSource for ScreenSource {
     }];
     if self.agents.is_some() {
       tools.push(SourceTool {
+        read_only: None,
+        destructive: None,
         name: SHOW_SCREEN_TO_AGENT.to_owned(),
         description: prompts::SHOW_SCREEN_TO_AGENT_DESCRIPTION.to_owned(),
         parameters: json!({

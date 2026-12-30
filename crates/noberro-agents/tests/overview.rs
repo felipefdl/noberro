@@ -439,14 +439,14 @@ async fn digest_listings_omit_ignored_agents_and_leave_the_checks_as_they_were()
   const ALL: [&str; 6] = ["t1", "t2", "t7", "homeserver/t10", "t6", "t3"];
   let fixture = Fixture::new(&scenario(false));
   let client = fixture.client(false);
-  assert_eq!(addresses(client.agents.agents_to_digest().await), ALL);
+  assert_eq!(addresses(client.agents.agents_for_reports().await), ALL);
 
   client.call("ignore_agents", json!({"agents": ["lakeside"]})).await;
   client
     .call("ignore_agents", json!({"agents": ["homeserver"], "until": "forever"}))
     .await;
   assert_eq!(
-    addresses(client.agents.agents_to_digest().await),
+    addresses(client.agents.agents_for_reports().await),
     ["t1", "t7", "t6", "t3"]
   );
   assert_eq!(
@@ -462,7 +462,7 @@ async fn digest_listings_omit_ignored_agents_and_leave_the_checks_as_they_were()
     scenario["terminals"][5]["turn"] = json!(18);
   });
   assert_eq!(
-    addresses(client.agents.agents_to_digest().await),
+    addresses(client.agents.agents_for_reports().await),
     ["t1", "t2", "t7", "t6", "t3"],
     "t2 changed; homeserver/t10 is ignored whatever it does"
   );
@@ -476,7 +476,7 @@ async fn digest_listings_omit_ignored_agents_and_leave_the_checks_as_they_were()
   client
     .call("unignore_agents", json!({"agents": ["homeserver/t10"]}))
     .await;
-  assert_eq!(addresses(client.agents.agents_to_digest().await), ALL);
+  assert_eq!(addresses(client.agents.agents_for_reports().await), ALL);
 }
 
 #[tokio::test]

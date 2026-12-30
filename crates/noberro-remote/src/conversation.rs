@@ -16,8 +16,8 @@ pub trait Conversation: Send + Sync {
   fn reset_context(&self) -> BoxFuture<'_, ()>;
   /// Opens voice, or joins an open voice connection ([`Session::talk`]).
   fn talk(&self) -> BoxFuture<'_, ()>;
-  /// Asks for a spoken catch-up, opening a conversation for it when none is open ([`Session::brief`]).
-  fn brief(&self) -> BoxFuture<'_, ()>;
+  /// Runs a button by id, returning false if the route cannot accept it ([`Session::run_button`]).
+  fn run_button<'a>(&'a self, id: &'a str) -> BoxFuture<'a, bool>;
   /// Ends voice without clearing the conversation ([`Session::stop`]).
   fn stop(&self) -> BoxFuture<'_, ()>;
   /// Mutes or unmutes the microphone ([`Session::set_muted`]); the device hears of it through its audio device.
@@ -45,8 +45,8 @@ impl Conversation for Session {
     Box::pin(Self::talk(self))
   }
 
-  fn brief(&self) -> BoxFuture<'_, ()> {
-    Box::pin(Self::brief(self))
+  fn run_button<'a>(&'a self, id: &'a str) -> BoxFuture<'a, bool> {
+    Box::pin(Self::run_button(self, id))
   }
 
   fn stop(&self) -> BoxFuture<'_, ()> {

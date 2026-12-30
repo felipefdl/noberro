@@ -5,7 +5,7 @@
   /// Launch arguments for tests and screenshots, in debug builds only, so a simulator reaches each screen without a
   /// phone: `-NoberroForget YES` forgets every computer, `-NoberroPairingURI "<noberro://pair?...> ..."` pairs with
   /// each offer in it (separated by spaces, the last one ends up selected) when the watch has no computer,
-  /// `-NoberroStart talk|brief` starts a conversation with the selected computer, and `-NoberroLuminanceReduced YES`
+  /// `-NoberroStart talk|button:<id>` starts a conversation with the selected computer, and `-NoberroLuminanceReduced YES`
   /// draws the always-on look, which a simulator without a window cannot show. `-NoberroPlaybackOnly YES`, in the
   /// simulator only, lets a conversation run without a microphone, which the watch simulator does not have.
   enum TestLaunch {
@@ -26,11 +26,7 @@
           await model.pair(offerURI: String(uri))
         }
       }
-      switch defaults.string(forKey: "NoberroStart") {
-      case "talk": model.start(.talk)
-      case "brief": model.start(.brief)
-      default: break
-      }
+      if let start = DeepLink.launchStart(defaults) { model.start(start) }
     }
 
     struct LuminanceOverride: ViewModifier {

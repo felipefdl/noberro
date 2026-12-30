@@ -86,11 +86,11 @@ async fn replay(name: &str, requests: &[Request], reply: &str) -> ResultOf<Vec<S
       x_search: false,
       ..ProviderSettings::default_for(id)
     };
-    let config = Config {
-      provider: id.to_owned(),
-      providers: [(id.to_owned(), settings)].into(),
-      ..Config::default()
-    };
+    let mut config = Config::default()
+      .resolve(&"coding".into())
+      .ok_or("Missing evaluation profile")?;
+    id.clone_into(&mut config.profile.provider);
+    config.profile.providers.insert(id.to_owned(), settings);
     let secrets = Arc::new(MemorySecrets::with([(keys::api_key(id).as_str(), "offline")]));
     let (mut stage, _) = prepare(scene, config, secrets, script);
     stage.open(None, &Clips::new()).await?;

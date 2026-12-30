@@ -1,16 +1,16 @@
 import Foundation
 
 /// How a conversation opens.
-public enum ConversationStart: Sendable {
+public enum ConversationStart: Equatable, Sendable {
   /// Opens a conversation, or takes over the one open at the computer.
   case talk
-  /// Like `talk`, and asks for a spoken catch-up.
-  case brief
+  /// Like `talk`, and runs a button on the active assistant.
+  case button(String)
 
   var hello: HelloStart {
     switch self {
     case .talk: .talk
-    case .brief: .brief
+    case .button(let id): .button(id)
     }
   }
 }

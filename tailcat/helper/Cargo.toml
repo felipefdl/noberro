@@ -14,7 +14,6 @@ categories.workspace = true
 anyhow = "1"
 if-addrs = "0.16"
 rustls.workspace = true
-rustversion.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tailcat-rust.workspace = true

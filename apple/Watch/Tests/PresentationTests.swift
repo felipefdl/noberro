@@ -100,7 +100,8 @@ struct PresentationTests {
 
   @Test func `widget links start the right conversation`() throws {
     #expect(DeepLink.start(for: try #require(URL(string: "noberro://talk"))) == .talk)
-    #expect(DeepLink.start(for: try #require(URL(string: "noberro://catch-up"))) == .brief)
+    #expect(DeepLink.start(for: try #require(URL(string: "noberro://button/summary"))) == .button("summary"))
+    #expect(DeepLink.start(for: try #require(URL(string: "noberro://button"))) == nil)
     #expect(DeepLink.start(for: try #require(URL(string: "noberro://pair?v=1"))) == nil)
     #expect(DeepLink.start(for: try #require(URL(string: "https://talk"))) == nil)
   }

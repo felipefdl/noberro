@@ -1,9 +1,8 @@
 import NoberroKit
 import SwiftUI
 
-/// The paired screen: the orb that starts a conversation and, in the top corner, Catch me up; while one is open,
-/// what the session is doing, a meter, mute, end, and the volume control while the crown turns it. Three fixed rows
-/// (title, orb, controls) keep their size through every state.
+/// The title and history stay put while the idle orb and assistant buttons scroll together.
+/// During a call the crown controls volume instead of scrolling.
 struct TalkView: View {
   @Bindable var model: WatchModel
 
@@ -15,8 +14,9 @@ struct TalkView: View {
   /// whether the control is there or not. The system draws the control at its own size, about 38 points, whatever
   /// frame it gets; the slot is that plus a margin from the display's rounded edge.
   private let volumeSlot = 44.0
-  /// The diameter of the round corner buttons, Settings and Catch me up.
+  /// The diameter of the Settings button.
   @ScaledMetric(relativeTo: .body) private var cornerButtonSize = 32.0
+  @Environment(\.scenePhase) private var phase
   @Environment(\.isLuminanceReduced) private var isLuminanceReduced
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.accessibilityVoiceOverEnabled) private var isVoiceOverRunning
@@ -31,11 +31,41 @@ struct TalkView: View {
     let status = TalkStatus(conversation.state, isMuted: model.isMuted)
     let look = TalkLook(status: status, isLuminanceReduced: isLuminanceReduced, reduceMotion: reduceMotion)
     VStack(spacing: 4) {
-      title(look)
-      orb(look, level: status.meter == .none || isLuminanceReduced ? 0 : status.level(conversation.levels))
-        .padding(.horizontal, volumeSlot)
-        // Beside the orb, on its centerline, in room kept for it: nothing moves when it appears.
-        .overlay(alignment: .trailing) { volume(look) }
+      VStack(spacing: 0) {
+        title(look)
+        Text(model.assistant?.title ?? "")
+          .font(.caption2)
+          .lineLimit(1, reservesSpace: true)
+          .foregroundStyle(.secondary)
+          .frame(maxWidth: .infinity)
+          .accessibilityIdentifier("assistant-profile")
+      }
+      if look.showsButtons {
+        ScrollView {
+          VStack(spacing: 4) {
+            orb(look, level: 0)
+              .padding(.horizontal, volumeSlot)
+              .containerRelativeFrame(.vertical) { height, _ in max(56, height - 48) }
+            ForEach(model.assistant?.buttons ?? []) { button in
+              Button {
+                model.start(.button(button.id))
+              } label: {
+                Label(button.name, systemImage: "play.fill")
+                  .font(.footnote.weight(.medium))
+                  .lineLimit(1)
+                  .frame(maxWidth: .infinity)
+              }
+              .frame(height: 44)
+              .accessibilityIdentifier("button-\(button.id)")
+            }
+          }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+      } else {
+        orb(look, level: status.meter == .none || isLuminanceReduced ? 0 : status.level(conversation.levels))
+          .padding(.horizontal, volumeSlot)
+          .overlay(alignment: .trailing) { volume(look) }
+      }
       controls(look)
         .frame(height: controlSize + 8)
         .padding(.bottom, 8)
@@ -47,6 +77,9 @@ struct TalkView: View {
     .containerBackground(for: .navigation) { background(look) }
     .animation(isLuminanceReduced || reduceMotion ? nil : .smooth, value: status.tone)
     .navigationBarTitleDisplayMode(.inline)
+    .task(id: phase == .active && !status.isLive ? model.selected?.id : nil) {
+      if phase == .active && !status.isLive { await model.refreshAssistant() }
+    }
     .toolbar {
       ToolbarItem(placement: .topBarLeading) {
         NavigationLink(value: Route.settings) {
@@ -55,19 +88,7 @@ struct TalkView: View {
         .buttonStyle(.plain)
         .accessibilityIdentifier("settings")
       }
-      // watchOS keeps the old button accessible if only the toolbar item's contents disappear.
-      if look.showsCatchUp {
-        ToolbarItem(placement: .topBarTrailing) {
-          Button {
-            model.start(.brief)
-          } label: {
-            cornerLabel("Catch me up", systemImage: "text.bubble")
-          }
-          .buttonStyle(.plain)
-          .accessibilityHint("Starts a conversation that begins with what happened while you were away.")
-          .accessibilityIdentifier("catch-up")
-        }
-      }
+
     }
     .onChange(of: outputVolume.changes) {
       reveal.volumeChanged(at: .now)
@@ -111,8 +132,8 @@ struct TalkView: View {
 
   /// The system's volume control while a conversation is open, when the audio session is active: the crown turns
   /// the conversation's volume. It shows only while the crown turns it (and under VoiceOver); at rest it is
-  /// transparent but still there, so it keeps the crown. Absent while no conversation is open, so the crown does
-  /// nothing.
+  /// transparent but still there, so it keeps the crown. Absent while no conversation is open, so the crown can
+  /// scroll the buttons.
   @ContentBuilder
   private func volume(_ look: TalkLook) -> some View {
     if look.status.isLive {
@@ -150,6 +171,7 @@ struct TalkView: View {
       .buttonStyle(.plain)
       .accessibilityLabel("Talk to \(model.computerName)")
       .accessibilityHint("Starts a conversation.")
+      .disabled(model.assistant == .noAssistant || model.assistant == .unavailable)
       .accessibilityIdentifier("talk")
       .handGestureShortcut(.primaryAction)
     }

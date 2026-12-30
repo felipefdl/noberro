@@ -12,15 +12,10 @@ struct NoberroApp: App {
     IntentHost.commands = model
     #if DEBUG
       // Simulators without the Simulator app cannot confirm a noberro:// link or tap: `-NoberroPairingURI <uri>`
-      // pairs at launch when this iPhone is not paired, and `-NoberroStart talk|brief` then starts a conversation.
+      // pairs at launch when this iPhone is not paired, and `-NoberroStart talk|button:<id>` then starts a conversation.
       let defaults = UserDefaults.standard
       let uri = defaults.string(forKey: "NoberroPairingURI")
-      let start: ConversationStart? =
-        switch defaults.string(forKey: "NoberroStart") {
-        case "talk": .talk
-        case "brief": .brief
-        default: nil
-        }
+      let start = DeepLink.launchStart(defaults)
       if uri != nil || start != nil {
         let model = model
         Task {
@@ -45,7 +40,11 @@ struct NoberroApp: App {
           model.start(.talk)
         }
         .onOpenURL { url in
-          Task { await model.pair(uri: url.absoluteString) }
+          if let start = DeepLink.start(for: url) {
+            model.start(start)
+          } else if url.host() == "pair" {
+            Task { await model.pair(uri: url.absoluteString) }
+          }
         }
     }
   }

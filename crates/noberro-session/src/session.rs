@@ -4,7 +4,7 @@
 //! It moves microphone audio to the provider and assistant audio to the speakers, runs tool calls (answering the
 //! model with a placeholder after 6 s and following up with the late result), and reconnects with backoff. It always
 //! collects updates from connected tools. Decisions, blockers and results of requested work reach the shared
-//! conversation at a pause. Routine reports wait for a question or catch-up. Watch includes all agents.
+//! conversation at a pause. Routine reports wait for a request for updates. Watch includes all agents.
 //! When voice is closed, alerts use the configured delivery mode. With `[audio] keep_ready` audio stays up.
 
 mod actor;
@@ -21,7 +21,7 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::audio::{self, AudioFactory, AudioOpener, Levels};
-use crate::config::Config;
+use crate::config::ResolvedProfile;
 use crate::provider::{BuiltinProviders, ProviderFactory};
 use crate::secrets::Secrets;
 use crate::tools::{DefaultSources, SourceFactory};
@@ -190,14 +190,16 @@ enum Command {
   TalkAbout(AgentNotification),
   Stop,
   Toggle,
-  Brief,
+  Button(String, oneshot::Sender<bool>),
+  Foreground(bool),
   Watch(bool),
   Muted(bool),
   Text(String),
   Chat(String, oneshot::Sender<Result<(), String>>, Option<ChatReply>),
   Context(oneshot::Sender<String>),
   ResetContext,
-  Reload(Box<Config>),
+  Reload(Box<ResolvedProfile>),
+  RefreshTools,
   Shutdown,
 }
 
@@ -215,12 +217,12 @@ impl Session {
   /// Starts the session task with the built-in providers and tool sources; audio opens through `audio` when a
   /// session needs it (at once with `[audio] keep_ready`), and the tools that report updates are watched from the
   /// start. Needs a tokio runtime.
-  pub fn spawn(config: Config, secrets: Arc<dyn Secrets>, audio: AudioFactory) -> Self {
+  pub fn spawn(config: ResolvedProfile, secrets: Arc<dyn Secrets>, audio: AudioFactory) -> Self {
     SessionBuilder::new(config, secrets).audio(audio).spawn()
   }
 
   /// A builder for other providers, tool sources, or no audio.
-  pub fn builder(config: Config, secrets: Arc<dyn Secrets>) -> SessionBuilder {
+  pub fn builder(config: ResolvedProfile, secrets: Arc<dyn Secrets>) -> SessionBuilder {
     SessionBuilder::new(config, secrets)
   }
 
@@ -249,7 +251,7 @@ impl Session {
 
   /// Opens a voice session (from idle or watching). It stays open, however long it is quiet, until the person ends it:
   /// [`Session::stop`], [`Session::toggle`], or a spoken farewell (the model's `end_conversation`). In a session that
-  /// is already open (a brief, Watch's announcement) the person joins in, which makes it theirs the same way.
+  /// is already open (a button, Watch's announcement) the person joins in, which makes it theirs the same way.
   pub async fn talk(&self) {
     self.request(Command::Talk).await;
   }
@@ -269,11 +271,12 @@ impl Session {
     self.request(Command::Toggle).await;
   }
 
-  /// A spoken catch-up. Without an open session it opens one and asks for the catch-up at once; the microphone is
-  /// open throughout, and the conversation then stays open like any other. In an open session it only asks for the
-  /// catch-up.
-  pub async fn brief(&self) {
-    self.request(Command::Brief).await;
+  /// Run a button on the foreground profile, opening voice if necessary. The microphone stays open.
+  /// Returns false if the id is stale, the profile is inactive or the actor has stopped.
+  pub async fn run_button(&self, id: &str) -> bool {
+    let (reply, accepted) = oneshot::channel();
+    self.request(Command::Button(id.to_owned(), reply)).await;
+    accepted.await.unwrap_or(false)
   }
 
   /// Turns notifications for all agents on or off, starting with the next update. With voice open, announcements
@@ -304,19 +307,6 @@ impl Session {
     let (reply, result) = oneshot::channel();
     self.submit_chat(text, Some(reply)).await?;
     result.await.map_err(|_| "Noberro stopped.".to_owned())?
-  }
-
-  /// Share the selected tools with other apps, never with this session's own model.
-  pub fn external_tools(
-    &self,
-    agents: noberro_agents::Agents,
-    tools: noberro_agents::ExternalTools,
-  ) -> noberro_agents::Agents {
-    let session = self.clone();
-    agents.with_conversation(tools, move |text| {
-      let session = session.clone();
-      async move { session.ask(text).await }
-    })
   }
 
   async fn submit_chat(&self, text: String, answer: Option<ChatReply>) -> Result<(), String> {
@@ -351,10 +341,20 @@ impl Session {
     self.request(Command::ResetContext).await;
   }
 
+  /// Pause monitoring and release audio in the background. Accepted chat turns and timers continue.
+  pub async fn set_foreground(&self, foreground: bool) {
+    self.request(Command::Foreground(foreground)).await;
+  }
+
   /// Provider changes reopen the session and audio changes reopen audio. Tools update in place. If the tools
   /// change the Live voice prompt, the connection also resumes with the new prompt at the next quiet pause.
-  pub async fn reload(&self, config: Config) {
+  pub async fn reload(&self, config: ResolvedProfile) {
     self.request(Command::Reload(Box::new(config))).await;
+  }
+
+  /// Re-read connector credentials even when the saved definitions have not changed.
+  pub async fn refresh_tools(&self) {
+    self.request(Command::RefreshTools).await;
   }
 
   /// Ends everything: the session, Watch, audio, and tool connections. Returns once they are closed.
@@ -365,7 +365,9 @@ impl Session {
 
 /// Builds a [`Session`].
 pub struct SessionBuilder {
-  config: Config,
+  config: ResolvedProfile,
+  foreground: bool,
+  writer: Option<crate::writer::WriterRole>,
   secrets: Arc<dyn Secrets>,
   audio: Option<AudioOpener>,
   providers: Arc<dyn ProviderFactory>,
@@ -374,15 +376,29 @@ pub struct SessionBuilder {
 }
 
 impl SessionBuilder {
-  fn new(config: Config, secrets: Arc<dyn Secrets>) -> Self {
+  fn new(config: ResolvedProfile, secrets: Arc<dyn Secrets>) -> Self {
     Self {
       config,
+      foreground: true,
+      writer: None,
       secrets,
       audio: None,
       providers: Arc::new(BuiltinProviders),
       sources: None,
       history: None,
     }
+  }
+
+  /// Start without opening even a keep-ready microphone for a background profile.
+  #[must_use]
+  pub const fn foreground(mut self, foreground: bool) -> Self {
+    self.foreground = foreground;
+    self
+  }
+
+  pub(crate) fn writer(mut self, role: crate::writer::WriterRole) -> Self {
+    self.writer = Some(role);
+    self
   }
 
   /// Restore recent turns at startup and save completed lines to this file. The desktop app owns the file;
@@ -434,8 +450,9 @@ impl SessionBuilder {
     let (events, _) = broadcast::channel(1_024);
     let (phase_tx, phase) = watch::channel(Phase::Idle);
     let (history, chat) = history::History::new(self.history.take());
+    let private = self.writer.is_some();
     let actor = actor::Actor::new(self, events.clone(), phase_tx, history);
-    tokio::spawn(actor.run(receiver));
+    tokio::spawn(crate::logging::session_task(private, actor.run(receiver)));
     Session {
       commands,
       events,

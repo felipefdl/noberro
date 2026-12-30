@@ -1,8 +1,5 @@
 //! Forward admitted Tailcat streams to one local listener, without terminating its TLS.
 
-#[rustversion::not(stable)]
-compile_error!("Build Tailcat with stable Rust (RUSTSEC-2026-0620).");
-
 use std::collections::BTreeSet;
 use std::io::IsTerminal;
 use std::net::{IpAddr, SocketAddr};

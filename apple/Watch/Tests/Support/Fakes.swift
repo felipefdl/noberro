@@ -84,6 +84,11 @@ final class FakePairingClient: PairingClient {
     remove(id)
   }
 
+  var route = AssistantRoute.available(
+    AssistantProfile(id: "coding", name: "Coding"), buttons: [AssistantButton(id: "summary", name: "Summary")])
+
+  func assistant(on id: PairedLink.ID) async throws -> AssistantRoute { route }
+
   // MARK: Speaking speed
 
   /// What `speed(of:)` answers.
@@ -96,9 +101,11 @@ final class FakePairingClient: PairingClient {
     return try speedResult.get()
   }
 
-  func setSpeed(_ speed: Double, for computer: PairedLink.ID) async throws(SpeedError) -> SpeakingSpeed {
+  func setSpeed(_ speed: Double, scope: SpeedScope, for computer: PairedLink.ID) async throws(SpeedError)
+    -> SpeakingSpeed
+  {
     savedSpeeds.append(speed)
-    let saved = SpeakingSpeed(speed: speed, presets: Sample.speed.presets, adjustable: true)
+    let saved = SpeakingSpeed(scope: scope, speed: speed, presets: Sample.speed.presets, adjustable: true)
     speedResult = .success(saved)
     return saved
   }
@@ -214,7 +221,8 @@ enum Sample {
   }
 
   /// Studio's speed: 1x, with the Mac app's presets.
-  static let speed = SpeakingSpeed(speed: 1, presets: [0.75, 1, 1.25, 1.5], adjustable: true)
+  static let speed = SpeakingSpeed(
+    scope: SpeedScope(profile: "coding", provider: "xai"), speed: 1, presets: [0.75, 1, 1.25, 1.5], adjustable: true)
 
   /// Preferences of their own for one test, so the boost a test sets reaches neither the app nor another test.
   static func preferences() -> UserDefaults {

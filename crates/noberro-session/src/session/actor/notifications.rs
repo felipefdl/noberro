@@ -54,7 +54,9 @@ impl Held {
 
 impl Actor {
   pub(super) fn review_for_notification(&self) -> bool {
-    self.watch && !self.phase().is_active() && self.config.app.agent_delivery != AgentDelivery::Speech
+    self.watch
+      && !self.phase().is_active()
+      && (self.presence == super::Presence::Background || self.config.profile.herdr.delivery != AgentDelivery::Speech)
   }
 
   pub(super) fn timer_report(&mut self, agent: Mention, text: String) {
@@ -82,7 +84,11 @@ impl Actor {
     if !self.has_announced() || self.chat.is_some() || self.phase().is_active() {
       return;
     }
-    let mode = self.config.app.agent_delivery;
+    let mode = if self.presence == super::Presence::Foreground {
+      self.config.profile.herdr.delivery
+    } else {
+      AgentDelivery::Notifications
+    };
     if mode != AgentDelivery::Notifications && self.pending.iter().any(Held::alerts) && self.api_key().is_some() {
       // Keep a batch together while the local reads of current work finish.
       if self
@@ -125,7 +131,11 @@ impl Actor {
       }
       if held.alerts() && mode != AgentDelivery::Speech {
         let id = self.line(Role::Assistant, text.clone(), true);
-        self.emit(SessionEvent::AgentNotification(held.notification(id, text)));
+        let mut notification = held.notification(id, text);
+        if self.presence == super::Presence::Background {
+          notification.title = format!("{}: {}", self.config.profile.name, notification.title);
+        }
+        self.emit(SessionEvent::AgentNotification(notification));
       } else {
         self.line(Role::Assistant, text, true);
       }

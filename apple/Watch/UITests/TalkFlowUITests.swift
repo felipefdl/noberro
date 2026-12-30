@@ -3,7 +3,7 @@ import XCTest
 /// The paired talk flow against `noberro-remote`'s loopback listener. Skipped unless `NOBERRO_LOOPBACK_URI` holds a
 /// fresh offer (pass it as `TEST_RUNNER_NOBERRO_LOOPBACK_URI` to `xcodebuild test`). The watch simulator has no
 /// microphone input, so the talk flow launches with `-NoberroPlaybackOnly YES`: a talk start stays listening and a
-/// catch-up start goes through thinking and speaking. `testReportsAMissingMicrophoneAndRetries` launches without it,
+/// button start goes through thinking and speaking. `testReportsAMissingMicrophoneAndRetries` launches without it,
 /// needs `NOBERRO_NO_MICROPHONE=1` too, and runs alone because it spends the offer.
 final class TalkFlowUITests: XCTestCase {
   private var offerURI = ""
@@ -16,7 +16,7 @@ final class TalkFlowUITests: XCTestCase {
   }
 
   @MainActor
-  func testPairsTalksMutesEndsAndCatchesUp() throws {
+  func testPairsTalksMutesEndsAndRunsAButton() throws {
     let app = XCUIApplication()
     app.launchArguments = [
       "-NoberroForget", "YES", "-NoberroPairingURI", offerURI, "-NoberroPlaybackOnly", "YES",
@@ -28,18 +28,17 @@ final class TalkFlowUITests: XCTestCase {
     // The volume control is there only while a conversation is open.
     let volume = app.descendants(matching: .any)["volume"]
     XCTAssertFalse(volume.exists, "no volume control while idle")
-    // Catch me up shows while ready, in the top corner across from where End will be.
-    let catchUp = app.buttons["catch-up"].firstMatch
-    XCTAssertTrue(catchUp.exists && catchUp.isHittable, "Catch me up shows while ready")
-    XCTAssertEqual(catchUp.label, "Catch me up")
-    let catchUpFrame = catchUp.frame
+    let summary = app.buttons["button-summary"].firstMatch
+    XCTAssertTrue(summary.waitForExistence(timeout: 10))
+    XCTAssertEqual(summary.label, "Summary")
+    let summaryFrame = summary.frame
     attachScreenshot(named: "ready")
     talk.tap()
 
     let status = app.staticTexts["status"]
     XCTAssertTrue(waitForLabel(of: status, toStartWith: "Listening", timeout: 15))
     attachScreenshot(named: "listening")
-    XCTAssertFalse(catchUp.exists && catchUp.isHittable, "Catch me up is gone while a conversation is open")
+    XCTAssertFalse(summary.exists && summary.isHittable, "Summary is gone while a conversation is open")
     // At rest the volume control is invisible but in place, so the crown still reaches it.
     XCTAssertTrue(volume.waitForExistence(timeout: 5), "the volume control is in place while listening")
     XCTAssertEqual(volume.label, "Volume")
@@ -56,8 +55,7 @@ final class TalkFlowUITests: XCTestCase {
       XCTAssertGreaterThanOrEqual(control.width, 44)
       XCTAssertFalse(control.intersects(volume.frame), "the volume control overlaps a control")
     }
-    // A second tap after Catch me up never lands on End.
-    XCTAssertFalse(catchUpFrame.intersects(endFrame), "Catch me up sits where End does")
+    XCTAssertFalse(summaryFrame.intersects(endFrame), "The button must not sit over End")
 
     // Muting stops the input meter, not the conversation. Unmuting restores Listening.
     XCTAssertEqual(mute.value as? String, "0")
@@ -74,12 +72,12 @@ final class TalkFlowUITests: XCTestCase {
     end.tap()
     XCTAssertTrue(talk.waitForExistence(timeout: 10), "the conversation did not end")
     XCTAssertTrue(volume.waitForNonExistence(timeout: 5), "the volume control goes with the conversation")
-    XCTAssertEqual(catchUp.frame, catchUpFrame, "Catch me up comes back in its place")
+    XCTAssertEqual(summary.frame, summaryFrame, "Summary comes back in its place")
     attachScreenshot(named: "ready after end")
 
-    // A catch-up start speaks at once, then listens. The loopback speaks for one second, so sample the status
+    // A button start speaks at once, then listens. The loopback speaks for one second, so sample the status
     // quickly rather than waiting for one label.
-    catchUp.tap()
+    summary.tap()
     let seen = phases(of: status, until: "Listening", timeout: 20)
     XCTAssertTrue(seen.contains("Speaking"), "phases seen: \(seen)")
     app.buttons["end"].tap()
@@ -154,7 +152,9 @@ final class TalkFlowUITests: XCTestCase {
     XCTAssertFalse(failure.exists, "no failure before talking")
 
     // Both entry points need to listen after starting, even when the computer would speak first.
-    for (attempt, button) in [("first", talk), ("retry", talk), ("catch-up", app.buttons["catch-up"].firstMatch)] {
+    for (attempt, button) in [
+      ("first", talk), ("retry", talk), ("button-summary", app.buttons["button-summary"].firstMatch),
+    ] {
       button.tap()
       let seen = phases(of: status, until: String(ready.prefix { $0 != " " }), timeout: 20)
       XCTAssertTrue(seen.contains("Connecting"), "\(attempt): voice did not start, phases seen: \(seen)")

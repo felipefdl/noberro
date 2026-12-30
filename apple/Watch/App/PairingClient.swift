@@ -6,6 +6,7 @@ import WatchKit
 /// be tested without a phone, a computer, or a keychain.
 @MainActor
 protocol PairingClient: SpeedClient {
+  func assistant(on id: PairedLink.ID) async throws -> AssistantRoute
   /// The paired computers and the selection.
   func computers() throws -> ComputerList
   /// Makes a paired computer the selected one.
@@ -66,12 +67,18 @@ struct LivePairingClient: PairingClient {
     try keychain.forget(id)
   }
 
+  func assistant(on id: PairedLink.ID) async throws -> AssistantRoute {
+    try await service.assistant(on: id)
+  }
+
   func speed(of computer: PairedLink.ID) async throws(SpeedError) -> SpeakingSpeed {
     try await speeds.speed(of: computer)
   }
 
-  func setSpeed(_ speed: Double, for computer: PairedLink.ID) async throws(SpeedError) -> SpeakingSpeed {
-    try await speeds.setSpeed(speed, for: computer)
+  func setSpeed(_ speed: Double, scope: SpeedScope, for computer: PairedLink.ID) async throws(SpeedError)
+    -> SpeakingSpeed
+  {
+    try await speeds.setSpeed(speed, scope: scope, for: computer)
   }
 
   var isPhoneAppInstalled: Bool {

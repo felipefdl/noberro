@@ -4,7 +4,8 @@ import Observation
 @MainActor
 public protocol SpeedClient {
   func speed(of computer: PairedLink.ID) async throws(SpeedError) -> SpeakingSpeed
-  func setSpeed(_ speed: Double, for computer: PairedLink.ID) async throws(SpeedError) -> SpeakingSpeed
+  func setSpeed(_ speed: Double, scope: SpeedScope, for computer: PairedLink.ID) async throws(SpeedError)
+    -> SpeakingSpeed
 }
 
 extension SpeedService: SpeedClient {}
@@ -30,12 +31,17 @@ public final class SpeedSetting {
     case unreachable
     case noLocalNetwork
     case olderComputer
+    case noAssistant
+    case unavailable
     case notAdjustable
     case failed
 
     public init(_ error: SpeedError) {
       self =
         switch error {
+        case .staleRoute: .failed
+        case .noAssistant: .noAssistant
+        case .unavailable: .unavailable
         case .olderComputer: .olderComputer
         case .notAdjustable: .notAdjustable
         case .failed(.unreachable), .failed(.untrustedComputer): .unreachable
@@ -72,6 +78,8 @@ public final class SpeedSetting {
       switch reason {
       case .unreachable: "Can't reach the computer"
       case .noLocalNetwork: "No local network access"
+      case .noAssistant: "No assistant"
+      case .unavailable: "Assistant unavailable"
       case .olderComputer: "Update Noberro on the computer"
       case .notAdjustable: "Its voice has one speed"
       case .failed: "Not available right now"
@@ -91,6 +99,7 @@ public final class SpeedSetting {
   @ObservationIgnored private let client: any SpeedClient
   /// The computer shown; answers for another are dropped.
   @ObservationIgnored private var computer: PairedLink?
+  @ObservationIgnored private var revision = 0
 
   public init(client: any SpeedClient) {
     self.client = client
@@ -117,6 +126,8 @@ public final class SpeedSetting {
 
   /// Reads `computer`'s speed: when Settings opens, and again when the selected computer changes.
   public func load(_ computer: PairedLink?) async {
+    revision += 1
+    let request = revision
     self.computer = computer
     state = .loading
     saveFailure = nil
@@ -127,7 +138,7 @@ public final class SpeedSetting {
     } catch {
       read = .unavailable(Unavailable(error))
     }
-    guard !Task.isCancelled, self.computer == computer else { return }
+    guard !Task.isCancelled, request == revision else { return }
     state = read
   }
 
@@ -135,18 +146,26 @@ public final class SpeedSetting {
   /// speed shown stays as the computer has it.
   @discardableResult
   public func save(_ value: Double) async -> Bool {
-    guard let computer, saving == nil else { return false }
+    guard let computer, let current, current.adjustable, saving == nil else { return false }
+    let request = revision
     saving = value
     saveFailure = nil
     defer { saving = nil }
     do throws(SpeedError) {
-      let saved = try await client.setSpeed(value, for: computer.id)
-      if self.computer?.id == computer.id { state = .loaded(saved) }
+      let saved = try await client.setSpeed(value, scope: current.scope, for: computer.id)
+      guard request == revision else { return false }
+      state = .loaded(saved)
       return true
     } catch {
-      guard self.computer?.id == computer.id else { return false }
+      guard request == revision else { return false }
+      if error == .staleRoute {
+        await load(computer)
+        guard revision == request + 1, !Task.isCancelled else { return false }
+      }
       saveFailure = Self.saveFailure(error, computer: computer.computerName)
-      if case .notAdjustable = error { state = .unavailable(.notAdjustable) }
+      if error == .notAdjustable || error == .noAssistant || error == .unavailable {
+        state = .unavailable(Unavailable(error))
+      }
       return false
     }
   }
@@ -154,6 +173,7 @@ public final class SpeedSetting {
   /// Why a save failed, naming the computer.
   public static func saveFailure(_ error: SpeedError, computer: String) -> String {
     switch error {
+    case .staleRoute, .noAssistant, .unavailable: error.localizedDescription
     case .olderComputer: "Noberro on \(computer) is older. Update it to change the speed here."
     case .notAdjustable: "\(computer)'s voice can't change its speed."
     case .failed(.unreachable), .failed(.untrustedComputer): "Can't reach \(computer). The speed didn't change."

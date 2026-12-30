@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use noberro_session::MemorySecrets;
-use noberro_session::config::{Config, HerdrAppSettings};
+use noberro_session::config::{Config, HerdrAppSettings, ResolvedProfile};
 use noberro_session::provider::BuiltinProviders;
 use noberro_session::tools::{DefaultSources, Registry, SourceFactory};
 
@@ -69,16 +69,18 @@ esac
     }
   }
 
-  fn config(&self) -> Config {
-    let mut config = Config::default();
+  fn config(&self) -> ResolvedProfile {
+    let mut config = Config::default().resolve(&"coding".into()).unwrap();
     let hc = self.dir.path().join("hc");
-    config.agents.hc = if hc.exists() {
+    config.profile.herdr.hc = if hc.exists() {
       hc.display().to_string()
     } else {
       FAKE.to_owned()
     };
-    config.screen.enabled = false;
-    config.herdr_app = self.settings();
+    config.profile.screen = false;
+    let settings = self.settings();
+    config.profile.herdr.program = settings.program;
+    config.profile.herdr.home = settings.home;
     config
   }
 
@@ -156,7 +158,7 @@ async fn changing_project_folders_redirects_new_starts_in_the_open_session() {
     let root = window.dir.path().join(parent);
     let project = root.join("seabird");
     std::fs::create_dir_all(project.join(".git")).unwrap();
-    config.agents.project_folders = vec![root.display().to_string()];
+    config.profile.herdr.project_folders = vec![root.display().to_string()];
     registry.sync(factory.build(&config, &secrets)).await;
     let result = registry.call("start_agent", request).await;
     assert!(!result.is_error, "{}", result.text);
@@ -165,7 +167,7 @@ async fn changing_project_folders_redirects_new_starts_in_the_open_session() {
     let args: serde_json::Value = serde_json::from_str(args).unwrap();
     assert_eq!(args["folder"], project.to_str().unwrap());
   }
-  config.agents.project_folders.clear();
+  config.profile.herdr.project_folders.clear();
   registry.sync(factory.build(&config, &secrets)).await;
   let result = registry.call("start_agent", request).await;
   registry.close_all().await;

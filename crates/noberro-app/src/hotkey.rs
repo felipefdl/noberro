@@ -4,26 +4,31 @@ use std::collections::HashMap;
 
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use noberro_session::Config;
+use noberro_session::{Config, ShortcutTarget, WriterMode};
 
-/// Why a shortcut is not active.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HotkeyError {
-  /// The text does not name a key combination.
   #[error("The shortcut {0} is not a key combination. Use a form like Ctrl+Alt+Space in Settings.")]
   Invalid(String),
-  /// The system refused it, usually because another app holds it.
-  #[error("The shortcut {0} is taken by another app. Choose another one in Settings.")]
+  #[error("The shortcut {0} is taken by another app. Choose another one.")]
   Taken(String),
-  /// Another of the app's shortcuts already uses it; the text names that one.
-  #[error("The shortcut {0} is already the {1} shortcut. Choose another one in Settings.")]
-  InUse(String, &'static str),
-  /// Global shortcuts are unavailable.
+  #[error("The shortcut {0} is already the {1} shortcut. Choose another one.")]
+  InUse(String, String),
   #[error("Global shortcuts are unavailable: {0}")]
   Unavailable(String),
 }
 
-/// The shortcut in `spec`, or `None` for a blank one (no shortcut).
+impl HotkeyError {
+  pub fn notice(&self) -> String {
+    let mut text = self.to_string();
+    if matches!(self, Self::InUse(..) | Self::Taken(_)) {
+      text.pop();
+      text.push_str(" in Settings.");
+    }
+    text
+  }
+}
+
 pub fn parse(spec: &str) -> Result<Option<HotKey>, HotkeyError> {
   let spec = spec.trim();
   if spec.is_empty() {
@@ -35,176 +40,358 @@ pub fn parse(spec: &str) -> Result<Option<HotKey>, HotkeyError> {
     .map_err(|_| HotkeyError::Invalid(spec.to_owned()))
 }
 
-/// Which global shortcut.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Shortcut {
-  /// Starts or stops a session.
-  Talk,
-  /// Asks for a spoken catch-up.
-  Brief,
-  /// Turns Watch on and off.
-  Watch,
-  /// Opens Chat and focuses the message field.
-  Chat,
-  /// Switches between the floating panel and the orb.
-  Orb,
-  /// Mutes or unmutes the microphone.
-  Mute,
-  /// Starts the conversation's context over, once confirmed.
-  NewConversation,
-  /// Opens the Context window.
-  ShowContext,
-  /// Opens Settings.
-  Settings,
-}
-
-impl Shortcut {
-  /// Every shortcut, in registration order.
-  pub const ALL: [Self; 9] = [
-    Self::Talk,
-    Self::Brief,
-    Self::Watch,
-    Self::Chat,
-    Self::Orb,
-    Self::Mute,
-    Self::NewConversation,
-    Self::ShowContext,
-    Self::Settings,
-  ];
-
-  /// The action's name in Settings.
-  pub const fn name(self) -> &'static str {
-    match self {
-      Self::Talk => "Talk",
-      Self::Brief => "Brief me",
-      Self::Watch => "Agent notifications",
-      Self::Chat => "Chat",
-      Self::Orb => "Toggle orb",
-      Self::Mute => "Mute microphone",
-      Self::NewConversation => "New conversation",
-      Self::ShowContext => "Show context",
-      Self::Settings => "Settings",
+pub fn name(config: &Config, target: &ShortcutTarget) -> String {
+  match target {
+    ShortcutTarget::Talk => "Talk",
+    ShortcutTarget::Chat => "Chat",
+    ShortcutTarget::NextProfile => "Next profile",
+    ShortcutTarget::Button { profile, id } => config
+      .profile(profile)
+      .and_then(|profile| profile.buttons.iter().find(|button| &button.id == id))
+      .map_or("Button", |button| &button.name),
+    ShortcutTarget::Watch(_) => "Watch agents",
+    ShortcutTarget::Orb => "Toggle orb",
+    ShortcutTarget::Mute => "Mute microphone",
+    ShortcutTarget::NewConversation => "New conversation",
+    ShortcutTarget::Context => "Show context",
+    ShortcutTarget::Settings => "Settings",
+    ShortcutTarget::Profile(id) => config.profile(id).map_or("Profile", |p| &p.name),
+    ShortcutTarget::Writer { id, mode } => {
+      let writer = config.writer(id).map_or("Writer", |w| w.name.as_str());
+      let mode = match mode {
+        WriterMode::OneShot => "One shot",
+        WriterMode::Discuss => "Discuss",
+      };
+      return format!("{writer} ({mode})");
     }
   }
+  .to_owned()
+}
 
-  /// Its keys in `config`; blank means none.
-  pub fn spec(self, config: &Config) -> &str {
-    match self {
-      Self::Talk => &config.hotkey,
-      Self::Brief => &config.app.brief_hotkey,
-      Self::Watch => &config.app.watch_hotkey,
-      Self::Chat => &config.app.chat_hotkey,
-      Self::Orb => &config.app.orb_hotkey,
-      Self::Mute => &config.app.mute_hotkey,
-      Self::NewConversation => &config.app.new_conversation_hotkey,
-      Self::ShowContext => &config.app.context_hotkey,
-      Self::Settings => &config.app.settings_hotkey,
+pub fn validate(config: &Config, target: &ShortcutTarget, spec: &str) -> Result<(), HotkeyError> {
+  if let Some(key) = parse(spec)?
+    && let Some((other, _)) = config.shortcuts().find(|(other, keys)| {
+      other != target
+        && !matches!((target.scoped_profile(), other.scoped_profile()), (Some(a), Some(b)) if a != b)
+        && parse(keys).ok().flatten() == Some(key)
+    })
+  {
+    return Err(HotkeyError::InUse(spec.trim().to_owned(), name(config, &other)));
+  }
+  Ok(())
+}
+
+fn enabled(config: &Config, target: &ShortcutTarget) -> bool {
+  let Some(active) = config.active() else {
+    return matches!(
+      target,
+      ShortcutTarget::Writer { .. } | ShortcutTarget::Mute | ShortcutTarget::Settings
+    );
+  };
+  target.scoped_profile().is_none_or(|id| id == &active.id)
+    && (!matches!(target, ShortcutTarget::Watch(_)) || active.herdr.enabled)
+}
+
+/// Keep all previously registered keys until both the OS and the file accept the edit.
+pub fn save_edit(
+  hotkeys: Option<&mut Hotkeys>,
+  old: &Config,
+  new: &Config,
+  save: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+  save_with(hotkeys, old, new, save)
+}
+
+trait Registration {
+  fn reserve(&self, key: HotKey, spec: &str) -> Result<bool, String>;
+  fn accept(&mut self, added: Vec<(HotKey, ShortcutTarget)>);
+  fn release(&self, key: HotKey);
+}
+
+impl Registration for Hotkeys {
+  fn reserve(&self, key: HotKey, spec: &str) -> Result<bool, String> {
+    if self.held.contains_key(&key) {
+      return Ok(false);
     }
+    self
+      .manager
+      .register(key)
+      .map_err(|_| HotkeyError::Taken(spec.to_owned()).to_string())?;
+    Ok(true)
   }
 
-  /// Sets its keys in `config`.
-  pub fn set_spec(self, config: &mut Config, spec: String) {
-    let slot = match self {
-      Self::Talk => &mut config.hotkey,
-      Self::Brief => &mut config.app.brief_hotkey,
-      Self::Watch => &mut config.app.watch_hotkey,
-      Self::Chat => &mut config.app.chat_hotkey,
-      Self::Orb => &mut config.app.orb_hotkey,
-      Self::Mute => &mut config.app.mute_hotkey,
-      Self::NewConversation => &mut config.app.new_conversation_hotkey,
-      Self::ShowContext => &mut config.app.context_hotkey,
-      Self::Settings => &mut config.app.settings_hotkey,
-    };
-    *slot = spec;
+  fn accept(&mut self, added: Vec<(HotKey, ShortcutTarget)>) {
+    self.held.extend(added);
+  }
+
+  fn release(&self, key: HotKey) {
+    if let Err(error) = self.manager.unregister(key) {
+      tracing::warn!(%error, "could not release the old shortcut");
+    }
   }
 }
 
-/// The registered shortcuts. Lives on the main thread.
+fn save_with(
+  hotkeys: Option<&mut impl Registration>,
+  old: &Config,
+  new: &Config,
+  save: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+  if old.shortcuts().eq(new.shortcuts()) {
+    return save();
+  }
+  let mut added = Vec::new();
+  let result = (|| {
+    for (target, spec) in new.shortcuts() {
+      if spec.trim().is_empty() || old.shortcuts().any(|(other, value)| other == target && value == spec) {
+        continue;
+      }
+      validate(new, &target, spec).map_err(|error| error.to_string())?;
+      let Some(keys) = hotkeys.as_deref() else {
+        return Err("Global shortcuts are unavailable.".to_owned());
+      };
+      if let Some(key) = parse(spec).map_err(|error| error.to_string())?
+        && keys.reserve(key, spec)?
+      {
+        if enabled(new, &target) {
+          added.push((key, target));
+        } else {
+          // Probe the OS before saving, but don't intercept keys for another profile.
+          keys.release(key);
+        }
+      }
+    }
+    save()
+  })();
+  if let Some(keys) = hotkeys {
+    if result.is_ok() {
+      keys.accept(added);
+    } else {
+      for (key, _) in added {
+        keys.release(key);
+      }
+    }
+  }
+  result
+}
+
 pub struct Hotkeys {
   manager: GlobalHotKeyManager,
-  /// The keys registered for each shortcut that has some.
-  held: HashMap<Shortcut, HotKey>,
+  held: HashMap<HotKey, ShortcutTarget>,
 }
 
 impl Hotkeys {
-  /// Connects to the system's shortcut service.
   pub fn new() -> Result<Self, HotkeyError> {
-    let manager = GlobalHotKeyManager::new().map_err(|error| HotkeyError::Unavailable(error.to_string()))?;
     Ok(Self {
-      manager,
+      manager: GlobalHotKeyManager::new().map_err(|error| HotkeyError::Unavailable(error.to_string()))?,
       held: HashMap::new(),
     })
   }
 
-  /// Replaces the `which` shortcut with `spec`. On failure no shortcut stays registered for it, so the old one does
-  /// not linger under a setting that names another.
-  pub fn set(&mut self, which: Shortcut, spec: &str) -> Result<(), HotkeyError> {
-    if let Some(old) = self.held.remove(&which)
-      && let Err(error) = self.manager.unregister(old)
-    {
-      tracing::warn!(%error, "could not release the old shortcut");
+  pub fn clear(&mut self) {
+    for key in self.held.keys() {
+      self.release(*key);
     }
-    let Some(hotkey) = parse(spec)? else {
-      return Ok(());
-    };
-    if let Some((other, _)) = self.held.iter().find(|(_, held)| **held == hotkey) {
-      return Err(HotkeyError::InUse(spec.trim().to_owned(), other.name()));
-    }
-    self.manager.register(hotkey).map_err(|error| {
-      tracing::warn!(%error, spec, "could not register the shortcut");
-      HotkeyError::Taken(spec.trim().to_owned())
-    })?;
-    tracing::info!(spec, ?which, "shortcut registered");
-    self.held.insert(which, hotkey);
-    Ok(())
+    self.held.clear();
   }
 
-  /// The shortcut `event` presses, if it is a press of one.
-  pub fn pressed(&self, event: GlobalHotKeyEvent) -> Option<Shortcut> {
+  pub fn sync(&mut self, config: &Config, errors: &mut HashMap<ShortcutTarget, HotkeyError>) {
+    let previous = std::mem::take(&mut self.held);
+    self.held = Self::sync_with(self, previous, config, errors);
+  }
+
+  fn sync_with(
+    keyboard: &impl Registration,
+    mut previous: HashMap<HotKey, ShortcutTarget>,
+    config: &Config,
+    errors: &mut HashMap<ShortcutTarget, HotkeyError>,
+  ) -> HashMap<HotKey, ShortcutTarget> {
+    let mut held = HashMap::new();
+    for (target, spec) in config.shortcuts() {
+      if !enabled(config, &target) {
+        continue;
+      }
+      let key = match parse(spec) {
+        Ok(Some(key)) => key,
+        Ok(None) => continue,
+        Err(error) => {
+          errors.insert(target, error);
+          continue;
+        }
+      };
+      if let Some(other) = held.get(&key) {
+        errors.insert(target, HotkeyError::InUse(spec.to_owned(), name(config, other)));
+      } else if previous.remove(&key).is_some() || keyboard.reserve(key, spec).is_ok() {
+        held.insert(key, target);
+      } else {
+        errors.insert(target, HotkeyError::Taken(spec.to_owned()));
+      }
+    }
+    for key in previous.into_keys() {
+      keyboard.release(key);
+    }
+    held
+  }
+
+  pub fn pressed(&self, event: GlobalHotKeyEvent) -> Option<ShortcutTarget> {
     if event.state() != HotKeyState::Pressed {
       return None;
     }
     self
       .held
       .iter()
-      .find(|(_, hotkey)| hotkey.id() == event.id())
-      .map(|(which, _)| *which)
+      .find(|(key, _)| key.id() == event.id())
+      .map(|(_, target)| target.clone())
   }
 }
 
 #[cfg(test)]
-mod tests {
-  use global_hotkey::hotkey::{Code, Modifiers};
-
+pub mod tests {
   use super::*;
 
-  #[test]
-  fn each_shortcut_keeps_its_own_keys() {
-    let mut config = Config::default();
-    for which in Shortcut::ALL {
-      which.set_spec(&mut config, which.name().to_owned());
+  #[derive(Default)]
+  struct Keyboard {
+    held: std::cell::RefCell<std::collections::HashSet<HotKey>>,
+  }
+
+  impl Registration for Keyboard {
+    fn reserve(&self, key: HotKey, _: &str) -> Result<bool, String> {
+      if self.held.borrow_mut().insert(key) {
+        Ok(true)
+      } else {
+        Err("Taken".into())
+      }
     }
-    for which in Shortcut::ALL {
-      assert_eq!(which.spec(&config), which.name());
+    fn release(&self, key: HotKey) {
+      self.held.borrow_mut().remove(&key);
     }
+    fn accept(&mut self, _: Vec<(HotKey, ShortcutTarget)>) {}
+  }
+
+  pub fn save_candidate(old: &Config, candidate: &Config, taken: Option<&str>) -> Result<(), String> {
+    let mut keyboard = Keyboard::default();
+    if let Some(spec) = taken {
+      keyboard.reserve(parse(spec).unwrap().unwrap(), spec).unwrap();
+    }
+    save_with(Some(&mut keyboard), old, candidate, || Ok(()))
   }
 
   #[test]
-  fn the_default_and_other_spellings_parse() {
-    let hotkey = parse("Ctrl+Alt+Space").unwrap().unwrap();
+  fn os_refusal_and_disk_failure_leave_the_previous_key_registered() {
+    let old = Config::default();
+    let mut new = old.clone();
+    new.set_shortcut(&ShortcutTarget::Talk, "Ctrl+Alt+Y".into()).unwrap();
+    let previous = parse(&old.hotkey).unwrap().unwrap();
+    let candidate = parse(&new.hotkey).unwrap().unwrap();
+    let mut keyboard = Keyboard::default();
+    keyboard.held.get_mut().extend([previous, candidate]);
     assert_eq!(
-      hotkey,
-      HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space)
+      save_with(Some(&mut keyboard), &old, &new, || panic!("saved a refused binding")),
+      Err("Taken".into())
     );
-    assert_eq!(parse(" cmd+shift+KeyK ").unwrap().unwrap().key, Code::KeyK);
-    assert_eq!(parse("Option+F5").unwrap().unwrap().mods, Modifiers::ALT);
+    keyboard.release(candidate);
+    assert!(save_with(Some(&mut keyboard), &old, &new, || Err("Disk full".into())).is_err());
+    assert!(keyboard.held.get_mut().contains(&previous));
+    assert!(!keyboard.held.get_mut().contains(&candidate));
+    save_with(Some(&mut keyboard), &old, &new, || Ok(())).unwrap();
+    assert!(keyboard.held.get_mut().contains(&candidate));
   }
 
   #[test]
-  fn blank_means_no_shortcut_and_nonsense_is_named_in_the_error() {
-    assert_eq!(parse("  "), Ok(None));
-    let error = parse("Ctrl+Banana").unwrap_err();
-    assert_eq!(error, HotkeyError::Invalid("Ctrl+Banana".to_owned()));
-    assert!(error.to_string().contains("Ctrl+Banana"));
+  fn targets_share_one_namespace_including_both_writer_modes() {
+    let mut config = Config::default();
+    let id = config.writers.first().unwrap().id.clone();
+    let shot = ShortcutTarget::Writer {
+      id: id.clone(),
+      mode: WriterMode::OneShot,
+    };
+    let discuss = ShortcutTarget::Writer {
+      id,
+      mode: WriterMode::Discuss,
+    };
+    config.set_shortcut(&shot, "Ctrl+Alt+Y".into()).unwrap();
+    for other in [
+      ShortcutTarget::Talk,
+      ShortcutTarget::Profile(config.profiles.first().unwrap().id.clone()),
+      discuss,
+    ] {
+      assert!(
+        matches!(validate(&config, &other, "Control+Alt+Y"), Err(HotkeyError::InUse(_, label)) if label.contains("One shot"))
+      );
+    }
+    assert_eq!(validate(&config, &shot, "Ctrl+Alt+Y"), Ok(()));
+  }
+
+  #[test]
+  fn scoped_bindings_move_with_the_active_profile_and_herdr() {
+    let mut config = Config::default();
+    let coding = config.active().unwrap().id.clone();
+    let home = config.add_profile(noberro_session::Preset::Home).unwrap();
+    let id = config.add_button(&home, "Studio", "Check the lights.").unwrap();
+    let studio = ShortcutTarget::Button {
+      profile: home.clone(),
+      id,
+    };
+    let watch = ShortcutTarget::Watch(coding.clone());
+    let shared = "Ctrl+Alt+Y";
+    let key = parse(shared).unwrap().unwrap();
+    config.set_shortcut(&watch, shared.into()).unwrap();
+    assert_eq!(validate(&config, &studio, "Control+Alt+Y"), Ok(()));
+    config.set_shortcut(&studio, shared.into()).unwrap();
+    let other = ShortcutTarget::Watch(home.clone());
+    assert!(matches!(validate(&config, &other, shared), Err(HotkeyError::InUse(..))));
+    let keyboard = Keyboard::default();
+    let mut errors = HashMap::new();
+    let held = Hotkeys::sync_with(&keyboard, HashMap::new(), &config, &mut errors);
+    assert_eq!(held.get(&key), Some(&watch));
+    config.activate(&home).unwrap();
+    let held = Hotkeys::sync_with(&keyboard, held, &config, &mut errors);
+    assert_eq!(held.get(&key), Some(&studio));
+    config.profile_mut(&coding).unwrap().herdr.enabled = false;
+    config.activate(&coding).unwrap();
+    let held = Hotkeys::sync_with(&keyboard, held, &config, &mut errors);
+    assert!(!held.contains_key(&key));
+    assert!(!keyboard.held.borrow().contains(&key));
+    assert!(errors.is_empty());
+  }
+
+  #[test]
+  fn even_inactive_buttons_cannot_shadow_a_global_profile_or_writer_key() {
+    let mut config = Config::default();
+    let home = config.add_profile(noberro_session::Preset::Home).unwrap();
+    let id = config.add_button(&home, "Lights", "Check the lights.").unwrap();
+    let button = ShortcutTarget::Button { profile: home, id };
+    for target in [
+      ShortcutTarget::Talk,
+      ShortcutTarget::Profile(config.active().unwrap().id.clone()),
+      ShortcutTarget::Writer {
+        id: config.writers.first().unwrap().id.clone(),
+        mode: WriterMode::Discuss,
+      },
+    ] {
+      config.set_shortcut(&target, "Ctrl+Alt+Y".into()).unwrap();
+      assert!(matches!(
+        validate(&config, &button, "Control+Alt+Y"),
+        Err(HotkeyError::InUse(..))
+      ));
+      config.set_shortcut(&target, String::new()).unwrap();
+    }
+    assert!(
+      ShortcutTarget::FIXED
+        .iter()
+        .all(|target| target.scoped_profile().is_none())
+    );
+  }
+
+  #[test]
+  fn a_refused_or_conflicting_binding_never_reaches_disk() {
+    let old = Config::default();
+    let mut new = old.clone();
+    for spec in [old.hotkey.as_str(), "Ctrl+Alt+Y", "Ctrl+Banana"] {
+      new.set_shortcut(&ShortcutTarget::Settings, spec.to_owned()).unwrap();
+      assert!(save_edit(None, &old, &new, || panic!("saved rejected binding")).is_err());
+    }
+    new.set_shortcut(&ShortcutTarget::Settings, String::new()).unwrap();
+    assert_eq!(save_edit(None, &old, &new, || Ok(())), Ok(()));
   }
 }

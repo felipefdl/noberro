@@ -37,7 +37,8 @@ struct TailcatLoopbackTests {
     try await phone.setConnectionMode(.direct, for: link.id)
     await #expect(throws: SpeedError.self) { _ = try await speed.speed(of: link.id) }
     try store.replaceHosts(original.hosts, for: link.id)
-    #expect(try await speed.setSpeed(1.25, for: link.id).speed == 1.25)
+    let direct = try await speed.speed(of: link.id)
+    #expect(try await speed.setSpeed(1.25, scope: direct.scope, for: link.id).speed == 1.25)
     try await phone.setConnectionMode(.tailcat, for: link.id)
     #expect(try await speed.speed(of: link.id).speed == 1.25)
     try await phone.setConnectionMode(.automatic, for: link.id)
@@ -132,7 +133,8 @@ struct TailcatLoopbackTests {
     voice.start(with: link)
     defer { voice.end() }
     try await eventually("voice alongside chat") { voice.state == .active(.listening) }
-    let saved = try await speed.setSpeed(1.25, for: link.id)
+    let current = try await speed.speed(of: link.id)
+    let saved = try await speed.setSpeed(1.25, scope: current.scope, for: link.id)
     #expect(voice.activeRoute == .tailcat)
     #expect(saved.speed == 1.25)
     await audio.speak(seconds: 1)

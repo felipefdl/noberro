@@ -21,10 +21,18 @@ struct ConversationTests {
     let conversation = makeConversation()
     conversation.start(mode, with: .studio)
     await settle()
-    channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio"))
+    channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio", assistant: .coding))
     channel.emit(.phase(.listening))
     await settle()
     return (conversation, channel)
+  }
+
+  @Test func `a profile switch ends voice without an automatic resume`() async throws {
+    let (conversation, channel) = await activeConversation()
+    #expect(conversation.assistant == .coding)
+    channel.emit(.ended(ConversationEnd(reason: .profileChanged)))
+    try await eventually("voice ended") { conversation.state == .ended(ConversationEnd(reason: .profileChanged)) }
+    #expect(transport.connects == 1)
   }
 
   @Test func `talk opens with hello and becomes active on ready`() async {
@@ -36,7 +44,7 @@ struct ConversationTests {
     #expect(conversation.state == .connecting)
     #expect(conversation.startedAt == nil)
 
-    channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio"))
+    channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio", assistant: .coding))
     await settle()
     #expect(conversation.state == .active(.connecting))
     #expect(conversation.startedAt == nil)
@@ -48,9 +56,9 @@ struct ConversationTests {
     #expect(audio.isRunning)
   }
 
-  @Test func `brief asks for a catch-up`() async {
-    let (_, channel) = await activeConversation(.brief)
-    #expect(channel.sent.first == .hello(.brief))
+  @Test func `a button starts voice with its id`() async {
+    let (_, channel) = await activeConversation(.button("summary"))
+    #expect(channel.sent.first == .hello(.button("summary")))
   }
 
   @Test func `start is ignored while a conversation is open`() async {
@@ -92,7 +100,7 @@ struct ConversationTests {
     await settle()
     #expect(channel.audioFrames == 0)
 
-    channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio"))
+    channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio", assistant: .coding))
     await settle()
     audio.speak()
     audio.speak()
@@ -289,7 +297,7 @@ struct ConversationTests {
     let second = transport.willOpen()
     first.drop()
     await settle()
-    second.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio"))
+    second.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio", assistant: .coding))
     await settle()
     #expect(setups(second) == [airPods])
   }
@@ -342,7 +350,7 @@ struct ConversationTests {
     conversation.start(with: .studio)
     await settle()
     channel.emit(.muted(true))
-    channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio"))
+    channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio", assistant: .coding))
     channel.emit(.muted(true))
     await settle()
     #expect(channel.sent == [.hello(.talk), .mute(false)])
@@ -384,7 +392,7 @@ struct ConversationTests {
     await settle()
     #expect(conversation.isMuted)
     second.emit(.muted(false))
-    second.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio"))
+    second.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio", assistant: .coding))
     second.emit(.muted(false))
     await settle()
     #expect(second.sent == [.hello(.resume), .mute(true)])
@@ -521,7 +529,7 @@ struct ConversationTests {
     #expect(audio.resets == 1)
     #expect(second.sent == [.hello(.resume)])
 
-    second.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio"))
+    second.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio", assistant: .coding))
     await settle()
     #expect(conversation.state == .active(.listening))
     #expect(conversation.startedAt == started)
@@ -537,7 +545,7 @@ struct ConversationTests {
     #expect(conversation.computerName == "Office")
     await settle()
     #expect(conversation.activeRoute == nil)
-    first.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Office"))
+    first.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Office", assistant: .coding))
     await settle()
 
     #expect(conversation.activeRoute == .direct)
@@ -545,7 +553,7 @@ struct ConversationTests {
     first.drop()
     await settle()
     #expect(conversation.activeRoute == nil)
-    resumed.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Office"))
+    resumed.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Office", assistant: .coding))
     await settle()
     #expect(conversation.activeRoute == .tailcat)
     #expect(resumed.sent == [.hello(.resume), .mute(false)])
@@ -613,7 +621,7 @@ struct ConversationTests {
     conversation.start(with: .studio)
     conversation.setMuted(true)
     await settle()
-    channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio"))
+    channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio", assistant: .coding))
     await settle()
     #expect(channel.sent == [.hello(.talk), .mute(true)])
   }
@@ -623,7 +631,7 @@ struct ConversationTests {
     let conversation = makeConversation()
     conversation.start(with: .studio)
     await settle()
-    channel.emit(.ready(protocolVersion: remoteProtocolVersion + 1, server: "Studio"))
+    channel.emit(.ready(protocolVersion: remoteProtocolVersion + 1, server: "Studio", assistant: .coding))
     await settle()
     guard case .ended(let end) = conversation.state else {
       Issue.record("expected the conversation to end, got \(conversation.state)")

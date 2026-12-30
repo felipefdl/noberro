@@ -1,4 +1,4 @@
-//! The headless voice commands: `talk`, `say`, and `key`.
+//! The headless voice commands: `talk`, `say`, `button`, and `key`.
 
 use std::io::{self, BufRead as _, IsTerminal as _, Write};
 use std::path::PathBuf;
@@ -6,15 +6,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Args;
-use noberro_mcp_server::token::TokenFile;
+use noberro_mcp_server::auth::constant_time_eq;
 use noberro_mcp_server::{McpServer, server};
 use noberro_remote::AudioSwitch;
 use noberro_session::audio::{self, system_audio};
 use noberro_session::prompts::shorten;
 use noberro_session::provider;
-use noberro_session::secrets::keys;
+use noberro_session::secrets::{EndpointToken, keys};
 use noberro_session::{
-  Config, KeyringSecrets, LayeredSecrets, MemorySecrets, Phase, Role, Secrets, Session, SessionEvent, ToolState,
+  Config, KeyringSecrets, LayeredSecrets, MemorySecrets, Phase, ProfileId, ResolvedProfile, Role, Secrets, Session,
+  SessionEvent, ToolState,
 };
 use tokio::sync::broadcast;
 use tokio::time::Instant;
@@ -36,10 +37,50 @@ pub struct KeyArgs {
   /// is never stored.
   #[arg(long, env = "NOBERRO_KEY_FILE")]
   pub key_file: Option<PathBuf>,
+  /// Use this profile for this run instead of the active one.
+  #[arg(long)]
+  pub profile: Option<String>,
 }
 
-fn load_config() -> io::Result<Config> {
-  Config::load().map_err(io::Error::other)
+pub fn resolve_profile(config: &Config, requested: Option<&str>) -> io::Result<ProfileId> {
+  let Some(active) = config.active() else {
+    return Err(io::Error::new(
+      io::ErrorKind::InvalidInput,
+      "No assistant. Add a profile in Settings.",
+    ));
+  };
+  let Some(name) = requested.map(str::trim) else {
+    return Ok(active.id.clone());
+  };
+  let folded = name.to_lowercase();
+  let profile = config
+    .profiles
+    .iter()
+    .find(|profile| profile.name.trim().to_lowercase() == folded)
+    .ok_or_else(|| {
+      let names = config
+        .profiles
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+      io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("Unknown profile: {name}. Choose one of: {names}."),
+      )
+    })?;
+  Ok(profile.id.clone())
+}
+
+fn load_config(args: &KeyArgs) -> io::Result<(Config, ResolvedProfile)> {
+  let mut config = crate::load_settings()?;
+  crate::init_logs(&noberro_session::logging::directives("warn", config.app.debug_logs));
+  let id = resolve_profile(&config, args.profile.as_deref())?;
+  let resolved = config
+    .resolve(&id)
+    .ok_or_else(|| io::Error::other("The profile no longer exists."))?;
+  config.active_profile = Some(id);
+  Ok((config, resolved))
 }
 
 fn secrets(args: &KeyArgs, provider: &str) -> io::Result<Arc<dyn Secrets>> {
@@ -225,8 +266,8 @@ fn sleep_turn(turn: &str) -> Option<io::Result<Duration>> {
 
 /// Opens a session, sends typed `turns` in order, prints what the assistant said and each tool call, and closes.
 pub async fn say(turns: Vec<String>, no_audio: bool, key: &KeyArgs) -> io::Result<()> {
-  let config = load_config()?;
-  let secrets = secrets(key, &config.provider)?;
+  let (_, config) = load_config(key)?;
+  let secrets = secrets(key, &config.profile.provider)?;
   let mut builder = Session::builder(config, secrets);
   if !no_audio {
     builder = builder.audio(system_audio());
@@ -267,18 +308,43 @@ pub async fn say(turns: Vec<String>, no_audio: bool, key: &KeyArgs) -> io::Resul
   result
 }
 
-/// Plays a spoken catch-up through the speakers with the microphone open (or only prints it, with `no_audio`) and
-/// returns once it has played (or on Ctrl+C). The session itself would stay open after it: this command ends it.
-pub async fn brief(no_audio: bool, key: &KeyArgs) -> io::Result<()> {
-  let config = load_config()?;
-  let secrets = secrets(key, &config.provider)?;
+fn resolve_button(profile: &noberro_session::ProfileConfig, requested: &str) -> io::Result<String> {
+  let requested = requested.trim();
+  let folded = requested.to_lowercase();
+  profile
+    .buttons
+    .iter()
+    .find(|button| button.id == requested)
+    .or_else(|| {
+      profile
+        .buttons
+        .iter()
+        .find(|button| button.name.trim().to_lowercase() == folded)
+    })
+    .map(|button| button.id.clone())
+    .ok_or_else(|| {
+      io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("No matching button on {}. Choose a button by name or id.", profile.name),
+      )
+    })
+}
+
+/// Run the selected button with the microphone open, or only print its reply with `no_audio`.
+pub async fn button(requested: &str, no_audio: bool, key: &KeyArgs) -> io::Result<()> {
+  let (_, config) = load_config(key)?;
+  let id = resolve_button(&config.profile, requested)?;
+  let secrets = secrets(key, &config.profile.provider)?;
   let mut builder = Session::builder(config, secrets);
   if !no_audio {
     builder = builder.audio(system_audio());
   }
   let session = builder.spawn();
   let mut events = session.events();
-  session.brief().await;
+  if !session.run_button(&id).await {
+    session.shutdown().await;
+    return Err(io::Error::other("The selected button is unavailable."));
+  }
   let mut printer = Printer::new(false);
   let played = async {
     until_answered(&mut events, &mut printer).await?;
@@ -299,14 +365,14 @@ pub async fn brief(no_audio: bool, key: &KeyArgs) -> io::Result<()> {
 /// activity. With the MCP endpoint enabled in the config, it is served too; with paired devices enabled, they are
 /// served, and the one that holds the conversation has its audio.
 pub async fn talk(key: &KeyArgs) -> io::Result<()> {
-  let config = load_config()?;
-  let secrets = secrets(key, &config.provider)?;
+  let (config, resolved) = load_config(key)?;
+  let secrets = secrets(key, &resolved.profile.provider)?;
   let switch = AudioSwitch::new(audio::opener(system_audio()));
-  let session = Session::builder(config.clone(), secrets)
+  let session = Session::builder(resolved, secrets.clone())
     .audio_opener(switch.opener())
     .spawn();
-  if config.endpoint.enabled {
-    serve_endpoint(&config, &session).await?;
+  if config.profiles.iter().any(|profile| profile.endpoint.enabled) {
+    serve_endpoint(&config, &session, secrets).await?;
   }
   if config.remote.enabled {
     crate::remote::serve(&config, &session, switch).await?;
@@ -328,16 +394,40 @@ pub async fn talk(key: &KeyArgs) -> io::Result<()> {
   result
 }
 
-/// Shares the selected tools at the configured MCP endpoint.
-async fn serve_endpoint(config: &Config, session: &Session) -> io::Result<()> {
-  let token = TokenFile::default_location()?;
-  token.load_or_create()?;
-  let agents = config.agents.tools(config.herdr_app.window());
-  let router = server::router(
-    McpServer::new(session.external_tools(agents, config.endpoint.tools)),
-    token,
-  );
-  let listener = tokio::net::TcpListener::bind(config.endpoint.bind).await?;
+/// Keep the voice actor for its own profile and open the others silently on first Ask.
+async fn serve_endpoint(config: &Config, session: &Session, secrets: Arc<dyn Secrets>) -> io::Result<()> {
+  let mut servers = std::collections::HashMap::new();
+  for profile in config.profiles.iter().filter(|profile| profile.endpoint.enabled) {
+    EndpointToken::load_or_create(secrets.as_ref(), &profile.id).map_err(io::Error::other)?;
+    let resolved = config
+      .resolve(&profile.id)
+      .ok_or_else(|| io::Error::other("Missing profile."))?;
+    let actor = std::sync::OnceLock::new();
+    if config.active_profile.as_ref() == Some(&profile.id) {
+      actor.get_or_init(|| session.clone());
+    }
+    let store = secrets.clone();
+    let agents = profile.external_tools(move |request| {
+      let session = actor
+        .get_or_init(|| {
+          Session::builder(resolved.clone(), store.clone())
+            .foreground(false)
+            .spawn()
+        })
+        .clone();
+      async move { session.ask(request).await }
+    });
+    servers.insert(profile.id.clone(), McpServer::new(agents));
+  }
+  let config = config.clone();
+  let bind = config.endpoint.bind;
+  let router = server::router(server::Endpoints::new(move |presented| {
+    let profile = config.endpoint_for(secrets.as_ref(), |expected| {
+      constant_time_eq(presented.as_bytes(), expected.as_bytes())
+    })?;
+    servers.get(&profile.id).cloned()
+  }));
+  let listener = tokio::net::TcpListener::bind(bind).await?;
   tracing::info!("MCP endpoint at http://{}/mcp", listener.local_addr()?);
   tokio::spawn(async move {
     if let Err(error) = server::serve_http(listener, router).await {
@@ -350,6 +440,45 @@ async fn serve_endpoint(config: &Config, session: &Session) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn button_lookup_accepts_an_id_or_case_insensitive_name_only_on_its_profile() {
+    let mut config = Config::default();
+    let home = config.add_profile(noberro_session::Preset::Home).unwrap();
+    let id = config.add_button(&home, "Lights", "Check the lights.").unwrap();
+    let profile = config.profile(&home).unwrap();
+    assert_eq!(resolve_button(profile, " LIGHTS ").unwrap(), id);
+    assert_eq!(resolve_button(profile, &id).unwrap(), id);
+    assert!(resolve_button(config.active().unwrap(), &id).is_err());
+  }
+
+  #[test]
+  fn profile_option_overrides_only_this_run_and_unknown_names_do_not_fall_back() {
+    let mut config = Config::default();
+    let mut home = noberro_session::ProfileConfig::preset_defaults(noberro_session::Preset::Home);
+    home.provider = "openai".into();
+    config.active_profile = Some(home.id.clone());
+    config.profiles.push(home);
+    let active = resolve_profile(&config, None).unwrap();
+    assert_eq!(config.resolve(&active).unwrap().profile.provider, "openai");
+    assert!(!config.resolve(&active).unwrap().profile.herdr.enabled);
+    let coding = resolve_profile(&config, Some("cOding")).unwrap();
+    assert_eq!(coding.as_str(), "coding");
+    assert_eq!(config.active().unwrap().name, "Home");
+    assert!(
+      resolve_profile(&config, Some("Missing"))
+        .unwrap_err()
+        .to_string()
+        .contains("Coding, Home")
+    );
+    config.profiles.clear();
+    assert!(
+      resolve_profile(&config, None)
+        .unwrap_err()
+        .to_string()
+        .contains("No assistant")
+    );
+  }
 
   #[test]
   fn sleep_turns_parse_seconds() {

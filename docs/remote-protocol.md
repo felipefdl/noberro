@@ -2,7 +2,11 @@
 
 How a paired device (the iPhone app with its CarPlay scene, the Apple Watch app) reaches the conversation on a computer. The computer side is `crates/noberro-remote`; the device side is `apple/NoberroKit`. A device can follow the transcript and send typed messages, or capture and play audio. The computer keeps the conversation, runs the tools, and connects to the providers.
 
-Protocol version: `3`.
+The iPhone, Apple Watch and CarPlay follow the computer's active assistant. The device never selects a profile. Each stream stays with the profile it joined. Writers are local to the computer and have no paired-device API.
+
+Protocol version: `4`.
+
+Version 4 requires the same version in the pairing offer and the stream `hello`. A version 3 device would read an unfamiliar end reason as a failure. Instead, a mismatched `hello` gets the existing `ended` with `reason: "error"` and a message naming which app to update, before any stream starts or audio changes hands. Existing certificates stay valid after both apps update. A version 3 speed write lacks the required scope and cannot change a setting.
 
 ## Trust
 
@@ -22,7 +26,7 @@ A device's private key is created on the device and never leaves it (Secure Encl
 A pairing offer is a URI, shown as a QR code (`noberro pair`, or the menu bar app's Settings) or handed to a device by one already paired (`POST /v1/pairings`):
 
 ```
-noberro://pair?v=3&n=Studio&p=3440&h=192.168.1.20&h=studio.local&ca=<fingerprint>&t=<token>
+noberro://pair?v=4&n=Studio&p=3440&h=192.168.1.20&h=studio.local&ca=<fingerprint>&t=<token>
 ```
 
 | Field | Meaning |
@@ -97,17 +101,27 @@ The Mac leaves Tailcat off by default. A phone enrolled during pairing starts in
 - **Direct** uses only the saved addresses. Switching to Direct works offline and keeps the pairing.
 - **Tailcat** uses only the tunnel. The phone opens TCP to the paired port. The computer forwards only that port to the ordinary listener. The pairing CA, client identity, TLS name, ALPN, messages and audio are unchanged.
 
-### `GET /v1/speed` (client certificate)
+### `GET /v1/route` (client certificate)
 
-The computer's speaking speed: its own setting (`[providers.<id>] speed` in its config file), which applies to the computer and every device. Response `200`:
+Read the active assistant before offering a call, even on a voice-only device. This request neither opens a stream nor claims audio. Response `200`:
 
 ```json
-{ "speed": 1.25, "presets": [0.75, 1.0, 1.25, 1.5], "adjustable": true }
+{ "state": "available", "profile": { "id": "coding", "name": "Coding" }, "buttons": [{ "id": "summary", "name": "Summary" }] }
+```
+
+`state` is `available`, `no_assistant` (no profiles, `profile: null`) or `unavailable` (a configured profile without a usable session). Both inactive states keep the pairing and return `buttons: []`. The list contains zero to three `{ "id": string, "name": string }` entries in display order. Each id is stable within its profile. Names can change. The computer keeps instructions and keyboard shortcuts local. Show only the buttons in this list. Refresh on selection, return to the foreground and a profile change. The computer checks the current route again at `hello`. A profile's `id` is stable across renames. Its `name` is for display.
+
+### `GET /v1/speed` (client certificate)
+
+The active profile's speaking speed for its current voice provider applies to the computer and every device. Response `200`:
+
+```json
+{ "profile": "coding", "provider": "xai", "speed": 1.25, "presets": [0.75, 1.0, 1.25, 1.5], "adjustable": true }
 ```
 
 `speed` is the multiplier in effect for the voice provider in use. `presets` are the speeds to offer, ascending; a device also shows `speed` itself when it is not one of them. `adjustable` is false when the voice provider in use cannot change its speed.
 
-A computer that answers `404` has no speaking speed for devices; the device treats the speed as not available.
+`profile` and `provider` are ids. Retain both with this response. A missing or unavailable assistant returns `409` with `code: "no_assistant"` or `code: "unavailable"`. A computer that answers `404` has no speaking speed for devices.
 
 ### `PUT /v1/speed` (client certificate)
 
@@ -116,10 +130,12 @@ Changes the computer's speaking speed, saved in its config file. An open convers
 Request:
 
 ```json
-{ "speed": 1.25 }
+{ "profile": "coding", "provider": "xai", "speed": 1.25 }
 ```
 
-The computer clamps `speed` to its range, 0.70 to 1.50, to the hundredth. Response `200`: the same object as `GET`, with the speed now in effect. `400` when the body is not an object with a numeric `speed`, `409` when the voice provider in use cannot change its speed, `500` when the computer could not save the setting.
+Copy both ids from the GET. A different profile or provider returns `409` with `code: "stale_route"` and a readable `error`. Read again and let the person choose a speed. Never retry the write on a different profile or provider. The same inactive states as GET also return `409`.
+
+The computer clamps `speed` to its range, 0.70 to 1.50, to the hundredth. Response `200`: the same object as `GET`, with the speed now in effect. `400` when either id or the numeric `speed` is missing or malformed, `409` when the voice provider in use cannot change its speed, `500` when the computer could not save the setting.
 
 ### `POST /v1/talk` (client certificate)
 
@@ -148,7 +164,7 @@ On a voice stream, audio frames are the microphone, already echo-cancelled by th
 
 | `type` | Fields | Meaning |
 | --- | --- | --- |
-| `hello` | `protocol: 3`, `start: "chat" \| "talk" \| "brief" \| "resume"` | The first frame, required. `chat` follows the conversation without taking the audio. `talk` opens voice or takes over an open voice connection. `brief` does the same and asks for a spoken catch-up. `resume` continues voice after a dropped stream. |
+| `hello` | `protocol: 4`, `start: "chat" \| "talk" \| "button" \| "resume"`, `button: string` for `start: "button"` | The first frame, required. `chat` follows the conversation without taking the audio. `talk` opens voice or takes over an open voice connection. `button` does the same and runs the selected request by id, for example `{"type":"hello","protocol":4,"start":"button","button":"summary"}`. `resume` continues voice after a dropped stream. |
 | `text` | `text: string` | Chat only. A typed message, not blank and at most 8,192 UTF-8 bytes before JSON escaping. |
 | `reset` | | Chat only. Start a new conversation on the computer and all devices. Send only after the person confirms. |
 | `mute` | `muted: bool` | Mutes or unmutes the microphone. Sent with the device's state once the stream is ready, on a new conversation (unmuted) and on a resume alike, then on every change; the device's state wins over the computer's from before. |
@@ -162,8 +178,9 @@ Audio frames are the assistant's voice, played in the order received. The comput
 
 | `type` | Fields | Meaning |
 | --- | --- | --- |
-| `ready` | `protocol: 3`, `server: string` | The answer to `hello`. A chat snapshot follows on chat streams. |
-| `clear` | | Chat only. Replace the device's transcript with the snapshot that follows. |
+| `ready` | `protocol: 4`, `server: string`, `profile: { id, name }`, `buttons: [{ id, name }]` | Identifies the assistant for this voice or chat stream. A chat snapshot follows on chat streams. |
+| `route` | `profile: { id, name }`, `buttons: [{ id, name }]` | Replace the profile name and ordered button list in place on either stream after an addition, rename, reorder or removal. The profile id stays the same. Do not restart voice or discard a draft. |
+| `clear` | `profile: { id, name }` | Chat only. Replace the device's transcript with the snapshot that follows. |
 | `chat_state` | `busy: bool`, `error?: string` | Chat only. Ends a snapshot and reports later status changes. `busy` means the computer is answering a typed message. An absent `error` clears a previous error. |
 | `accepted` | | Chat only. The computer admitted this stream's `text`. The device can clear the submitted draft. |
 | `rejected` | `message: string` | Chat only. The computer refused this stream's `text`. Keep the draft and show the reason. |
@@ -184,12 +201,18 @@ Audio frames are the assistant's voice, played in the order received. The comput
 | `hangup` | The answer to the device's `end`. |
 | `replaced` | Another voice stream took the audio. |
 | `removed` | The device was unpaired. |
+| `profile_changed` | This route retired. Chat reconnects for a new snapshot. Voice ends without resuming or starting another call. |
+| `no_assistant` | No profile is configured. Keep the pairing. |
+| `unavailable` | The selected assistant has no usable session. Keep the pairing. |
+| `button_unavailable` | The route cannot run this button. An unknown or removed id is refused before taking audio or opening voice. Refresh the route rather than retrying another button. |
 | `gone` | `resume` found no voice connection to continue. |
 | `error` | The session failed or the `hello` was not acceptable; `message` says why. |
 
 ## Conversation rules
 
-The computer keeps one conversation across voice connections, chat streams, and desktop app restarts. Spoken and typed turns belong to that conversation. Only **New conversation** clears it.
+The computer keeps one conversation per profile across voice connections, chat streams and desktop app restarts. Spoken and typed turns belong to that conversation. Only **New conversation** clears it.
+
+Switching or removing the active profile retires both streams and any voice resume window. A stream never starts sending a different profile's lines or receiving commands for it. Already admitted turns stay with their original profile.
 
 ### Chat
 
@@ -197,12 +220,13 @@ The computer keeps one conversation across voice connections, chat streams, and 
 - After `ready`, the computer sends `clear`, then the last 200 lines at most, oldest first, then `chat_state`. A device waits for `chat_state` before it treats the snapshot as complete or sends a command.
 - Apply live `transcript` messages by `id`. Append unknown lines and keep the newest 200. Intermediate text and status updates can coalesce. If the prior window no longer overlaps, the computer sends another snapshot starting with `clear`.
 - Send one `text` at a time. The sending stream gets `accepted` or `rejected` before its updates for that turn. Admission does not guarantee a reply: a later failure appears in `chat_state`. A typed reply needs no voice connection or audio.
+- Keep drafts by computer and profile id. Confirm a reset by profile name and dismiss an open confirmation when the route changes.
 - `reset` clears the shared history. The sender gets a fresh snapshot, even if history was empty. Other observers replace their old lines with a fresh snapshot too. Line ids do not restart on reset.
-- Closing or losing a chat stream does not cancel an admitted turn. Reconnect with `hello` and `start: "chat"`, never `resume`. If the connection dropped before an acknowledgment, do not replay the draft automatically: the computer may have accepted it.
+- Closing or losing a chat stream does not cancel an admitted turn. Reconnect with `hello` and `start: "chat"`, never `resume`. If the connection dropped before an acknowledgment, never replay the draft automatically, even on the same profile. The computer may have accepted it. A new send requires an explicit action.
 
 ### Voice
 
-- Only one voice stream holds the audio. A `talk` or `brief` replaces the prior holder, which gets `ended` with `replaced`. Chat streams stay connected.
+- Only one voice stream holds the audio. A `talk` or accepted `button` replaces the prior holder, which gets `ended` with `replaced`. Chat streams stay connected.
 - While a device holds voice, the computer's own microphone and speakers are closed. Releasing voice returns audio to the computer.
 - `end` hangs up voice. A drop without `end` leaves voice open for 20 s. A `resume` within that time continues it. The computer discards audio sent meanwhile and closes voice if the window expires.
 - An end at the computer closes the voice stream with `ended` after the device reports the audio already sent as played.

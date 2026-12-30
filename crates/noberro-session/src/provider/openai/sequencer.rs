@@ -31,7 +31,7 @@ pub enum Source {
   /// The person typed it, or it goes on with what they asked for. The backend answers it.
   #[default]
   Person,
-  /// The app started it on its own (news, a briefing). The backend answers it.
+  /// The app started it on its own (news, a button request). The backend answers it.
   App,
   /// Context the backend takes in without answering.
   Note,

@@ -1,8 +1,20 @@
 import Foundation
 
+/// Both ids are echoed on a write so the computer can reject a stale choice.
+public struct SpeedScope: Equatable, Sendable {
+  public let profile: String
+  public let provider: String
+
+  public init(profile: String, provider: String) {
+    self.profile = profile
+    self.provider = provider
+  }
+}
+
 /// A paired computer's speaking speed, as `GET /v1/speed` answers it: the computer's own setting for the voice
 /// provider in use, the same for every device.
 public struct SpeakingSpeed: Equatable, Sendable {
+  public let scope: SpeedScope
   /// The multiplier in effect.
   public let speed: Double
   /// The speeds to offer, ascending.
@@ -10,7 +22,8 @@ public struct SpeakingSpeed: Equatable, Sendable {
   /// False when the voice provider in use cannot change its speed.
   public let adjustable: Bool
 
-  public init(speed: Double, presets: [Double], adjustable: Bool) {
+  public init(scope: SpeedScope, speed: Double, presets: [Double], adjustable: Bool) {
+    self.scope = scope
     self.speed = speed
     self.presets = presets
     self.adjustable = adjustable
@@ -48,11 +61,14 @@ public struct SpeakingSpeed: Equatable, Sendable {
   static func decode(_ data: Data) throws(SpeedError) -> SpeakingSpeed {
     guard
       let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+      let profile = object["profile"] as? String, let provider = object["provider"] as? String,
       let speed = (object["speed"] as? NSNumber)?.doubleValue, speed > 0,
       let presets = (object["presets"] as? [NSNumber])?.map(\.doubleValue),
       let adjustable = object["adjustable"] as? Bool
     else { throw .failed(.invalidResponse) }
-    return SpeakingSpeed(speed: speed, presets: presets.sorted(), adjustable: adjustable)
+    return SpeakingSpeed(
+      scope: SpeedScope(profile: profile, provider: provider), speed: speed, presets: presets.sorted(),
+      adjustable: adjustable)
   }
 }
 
@@ -60,6 +76,9 @@ public struct SpeakingSpeed: Equatable, Sendable {
 public enum SpeedError: Error, Equatable, LocalizedError {
   /// Noberro on the computer is older and has no speaking speed to offer (`404`).
   case olderComputer
+  case staleRoute
+  case noAssistant
+  case unavailable
   /// The voice provider in use cannot change its speed (`409`).
   case notAdjustable
   /// The request failed as other requests to the computer do: not paired, unreachable, local network access off,
@@ -68,6 +87,9 @@ public enum SpeedError: Error, Equatable, LocalizedError {
 
   public var errorDescription: String? {
     switch self {
+    case .staleRoute: "The assistant or voice provider changed. Choose a speed again."
+    case .noAssistant: "No assistant"
+    case .unavailable: "Assistant unavailable"
     case .olderComputer: "Noberro on the computer is older. Update it to change the speed here."
     case .notAdjustable: "The computer's voice can't change its speed."
     case .failed(let error): error.errorDescription
@@ -102,8 +124,13 @@ public struct SpeedService: Sendable {
 
   /// Changes one paired computer's speaking speed and returns the speed now in effect: the computer clamps it to
   /// its range.
-  public func setSpeed(_ speed: Double, for computer: PairedLink.ID) async throws(SpeedError) -> SpeakingSpeed {
-    let body = (try? JSONSerialization.data(withJSONObject: ["speed": speed])) ?? Data()
+  public func setSpeed(_ speed: Double, scope: SpeedScope, for computer: PairedLink.ID) async throws(SpeedError)
+    -> SpeakingSpeed
+  {
+    let body = try? JSONSerialization.data(withJSONObject: [
+      "profile": scope.profile, "provider": scope.provider, "speed": speed,
+    ])
+    guard let body else { throw .failed(.invalidResponse) }
     return try SpeakingSpeed.decode(try await send("PUT", body: body, to: computer))
   }
 
@@ -115,6 +142,12 @@ public struct SpeedService: Sendable {
         requester: requester, localNetwork: localNetwork)
     } catch .rejected(status: 404, message: _) {
       throw .olderComputer
+    } catch .routeConflict("stale_route") {
+      throw .staleRoute
+    } catch .routeConflict("no_assistant") {
+      throw .noAssistant
+    } catch .routeConflict("unavailable") {
+      throw .unavailable
     } catch .rejected(status: 409, message: _) {
       throw .notAdjustable
     } catch {

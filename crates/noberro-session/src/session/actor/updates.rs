@@ -129,7 +129,7 @@ impl Actor {
     {
       *request = None;
     }
-    // A newer update, a direct check, a catch-up or a reset may already have consumed this report.
+    // A newer update, a direct check, a request for updates or a reset may already have consumed this report.
     let Some(held) = self
       .pending
       .iter_mut()

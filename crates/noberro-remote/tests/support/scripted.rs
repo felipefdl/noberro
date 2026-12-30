@@ -4,7 +4,7 @@
 //! On `talk` it opens audio (the device hears `muted`) and listens. Every full second of microphone audio it has
 //! received (counted in decoded samples) runs one turn: `thinking`, the tool "Checking agents" starting and
 //! finishing, the user's line, `speaking`, a streaming assistant line, and the answer's audio ([`Answer`]: one second
-//! of a 440 Hz tone by default); once the device reports all of it played, it listens again. `brief` starts with the speaking part at once. [`Scripted::goodbye`] ends the conversation as a spoken
+//! of a 440 Hz tone by default); once the device reports all of it played, it listens again. A button starts with the speaking part at once. [`Scripted::goodbye`] ends the conversation as a spoken
 //! farewell would, after what is playing has played. A typed turn uses the same answer without opening audio.
 
 use std::f64::consts::TAU;
@@ -18,6 +18,19 @@ use noberro_session::{
   BoxFuture, CHAT_LINES, CHAT_TEXT_BYTES, ChatState, Phase, Role, SessionEvent, ToolState, TranscriptLine,
 };
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
+
+/// The default profile used by the loopback listener and the paired test rig.
+pub fn agents() -> noberro_session::RouteInfo {
+  noberro_session::RouteInfo {
+    profile: "coding".into(),
+    name: "Coding".into(),
+    buttons: vec![noberro_session::ButtonInfo {
+      id: "summary".into(),
+      name: "Summary".into(),
+    }],
+    generation: 1,
+  }
+}
 
 /// Samples in a second.
 const SECOND: usize = 24_000;
@@ -55,7 +68,7 @@ enum Command {
   Text(String),
   Reset,
   Talk,
-  Brief,
+  Button,
   Stop,
   Muted(bool),
   Goodbye,
@@ -143,8 +156,14 @@ impl Conversation for Scripted {
     Box::pin(self.request(Command::Talk))
   }
 
-  fn brief(&self) -> BoxFuture<'_, ()> {
-    Box::pin(self.request(Command::Brief))
+  fn run_button<'a>(&'a self, id: &'a str) -> BoxFuture<'a, bool> {
+    Box::pin(async move {
+      if id != "summary" {
+        return false;
+      }
+      self.request(Command::Button).await;
+      true
+    })
   }
 
   fn stop(&self) -> BoxFuture<'_, ()> {
@@ -224,7 +243,7 @@ impl Script {
           self.set_phase(Phase::Listening);
         }
       }
-      Command::Brief => {
+      Command::Button => {
         if !self.phase.borrow().is_active() {
           self.open();
         }

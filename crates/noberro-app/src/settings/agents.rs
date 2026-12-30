@@ -1,29 +1,23 @@
-//! The Agents page (the agent tools, the screen, the catch-up) and the External apps page (the MCP endpoint,
-//! the tools it shares, its token, and the command that adds it to each app).
+//! Herdr configuration and external app access for the selected assistant.
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{Dialog, DialogFooter};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
-  AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, Focusable as _, IntoElement as _,
-  ParentElement as _, SharedString, Styled as _, Subscription, Task, WeakEntity, Window, div, px,
+  AnyElement, App, Context, Div, Entity, IntoElement as _, ParentElement as _, Styled as _, Task, Window, div, px,
 };
-use noberro_agents::hc::{HcClient, HcConfig};
-use noberro_agents::{Agents, ExternalTools, Programs};
+use noberro_agents::{ExternalTools, Programs};
 use noberro_mcp_server::setup::Harness;
-use noberro_mcp_server::token::TokenFile;
+use noberro_session::ProfileConfig;
 use noberro_session::config::AgentDelivery;
-use noberro_session::{Config, provider};
 
+use super::fields::Field;
 use super::ui::{self, Tone};
-use super::{SettingsView, provider_block};
-use crate::app::AppModel;
-use crate::platform;
+use super::{AppPage, ProfileTab, SettingsTarget, SettingsView, navigation};
+use crate::app::preferences::{EndpointStatus, no_tools_reason};
 
 /// How long a Copy button reads "Copied".
 const COPIED_FOR: Duration = Duration::from_secs(2);
@@ -32,595 +26,500 @@ const HIDDEN_TOKEN: &str = "<token>";
 /// Width of the Copy and Rotate buttons, so "Copied" does not resize them.
 const BUTTON_WIDTH: f32 = 76.0;
 
-/// The page's own state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TokenAction {
+  Copy,
+  Rotate,
+  Setup(Harness),
+}
+
+#[derive(Default)]
+struct Rotation {
+  confirming: bool,
+}
+
+impl Rotation {
+  const fn request(&mut self) -> bool {
+    let confirmed = self.confirming;
+    self.confirming = !confirmed;
+    confirmed
+  }
+}
+
 pub struct AgentsPane {
-  bind_input: Entity<InputState>,
-  hc_input: Entity<InputState>,
-  /// The default program as a command line; blank is none.
-  program_input: Entity<InputState>,
-  /// The default program the field last showed or saved, so a menu pick replaces the field's text even while it has
-  /// focus, and a later blur does not save the old text back.
-  program_shown: String,
-  /// Custom… was picked and no command entered yet: the command field shows, empty.
-  program_custom: bool,
-  vision_input: Entity<InputState>,
-  /// The provider's own vision model, which the empty field shows.
-  vision_placeholder: String,
-  bind_error: Option<String>,
-  /// The bearer token, or why it could not be read.
-  token: Option<Result<String, String>>,
-  /// What the last token action did.
+  rotation: Rotation,
   token_note: Option<(String, Tone)>,
-  /// The agent selected in the setup dialog.
   harness: Harness,
-  /// The Copy button that last copied, for its "Copied" label.
-  copied: Option<SharedString>,
+  copied: Option<TokenAction>,
   token_task: Option<Task<()>>,
   copied_task: Option<Task<()>>,
-  /// The programs for the default program menu (with why hc could not be asked, if so); `None` while loading.
+  hc: Option<String>,
   programs: Option<Programs>,
   programs_task: Option<Task<()>>,
 }
 
-impl AgentsPane {
-  pub fn new(config: &Config, window: &mut Window, cx: &mut Context<SettingsView>) -> Self {
-    let bind = config.endpoint.bind.to_string();
-    let vision = config.provider_settings().vision_model.unwrap_or_default();
-    let default_vision = provider::info(&config.provider).map_or("", |info| info.vision_model);
-    let hc = config.agents.hc.clone();
-    let program = config.agents.default_program().unwrap_or_default();
+impl Default for AgentsPane {
+  fn default() -> Self {
     Self {
-      hc_input: cx.new(|cx| InputState::new(window, cx).placeholder("hc").default_value(hc)),
-      program_input: cx.new(|cx| {
-        InputState::new(window, cx)
-          .placeholder("codex --no-daemon")
-          .default_value(program.clone())
-      }),
-      program_shown: program,
-      program_custom: false,
-      vision_placeholder: default_vision.to_owned(),
-      vision_input: cx.new(|cx| {
-        InputState::new(window, cx)
-          .placeholder(default_vision.to_owned())
-          .default_value(vision)
-      }),
-      bind_input: cx.new(|cx| {
-        InputState::new(window, cx)
-          .placeholder("127.0.0.1:3040")
-          .default_value(bind)
-      }),
-      bind_error: None,
-      token: None,
+      rotation: Rotation::default(),
       token_note: None,
       harness: Harness::ClaudeCode,
       copied: None,
       token_task: None,
       copied_task: None,
+      hc: None,
       programs: None,
       programs_task: None,
     }
   }
 }
 
-/// Saves the address, the hc command, the default program, and the vision model when their field loses focus or
-/// Enter is pressed.
-pub fn subscribe(agents: &AgentsPane, window: &Window, cx: &mut Context<SettingsView>) -> Vec<Subscription> {
-  vec![
-    cx.subscribe_in(&agents.bind_input, window, |view, _, event: &InputEvent, _, cx| {
-      if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-        view.commit_bind(cx);
-      }
-    }),
-    cx.subscribe_in(&agents.hc_input, window, |view, _, event: &InputEvent, _, cx| {
-      if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-        view.commit_hc(cx);
-      }
-    }),
-    cx.subscribe_in(
-      &agents.program_input,
-      window,
-      |view, _, event: &InputEvent, window, cx| {
-        if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-          view.commit_program(Some(window), cx);
-        }
-      },
-    ),
-    cx.subscribe_in(&agents.vision_input, window, |view, _, event: &InputEvent, _, cx| {
-      if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-        view.commit_vision(cx);
-      }
-    }),
-  ]
-}
-
 impl SettingsView {
-  /// Reads the token, making one when there is none.
-  pub(super) fn load_token(&mut self, cx: &Context<Self>) {
-    let read = self
-      .model
-      .read(cx)
-      .controller()
-      .spawn_blocking(|| TokenFile::default_location().and_then(|file| file.load_or_create()));
-    self.agents.token_task = Some(cx.spawn(async move |this, cx| {
-      let token = read
-        .await
-        .map_err(|error| error.to_string())
-        .and_then(|read| read.map_err(|error| error.to_string()));
-      let _ = this.update(cx, |view, cx| {
-        view.agents.token = Some(token);
-        cx.notify();
-      });
-    }));
-  }
-
-  /// Lists the programs for the default program menu: known agent commands on the PATH, templates, and the
-  /// programs hc's terminals reported.
-  pub(super) fn load_programs(&mut self, cx: &Context<Self>) {
-    let hc = self.model.read(cx).config().agents.hc.clone();
-    let list = self.model.read(cx).controller().spawn(async move {
-      Agents::new(
-        HcClient::new(HcConfig::new(hc)),
-        noberro_agents::Window::default(),
-        true,
-      )
-      .programs()
-      .await
-    });
-    self.agents.programs_task = Some(cx.spawn(async move |this, cx| {
-      let programs = list.await.unwrap_or_else(|error| Programs {
-        names: Vec::new(),
-        error: Some(error.to_string()),
-      });
-      let _ = this.update(cx, |view, cx| {
-        view.agents.programs = Some(programs);
-        cx.notify();
-      });
-    }));
-  }
-
-  /// Saves the default program typed in its field and leaves Custom. An empty field saves nothing and falls back to
-  /// the saved program, restoring the field's text when `window` is given (not while the window closes).
-  pub(super) fn commit_program(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-    let text = self.agents.program_input.read(cx).value().to_string();
-    let saved = self.model.read(cx).config().agents.default_program();
-    let program = program_after_commit(&text, saved.as_deref());
-    self.agents.program_custom = false;
-    if text.trim().is_empty() {
-      let shown = self.agents.program_shown.clone();
-      if let Some(window) = window {
-        self
-          .agents
-          .program_input
-          .update(cx, |input, cx| input.set_value(shown, window, cx));
-      }
-    } else {
-      self.agents.program_shown = program.clone().unwrap_or_default();
+  pub(super) fn sync_external_apps(&mut self, cx: &App) {
+    if let SettingsTarget::Profile {
+      id,
+      tab: ProfileTab::ExternalApps,
+    } = &self.target
+      && matches!(self.model.read(cx).endpoint_status(id), EndpointStatus::Off)
+    {
+      self.agents.rotation.confirming = false;
     }
-    save_program(&self.model, program, cx);
-    cx.notify();
   }
 
-  /// A choice in the Default program menu: None or a listed program is saved at once; Custom shows the command field,
-  /// empty and focused, and saves nothing until a command is entered.
-  fn pick_program(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
-    if value != CUSTOM {
-      self.agents.program_custom = false;
-      save_program(&self.model, (!value.is_empty()).then(|| value.to_owned()), cx);
-      cx.notify();
+  pub(super) fn load_programs(&mut self, cx: &Context<Self>) {
+    let SettingsTarget::Herdr(id) = &self.target else {
+      return;
+    };
+    let model = self.model.read(cx);
+    let Some(profile) = model.config().profile(id) else {
+      return;
+    };
+    let hc = &profile.herdr.hc;
+    if self.agents.hc.as_ref() == Some(hc) {
       return;
     }
-    if self.program_choice(cx) != CUSTOM {
-      self.agents.program_custom = true;
-      let input = &self.agents.program_input;
-      input.update(cx, |input, cx| input.set_value("", window, cx));
-    }
-    let input = &self.agents.program_input;
-    input.update(cx, |input, cx| input.focus(window, cx));
-    cx.notify();
+    let hc = hc.clone();
+    let target = self.target.clone();
+    self.agents.hc = Some(hc.clone());
+    self.agents.programs = None;
+    let list = model.request_programs(id);
+    self.agents.programs_task = Some(cx.spawn(async move |this, cx| {
+      let programs = match list {
+        Ok(task) => task.await.map_err(|error| error.to_string()),
+        Err(error) => Err(error),
+      }
+      .unwrap_or_else(|error| Programs {
+        names: Vec::new(),
+        error: Some(error),
+      });
+      let _ = this.update(cx, |view, cx| {
+        if view.target == target && view.agents.hc.as_ref() == Some(&hc) {
+          view.agents.programs = Some(programs);
+          cx.notify();
+        }
+      });
+    }));
   }
 
-  /// The menu value checked now: `""` for None, a listed program, or [`CUSTOM`].
-  fn program_choice(&self, cx: &App) -> String {
-    let saved = self.model.read(cx).config().agents.default_program();
-    let listed = self.agents.programs.as_ref().map(|programs| programs.names.as_slice());
-    program_choice(listed, saved.as_deref(), self.agents.program_custom).to_owned()
-  }
-
-  /// The rows for the program `start_agent` runs when the person names none: the menu (None, the programs found,
-  /// Custom…), and while Custom is the choice, a row with the command field under it.
-  fn default_program_rows(&self, this: &WeakEntity<Self>, cx: &App) -> Vec<AnyElement> {
-    let (status, tone) = match &self.agents.programs {
-      None => ("Looking up agent programs...".to_owned(), Tone::Muted),
-      Some(Programs { error: Some(error), .. }) => (format!("Could not ask hc: {}", one_line(error)), Tone::Bad),
-      Some(programs) if programs.names.is_empty() => ("Choose Custom to enter a command.".to_owned(), Tone::Muted),
-      Some(_) => ("Use when no agent is named.".to_owned(), Tone::Muted),
+  fn token_action(&mut self, action: TokenAction, cx: &mut Context<Self>) {
+    let SettingsTarget::Profile {
+      id,
+      tab: ProfileTab::ExternalApps,
+    } = &self.target
+    else {
+      return;
     };
-    let listed = self
-      .agents
-      .programs
-      .as_ref()
-      .map_or(&[][..], |programs| programs.names.as_slice());
-    let choice = self.program_choice(cx);
-    let this = this.clone();
-    let mut rows = vec![ui::row(
-      "Default program",
-      Some(ui::status(status, tone, cx)),
-      ui::menu(
-        "default-program",
-        "Default program",
-        program_options(listed),
-        &choice,
-        move |value, window, cx| {
-          let _ = this.update(cx, |view, cx| view.pick_program(&value, window, cx));
-        },
-      ),
-    )];
-    if choice == CUSTOM {
-      rows.push(ui::row(
-        "Command",
-        Some(ui::help("Any command line. Saves on Enter.", cx)),
-        Input::new(&self.agents.program_input)
-          .aria_label("Default program command")
-          .w(px(ui::FIELD_WIDTH)),
-      ));
+    if self.agents.token_task.is_some() || matches!(self.model.read(cx).endpoint_status(id), EndpointStatus::Off) {
+      return;
     }
-    rows
-  }
-
-  /// Replaces the token once the person confirms.
-  fn rotate_token(&mut self, cx: &Context<Self>) {
-    let controller = self.model.read(cx).controller().clone();
-    // The alert runs a nested event loop: ask from a task, outside this update.
-    self.agents.token_task = Some(cx.spawn(async move |this, cx| {
-      if !platform::confirm(
-        "Replace the token?",
-        "Apps that use the current token lose access until you give them the new one.",
-        "Replace",
-        "Cancel",
-      ) {
-        return;
-      }
-      let rotate = controller.spawn_blocking(|| {
-        let file = TokenFile::default_location()?;
-        file.rotate()?;
-        file.load()
-      });
-      let rotated = rotate
-        .await
-        .map_err(|error| error.to_string())
-        .and_then(|read| read.map_err(|error| error.to_string()));
-      let _ = this.update(cx, |view, cx| {
-        match rotated {
-          Ok(token) => {
-            view.agents.token = Some(Ok(token));
-            view.agents.token_note = Some((
-              "New token made. Apps that used the old one need the new command.".to_owned(),
-              Tone::Good,
-            ));
-          }
-          Err(error) => view.agents.token_note = Some((format!("Could not make a new token: {error}"), Tone::Bad)),
-        }
-        cx.notify();
-      });
-    }));
-  }
-
-  fn copy(&mut self, id: SharedString, text: String, cx: &mut Context<Self>) {
-    cx.write_to_clipboard(ClipboardItem::new_string(text));
-    self.agents.copied = Some(id);
-    self.agents.copied_task = Some(cx.spawn(async move |this, cx| {
-      cx.background_executor().timer(COPIED_FOR).await;
-      let _ = this.update(cx, |view, cx| {
-        view.agents.copied = None;
-        cx.notify();
-      });
-    }));
+    self.agents.token_note = None;
+    self.agents.copied = None;
+    self.agents.copied_task = None;
     cx.notify();
-  }
-
-  pub(super) fn commit_bind(&mut self, cx: &mut Context<Self>) {
-    let text = self.agents.bind_input.read(cx).value().trim().to_owned();
-    match text.parse::<SocketAddr>() {
-      Ok(bind) => {
-        self.agents.bind_error = None;
-        if bind != self.model.read(cx).config().endpoint.bind {
-          self
-            .model
-            .update(cx, |model, cx| model.edit(|config| config.endpoint.bind = bind, cx));
-        }
-      }
-      Err(_) => self.agents.bind_error = Some(format!("{text} is not an address and port, such as 127.0.0.1:3040.")),
+    if action == TokenAction::Rotate && !self.agents.rotation.request() {
+      return;
     }
-    cx.notify();
-  }
-
-  /// Saves the hc command; blank means `hc`.
-  pub(super) fn commit_hc(&self, cx: &mut Context<Self>) {
-    let text = self.agents.hc_input.read(cx).value().trim().to_owned();
-    let hc = if text.is_empty() { "hc".to_owned() } else { text };
-    if hc != self.model.read(cx).config().agents.hc {
-      self
-        .model
-        .update(cx, |app, cx| app.edit(|config| config.agents.hc = hc, cx));
-    }
-  }
-
-  /// Saves the vision model; blank means the provider's own.
-  pub(super) fn commit_vision(&self, cx: &mut Context<Self>) {
-    let text = self.agents.vision_input.read(cx).value().trim().to_owned();
-    let model = (!text.is_empty()).then_some(text);
-    if model != self.model.read(cx).config().provider_settings().vision_model {
-      self.model.update(cx, |app, cx| {
-        app.edit(|config| provider_block(config).vision_model = model, cx);
-      });
-    }
-  }
-
-  /// Follows the address, the hc command, the default program, and the vision model when they change outside their
-  /// fields.
-  pub(super) fn sync_agents(&mut self, config: &Config, window: &mut Window, cx: &mut Context<Self>) {
-    let input = &self.agents.hc_input;
-    if !input.read(cx).focus_handle(cx).is_focused(window) && input.read(cx).value() != config.agents.hc {
-      let hc = config.agents.hc.clone();
-      input.update(cx, |input, cx| input.set_value(hc, window, cx));
-    }
-    let program = config.agents.default_program().unwrap_or_default();
-    if program != self.agents.program_shown {
-      self.agents.program_shown.clone_from(&program);
-      let input = &self.agents.program_input;
-      input.update(cx, |input, cx| input.set_value(program, window, cx));
-    }
-    let vision = config.provider_settings().vision_model.unwrap_or_default();
-    let default_vision = provider::info(&config.provider).map_or("", |info| info.vision_model);
-    let input = &self.agents.vision_input;
-    // Another provider has its own model: replace the text even while the field has focus, or leaving the field
-    // would save the old provider's model for the new one.
-    let switched = self.agents.vision_placeholder != default_vision;
-    if (switched || !input.read(cx).focus_handle(cx).is_focused(window)) && input.read(cx).value() != vision {
-      input.update(cx, |input, cx| input.set_value(vision, window, cx));
-    }
-    if switched {
-      default_vision.clone_into(&mut self.agents.vision_placeholder);
-      input.update(cx, |input, cx| {
-        input.set_placeholder(default_vision.to_owned(), window, cx);
-      });
-    }
-    let bind = config.endpoint.bind.to_string();
-    let input = &self.agents.bind_input;
-    if !input.read(cx).focus_handle(cx).is_focused(window) && input.read(cx).value() != bind {
-      input.update(cx, |input, cx| input.set_value(bind, window, cx));
-      self.agents.bind_error = None;
-    }
-  }
-
-  pub(super) fn agents_page(&self, this: &WeakEntity<Self>, cx: &App) -> Vec<Div> {
-    let model = &self.model;
-    let config = model.read(cx).config();
-    let permissions = ui::group(
-      "Agent access",
-      None,
-      vec![
-        config_switch(
-          model,
-          "agent-tools",
-          "Use my agents",
-          "Let Noberro list, read, start and message herdr-core agents.",
-          config.agents.enabled,
-          true,
-          |config| &mut config.agents.enabled,
-          cx,
-        ),
-        config_switch(
-          model,
-          "read-only",
-          "Read only",
-          "Allow listing and reading only. Never start or message agents.",
-          config.agents.read_only,
-          config.agents.enabled,
-          |config| &mut config.agents.read_only,
-          cx,
-        ),
-      ],
-      cx,
-    );
-    let mut launch = self.default_program_rows(this, cx);
-    launch.push(ui::row(
-      "herdr-core command",
-      Some(ui::help("Set a path if hc is not on your PATH.", cx)),
-      Input::new(&self.agents.hc_input)
-        .aria_label("herdr-core command")
-        .w(px(ui::FIELD_WIDTH)),
-    ));
-    let launch = ui::group("Starting agents", None, launch, cx);
-    let herdr_window = ui::group(
-      "Herdr window",
-      None,
-      vec![
-        config_switch(
-          model,
-          "herdr-window",
-          "Show agents in the Herdr window",
-          "Preview agents during replies and list them during a briefing. When a conversation starts, Noberro knows which agent is in front. Requires an open Herdr window.",
-          config.herdr_app.enabled,
-          true,
-          |config| &mut config.herdr_app.enabled,
-          cx,
-        ),
-        config_switch(
-          model,
-          "herdr-focus",
-          "Focus agents during replies",
-          "Switch to each agent as Noberro mentions it instead of showing a preview.",
-          config.herdr_app.auto_focus,
-          config.herdr_app.enabled,
-          |config| &mut config.herdr_app.auto_focus,
-          cx,
-        ),
-      ],
-      cx,
-    );
-    let screen = ui::group(
-      "Screen",
-      None,
-      vec![
-        config_switch(
-          model,
-          "see-screen",
-          "See my screen",
-          "Let Noberro view your front window on request and share it with an agent.",
-          config.screen.enabled,
-          true,
-          |config| &mut config.screen.enabled,
-          cx,
-        ),
-        ui::row(
-          "Vision model",
-          Some(ui::help("Leave blank to use the provider's default.", cx)),
-          Input::new(&self.agents.vision_input)
-            .aria_label("Vision model")
-            .disabled(!config.screen.enabled)
-            .w(px(ui::FIELD_WIDTH)),
-        ),
-      ],
-      cx,
-    );
-    vec![
-      permissions,
-      delivery_group(model, config.app.agent_delivery, cx),
-      launch,
-      herdr_window,
-      screen,
-    ]
-  }
-
-  pub(super) fn external_apps_page(&self, this: &WeakEntity<Self>, cx: &App) -> Vec<Div> {
-    let model = &self.model;
-    let config = model.read(cx).config();
-    let serve = ui::group(
-      "MCP endpoint",
-      None,
-      vec![
-        config_switch(
-          model,
-          "serve",
-          "Enable MCP server",
-          "Apps need your token to connect.",
-          config.endpoint.enabled,
-          true,
-          |config| &mut config.endpoint.enabled,
-          cx,
-        ),
-        self.external_tools_row(config, cx),
-        self.bind_row(config, cx),
-        self.token_row(this, cx),
-      ],
-      cx,
-    );
-    let this = this.clone();
-    let add = ui::button("add-to-app", "Add to an app").on_click(move |_, window, cx| {
-      if let Some(view) = this.upgrade() {
-        window.open_dialog(cx, move |dialog, _, cx| Self::setup_dialog(dialog, &view, cx));
-      }
+    self.agents.rotation.confirming = false;
+    let task = self.model.update(cx, |model, cx| match action {
+      TokenAction::Copy => model.copy_token(id, cx),
+      TokenAction::Rotate => model.rotate_token(id, cx),
+      TokenAction::Setup(harness) => model.copy_setup(id, harness, cx),
     });
-    let descriptions = ExternalTools::ALL
-      .iter()
-      .map(|&choice| {
-        let (label, detail) = external_tools_copy(choice);
-        h_flex()
-          .py_2()
-          .gap_4()
-          .child(div().flex_none().w(px(ui::MENU_WIDTH)).text_sm().child(label))
-          .child(ui::help(detail, cx).flex_1().min_w_0())
-          .into_any_element()
-      })
-      .collect();
-    vec![
-      serve,
-      h_flex().flex_none().justify_end().child(add),
-      ui::group("Which tools should I share?", None, descriptions, cx),
-    ]
+    self.agents.token_task = Some(cx.spawn(async move |this, cx| {
+      let result = task.await;
+      let _ = this.update(cx, |view, cx| {
+        view.agents.token_task = None;
+        match result {
+          Err(error) => view.agents.token_note = Some((error, Tone::Bad)),
+          Ok(()) if action == TokenAction::Rotate => {
+            view.agents.token_note = Some(("Give each app the new token.".into(), Tone::Good));
+          }
+          Ok(()) => {
+            view.agents.copied = Some(action);
+            view.agents.copied_task = Some(cx.spawn(async move |this, cx| {
+              cx.background_executor().timer(COPIED_FOR).await;
+              let _ = this.update(cx, |view, cx| {
+                view.agents.copied = None;
+                cx.notify();
+              });
+            }));
+          }
+        }
+        cx.notify();
+      });
+    }));
   }
 
-  fn external_tools_row(&self, config: &Config, cx: &App) -> AnyElement {
-    if config.agents.read_only {
-      return ui::row(
-        "Tools",
-        Some(ui::status(
-          "Apps can only list agents and read output.",
-          Tone::Muted,
-          cx,
-        )),
-        div().w(px(ui::MENU_WIDTH)).text_right().text_sm().child("Read only"),
+  pub(super) fn show_herdr_sheet(window: &mut Window, cx: &mut Context<Self>) {
+    let this = cx.entity();
+    window.open_sheet(cx, move |sheet, _, cx| {
+      this.update(cx, |view, cx| {
+        let sheet = super::editor_sheet(sheet).title("Herdr");
+        let SettingsTarget::Herdr(id) = &view.target else {
+          return sheet;
+        };
+        let Some(profile) = view.model.read(cx).config().profile(id) else {
+          return sheet;
+        };
+        let done = Button::new("herdr-done")
+          .primary()
+          .label("Done")
+          .on_click(cx.listener(|view, _, window, cx| view.finish_herdr(false, window, cx)));
+        let groups = v_flex()
+          .flex_none()
+          .gap(px(ui::SECTION_GAP))
+          .children(view.herdr_groups(profile, cx))
+          .children(view.recovery(cx));
+        sheet
+          .child(groups)
+          .footer(super::sheet_footer(h_flex().child(done), cx))
+          .on_close(cx.listener(|view, _, window, cx| view.finish_herdr(true, window, cx)))
+      })
+    });
+  }
+
+  fn finish_herdr(&mut self, dismissed: bool, window: &mut Window, cx: &mut Context<Self>) {
+    let SettingsTarget::Herdr(id) = &self.target else {
+      return;
+    };
+    let target = navigation::connectors_target(id.clone());
+    if self.commit_current(Some(window), cx) {
+      self.select(target, window, cx);
+    } else if dismissed {
+      // The kit closes the sheet before notifying us about Escape or the close button.
+      Self::show_herdr_sheet(window, cx);
+    }
+  }
+
+  fn herdr_groups(&self, profile: &ProfileConfig, cx: &Context<Self>) -> Vec<Div> {
+    let agents = &profile.herdr;
+    let toggle = |title, help, on, enabled, field: fn(&mut noberro_session::config::HerdrSettings) -> &mut bool| {
+      let id = profile.id.clone();
+      self.toggle(
+        title,
+        help,
+        (on, enabled),
+        move |config, on| {
+          *field(&mut config.profile_mut(&id)?.herdr) = on;
+          Ok(())
+        },
+        cx,
+      )
+    };
+    let mut rows = vec![toggle(
+      "Read only",
+      "Allow listing and reading, but not starting or messaging.",
+      agents.read_only,
+      true,
+      |agents| &mut agents.read_only,
+    )];
+    let choices = [
+      (AgentDelivery::Notifications, "Notifications only"),
+      (AgentDelivery::Speech, "Speak automatically"),
+      (AgentDelivery::Both, "Notifications and speech"),
+    ];
+    let selected = choices
+      .iter()
+      .find(|(mode, _)| *mode == agents.delivery)
+      .map_or("", |(_, label)| *label);
+    let id = profile.id.clone();
+    let this = cx.weak_entity();
+    let title = "When voice is off";
+    let menu = ui::menu(
+      "delivery",
+      title,
+      choices
+        .iter()
+        .map(|(_, label)| ((*label).into(), (*label).into()))
+        .collect(),
+      selected,
+      move |value, _, cx| {
+        if let Some((mode, _)) = choices.iter().find(|(_, label)| *label == value.as_ref()) {
+          let _ = this.update(cx, |view, cx| {
+            view.save(
+              title,
+              |config| {
+                config.profile_mut(&id)?.herdr.delivery = *mode;
+                Ok(())
+              },
+              cx,
+            );
+          });
+        }
+      },
+    );
+    rows.push(self.setting(title, "How to deliver agent updates.", menu, cx));
+    rows.push(self.program_row(cx));
+    rows.push(toggle(
+      "Herdr window previews",
+      "Preview agents during replies.",
+      agents.previews,
+      true,
+      |agents| &mut agents.previews,
+    ));
+    rows.push(toggle(
+      "Focus agents",
+      "Switch to each agent instead of previewing it.",
+      agents.focus,
+      agents.previews,
+      |agents| &mut agents.focus,
+    ));
+    rows.push(self.shortcut_row(
+      noberro_session::ShortcutTarget::Watch(profile.id.clone()),
+      "Watch agents shortcut",
+      "Turn agent updates on or off while this profile is active.",
+      cx,
+    ));
+    let mut groups = vec![ui::group("", None, rows, cx)];
+    groups.extend(self.projects_page(profile, &cx.weak_entity(), cx));
+    groups.push(self.installation(cx));
+    groups
+  }
+
+  fn installation(&self, cx: &App) -> Div {
+    ui::group(
+      "Installation",
+      Some("Only the active profile watches agents. Scheduled checks still notify you.".into()),
+      vec![
+        self.text_row(Field::Hc, "The command that connects to herdr-core.", cx),
+        self.text_row(Field::Herdr, "The program that controls the Herdr window.", cx),
+        self.text_row(Field::Home, "Leave blank to use Herdr's default home.", cx),
+      ],
+      cx,
+    )
+  }
+
+  fn program_row(&self, cx: &Context<Self>) -> AnyElement {
+    let help = match &self.agents.programs {
+      None => ui::help("Looking up agent programs...", cx),
+      Some(Programs { error: Some(_), .. }) => {
+        ui::status("Herdr is not reachable. Check the hc command.", Tone::Bad, cx)
+      }
+      Some(_) => ui::help("Choose a program or type a command.", cx),
+    };
+    let mut choices = vec![("".into(), "None".into())];
+    if let Some(programs) = &self.agents.programs {
+      choices.extend(
+        programs
+          .names
+          .iter()
+          .map(|name| (name.clone().into(), name.clone().into())),
       );
     }
-    let tools = config.endpoint.tools;
-    let options = ExternalTools::ALL
-      .iter()
-      .map(|&choice| (choice.id().into(), external_tools_copy(choice).0.into()))
-      .collect();
-    let model = self.model.clone();
-    ui::row(
-      "Tools",
-      Some(ui::status("Choose what connected apps can do.", Tone::Muted, cx)),
-      ui::menu("external-tools", "Tools", options, tools.id(), move |value, _, cx| {
-        if let Some(choice) = ExternalTools::from_id(&value) {
-          model.update(cx, |app, cx| app.edit(|config| config.endpoint.tools = choice, cx));
-        }
-      }),
+    let this = cx.weak_entity();
+    let picker = ui::sized_menu(
+      108.0,
+      "programs",
+      "Default program",
+      choices,
+      "Choose",
+      move |value, window, cx| {
+        let _ = this.update(cx, |view, cx| view.choose_program(value, window, cx));
+      },
+    );
+    ui::row_with_error(
+      "Default program",
+      Some(help),
+      h_flex()
+        .gap_2()
+        .child(self.input(Field::Program).w(px(152.0)))
+        .child(picker),
+      self.field_error(Field::Program, cx),
     )
   }
 
-  fn bind_row(&self, config: &Config, cx: &App) -> AnyElement {
-    let (text, tone): (SharedString, Tone) = match &self.agents.bind_error {
-      Some(error) => (error.clone().into(), Tone::Bad),
-      None if !config.endpoint.bind.ip().is_loopback() => ("Other computers can reach this address.".into(), Tone::Bad),
-      None => ("Only this Mac can reach it.".into(), Tone::Muted),
-    };
-    ui::row(
-      "Address",
-      Some(ui::status(text, tone, cx)),
-      Input::new(&self.agents.bind_input)
-        .aria_label("Address")
-        .w(px(ui::FIELD_WIDTH)),
-    )
-  }
-
-  fn token_row(&self, this: &WeakEntity<Self>, cx: &App) -> AnyElement {
-    let token = &self.agents.token;
-    let copied = self.agents.copied.as_deref() == Some("token");
-    let (text, tone) = match (&self.agents.token_note, token) {
-      (Some((note, tone)), _) => (SharedString::from(note.clone()), *tone),
-      (None, Some(Err(error))) => (format!("Could not read the token: {error}").into(), Tone::Bad),
-      (None, None) => ("Reading the token".into(), Tone::Muted),
-      (None, Some(Ok(_))) => ("Apps send it with every request.".into(), Tone::Muted),
-    };
-    let value = token.as_ref().and_then(|token| token.as_ref().ok()).cloned();
-    let copy = ui::button("copy-token", if copied { "Copied" } else { "Copy" })
-      .w(px(BUTTON_WIDTH))
-      .disabled(value.is_none())
-      .on_click({
-        let this = this.clone();
-        move |_, _, cx| {
-          if let Some(value) = value.clone() {
-            let _ = this.update(cx, |view, cx| view.copy("token".into(), value, cx));
+  pub(super) fn external_apps_page(&self, profile: &ProfileConfig, cx: &Context<Self>) -> Vec<Div> {
+    let model = self.model.read(cx);
+    let endpoint = &profile.endpoint;
+    let id = profile.id.clone();
+    let read_only_id = id.clone();
+    let target = self.target.clone();
+    let add = ui::button("add-to-app", "Add to an app")
+      .disabled(!endpoint.enabled)
+      .on_click(cx.listener(move |_, _, window, cx| {
+        let view = cx.entity();
+        let target = target.clone();
+        window.open_dialog(cx, move |dialog, _, cx| {
+          if view.read(cx).target != target {
+            return dialog.title("The selected profile changed.");
           }
+          Self::setup_dialog(dialog, &view, cx)
+        });
+      }));
+    let general = ui::button("external-address", "App › General").on_click(cx.listener(|view, _, window, cx| {
+      view.show(SettingsTarget::App(AppPage::General), window, cx);
+    }));
+    let status = model.endpoint_status(&profile.id);
+    let address = match status {
+      EndpointStatus::Listening(address) => address,
+      _ => model.config().endpoint.bind,
+    };
+    let listener = match status {
+      EndpointStatus::Failed(error) => Some(ui::status(error.to_owned(), Tone::Bad, cx)),
+      EndpointStatus::Starting => Some(ui::help("Starting the listener...", cx)),
+      _ => None,
+    };
+    let rows = vec![
+      self.toggle(
+        "Allow external apps",
+        "Apps use this profile's token to connect.",
+        (endpoint.enabled, true),
+        move |config, on| {
+          config.profile_mut(&id)?.endpoint.enabled = on;
+          Ok(())
+        },
+        cx,
+      ),
+      self.external_tools_row(profile, cx),
+      self.toggle(
+        "Read only",
+        "Allow only listing and reading agents. Excludes Ask.",
+        (endpoint.read_only, endpoint.enabled),
+        move |config, on| {
+          config.profile_mut(&read_only_id)?.endpoint.read_only = on;
+          Ok(())
+        },
+        cx,
+      ),
+      self.token_row(endpoint.enabled, cx),
+      ui::row(
+        "Connect an app",
+        Some(ui::help("Copy the setup command for your app.", cx)),
+        add,
+      ),
+      ui::row_with_error(
+        "Listener address",
+        Some(ui::help(address.to_string(), cx)),
+        general,
+        listener,
+      ),
+    ];
+    vec![ui::group("", None, rows, cx)]
+  }
+
+  fn external_tools_row(&self, profile: &ProfileConfig, cx: &Context<Self>) -> AnyElement {
+    let id = profile.id.clone();
+    let tools = profile.endpoint.tools;
+    let choices = [
+      (ExternalTools::Ask, "Ask only"),
+      (ExternalTools::All, "Both"),
+      (ExternalTools::Agents, "Direct only"),
+    ];
+    let menu = if profile.endpoint.enabled {
+      let options = choices
+        .into_iter()
+        .map(|(value, label)| (value.id().into(), label.into()))
+        .collect();
+      let this = cx.weak_entity();
+      ui::menu("endpoint-tools", "Tools", options, tools.id(), move |value, _, cx| {
+        if let Some(choice) = ExternalTools::from_id(&value) {
+          let _ = this.update(cx, |view, cx| {
+            view.save(
+              "Tools",
+              |config| {
+                config.profile_mut(&id)?.endpoint.tools = choice;
+                Ok(())
+              },
+              cx,
+            );
+          });
         }
-      });
-    let rotate = ui::button("rotate-token", "Rotate").w(px(BUTTON_WIDTH)).on_click({
-      let this = this.clone();
-      move |_, _, cx| {
-        let _ = this.update(cx, |view, cx| view.rotate_token(cx));
-      }
-    });
-    ui::row(
-      "Token",
-      Some(ui::status(text, tone, cx)),
-      h_flex().gap_2().child(copy).child(rotate),
+      })
+      .into_any_element()
+    } else {
+      let label = choices
+        .iter()
+        .find(|(choice, _)| *choice == tools)
+        .map_or("", |(_, label)| *label);
+      ui::button("endpoint-tools", label)
+        .accessibility_label(format!("Tools: {label}"))
+        .dropdown_caret(true)
+        .disabled(true)
+        .into_any_element()
+    };
+    let help = match (profile.offers_ask(), profile.offers_direct()) {
+      (true, true) => "Ask this assistant or use agent tools directly.",
+      (true, false) if tools == ExternalTools::All => "Ask only. Turn on Herdr for direct tools.",
+      (true, false) => "Continue this assistant's conversation.",
+      (false, true) if tools == ExternalTools::All => "Direct tools only. Read only excludes Ask.",
+      (false, true) => "Use agent tools without the assistant.",
+      (false, false) => "No tools available.",
+    };
+    ui::row_with_error(
+      "Tools",
+      Some(ui::help(help, cx)),
+      menu,
+      self
+        .problem("Tools", cx)
+        .or_else(|| unavailable(profile).map(|reason| ui::status(reason, Tone::Muted, cx))),
     )
+  }
+
+  fn token_row(&self, enabled: bool, cx: &Context<Self>) -> AnyElement {
+    let confirming = self.agents.rotation.confirming;
+    let disabled = !enabled || self.agents.token_task.is_some();
+    let copied = self.agents.copied == Some(TokenAction::Copy);
+    let detail = if confirming {
+      ui::status("Apps using this token will lose access.", Tone::Warning, cx)
+    } else if let Some((note, tone)) = &self.agents.token_note {
+      ui::status(note.clone(), *tone, cx)
+    } else {
+      ui::help("Apps send it with every request.", cx)
+    };
+    let copy = ui::button(
+      "copy-token",
+      if confirming {
+        "Cancel"
+      } else if copied {
+        "Copied"
+      } else {
+        "Copy"
+      },
+    )
+    .w(px(BUTTON_WIDTH))
+    .disabled(disabled)
+    .on_click(cx.listener(|view, _, _, cx| {
+      if view.agents.rotation.confirming {
+        view.agents.rotation.confirming = false;
+        cx.notify();
+      } else {
+        view.token_action(TokenAction::Copy, cx);
+      }
+    }));
+    let rotate = ui::button("rotate-token", if confirming { "Confirm" } else { "Rotate" })
+      .w(px(BUTTON_WIDTH))
+      .disabled(disabled)
+      .on_click(cx.listener(|view, _, _, cx| view.token_action(TokenAction::Rotate, cx)));
+    ui::row("Token", Some(detail), h_flex().gap_2().child(copy).child(rotate))
   }
 
   fn setup_dialog(dialog: Dialog, this: &Entity<Self>, cx: &App) -> Dialog {
     let view = this.read(cx);
+    if let SettingsTarget::Profile { id, .. } = &view.target
+      && matches!(view.model.read(cx).endpoint_status(id), EndpointStatus::Off)
+    {
+      return dialog.title("External apps are off for this profile.");
+    }
     let harness = view.agents.harness;
     let options = Harness::ALL
       .into_iter()
@@ -651,19 +550,26 @@ impl SettingsView {
           .line_height(px(18.0))
           .font_family(cx.theme().mono_font_family.clone())
           .text_color(cx.theme().foreground)
-          .child(harness.setup(&view.client_endpoint(cx), HIDDEN_TOKEN))
+          .child(harness.setup(&view.model.read(cx).client_endpoint(), HIDDEN_TOKEN))
           .overflow_y_scrollbar()
           .id(harness.id()),
       );
-    let copied = view.agents.copied.as_deref() == Some(harness.id());
+    let copied = view.agents.copied == Some(TokenAction::Setup(harness));
+    let target = view.target.clone();
+    let copy_setup = move |view: &mut Self, cx: &mut Context<Self>| {
+      if view.target == target {
+        view.token_action(TokenAction::Setup(harness), cx);
+      }
+    };
     let copy = Button::new("copy-setup")
       .label(if copied { "Copied" } else { "Copy" })
       .primary()
       .w(px(BUTTON_WIDTH))
-      .disabled(!matches!(view.agents.token, Some(Ok(_))))
+      .disabled(view.agents.token_task.is_some())
       .on_click({
         let this = this.clone();
-        move |_, _, cx| this.update(cx, Self::copy_setup)
+        let copy_setup = copy_setup.clone();
+        move |_, _, cx| this.update(cx, &copy_setup)
       });
     let close = Button::new("close-setup")
       .label("Close")
@@ -674,7 +580,13 @@ impl SettingsView {
       .border_color(cx.theme().border)
       .pt_3()
       .items_center()
-      .child(ui::help("Copied text may include your token.", cx).flex_1())
+      .child(
+        match &view.agents.token_note {
+          Some((note, Tone::Bad)) => ui::status(note.clone(), Tone::Bad, cx),
+          _ => ui::help("Copied text may include your token.", cx),
+        }
+        .flex_1(),
+      )
       .child(close)
       .child(copy);
     let this = this.clone();
@@ -697,234 +609,56 @@ impl SettingsView {
       )
       .footer(footer)
       .on_ok(move |_, _, cx| {
-        this.update(cx, Self::copy_setup);
+        this.update(cx, &copy_setup);
         false
       })
   }
-
-  fn client_endpoint(&self, cx: &App) -> String {
-    format!("http://{}/mcp", reachable(self.model.read(cx).config().endpoint.bind))
-  }
-
-  fn copy_setup(&mut self, cx: &mut Context<Self>) {
-    if let Some(Ok(token)) = &self.agents.token {
-      let harness = self.agents.harness;
-      let setup = harness.setup(&self.client_endpoint(cx), token);
-      self.copy(harness.id().into(), setup, cx);
-    }
-  }
 }
 
-const fn external_tools_copy(tools: ExternalTools) -> (&'static str, &'static str) {
-  match tools {
-    ExternalTools::Ask => (
-      "Ask Noberro only",
-      "Continue the same chat across apps with your history and instructions.",
-    ),
-    ExternalTools::All => (
-      "Ask Noberro + agent tools",
-      "Use Noberro by default, or ask the app to manage agents directly.",
-    ),
-    ExternalTools::Agents => (
-      "Agent tools only",
-      "Let the app manage agents without Noberro's model, history, or instructions.",
-    ),
-  }
-}
-
-fn delivery_group(model: &Entity<AppModel>, current: AgentDelivery, cx: &App) -> Div {
-  const CHOICES: [(AgentDelivery, &str); 3] = [
-    (AgentDelivery::Notifications, "Notifications only"),
-    (AgentDelivery::Speech, "Speak automatically"),
-    (AgentDelivery::Both, "Notifications and speech"),
-  ];
-  let options = CHOICES
-    .into_iter()
-    .map(|(_, label)| (label.into(), label.into()))
-    .collect();
-  let selected = CHOICES
-    .into_iter()
-    .find(|(mode, _)| *mode == current)
-    .map_or("", |(_, label)| label);
-  let model = model.clone();
-  let menu = ui::menu(
-    "agent-delivery",
-    "When voice is off",
-    options,
-    selected,
-    move |value, _, cx| {
-      if let Some((mode, _)) = CHOICES.into_iter().find(|(_, label)| *label == value.as_ref()) {
-        model.update(cx, |app, cx| app.edit(|config| config.app.agent_delivery = mode, cx));
-      }
-    },
-  );
-  ui::group(
-    "Agent notifications",
-    None,
-    vec![ui::row(
-      "When voice is off",
-      Some(ui::help(
-        "Choose how to get agent updates and timer alerts. During voice, Noberro speaks them.",
-        cx,
-      )),
-      menu,
-    )],
-    cx,
-  )
-}
-
-/// Saves `program` as the default program when it changed.
-fn save_program(model: &Entity<AppModel>, program: Option<String>, cx: &mut App) {
-  if program != model.read(cx).config().agents.default_program() {
-    model.update(cx, |app, cx| {
-      app.edit(|config| config.agents.default_program = program, cx);
-    });
-  }
-}
-
-/// A switch row over one boolean in the config.
-#[expect(clippy::too_many_arguments, reason = "one row's id, texts, state, and field")]
-fn config_switch(
-  model: &Entity<AppModel>,
-  id: &'static str,
-  title: &'static str,
-  detail: &'static str,
-  on: bool,
-  enabled: bool,
-  field: fn(&mut Config) -> &mut bool,
-  cx: &App,
-) -> AnyElement {
-  let model = model.clone();
-  ui::row(
-    title,
-    Some(ui::help(detail, cx)),
-    ui::switch(id, title, on, enabled, move |on, cx| {
-      model.update(cx, |model, cx| model.edit(|config| *field(config) = on, cx));
-    }),
-  )
-}
-
-/// The address clients use for a server bound to `bind`: an unspecified address is reached on loopback.
-fn reachable(bind: SocketAddr) -> SocketAddr {
-  match bind {
-    SocketAddr::V4(v4) if v4.ip().is_unspecified() => SocketAddr::from((Ipv4Addr::LOCALHOST, v4.port())),
-    SocketAddr::V6(v6) if v6.ip().is_unspecified() => SocketAddr::from((Ipv6Addr::LOCALHOST, v6.port())),
-    other => other,
-  }
-}
-
-/// `text` on one line, its runs of white space as single spaces.
-fn one_line(text: &str) -> String {
-  text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// The Default program menu's value for Custom…: never a command, so never saved.
-const CUSTOM: &str = "\u{0}custom";
-
-/// The Default program menu: None, the programs found (already sorted and each once), then Custom….
-fn program_options(programs: &[String]) -> Vec<(SharedString, SharedString)> {
-  std::iter::once((SharedString::default(), SharedString::from("None")))
-    .chain(
-      programs
-        .iter()
-        .map(|name| (SharedString::from(name.clone()), SharedString::from(name.clone()))),
-    )
-    .chain(std::iter::once((
-      SharedString::from(CUSTOM),
-      SharedString::from("Custom…"),
-    )))
-    .collect()
-}
-
-/// The menu value checked: [`CUSTOM`] while it was picked with no command entered yet, `""` (None) when nothing is
-/// saved, else the saved program when it is listed (or while the list loads) and [`CUSTOM`] when it is not.
-fn program_choice<'a>(listed: Option<&[String]>, saved: Option<&'a str>, custom: bool) -> &'a str {
-  match (saved, listed) {
-    _ if custom => CUSTOM,
-    (None, _) => "",
-    (Some(saved), None) => saved,
-    (Some(saved), Some(listed)) if listed.iter().any(|name| name == saved) => saved,
-    (Some(_), Some(_)) => CUSTOM,
-  }
-}
-
-/// What the command field saves: its trimmed text, or the saved program when it was left empty.
-fn program_after_commit(text: &str, saved: Option<&str>) -> Option<String> {
-  let text = text.trim();
-  if text.is_empty() {
-    saved.map(str::to_owned)
+fn unavailable(profile: &ProfileConfig) -> Option<&'static str> {
+  if profile.endpoint.enabled {
+    no_tools_reason(profile)
   } else {
-    Some(text.to_owned())
+    Some("External apps are off for this profile.")
   }
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+  use noberro_session::Preset;
 
   #[test]
-  fn an_unspecified_bind_is_reached_on_loopback() {
-    let any: SocketAddr = "0.0.0.0:3040".parse().unwrap();
-    assert_eq!(reachable(any).to_string(), "127.0.0.1:3040");
-    let any6: SocketAddr = "[::]:3041".parse().unwrap();
-    assert_eq!(reachable(any6).to_string(), "[::1]:3041");
-    let lan: SocketAddr = "192.168.1.20:3040".parse().unwrap();
-    assert_eq!(reachable(lan), lan);
-  }
-
-  #[test]
-  fn the_menu_offers_none_the_programs_then_custom_and_never_the_saved_value_itself() {
-    let labels = |programs: &[&str]| -> Vec<String> {
-      let programs: Vec<String> = programs.iter().map(|program| (*program).to_owned()).collect();
-      program_options(&programs)
-        .into_iter()
-        .map(|(value, label)| {
-          if value == CUSTOM {
-            label.to_string()
-          } else {
-            format!("{value}={label}")
-          }
-        })
-        .collect()
-    };
+  fn no_tools_explains_the_profile_setting_that_blocks_access() {
+    let mut profile = ProfileConfig::preset_defaults(Preset::General);
+    profile.endpoint.tools = ExternalTools::Agents;
+    assert_eq!(unavailable(&profile), Some("External apps are off for this profile."));
+    profile.endpoint.enabled = true;
+    assert_eq!(unavailable(&profile), Some("Turn on Herdr to offer direct tools."));
+    profile.endpoint.tools = ExternalTools::Ask;
+    assert!(unavailable(&profile).is_none());
+    profile.endpoint.read_only = true;
+    assert_eq!(unavailable(&profile), Some("Read only excludes Ask."));
+    profile.endpoint.tools = ExternalTools::All;
+    assert_eq!(unavailable(&profile), Some("Herdr is off. Read only excludes Ask."));
+    profile.herdr.enabled = true;
+    assert!(unavailable(&profile).is_none());
+    profile.endpoint.tools = ExternalTools::Ask;
+    profile.endpoint.read_only = false;
+    profile.herdr.read_only = true;
     assert_eq!(
-      labels(&[]),
-      ["=None", "Custom…"],
-      "a failed or empty list still offers None and Custom"
-    );
-    assert_eq!(
-      labels(&["codex", "omp"]),
-      ["=None", "codex=codex", "omp=omp", "Custom…"]
+      unavailable(&profile),
+      Some("Herdr is read only, so apps can't use Ask.")
     );
   }
 
   #[test]
-  fn the_checked_item_is_the_listed_program_none_or_custom() {
-    let listed: Vec<String> = vec!["claude".to_owned(), "codex".to_owned()];
-    let listed = Some(listed.as_slice());
-    assert_eq!(program_choice(listed, Some("codex"), false), "codex");
-    assert_eq!(program_choice(listed, Some("codex --no-daemon"), false), CUSTOM);
-    assert_eq!(program_choice(listed, None, false), "");
-    assert_eq!(
-      program_choice(listed, Some("codex"), true),
-      CUSTOM,
-      "Custom… was just picked"
-    );
-    assert_eq!(program_choice(listed, None, true), CUSTOM);
-    assert_eq!(
-      program_choice(None, Some("aider --yes"), false),
-      "aider --yes",
-      "while the list loads the saved value shows as it is"
-    );
-  }
-
-  #[test]
-  fn an_empty_custom_command_falls_back_to_what_was_saved() {
-    assert_eq!(program_after_commit("", Some("claude")).as_deref(), Some("claude"));
-    assert_eq!(program_after_commit("   ", None), None);
-    assert_eq!(
-      program_after_commit("  codex --no-daemon ", Some("claude")).as_deref(),
-      Some("codex --no-daemon")
-    );
+  fn rotating_requires_a_fresh_confirmation_after_cancel_or_success() {
+    let mut rotation = Rotation::default();
+    assert!(!rotation.request());
+    rotation.confirming = false;
+    assert!(!rotation.request());
+    assert!(rotation.request());
+    assert!(!rotation.request());
   }
 }

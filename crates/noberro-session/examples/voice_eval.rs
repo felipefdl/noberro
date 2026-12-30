@@ -34,7 +34,6 @@ mod score;
 #[path = "voice_eval/stage.rs"]
 mod stage;
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -45,7 +44,7 @@ use noberro_session::audio::{Pcm, SAMPLE_RATE};
 use noberro_session::config::ProviderSettings;
 use noberro_session::secrets::keys;
 use noberro_session::tone::StartTone;
-use noberro_session::{Config, MemorySecrets, Secrets, Session, provider};
+use noberro_session::{Config, MemorySecrets, ResolvedProfile, Secrets, Session, provider};
 
 use scenarios::{CLIPS, SCENARIOS, Scenario, Step};
 use stage::{Clips, Desk, Microphone, OnlyDesk, Speaker, Stage};
@@ -215,7 +214,7 @@ line() {
 }
 
 /// The provider and models to test, with nothing from the person's own settings.
-fn config(args: &Args) -> Result<Config, String> {
+fn config(args: &Args) -> Result<ResolvedProfile, String> {
   let id = args
     .provider
     .as_deref()
@@ -239,11 +238,12 @@ fn config(args: &Args) -> Result<Config, String> {
   if let Some(model) = &args.backend_model {
     settings.backend_model = known(model, info.backend_models)?;
   }
-  Ok(Config {
-    provider: id.to_owned(),
-    providers: BTreeMap::from([(id.to_owned(), settings)]),
-    ..Config::default()
-  })
+  let mut config = Config::default()
+    .resolve(&"coding".into())
+    .ok_or("Missing evaluation profile")?;
+  id.clone_into(&mut config.profile.provider);
+  config.profile.providers.insert(id.to_owned(), settings);
+  Ok(config)
 }
 
 fn secrets(args: &Args, provider: &str) -> Result<Arc<dyn Secrets>, String> {
@@ -269,17 +269,17 @@ struct Outcome {
 /// Live and scripted sessions use the same simulated devices, focus and tool registry.
 fn prepare(
   scenario: &Scenario,
-  mut config: Config,
+  mut config: ResolvedProfile,
   secrets: Arc<dyn Secrets>,
   providers: Arc<dyn provider::ProviderFactory>,
 ) -> (Stage, Arc<Microphone>) {
-  config.screen.enabled = false;
-  config.herdr_app.enabled = false;
+  config.profile.screen = false;
+  config.profile.herdr.previews = false;
   config.audio.start_tone = StartTone::Off;
-  if let Some(settings) = config.providers.get_mut(&config.provider) {
+  if let Some(settings) = config.profile.providers.get_mut(&config.profile.provider) {
     settings.language_hint = scenario.language.map(str::to_owned);
   }
-  config.instructions = scenario.preferences.map(str::to_owned);
+  config.profile.instructions = scenario.preferences.map(str::to_owned);
   let desk = Arc::new(Desk::new(scenario));
   let microphone = Arc::new(Microphone::default());
   let speaker = Arc::new(Speaker::new());
@@ -292,8 +292,13 @@ fn prepare(
 }
 
 /// Runs `scenario` once. A connection error stops the evaluation, a failed check counts against this scenario.
-async fn run(scenario: &Scenario, config: Config, secrets: Arc<dyn Secrets>, clips: &Clips) -> Result<Outcome, String> {
-  let checks = scenario.checks_for(&config.provider);
+async fn run(
+  scenario: &Scenario,
+  config: ResolvedProfile,
+  secrets: Arc<dyn Secrets>,
+  clips: &Clips,
+) -> Result<Outcome, String> {
+  let checks = scenario.checks_for(&config.profile.provider);
   let (mut stage, microphone) = prepare(scenario, config, secrets, Arc::new(provider::BuiltinProviders));
   let feed = tokio::spawn(microphone.run());
   if let Err(error) = stage.open(scenario.opening, clips).await {
@@ -316,11 +321,11 @@ async fn run(scenario: &Scenario, config: Config, secrets: Arc<dyn Secrets>, cli
 /// Runs every chosen scenario and returns whether all passed.
 async fn live(args: &Args, clips: &Clips) -> Result<bool, String> {
   let config = config(args)?;
-  let secrets = secrets(args, &config.provider)?;
-  let settings = config.provider_settings();
+  let secrets = secrets(args, &config.profile.provider)?;
+  let settings = config.profile.provider_settings();
   print(&format!(
     "{} {} {}",
-    config.provider, settings.model, settings.backend_model
+    config.profile.provider, settings.model, settings.backend_model
   ))?;
   let (mut passed, mut total) = (0_u32, 0_u32);
   for turn in 1..=args.runs {
@@ -471,7 +476,7 @@ mod tests {
   async fn failure_to_open_stops_the_run_instead_of_scoring_a_behavioral_failure() {
     let result = run(
       &SCENARIOS[0],
-      Config::default(),
+      Config::default().resolve(&"coding".into()).unwrap(),
       Arc::new(MemorySecrets::new()),
       &Clips::new(),
     )

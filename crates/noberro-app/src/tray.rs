@@ -1,280 +1,149 @@
-//! The menu bar item: its icon follows the phase, a primary click toggles the session, and the secondary click opens
-//! the menu. Lives on the main thread.
+//! Menu bar presentation. Empty sections contribute neither items nor separators.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 
-use noberro_session::Config;
-use noberro_session::prompts::shorten;
-use noberro_session::provider::{self, PROVIDERS};
+use noberro_session::{Config, ShortcutTarget};
 use tray_icon::menu::accelerator::Accelerator;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-use crate::hotkey::Shortcut;
+use crate::app::WriterActivity;
+use crate::hotkey;
 use crate::icons::{self, Glyph};
 use crate::platform;
 use crate::state::{AppState, phase_label, update_label};
 
-/// The app's name as people see it.
 pub const APP_NAME: &str = "Noberro";
+const WRITER_PREFIX: &str = "writer:";
+const PROFILE_PREFIX: &str = "profile:";
+const BUTTON_PREFIX: &str = "button:";
 
-/// The longest notice the menu shows, in characters.
-const NOTICE_CHARS: usize = 64;
-
-/// Immediately below Mute microphone, before the separator.
-const NOTICE_AT: usize = 8;
-
-/// The id of a provider's item is this prefix and the provider's id.
-const PROVIDER_PREFIX: &str = "provider:";
-
-/// What a menu item asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
-  /// Start or stop a session.
   Talk,
-  /// Start voice only if it is still idle when the orb menu closes.
   StartVoice,
-  /// End voice only if it is still active when the orb menu closes.
   EndVoice,
-  /// Open Chat.
   Chat,
-  /// Turn the floating panel into the orb, or the orb back into the panel.
   ToggleOrb,
-  /// Ask for a spoken catch-up.
-  Brief,
-  /// Turn agent notifications on or off.
   Watch,
-  /// Mute or unmute the microphone.
   Mute,
-  /// Start the conversation's context over, once confirmed.
-  ResetContext,
-  /// Open the Context window.
-  ShowContext,
-  /// Use this provider ([`provider::ProviderInfo::id`]) from the next conversation on.
-  Provider(&'static str),
-  /// Open the settings.
   Settings,
-  /// Restart into the update that waits.
   Update,
-  /// End the app.
   Quit,
 }
 
-/// One provider in the Provider submenu.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProviderEntry {
-  /// Its [`provider::ProviderInfo::id`].
-  pub id: &'static str,
-  /// Its name, and whether it still needs an API key.
-  pub label: String,
-  /// It is the provider in use.
-  pub checked: bool,
+const ITEMS: [(&str, MenuAction, &str); 10] = [
+  ("talk", MenuAction::Talk, "waveform"),
+  ("start-voice", MenuAction::StartVoice, "waveform"),
+  ("end-voice", MenuAction::EndVoice, "phone.down"),
+  ("chat", MenuAction::Chat, "bubble.left"),
+  ("orb-toggle", MenuAction::ToggleOrb, "macwindow"),
+  ("watch", MenuAction::Watch, "bell"),
+  ("mute", MenuAction::Mute, "mic.slash"),
+  ("settings", MenuAction::Settings, "gearshape"),
+  ("update", MenuAction::Update, "arrow.clockwise"),
+  ("quit", MenuAction::Quit, "power"),
+];
+
+fn symbol(id: &MenuId, active: bool) -> Option<&'static str> {
+  match id.as_ref() {
+    "profiles" => Some("person.2"),
+    "writers" => Some("pencil.line"),
+    "talk" if active => Some("phone.down"),
+    name if name.starts_with(BUTTON_PREFIX) => Some("list.bullet"),
+    _ => ITEMS
+      .iter()
+      .find(|(name, _, _)| id == *name)
+      .map(|(_, _, symbol)| *symbol),
+  }
 }
 
-/// The Provider submenu's title: the provider in use, by name.
-pub fn providers_title(current: &str) -> String {
-  format!(
-    "Provider: {}",
-    provider::info(current).map_or(current, |info| info.name)
-  )
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Row<'a> {
+  Talk,
+  Chat,
+  Buttons(&'a [noberro_session::ButtonConfig]),
+  Watch,
+  Profiles,
+  Writers,
+  Mute,
+  Update,
+  Settings,
+  Quit,
+  Separator,
 }
 
-/// Every built-in provider for the Provider submenu: the one in use checked, and those without an API key in
-/// `keyed` marked as not set up.
-pub fn provider_entries(current: &str, keyed: &[&str]) -> Vec<ProviderEntry> {
-  PROVIDERS
-    .iter()
-    .map(|info| ProviderEntry {
-      id: info.id,
-      label: if keyed.contains(&info.id) {
-        info.name.to_owned()
-      } else {
-        format!("{} (not set up)", info.name)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Assistant {
+  None,
+  Conversation,
+  Agents,
+}
+
+#[derive(Clone, Copy)]
+struct Gates<'a> {
+  buttons: &'a [noberro_session::ButtonConfig],
+  assistant: Assistant,
+  writers: bool,
+  capture: bool,
+  update: bool,
+}
+
+impl<'a> Gates<'a> {
+  fn new(config: &'a Config, state: &AppState, capture: bool) -> Self {
+    Self {
+      buttons: config.active().map_or(&[], |profile| profile.buttons.as_slice()),
+      assistant: match config.active() {
+        None => Assistant::None,
+        Some(profile) if profile.herdr.enabled => Assistant::Agents,
+        Some(_) => Assistant::Conversation,
       },
-      checked: info.id == current,
+      writers: !config.writers.is_empty(),
+      capture,
+      update: state.update.ready().is_some(),
+    }
+  }
+
+  fn rows(self) -> impl Iterator<Item = Row<'a>> {
+    let mut started = false;
+    let profile = self.assistant != Assistant::None;
+    let agents = self.assistant == Assistant::Agents;
+    [
+      [profile.then_some(Row::Talk), profile.then_some(Row::Chat)],
+      [
+        (!self.buttons.is_empty()).then_some(Row::Buttons(self.buttons)),
+        agents.then_some(Row::Watch),
+      ],
+      [profile.then_some(Row::Profiles), self.writers.then_some(Row::Writers)],
+      [self.capture.then_some(Row::Mute), self.update.then_some(Row::Update)],
+      [Some(Row::Settings), Some(Row::Quit)],
+    ]
+    .into_iter()
+    .flat_map(move |section| {
+      let nonempty = section.iter().any(Option::is_some);
+      let separator = (started && nonempty).then_some(Row::Separator);
+      started |= nonempty;
+      separator.into_iter().chain(section.into_iter().flatten())
     })
-    .collect()
-}
-
-const ITEMS: [(&str, MenuAction); 13] = [
-  ("talk", MenuAction::Talk),
-  ("start-voice", MenuAction::StartVoice),
-  ("end-voice", MenuAction::EndVoice),
-  ("chat", MenuAction::Chat),
-  ("orb-toggle", MenuAction::ToggleOrb),
-  ("brief", MenuAction::Brief),
-  ("context-reset", MenuAction::ResetContext),
-  ("context-show", MenuAction::ShowContext),
-  ("watch", MenuAction::Watch),
-  ("mute", MenuAction::Mute),
-  ("settings", MenuAction::Settings),
-  ("update", MenuAction::Update),
-  ("quit", MenuAction::Quit),
-];
-
-/// The Context submenu's title.
-pub const CONTEXT_TITLE: &str = "Context";
-
-/// The Context submenu's items, in order: what each asks for and its label.
-pub const CONTEXT_ITEMS: [(MenuAction, &str); 2] = [
-  (MenuAction::ResetContext, "New conversation"),
-  (MenuAction::ShowContext, "Show context"),
-];
-
-/// The id of `action`'s item.
-fn item_id(action: MenuAction) -> &'static str {
-  ITEMS.iter().find(|(_, item)| *item == action).map_or("", |(id, _)| *id)
-}
-
-fn chat_label(orb: bool, unread: usize) -> Cow<'static, str> {
-  let title = if orb { "Open Chat" } else { "Chat" };
-  if unread == 0 {
-    Cow::Borrowed(title)
-  } else {
-    Cow::Owned(format!("{title} ({unread} unread)"))
   }
 }
 
-/// The orb item's label: what it does while the panel is, or is not, `minimized` to the orb.
-const fn orb_label(minimized: bool) -> &'static str {
-  if minimized {
-    "Expand to panel"
-  } else {
-    "Minimize to orb"
-  }
-}
-
-/// The ids of the submenus, which ask for nothing themselves.
-const CONTEXT_ID: &str = "context";
-const PROVIDERS_ID: &str = "providers";
-
-/// What the menu's symbols follow.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Shown {
-  /// A conversation is open.
-  active: bool,
-  /// The panel is minimized to the orb.
-  minimized: bool,
-}
-
-/// The SF Symbol beside the item `id`.
-fn symbol(id: &MenuId, shown: Shown) -> Option<&'static str> {
-  if id == CONTEXT_ID {
-    return Some("text.quote");
-  }
-  if id == PROVIDERS_ID {
-    return Some("cpu");
-  }
-  Some(match Tray::action(id)? {
-    MenuAction::Talk if shown.active => "phone.down",
-    MenuAction::EndVoice => "phone.down",
-    MenuAction::Talk | MenuAction::StartVoice => "waveform",
-    MenuAction::Chat => "bubble.left",
-    MenuAction::ToggleOrb if shown.minimized => "macwindow",
-    MenuAction::ToggleOrb => "arrow.down.right.and.arrow.up.left",
-    MenuAction::Brief => "list.bullet",
-    MenuAction::Watch => "bell",
-    MenuAction::Mute => "mic.slash",
-    MenuAction::ResetContext => "square.and.pencil",
-    MenuAction::ShowContext => "doc.text",
-    MenuAction::Settings => "gearshape",
-    MenuAction::Update => "arrow.clockwise",
-    MenuAction::Quit => "power",
-    MenuAction::Provider(_) => return None,
-  })
-}
-
-/// The tray item and its menu.
 pub struct Tray {
   icon: TrayIcon,
   menu: Menu,
-  talk: MenuItem,
-  chat: MenuItem,
-  unread_shown: usize,
-  /// The two items the orb replaces. The native menu exposes no shortcut getter.
-  #[cfg(any(target_os = "macos", target_os = "windows"))]
-  orb_shortcuts: std::cell::Cell<(Option<Accelerator>, Option<Accelerator>)>,
-  orb: MenuItem,
-  brief: MenuItem,
-  watch: CheckMenuItem,
-  mute: CheckMenuItem,
-  reset: MenuItem,
-  show_context: MenuItem,
-  settings: MenuItem,
-  providers: Submenu,
-  /// One item per entry of [`PROVIDERS`], in its order.
-  provider_items: Vec<CheckMenuItem>,
-  notice: MenuItem,
-  notice_shown: bool,
-  /// Restart to update, shown above Quit only while an update waits.
-  update: MenuItem,
-  update_shown: bool,
-  shown: Shown,
-  /// The picture shown, and whether it has the dot of an update that waits.
   glyph: (Glyph, bool),
   images: HashMap<(Glyph, bool), Icon>,
+  #[cfg(any(target_os = "macos", target_os = "windows"))]
+  talk_key: Option<Accelerator>,
 }
 
 impl Tray {
-  /// Adds the item to the menu bar, with `current` as the provider in use.
-  pub fn new(state: &AppState, current: &str) -> Result<Self, String> {
-    let id = item_id;
-    let talk = MenuItem::with_id(id(MenuAction::Talk), "Talk", true, None);
-    let chat = MenuItem::with_id(id(MenuAction::Chat), chat_label(false, 0), true, None);
-    let orb = MenuItem::with_id(id(MenuAction::ToggleOrb), orb_label(false), true, None);
-    let brief = MenuItem::with_id(id(MenuAction::Brief), "Brief me", true, None);
-    let context = Submenu::with_id(CONTEXT_ID, CONTEXT_TITLE, true);
-    let [reset, show_context] = CONTEXT_ITEMS.map(|(action, label)| MenuItem::with_id(id(action), label, true, None));
-    context
-      .append_items(&[&reset, &show_context])
-      .map_err(|error| error.to_string())?;
-    let toggle = |action, label: &str, checked| CheckMenuItem::with_id(id(action), label, true, checked, None);
-    let watch = toggle(MenuAction::Watch, Shortcut::Watch.name(), state.watching());
-    let mute = toggle(MenuAction::Mute, "Mute microphone", state.muted);
-    let settings = MenuItem::with_id(id(MenuAction::Settings), "Settings...", true, None);
-    let notice = MenuItem::new("", false, None);
-    let quit = MenuItem::with_id(id(MenuAction::Quit), format!("Quit {APP_NAME}"), true, None);
-    let update = MenuItem::with_id(id(MenuAction::Update), "", true, None);
-    let providers = Submenu::with_id(PROVIDERS_ID, providers_title(current), true);
-    let provider_items: Vec<CheckMenuItem> = provider_entries(current, &[])
-      .into_iter()
-      .map(|entry| {
-        CheckMenuItem::with_id(
-          format!("{PROVIDER_PREFIX}{}", entry.id),
-          entry.label,
-          true,
-          entry.checked,
-          None,
-        )
-      })
-      .collect();
-    for item in &provider_items {
-      providers.append(item).map_err(|error| error.to_string())?;
-    }
+  pub fn new(state: &AppState) -> Result<Self, String> {
     let menu = Menu::new();
-    menu
-      .append_items(&[
-        &talk,
-        &chat,
-        &orb,
-        &brief,
-        &context,
-        &PredefinedMenuItem::separator(),
-        &watch,
-        &mute,
-        &PredefinedMenuItem::separator(),
-        &providers,
-        &settings,
-        &PredefinedMenuItem::separator(),
-        &quit,
-      ])
-      .map_err(|error| error.to_string())?;
     let glyph = glyph(state);
     let mut images = HashMap::new();
     let image = image(&mut images, glyph)?;
     let builder = TrayIconBuilder::new().with_id(APP_NAME);
-    // A template image follows the menu bar's light or dark look on macOS; other systems draw the icon as it is.
     #[cfg(target_os = "macos")]
     let builder = builder.with_icon_templated(image);
     #[cfg(not(target_os = "macos"))]
@@ -282,75 +151,37 @@ impl Tray {
     let icon = builder
       .with_menu(Box::new(menu.clone()))
       .with_menu_on_left_click(false)
-      .with_tooltip(tooltip(state))
       .build()
       .map_err(|error| error.to_string())?;
-    let mut tray = Self {
+    Ok(Self {
       icon,
       menu,
-      talk,
-      chat,
-      unread_shown: 0,
-      #[cfg(any(target_os = "macos", target_os = "windows"))]
-      orb_shortcuts: std::cell::Cell::default(),
-      orb,
-      brief,
-      watch,
-      mute,
-      reset,
-      show_context,
-      settings,
-      providers,
-      provider_items,
-      notice,
-      notice_shown: false,
-      update,
-      update_shown: false,
-      shown: Shown {
-        active: state.phase.is_active(),
-        minimized: false,
-      },
       glyph,
       images,
-    };
-    tray.update(state);
-    tray.show_symbols();
-    Ok(tray)
+      #[cfg(any(target_os = "macos", target_os = "windows"))]
+      talk_key: None,
+    })
   }
 
-  /// Keeps the tray's native window alive while the orb menu is open.
   #[cfg(target_os = "windows")]
   pub fn icon(&self) -> TrayIcon {
     self.icon.clone()
   }
 
-  /// Builds the orb popup from the current tray menu without changing the tray itself.
   #[cfg(any(target_os = "macos", target_os = "windows"))]
   pub fn orb_menu(&self, active: bool) -> Result<Menu, tray_icon::menu::Error> {
     use tray_icon::menu::MenuItemKind;
-
-    let (talk_key, chat_key) = self.orb_shortcuts.get();
-    // Voice can change while the menu is open. Keep the action the person saw, not a toggle.
-    let (action, label) = if active {
-      (MenuAction::EndVoice, "End voice")
-    } else {
-      (MenuAction::StartVoice, "Talk")
-    };
-    let voice = MenuItem::with_id(item_id(action), label, self.talk.is_enabled(), talk_key);
-    let chat = MenuItem::with_id(
-      self.chat.id().clone(),
-      chat_label(true, self.unread_shown),
-      self.chat.is_enabled(),
-      chat_key,
-    );
     let menu = Menu::new();
-    // The way back to the panel comes first here; the tray keeps it below Chat.
-    menu.append(&self.orb)?;
+    menu.append(&MenuItem::with_id("orb-toggle", "Expand to panel", true, None))?;
+    let (id, label) = if active {
+      ("end-voice", "End voice")
+    } else {
+      ("start-voice", "Talk")
+    };
+    let voice = MenuItem::with_id(id, label, true, self.talk_key);
     for item in &self.menu.items() {
       menu.append(match item {
-        MenuItemKind::MenuItem(i) if i.id() == self.orb.id() => continue,
-        MenuItemKind::MenuItem(i) if i.id() == self.talk.id() => &voice,
-        MenuItemKind::MenuItem(i) if i.id() == self.chat.id() => &chat,
+        MenuItemKind::MenuItem(i) if i.id() == "talk" => &voice,
         MenuItemKind::MenuItem(i) => i,
         MenuItemKind::Submenu(i) => i,
         MenuItemKind::Predefined(i) => i,
@@ -358,66 +189,35 @@ impl Tray {
         MenuItemKind::Icon(i) => i,
       })?;
     }
-    let shown = Shown {
-      active,
-      minimized: true,
-    };
-    platform::set_menu_symbols(&menu, &|id| symbol(id, shown));
+    platform::set_menu_symbols(&menu, &|id| symbol(id, active));
     Ok(menu)
   }
 
-  /// Shows the global shortcuts next to their menu items.
-  pub fn set_hotkeys(&self, config: &Config, registered: impl Fn(Shortcut) -> bool) {
-    let accelerator = |which: Shortcut| {
-      registered(which)
-        .then(|| which.spec(config).trim().parse::<Accelerator>().ok())
-        .flatten()
-    };
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    self
-      .orb_shortcuts
-      .set((accelerator(Shortcut::Talk), accelerator(Shortcut::Chat)));
-    let results = [
-      self.talk.set_accelerator(accelerator(Shortcut::Talk)),
-      self.chat.set_accelerator(accelerator(Shortcut::Chat)),
-      self.orb.set_accelerator(accelerator(Shortcut::Orb)),
-      self.brief.set_accelerator(accelerator(Shortcut::Brief)),
-      self.watch.set_accelerator(accelerator(Shortcut::Watch)),
-      self.mute.set_accelerator(accelerator(Shortcut::Mute)),
-      self.reset.set_accelerator(accelerator(Shortcut::NewConversation)),
-      self.show_context.set_accelerator(accelerator(Shortcut::ShowContext)),
-      self.settings.set_accelerator(accelerator(Shortcut::Settings)),
-    ];
-    for error in results.into_iter().filter_map(Result::err) {
-      tracing::debug!(%error, "the menu cannot show the shortcut");
-    }
+  pub fn writer(id: &MenuId) -> Option<&str> {
+    id.as_ref().strip_prefix(WRITER_PREFIX)
+  }
+  pub fn profile(id: &MenuId) -> Option<&str> {
+    id.as_ref().strip_prefix(PROFILE_PREFIX)
+  }
+  pub fn button(id: &MenuId) -> Option<(&str, &str)> {
+    id.as_ref().strip_prefix(BUTTON_PREFIX)?.split_once(':')
   }
 
-  /// Shows `current` as the provider in use and marks the providers without an API key (not in `keyed`). Also
-  /// puts back the check marks a click toggled on its own.
-  pub fn set_providers(&self, current: &str, keyed: &[&str]) {
-    self.providers.set_text(providers_title(current));
-    for (item, entry) in self.provider_items.iter().zip(provider_entries(current, keyed)) {
-      item.set_text(entry.label);
-      item.set_checked(entry.checked);
-    }
+  pub fn action(id: &MenuId) -> Option<MenuAction> {
+    ITEMS
+      .iter()
+      .find(|(name, _, _)| id == *name)
+      .map(|(_, action, _)| *action)
   }
 
-  /// Keeps the orb item's label in line with whether the panel is `minimized`.
-  pub fn set_minimized(&mut self, minimized: bool) {
-    if self.shown.minimized != minimized {
-      self.shown.minimized = minimized;
-      self.orb.set_text(orb_label(minimized));
-      self.show_symbols();
-    }
-  }
-
-  fn show_symbols(&self) {
-    platform::set_menu_symbols(&self.menu, &|id| symbol(id, self.shown));
-  }
-
-  /// Brings the icon, the tooltip, and the menu in line with `state`.
-  pub fn update(&mut self, state: &AppState) {
+  pub fn update(
+    &mut self,
+    state: &AppState,
+    config: &Config,
+    writers: &WriterActivity,
+    registered: impl Fn(&ShortcutTarget) -> bool,
+  ) {
+    let capture = writers.capture(state);
     let glyph = glyph(state);
     if glyph != self.glyph {
       match image(&mut self.images, glyph) {
@@ -434,85 +234,167 @@ impl Tray {
         Err(error) => tracing::warn!(%error, "could not draw the tray icon"),
       }
     }
-    let tooltip = tooltip(state);
+    let mut tooltip = format!("{APP_NAME}: {}", phase_label(&state.phase, capture.unwrap_or(false)));
+    if let Some(profile) = config.active() {
+      tooltip.push_str(" · ");
+      tooltip.push_str(&profile.name);
+    }
+    if let Some(text) = &state.notice {
+      tooltip.push('\n');
+      tooltip.push_str(text);
+    }
     platform::label_status_item(&self.icon, &tooltip);
     if let Err(error) = self.icon.set_tooltip(Some(tooltip)) {
       tracing::debug!(%error, "could not set the tooltip");
     }
     self
-      .talk
-      .set_text(if state.phase.is_active() { "Stop" } else { "Talk" });
-    let unread = state.unread_count();
-    if self.unread_shown != unread {
-      self.chat.set_text(chat_label(false, unread));
-      self.unread_shown = unread;
+      .icon
+      .set_show_menu_on_left_click(config.active().is_none() || writers.is_open());
+    let accelerator = |target: ShortcutTarget| {
+      if !registered(&target) {
+        return None;
+      }
+      config
+        .shortcuts()
+        .find(|(action, _)| *action == target)?
+        .1
+        .trim()
+        .parse::<Accelerator>()
+        .ok()
+    };
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+      self.talk_key = accelerator(ShortcutTarget::Talk);
     }
-    self.watch.set_checked(state.watching());
-    self.mute.set_checked(state.muted);
-    self.show_notice(state.notice.as_deref());
-    let update_shown = self.update_shown;
-    self.show_update(state.update.ready().map(update_label));
+    if let Err(error) = self.populate(state, config, writers, capture, accelerator) {
+      tracing::warn!(%error, "could not update the tray menu");
+    }
+  }
+
+  fn append_buttons(
+    &self,
+    profile: &noberro_session::ProfileId,
+    buttons: &[noberro_session::ButtonConfig],
+    key: &impl Fn(ShortcutTarget) -> Option<Accelerator>,
+  ) -> Result<(), tray_icon::menu::Error> {
+    for button in buttons {
+      self.menu.append(&MenuItem::with_id(
+        format!("{BUTTON_PREFIX}{profile}:{}", button.id),
+        button.name.replace('&', "&&"),
+        true,
+        key(ShortcutTarget::Button {
+          profile: profile.clone(),
+          id: button.id.clone(),
+        }),
+      ))?;
+    }
+    Ok(())
+  }
+
+  fn populate(
+    &self,
+    state: &AppState,
+    config: &Config,
+    writers: &WriterActivity,
+    capture: Option<bool>,
+    key: impl Fn(ShortcutTarget) -> Option<Accelerator>,
+  ) -> Result<(), tray_icon::menu::Error> {
+    let profile = config.active();
     let active = state.phase.is_active();
-    if self.shown.active != active || self.update_shown != update_shown {
-      self.shown.active = active;
-      self.show_symbols();
+    let gates = Gates::new(config, state, capture.is_some());
+    let menu = &self.menu;
+    for _ in menu.items() {
+      menu.remove_at(0);
     }
-  }
-
-  /// The disabled line under the toggles: the last notice or error, or nothing.
-  fn show_notice(&mut self, notice: Option<&str>) {
-    match notice {
-      Some(text) => {
-        self.notice.set_text(shorten(text, NOTICE_CHARS));
-        if !self.notice_shown {
-          if let Err(error) = self.menu.insert(&self.notice, NOTICE_AT) {
-            tracing::warn!(%error, "could not show the notice");
-            return;
-          }
-          self.notice_shown = true;
+    for row in gates.rows() {
+      match row {
+        Row::Separator => menu.append(&PredefinedMenuItem::separator())?,
+        Row::Talk => menu.append(&MenuItem::with_id(
+          "talk",
+          if active { "Stop" } else { "Talk" },
+          true,
+          key(ShortcutTarget::Talk),
+        ))?,
+        Row::Chat => {
+          let unread = state.unread_count();
+          let label = if unread == 0 {
+            "Chat".to_owned()
+          } else {
+            format!("Chat ({unread} unread)")
+          };
+          menu.append(&MenuItem::with_id("chat", label, true, key(ShortcutTarget::Chat)))?;
         }
-      }
-      None if self.notice_shown && self.menu.remove(&self.notice).is_ok() => self.notice_shown = false,
-      None => {}
-    }
-  }
-
-  /// The restart item, right above Quit, or nothing.
-  fn show_update(&mut self, label: Option<String>) {
-    match label {
-      Some(text) => {
-        platform::set_orange_title(&self.update, &text);
-        if !self.update_shown {
-          // Quit is always the last item.
-          let at = self.menu.items().len().saturating_sub(1);
-          if let Err(error) = self.menu.insert(&self.update, at) {
-            tracing::warn!(%error, "could not show the update");
-            return;
-          }
-          self.update_shown = true;
+        Row::Buttons(buttons) => {
+          let Some(selected) = profile else { continue };
+          self.append_buttons(&selected.id, buttons, &key)?;
         }
+        Row::Watch => {
+          let Some(selected) = profile else { continue };
+          menu.append(&CheckMenuItem::with_id(
+            "watch",
+            "Watch agents",
+            true,
+            state.watching(),
+            key(ShortcutTarget::Watch(selected.id.clone())),
+          ))?;
+        }
+        Row::Profiles => {
+          let Some(selected) = profile else { continue };
+          let submenu = Submenu::with_id("profiles", selected.name.replace('&', "&&"), true);
+          for p in &config.profiles {
+            submenu.append(&CheckMenuItem::with_id(
+              format!("{PROFILE_PREFIX}{}", p.id),
+              p.name.replace('&', "&&"),
+              true,
+              p.id == selected.id,
+              key(ShortcutTarget::Profile(p.id.clone())),
+            ))?;
+          }
+          menu.append(&submenu)?;
+        }
+        Row::Writers => {
+          let submenu = Submenu::with_id("writers", "Writers", true);
+          for writer in &config.writers {
+            let mode = writers.mode(&writer.id);
+            let target = ShortcutTarget::Writer {
+              id: writer.id.clone(),
+              mode,
+            };
+            submenu.append(&MenuItem::with_id(
+              format!("{WRITER_PREFIX}{}", writer.id),
+              hotkey::name(config, &target).replace('&', "&&"),
+              true,
+              key(target),
+            ))?;
+          }
+          menu.append(&submenu)?;
+        }
+        Row::Mute => menu.append(&CheckMenuItem::with_id(
+          "mute",
+          "Mute microphone",
+          true,
+          capture.unwrap_or_default(),
+          key(ShortcutTarget::Mute),
+        ))?,
+        Row::Update => {
+          let update = MenuItem::with_id("update", "Restart to update", true, None);
+          menu.append(&update)?;
+          if let Some(version) = state.update.ready() {
+            platform::set_orange_title(&update, &update_label(version));
+          }
+        }
+        Row::Settings => menu.append(&MenuItem::with_id(
+          "settings",
+          "Settings...",
+          true,
+          key(ShortcutTarget::Settings),
+        ))?,
+        Row::Quit => menu.append(&MenuItem::with_id("quit", "Quit Noberro", true, None))?,
       }
-      None if self.update_shown && self.menu.remove(&self.update).is_ok() => self.update_shown = false,
-      None => {}
     }
+    platform::set_menu_symbols(menu, &|id| symbol(id, active));
+    Ok(())
   }
-
-  /// The action of a menu item.
-  pub fn action(id: &MenuId) -> Option<MenuAction> {
-    if let Some(provider) = id.as_ref().strip_prefix(PROVIDER_PREFIX) {
-      return provider::info(provider).map(|info| MenuAction::Provider(info.id));
-    }
-    ITEMS.iter().find(|(item, _)| id == *item).map(|(_, action)| *action)
-  }
-}
-
-fn tooltip(state: &AppState) -> String {
-  let update = if state.update.ready().is_some() {
-    ", update ready"
-  } else {
-    ""
-  };
-  format!("{APP_NAME}: {}{update}", phase_label(&state.phase, state.muted))
 }
 
 const fn glyph(state: &AppState) -> (Glyph, bool) {
@@ -522,7 +404,6 @@ const fn glyph(state: &AppState) -> (Glyph, bool) {
   )
 }
 
-/// The icon for `glyph`, drawn once and kept.
 fn image(images: &mut HashMap<(Glyph, bool), Icon>, glyph: (Glyph, bool)) -> Result<Icon, String> {
   if let Some(image) = images.get(&glyph) {
     return Ok(image.clone());
@@ -538,97 +419,77 @@ mod tests {
   use super::*;
 
   #[test]
-  fn the_provider_menu_checks_the_one_in_use_and_marks_those_without_a_key() {
-    let entries = provider_entries("openai", &["xai"]);
-    let entry = |id: &str| entries.iter().find(|entry| entry.id == id).unwrap().clone();
-    assert_eq!(entries.len(), PROVIDERS.len());
-    assert_eq!(
-      entry("xai"),
-      ProviderEntry {
-        id: "xai",
-        label: "xAI".to_owned(),
-        checked: false
+  fn buttons_follow_profile_order_and_edits_independently_of_watch() {
+    let mut config = Config::default();
+    let home = config.add_profile(noberro_session::Preset::Home).unwrap();
+    let state = AppState::new();
+    let available = |config: &Config| {
+      let mut names = Vec::new();
+      for row in Gates::new(config, &state, false).rows() {
+        match row {
+          Row::Buttons(buttons) => names.extend(buttons.iter().map(|button| button.name.clone())),
+          Row::Watch => names.push("Watch".into()),
+          _ => {}
+        }
       }
-    );
-    assert_eq!(
-      entry("openai"),
-      ProviderEntry {
-        id: "openai",
-        label: "OpenAI (not set up)".to_owned(),
-        checked: true
-      }
-    );
-    assert_eq!(
-      entry("meta"),
-      ProviderEntry {
-        id: "meta",
-        label: "Muse (not set up)".to_owned(),
-        checked: false
-      }
-    );
-    assert_eq!(providers_title("openai"), "Provider: OpenAI");
-    assert_eq!(providers_title("xai"), "Provider: xAI");
-    assert_eq!(providers_title("meta"), "Provider: Muse");
+      names
+    };
+    assert_eq!(available(&config).len(), 2);
+    config.activate(&home).unwrap();
+    assert_eq!(available(&config), Vec::<String>::new());
+    let first = config.add_button(&home, "Morning", "Read the weather.").unwrap();
+    let second = config.add_button(&home, "Lights", "Check the lights.").unwrap();
+    assert_eq!(available(&config), ["Morning", "Lights"]);
+    config.profile_mut(&home).unwrap().herdr.enabled = true;
+    config.reorder_button(&home, &second, 0).unwrap();
+    assert_eq!(available(&config), ["Lights", "Morning", "Watch"]);
+    config.reorder_button(&home, &second, 1).unwrap();
+    assert_eq!(available(&config), ["Morning", "Lights", "Watch"]);
+    config
+      .update_button(&home, &first, "Weather", "Read the weather.")
+      .unwrap();
+    config.delete_button(&home, &second).unwrap();
+    assert_eq!(available(&config), ["Weather", "Watch"]);
+    config.delete_button(&home, &first).unwrap();
+    assert_eq!(available(&config), ["Watch"]);
   }
 
   #[test]
-  fn provider_items_name_known_providers_only() {
-    assert_eq!(
-      Tray::action(&MenuId::new("provider:openai")),
-      Some(MenuAction::Provider("openai"))
-    );
-    assert_eq!(
-      Tray::action(&MenuId::new("provider:xai")),
-      Some(MenuAction::Provider("xai"))
-    );
-    assert_eq!(
-      Tray::action(&MenuId::new("provider:meta")),
-      Some(MenuAction::Provider("meta"))
-    );
-    assert_eq!(Tray::action(&MenuId::new("provider:other")), None);
-    assert_eq!(Tray::action(&MenuId::new("settings")), Some(MenuAction::Settings));
-  }
-
-  #[test]
-  fn chat_shows_only_nonzero_unread_counts_in_both_menus() {
-    for (unread, tray, orb) in [
-      (0, "Chat", "Open Chat"),
-      (1, "Chat (1 unread)", "Open Chat (1 unread)"),
-      (2, "Chat (2 unread)", "Open Chat (2 unread)"),
-    ] {
-      assert_eq!(chat_label(false, unread), tray);
-      assert_eq!(chat_label(true, unread), orb);
-    }
-    assert_eq!(Tray::action(&MenuId::new("chat")), Some(MenuAction::Chat));
-  }
-
-  #[test]
-  fn the_context_submenu_resets_then_shows_and_every_item_resolves() {
-    for (action, _) in CONTEXT_ITEMS {
-      assert_eq!(Tray::action(&MenuId::new(item_id(action))), Some(action));
-    }
-    for (id, action) in ITEMS {
-      assert_eq!(Tray::action(&MenuId::new(id)), Some(action), "{id}");
-    }
-    assert_eq!(Tray::action(&MenuId::new("context")), None);
-  }
-
-  #[cfg(target_os = "macos")]
-  #[test]
-  fn every_menu_symbol_exists() {
-    use objc2_app_kit::NSImage;
-    use objc2_foundation::NSString;
-
-    for id in ITEMS.map(|(id, _)| id).into_iter().chain([CONTEXT_ID, PROVIDERS_ID]) {
-      for on in [false, true] {
-        let shown = Shown {
-          active: on,
-          minimized: on,
-        };
-        let name = symbol(&MenuId::new(id), shown).unwrap();
-        let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None);
-        assert!(image.is_some(), "{id}: {name}");
+  fn empty_sections_disappear_in_every_menu_state() {
+    for mask in 0_u8..32 {
+      let profile = mask & 1 != 0;
+      let agents = profile && mask & 2 != 0;
+      let gates = Gates {
+        buttons: &[],
+        assistant: if agents {
+          Assistant::Agents
+        } else if profile {
+          Assistant::Conversation
+        } else {
+          Assistant::None
+        },
+        writers: mask & 4 != 0,
+        capture: mask & 8 != 0,
+        update: mask & 16 != 0,
+      };
+      let rows = gates.rows().collect::<Vec<_>>();
+      assert!(rows.ends_with(&[Row::Settings, Row::Quit]));
+      assert_ne!(rows.first(), Some(&Row::Separator));
+      assert!(!rows.windows(2).any(|pair| pair == [Row::Separator, Row::Separator]));
+      for row in [Row::Talk, Row::Chat, Row::Profiles] {
+        assert_eq!(rows.contains(&row), profile);
       }
+      assert_eq!(rows.contains(&Row::Watch), agents);
+      assert_eq!(rows.contains(&Row::Writers), gates.writers);
+      assert_eq!(rows.contains(&Row::Mute), gates.capture);
+      assert_eq!(rows.contains(&Row::Update), gates.update);
+      assert_eq!(
+        rows.iter().filter(|row| **row == Row::Separator).count(),
+        [profile, agents, profile || gates.writers, gates.capture || gates.update]
+          .into_iter()
+          .filter(|on| *on)
+          .count()
+      );
     }
   }
 }

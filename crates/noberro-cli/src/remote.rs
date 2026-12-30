@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use jiff::tz::TimeZone;
 use noberro_remote::{
-  AudioSwitch, Listener, ListenerOptions, OfferState, OfferTarget, SpeedError, SpeedSetting, SpeedState, Store,
+  AudioSwitch, Listener, ListenerOptions, OfferState, OfferTarget, Route, SpeedError, SpeedSetting, SpeedState, Store,
   computer_name, offer_hosts,
 };
 use noberro_session::config::{ProviderSettings, Speed};
-use noberro_session::{BoxFuture, Config, ConfigError, Session};
+use noberro_session::{BoxFuture, Config, ConfigError, ProfileConfig, ProfileId, ResolvedProfile, RouteInfo, Session};
 use tokio::sync::Mutex;
 
 /// How often `pair` looks for the device.
@@ -21,7 +21,7 @@ const PAIR_POLL: Duration = Duration::from_millis(500);
 /// Makes a pairing offer, prints its QR code, turns `[remote] enabled` on when it is off, and waits until a device
 /// pairs with it or it expires.
 pub async fn pair(hosts: &[String]) -> io::Result<()> {
-  let mut config = Config::load().map_err(io::Error::other)?;
+  let mut config = Config::load().map_err(io::Error::other)?.config;
   let store = Store::default_location()?;
   let wanted: Vec<String> = hosts.iter().chain(&config.remote.hosts).cloned().collect();
   let port = config.remote.bind.port();
@@ -130,17 +130,26 @@ pub async fn serve(config: &Config, session: &Session, switch: AudioSwitch) -> i
   let mut options = ListenerOptions::new(config.remote.bind);
   options.tailcat = config.remote.tailcat;
   options.hosts.clone_from(&config.remote.hosts);
+  let config = config
+    .active()
+    .and_then(|profile| config.resolve(&profile.id))
+    .ok_or_else(|| io::Error::other("This computer has no assistant."))?;
+  let info = RouteInfo {
+    profile: config.profile.id.clone(),
+    name: config.profile.name.clone(),
+    buttons: config.profile.button_info(),
+    generation: 1,
+  };
   let speed = TalkSpeed {
     session: session.clone(),
-    config: Mutex::new(config.clone()),
+    config: Mutex::new(config),
     path: Config::path(),
   };
   let listener = Listener::bind(
     Store::default_location()?,
     options,
-    Arc::new(session.clone()),
+    Route::new(info, Arc::new(session.clone()), switch),
     Arc::new(speed),
-    switch,
   )
   .await
   .map_err(io::Error::other)?;
@@ -155,50 +164,60 @@ pub async fn serve(config: &Config, session: &Session, switch: AudioSwitch) -> i
 struct TalkSpeed {
   session: Session,
   /// The settings the session runs with.
-  config: Mutex<Config>,
+  config: Mutex<ResolvedProfile>,
   /// The config file.
   path: PathBuf,
 }
 
 impl SpeedSetting for TalkSpeed {
   fn speed(&self) -> BoxFuture<'_, Result<SpeedState, SpeedError>> {
-    Box::pin(async { Ok(SpeedState::of(&*self.config.lock().await)) })
+    Box::pin(async { Ok(SpeedState::of(&self.config.lock().await.profile)) })
   }
 
-  fn set_speed(&self, speed: Speed) -> BoxFuture<'_, Result<SpeedState, SpeedError>> {
+  fn set_speed(
+    &self,
+    profile: ProfileId,
+    provider: String,
+    speed: Speed,
+  ) -> BoxFuture<'_, Result<SpeedState, SpeedError>> {
     Box::pin(async move {
       let mut config = self.config.lock().await;
-      if !SpeedState::of(&config).adjustable {
+      if config.profile.id != profile || config.profile.provider != provider {
+        return Err(SpeedError::StaleRoute);
+      }
+      if !SpeedState::of(&config.profile).adjustable {
         return Err(SpeedError::NotAdjustable);
       }
-      let (path, provider) = (self.path.clone(), config.provider.clone());
-      tokio::task::spawn_blocking(move || save_speed(&path, &provider, speed))
+      let path = self.path.clone();
+      tokio::task::spawn_blocking(move || save_speed(&path, &profile, &provider, speed))
         .await
-        .map_err(|error| SpeedError::Failed(error.to_string()))?
-        .map_err(|error| SpeedError::Failed(error.to_string()))?;
-      let provider = config.provider.clone();
-      set_speed(&mut config, &provider, speed);
+        .map_err(|error| SpeedError::Failed(error.to_string()))??;
+      set_speed(&mut config.profile, speed);
       // Held until the session has it, so the session ends with the change saved last.
       self.session.reload(config.clone()).await;
-      let state = SpeedState::of(&config);
+      let state = SpeedState::of(&config.profile);
       drop(config);
       Ok(state)
     })
   }
 }
 
-/// Sets `provider`'s speed in the config file at `path`, leaving everything else in it as it is.
-fn save_speed(path: &Path, provider: &str, speed: Speed) -> Result<(), ConfigError> {
-  let mut file = Config::load_from(path)?;
-  set_speed(&mut file, provider, speed);
-  file.save_to(path)
+/// The CLI can select a different assistant than the one active in the file.
+fn save_speed(path: &Path, id: &ProfileId, provider: &str, speed: Speed) -> Result<(), SpeedError> {
+  let failed = |error: ConfigError| SpeedError::Failed(error.to_string());
+  let mut file = Config::load_from(path).map_err(failed)?.config;
+  let profile = file.profile_mut(id).map_err(|_| SpeedError::StaleRoute)?;
+  if profile.provider != provider {
+    return Err(SpeedError::StaleRoute);
+  }
+  set_speed(profile, speed);
+  file.save_to(path).map_err(failed)
 }
 
-/// Sets `provider`'s speed in `config`, making its settings block from its defaults when there is none.
-fn set_speed(config: &mut Config, provider: &str, speed: Speed) {
-  config
+fn set_speed(profile: &mut ProfileConfig, speed: Speed) {
+  profile
     .providers
-    .entry(provider.to_owned())
+    .entry(profile.provider.clone())
     .or_insert_with_key(|id| ProviderSettings::default_for(id))
     .speed = speed;
 }
@@ -212,25 +231,23 @@ mod tests {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     let mut file = Config::default();
-    "openai".clone_into(&mut file.provider);
-    file.instructions = Some("Answer briefly.".to_owned());
+    let id = file.add_profile(noberro_session::Preset::Home).unwrap();
+    let home = file.profile_mut(&id).unwrap();
+    "xai".clone_into(&mut home.provider);
+    home.instructions = Some("Answer briefly.".to_owned());
     let mut xai = ProviderSettings::default_for("xai");
     "Rex".clone_into(&mut xai.voice);
-    file.providers.insert("xai".to_owned(), xai);
+    home.providers.insert("xai".to_owned(), xai);
     file.save_to(&path).unwrap();
 
-    save_speed(&path, "xai", Speed::new(1.25)).unwrap();
-    let mut expected = file.clone();
-    expected.providers.get_mut("xai").unwrap().speed = Speed::new(1.25);
-    assert_eq!(Config::load_from(&path).unwrap(), expected);
-
-    save_speed(&path, "openai", Speed::new(0.75)).unwrap();
-    let openai = &Config::load_from(&path).unwrap().providers["openai"];
-    assert_eq!(openai, &{
-      let mut defaults = ProviderSettings::default_for("openai");
-      defaults.speed = Speed::new(0.75);
-      defaults
-    });
+    save_speed(&path, &id, "xai", Speed::new(1.25)).unwrap();
+    file.profile_mut(&id).unwrap().providers.get_mut("xai").unwrap().speed = Speed::new(1.25);
+    assert_eq!(Config::load_from(&path).unwrap().config, file);
+    assert_eq!(
+      save_speed(&path, &id, "openai", Speed::NORMAL),
+      Err(SpeedError::StaleRoute)
+    );
+    assert_eq!(Config::load_from(&path).unwrap().config, file);
   }
 
   #[test]
@@ -238,7 +255,7 @@ mod tests {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     std::fs::write(&path, "provider = [").unwrap();
-    assert!(save_speed(&path, "xai", Speed::new(1.25)).is_err());
+    assert!(save_speed(&path, &"coding".into(), "xai", Speed::new(1.25)).is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "provider = [");
   }
 }

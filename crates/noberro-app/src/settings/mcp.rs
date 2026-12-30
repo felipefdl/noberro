@@ -1,25 +1,25 @@
 //! Connectors: MCP server settings, JSON import, connection testing, and tool selection.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, h_flex, v_flex};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
   AnyElement, App, AppContext as _, Context, Div, Entity, IntoElement as _, ParentElement as _, SharedString,
   Styled as _, Subscription, Task, WeakEntity, Window, div, px,
 };
-use noberro_session::Config;
 use noberro_session::config::{McpKind, McpRoute, McpServerConfig};
-use noberro_session::provider::{self, ProviderInfo};
-use noberro_session::secrets::{Secrets, keys};
+use noberro_session::{EditError, ProfileConfig, ProfileId};
+
+use noberro_session::secrets::keys;
 use noberro_session::tools::ToolSource as _;
 use noberro_session::tools::import::{self, Skipped, header_problem};
 use noberro_session::tools::mcp::{DiscoveredTool, McpSource, ToolEffect};
 
-use super::SettingsView;
 use super::ui::{self, FIELD_WIDTH, Tone};
+use super::{SettingsView, navigation};
 use crate::platform;
 
 /// Width of a header or variable name next to its value.
@@ -48,10 +48,11 @@ struct Pair {
   value: Entity<InputState>,
 }
 
-/// The server being added or edited. Nothing is saved until Save.
+/// One draft owns its stable keychain identity from creation through testing and persistence.
 struct Editor {
-  /// The label of the server being edited; `None` for a new one.
-  original: Option<String>,
+  profile: ProfileId,
+  original: Option<McpServerConfig>,
+  id: String,
   kind: McpKind,
   label: Entity<InputState>,
   url: Entity<InputState>,
@@ -59,8 +60,6 @@ struct Editor {
   args: Vec<Entity<InputState>>,
   env: Vec<Pair>,
   headers: Vec<Pair>,
-  /// The header names stored before editing, whose secrets go when they are removed or the label changes.
-  stored_headers: Vec<String>,
   route: McpRoute,
   /// The tools selected for this Mac.
   enabled_tools: BTreeSet<String>,
@@ -75,13 +74,11 @@ struct Editor {
   search: Entity<InputState>,
   filter: Filter,
   error: Option<String>,
-  saving: bool,
   confirm_delete: bool,
   _search: Subscription,
-  load_task: Option<Task<()>>,
+  _address: Subscription,
   probe_task: Option<Task<()>>,
   approve_task: Option<Task<()>>,
-  save_task: Option<Task<()>>,
 }
 
 impl Editor {
@@ -146,10 +143,10 @@ type ImportOutcome = Result<(Vec<String>, Vec<Skipped>), String>;
 
 /// Paste MCP JSON.
 struct Import {
+  profile: ProfileId,
   text: Entity<TextareaState>,
   /// What the last import did: the labels added and the entries skipped, or why nothing could be read.
   result: Option<ImportOutcome>,
-  task: Option<Task<()>>,
 }
 
 /// The page's own state.
@@ -157,25 +154,57 @@ struct Import {
 pub struct McpPane {
   editor: Option<Editor>,
   import: Option<Import>,
-  /// What the last list action did.
-  notice: Option<(String, Tone)>,
+}
+
+impl McpPane {
+  pub(super) const fn pending(&self) -> bool {
+    self.editor.is_some() || self.import.is_some()
+  }
+}
+
+type Headers = BTreeMap<String, String>;
+
+/// An empty field means keep a stored value only while its endpoint and header name are unchanged.
+fn checked_headers(
+  original: Option<&McpServerConfig>,
+  server: &McpServerConfig,
+  pairs: Vec<(String, String)>,
+) -> Result<Headers, String> {
+  if let Some(problem) = header_problem(&pairs) {
+    return Err(problem);
+  }
+  for (name, value) in &pairs {
+    let saved_here =
+      original.is_some_and(|old| old.id == server.id && old.url == server.url && old.headers.contains(name));
+    if value.is_empty() && !saved_here {
+      return Err("Enter new header values for this address or remove the blank headers.".into());
+    }
+  }
+  Ok(pairs.into_iter().collect())
 }
 
 impl SettingsView {
-  fn open_editor(&mut self, label: Option<&str>, kind: McpKind, window: &mut Window, cx: &mut Context<Self>) {
-    let existing = label.and_then(|label| {
-      self
-        .model
-        .read(cx)
-        .config()
-        .mcp_servers
-        .iter()
-        .find(|server| server.label == label)
-        .cloned()
-    });
+  fn open_editor(
+    &mut self,
+    profile: &ProfileId,
+    id: Option<&str>,
+    kind: McpKind,
+    window: &mut Window,
+    cx: &mut Context<Self>,
+  ) {
+    if self.mcp.pending() {
+      return;
+    }
+    let Some(owner) = self.model.read(cx).config().profile(profile) else {
+      return;
+    };
+    let existing = id.and_then(|id| owner.connectors.iter().find(|server| server.id == id).cloned());
+    if id.is_some() && existing.is_none() {
+      return;
+    }
     let server = existing.clone().unwrap_or_else(|| McpServerConfig {
       kind,
-      ..McpServerConfig::default()
+      ..McpServerConfig::new()
     });
     let label_input = text_input(&server.label, "home", window, cx);
     let url = text_input(
@@ -208,10 +237,28 @@ impl SettingsView {
         cx.notify();
       }
     });
+    let address = cx.subscribe_in(&url, window, |view, _, event: &InputEvent, window, cx| {
+      if matches!(event, InputEvent::Change)
+        && let Some(editor) = &mut view.mcp.editor
+      {
+        editor.probe_task = None;
+        editor.approve_task = None;
+        editor.probe = Probe::Idle;
+        editor.hosted_tools.clear();
+        editor.enabled_tools.clear();
+        editor.watch_tool = None;
+        editor.all_tools = false;
+        for pair in &editor.headers {
+          pair.value.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        cx.notify();
+      }
+    });
     self.mcp.import = None;
-    self.mcp.notice = None;
     self.mcp.editor = Some(Editor {
-      original: existing.as_ref().map(|server| server.label.clone()),
+      profile: profile.clone(),
+      original: existing,
+      id: server.id.clone(),
       kind: server.kind,
       label: label_input,
       url,
@@ -219,7 +266,6 @@ impl SettingsView {
       args,
       env,
       headers,
-      stored_headers: existing.as_ref().map_or_else(Vec::new, |server| server.headers.clone()),
       route: match server.kind {
         McpKind::Http => server.route,
         McpKind::Stdio => McpRoute::Local,
@@ -235,57 +281,38 @@ impl SettingsView {
       search,
       filter: Filter::All,
       error: None,
-      saving: false,
       confirm_delete: false,
       _search: search_changed,
-      load_task: None,
+      _address: address,
       probe_task: None,
       approve_task: None,
-      save_task: None,
     });
-    if let Some(server) = existing
-      && !server.headers.is_empty()
-    {
-      self.load_header_values(&server, window, cx);
-    }
-    cx.notify();
+    Self::show_connector_sheet(window, cx);
   }
 
-  /// Fills the header value fields from the keychain.
-  fn load_header_values(&mut self, server: &McpServerConfig, window: &Window, cx: &Context<Self>) {
-    let secrets = self.model.read(cx).controller().secrets();
-    let names = server
-      .headers
-      .iter()
-      .map(|name| keys::mcp_header(&server.label, name))
-      .collect::<Vec<_>>();
-    let read = self
-      .model
-      .read(cx)
-      .controller()
-      .spawn_blocking(move || names.iter().map(|key| secrets.get(key)).collect::<Vec<_>>());
-    let task = cx.spawn_in(window, async move |this, cx| {
-      let Ok(values) = read.await else {
-        return;
-      };
-      let _ = this.update_in(cx, |view, window, cx| {
-        let Some(editor) = &view.mcp.editor else {
-          return;
-        };
-        for (pair, value) in editor.headers.iter().zip(values) {
-          pair
-            .value
-            .update(cx, |input, cx| input.set_value(value.unwrap_or_default(), window, cx));
-        }
-      });
+  fn show_connector_sheet(window: &mut Window, cx: &mut Context<Self>) {
+    let this = cx.entity();
+    window.open_sheet(cx, move |sheet, _, cx| {
+      let view = this.read(cx);
+      let weak = this.downgrade();
+      let sheet = super::editor_sheet(sheet);
+      if let Some(editor) = &view.mcp.editor {
+        let edit = editor.original.is_some();
+        let title = if edit { "Edit connector" } else { "New connector" };
+        let actions = editor_actions(editor, &weak, cx);
+        sheet
+          .title(title)
+          .children(editor_page(editor, &weak, cx))
+          .footer(super::sheet_footer(actions, cx))
+      } else if let Some(panel) = &view.mcp.import {
+        sheet
+          .title("Import connectors")
+          .child(import_group(panel, cx))
+          .footer(super::sheet_footer(import_actions(&weak), cx))
+      } else {
+        sheet
+      }
     });
-    if let Some(editor) = &mut self.mcp.editor {
-      editor.load_task = Some(task);
-    }
-  }
-
-  fn close_editor(&mut self, cx: &mut Context<Self>) {
-    self.mcp.editor = None;
     cx.notify();
   }
 
@@ -324,22 +351,20 @@ impl SettingsView {
     let config = self.model.read(cx).config();
     let label = value(&editor.label, cx);
     let others = config
-      .mcp_servers
+      .profile(&editor.profile)
+      .ok_or_else(|| EditError::ProfileMissing.to_string())?
+      .connectors
       .iter()
-      .map(|server| server.label.as_str())
-      .filter(|other| Some(*other) != editor.original.as_deref());
+      .filter(|server| server.id != editor.id)
+      .map(|server| server.label.as_str());
     if let Some(problem) = McpServerConfig::label_problem(&label, others) {
       return Err(problem);
     }
-    let enabled = editor
-      .original
-      .as_ref()
-      .and_then(|original| config.mcp_servers.iter().find(|server| &server.label == original))
-      .is_some_and(|server| server.enabled);
     let mut server = McpServerConfig {
       label,
+      enabled: editor.original.as_ref().is_some_and(|server| server.enabled),
       kind: editor.kind,
-      enabled,
+      id: editor.id.clone(),
       watch_tool: editor.watch_tool.clone(),
       ..McpServerConfig::default()
     };
@@ -357,13 +382,10 @@ impl SettingsView {
           .map(|pair| (value(&pair.name, cx), value(&pair.value, cx)))
           .filter(|(name, value)| !name.is_empty() || !value.is_empty())
           .collect();
-        if let Some(problem) = header_problem(&pairs) {
-          return Err(problem);
-        }
         server.url = Some(url);
         server.route = editor.route;
-        server.headers = pairs.iter().map(|(name, _)| name.clone()).collect();
-        header_values = pairs.into_iter().collect();
+        header_values = checked_headers(editor.original.as_ref(), &server, pairs)?;
+        server.headers = header_values.keys().cloned().collect();
       }
       McpKind::Stdio => {
         let command = value(&editor.command, cx);
@@ -402,106 +424,70 @@ impl SettingsView {
     Ok((server, header_values))
   }
 
-  fn save_editor(&mut self, cx: &mut Context<Self>) {
-    let Some(editor) = &self.mcp.editor else {
-      return;
-    };
-    let edited = self
-      .edited_server(editor, cx)
-      .and_then(|edited| editor.approval_problem(&edited.0).map_or(Ok(edited), Err));
-    let original = editor.original.clone();
-    let stored = editor.stored_headers.clone();
-    let Some(editor) = &mut self.mcp.editor else {
-      return;
-    };
-    let (server, header_values) = match edited {
-      Ok(edited) => edited,
-      Err(problem) => {
-        editor.error = Some(problem);
-        cx.notify();
-        return;
-      }
-    };
-    editor.error = None;
-    editor.saving = true;
-    let secrets = self.model.read(cx).controller().secrets();
-    let label = server.label.clone();
-    let store = self
-      .model
-      .read(cx)
-      .controller()
-      .spawn_blocking(move || store_headers(&*secrets, &label, &header_values, original.as_deref(), &stored));
-    let task = cx.spawn(async move |this, cx| {
-      let stored = store.await.map_err(|error| error.to_string()).and_then(|stored| stored);
-      let _ = this.update(cx, |view, cx| {
-        match stored {
-          Ok(()) => {
-            let original = view.mcp.editor.as_ref().and_then(|editor| editor.original.clone());
-            let label = server.label.clone();
-            view.model.update(cx, |model, cx| {
-              model.edit(
-                |config| match config
-                  .mcp_servers
-                  .iter_mut()
-                  .find(|entry| Some(&entry.label) == original.as_ref())
-                {
-                  Some(entry) => *entry = server,
-                  None => config.mcp_servers.push(server),
-                },
-                cx,
-              );
-            });
-            view.mcp.notice = Some((format!("Saved {label}."), Tone::Good));
-            view.mcp.editor = None;
-          }
-          Err(error) => {
-            if let Some(editor) = &mut view.mcp.editor {
-              editor.saving = false;
-              editor.error = Some(format!("Could not save the headers: {error}"));
+  fn submit_editor(&mut self, delete: bool, window: &mut Window, cx: &mut Context<Self>) {
+    let Some(editor) = &self.mcp.editor else { return };
+    let result = if delete {
+      let Some(original) = &editor.original else { return };
+      self.model.update(cx, |model, cx| {
+        model.edit_credentials(
+          |config, edits| {
+            let profile = config.profile(&editor.profile).ok_or(EditError::ProfileMissing)?;
+            if !profile.connectors.contains(original) {
+              return Err(EditError::Invalid(
+                "This connector changed in the file. Reopen it before deleting it.".into(),
+              ));
             }
-          }
+            config.delete_connector(&editor.profile, &editor.id, edits)
+          },
+          cx,
+        )
+      })
+    } else {
+      self.edited_server(editor, cx).and_then(|(server, headers)| {
+        if let Some(problem) = editor.approval_problem(&server) {
+          return Err(problem);
         }
-        cx.notify();
-      });
-    });
-    if let Some(editor) = &mut self.mcp.editor {
-      editor.save_task = Some(task);
-    }
-    cx.notify();
-  }
-
-  fn delete_server(&mut self, cx: &mut Context<Self>) {
-    let Some(editor) = &self.mcp.editor else {
-      return;
+        self.model.update(cx, |model, cx| {
+          model.edit_credentials(
+            |config, edits| config.put_connector(&editor.profile, editor.original.as_ref(), server, headers, edits),
+            cx,
+          )
+        })
+      })
     };
-    let Some(label) = editor.original.clone() else {
-      return;
-    };
-    let names = editor.stored_headers.clone();
-    let secrets = self.model.read(cx).controller().secrets();
-    let forget = label.clone();
-    // The headers' secrets go with the server; a failure only leaves unused entries in the keychain.
-    drop(self.model.read(cx).controller().spawn_blocking(move || {
-      for name in names {
-        if let Err(error) = secrets.set(&keys::mcp_header(&forget, &name), None) {
-          tracing::warn!(%error, "could not remove a header secret");
+    match result {
+      Ok(()) => {
+        self.mcp.editor = None;
+        self.error = None;
+        window.close_sheet(cx);
+      }
+      Err(message) => {
+        if let Some(editor) = &mut self.mcp.editor {
+          editor.error = Some(message);
         }
       }
-    }));
-    self.model.update(cx, |model, cx| {
-      model.edit(|config| config.mcp_servers.retain(|server| server.label != label), cx);
-    });
-    self.mcp.notice = Some((format!("Deleted {label}."), Tone::Muted));
-    self.mcp.editor = None;
+    }
     cx.notify();
   }
 
   /// Discover the full catalog from this computer without changing the connector or its tool selection.
   fn test_connection(&mut self, cx: &mut Context<Self>) {
+    self.model.update(cx, crate::app::AppModel::follow_file);
     let Some(editor) = &self.mcp.editor else {
       return;
     };
-    let edited = self.edited_server(editor, cx);
+    let edited = if let Some(original) = &editor.original
+      && !self
+        .model
+        .read(cx)
+        .config()
+        .profile(&editor.profile)
+        .is_some_and(|profile| profile.connectors.contains(original))
+    {
+      Err("The connector changed in the file. Reopen it before testing.".to_owned())
+    } else {
+      self.edited_server(editor, cx)
+    };
     let Some(editor) = &mut self.mcp.editor else {
       return;
     };
@@ -515,7 +501,25 @@ impl SettingsView {
     };
     editor.probe = Probe::Running;
     let url = server.url.clone().unwrap_or_default();
-    let listing = self.model.read(cx).controller().spawn(async move {
+    let controller = self.model.read(cx).controller();
+    let secrets = controller.secrets();
+    let id = server.id.clone();
+    let load = controller.spawn_blocking(move || {
+      let mut headers = headers;
+      for (name, value) in &mut headers {
+        if value.is_empty() {
+          *value = secrets
+            .get(&keys::mcp_header(&id, name))
+            .ok_or_else(|| format!("Enter a value for {name}."))?;
+        }
+      }
+      Ok::<_, String>(headers)
+    });
+    let listing = controller.spawn(async move {
+      let headers = load
+        .await
+        .map_err(|_| "Could not read the headers from Keychain.".to_owned())??;
+
       let source = McpSource::new(server, headers);
       let tools = source.discover().await;
       source.close().await;
@@ -598,7 +602,7 @@ Mac, set Connects from to This Mac.",
     })
   }
 
-  fn open_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+  fn open_import(&mut self, profile: ProfileId, window: &mut Window, cx: &mut Context<Self>) {
     let text = cx.new(|cx| {
       TextareaState::new(window, cx)
         .rows(8)
@@ -606,13 +610,12 @@ Mac, set Connects from to This Mac.",
     });
     text.update(cx, |input, cx| input.focus(window, cx));
     self.mcp.editor = None;
-    self.mcp.notice = None;
     self.mcp.import = Some(Import {
+      profile,
       text,
       result: None,
-      task: None,
     });
-    cx.notify();
+    Self::show_connector_sheet(window, cx);
   }
 
   /// Reads the pasted JSON, adds every server it can, and says why the others were skipped. Labels follow the same
@@ -630,14 +633,12 @@ Mac, set Connects from to This Mac.",
         return;
       }
     };
-    let mut taken: Vec<String> = self
-      .model
-      .read(cx)
-      .config()
-      .mcp_servers
-      .iter()
-      .map(|server| server.label.clone())
-      .collect();
+    let Some(profile) = self.model.read(cx).config().profile(&panel.profile) else {
+      panel.result = Some(Err(EditError::ProfileMissing.to_string()));
+      cx.notify();
+      return;
+    };
+    let mut taken: Vec<String> = profile.connectors.iter().map(|server| server.label.clone()).collect();
     let mut skipped = imported.skipped;
     let mut accepted = Vec::new();
     for server in imported.servers {
@@ -651,180 +652,163 @@ Mac, set Connects from to This Mac.",
         accepted.push(server);
       }
     }
-    let secrets = self.model.read(cx).controller().secrets();
-    let store = self.model.read(cx).controller().spawn_blocking(move || {
-      let mut stored = Vec::new();
-      let mut failed = Vec::new();
-      for server in accepted {
-        match server.store_headers(&*secrets) {
-          Ok(()) => stored.push(server.config),
-          Err(error) => failed.push(Skipped {
-            name: server.config.label,
-            reason: format!("its headers could not be saved: {}", error.message),
-          }),
-        }
-      }
-      (stored, failed)
+    if accepted.is_empty() {
+      panel.result = Some(Ok((Vec::new(), skipped)));
+      cx.notify();
+      return;
+    }
+    let added = self.model.update(cx, |model, cx| {
+      model.edit_credentials(
+        |config, edits| {
+          let mut added = Vec::with_capacity(accepted.len());
+          for server in accepted {
+            added.push(server.config.label.clone());
+            config.put_connector(&panel.profile, None, server.config, server.header_values, edits)?;
+          }
+          Ok(added)
+        },
+        cx,
+      )
     });
-    panel.task = Some(cx.spawn(async move |this, cx| {
-      let Ok((stored, failed)) = store.await else {
-        return;
-      };
-      let _ = this.update(cx, |view, cx| {
-        skipped.extend(failed);
-        let added: Vec<String> = stored.iter().map(|server| server.label.clone()).collect();
-        if !stored.is_empty() {
-          view.model.update(cx, |model, cx| {
-            model.edit(|config| config.mcp_servers.extend(stored), cx);
-          });
-        }
-        if let Some(panel) = &mut view.mcp.import {
-          panel.result = Some(Ok((added, skipped)));
-        }
-        cx.notify();
-      });
-    }));
+    panel.result = Some(added.map(|added| (added, skipped)));
     cx.notify();
   }
 
-  /// Keep Save and Cancel in reach even when the server lists many tools.
-  pub(super) fn server_actions(&self, this: &WeakEntity<Self>, cx: &App) -> Option<Div> {
-    self.mcp.editor.as_ref().map(|editor| actions_bar(editor, this, cx))
+  pub(super) fn mcp_page(&self, profile: &ProfileConfig, cx: &Context<Self>) -> Vec<Div> {
+    let id = profile.id.clone();
+    let configure = navigation::configure_target(profile).map(|target| {
+      ui::button("configure-herdr", "Configure").on_click(cx.listener(move |view, _, window, cx| {
+        view.show(target.clone(), window, cx);
+      }))
+    });
+    let this = cx.weak_entity();
+    let herdr = ui::switch("herdr", "Herdr", profile.herdr.enabled, true, move |enabled, cx| {
+      let _ = this.update(cx, |view, cx| {
+        view.save(
+          "Herdr",
+          |config| {
+            config.profile_mut(&id)?.herdr.enabled = enabled;
+            Ok(())
+          },
+          cx,
+        );
+      });
+    });
+    let id = profile.id.clone();
+    let built_in = vec![
+      self.setting(
+        "Herdr",
+        "List, read, start and message coding agents.",
+        h_flex()
+          .items_center()
+          .gap_3()
+          .child(h_flex().w(px(112.0)).justify_end().children(configure))
+          .child(herdr),
+        cx,
+      ),
+      self.toggle(
+        "Screen",
+        "Let the assistant see your screen when you ask.",
+        (profile.screen, true),
+        move |config, on| {
+          config.profile_mut(&id)?.screen = on;
+          Ok(())
+        },
+        cx,
+      ),
+    ];
+    vec![
+      ui::group("Built in", None, built_in, cx),
+      self.connector_list(profile, cx),
+    ]
   }
 
-  pub(super) fn mcp_page(&self, this: &WeakEntity<Self>, cx: &App) -> Vec<Div> {
-    if let Some(editor) = &self.mcp.editor {
-      return editor_page(editor, &self.model.read(cx).config().provider, this, cx);
-    }
-    let servers = &self.model.read(cx).config().mcp_servers;
-    let mut rows: Vec<AnyElement> = servers.iter().map(|server| self.server_row(server, this, cx)).collect();
-    if rows.is_empty() {
-      rows.push(ui::note_row(
-        "No connectors configured. Add a connector above or paste its MCP JSON.",
-        cx,
+  pub(super) fn resume_connector(cx: &Context<Self>) -> Button {
+    ui::button("resume-connector", "Resume editing").on_click(cx.listener(|_, _, window, cx| {
+      Self::show_connector_sheet(window, cx);
+    }))
+  }
+
+  fn connector_list(&self, profile: &ProfileConfig, cx: &Context<Self>) -> Div {
+    let owner = profile.id.clone();
+    let this = cx.weak_entity();
+    let add = if self.mcp.pending() {
+      Self::resume_connector(cx).into_any_element()
+    } else {
+      ui::button("add-connector", "Add")
+        .dropdown_caret(true)
+        .dropdown_menu(move |menu, _, _| {
+          [
+            ("HTTP", Some(McpKind::Http)),
+            ("Command", Some(McpKind::Stdio)),
+            ("Paste JSON", None),
+          ]
+          .into_iter()
+          .fold(menu, |menu, (label, kind)| {
+            let this = this.clone();
+            let owner = owner.clone();
+            menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+              let _ = this.update(cx, |view, cx| match kind {
+                Some(kind) => view.open_editor(&owner, None, kind, window, cx),
+                None => view.open_import(owner.clone(), window, cx),
+              });
+            }))
+          })
+        })
+        .into_any_element()
+    };
+    let header = h_flex()
+      .items_center()
+      .justify_between()
+      .w_full()
+      .child(ui::section_title("Your connectors", cx))
+      .child(add);
+    let mut rows = Vec::new();
+    for server in &profile.connectors {
+      let owner = profile.id.clone();
+      let id = server.id.clone();
+      let kind = server.kind;
+      let edit = ui::button(SharedString::from(format!("edit-{id}")), "Edit")
+        .accessibility_label(format!("Edit {}", server.label))
+        .disabled(self.mcp.pending())
+        .on_click(cx.listener(move |view, _, window, cx| view.open_editor(&owner, Some(&id), kind, window, cx)));
+      let owner = profile.id.clone();
+      let id = server.id.clone();
+      let this = cx.weak_entity();
+      let enabled = ui::switch(
+        SharedString::from(format!("enabled-{id}")),
+        server.label.clone(),
+        server.enabled,
+        !self.mcp.pending(),
+        move |enabled, cx| {
+          let _ = this.update(cx, |view, cx| {
+            view.save(&id, |config| config.set_connector_enabled(&owner, &id, enabled), cx);
+          });
+        },
+      );
+      let summary = match server.kind {
+        McpKind::Http => server.url.as_deref(),
+        McpKind::Stdio => server.command.as_deref(),
+      };
+      rows.push(ui::row_with_error(
+        server.label.clone(),
+        Some(ui::help(summary.unwrap_or_default().to_owned(), cx)),
+        h_flex().items_center().gap_3().child(edit).child(enabled),
+        self.problem(&server.id, cx),
       ));
     }
-    let (notice, tone) = self.mcp.notice.clone().unwrap_or_else(|| {
-      (
-        "New connectors and their tools are off by default.".to_owned(),
-        Tone::Muted,
-      )
-    });
-    let add = |id: &'static str, label: &'static str, kind: McpKind| {
-      let this = this.clone();
-      ui::button(id, label).on_click(move |_, window, cx| {
-        let _ = this.update(cx, |view, cx| view.open_editor(None, kind, window, cx));
-      })
-    };
-    let paste = ui::button("mcp-import", "Paste JSON").on_click({
-      let this = this.clone();
-      move |_, window, cx| {
-        let _ = this.update(cx, |view, cx| view.open_import(window, cx));
-      }
-    });
-    let actions = v_flex()
-      .gap_2()
-      .child(
-        h_flex()
-          .flex_wrap()
-          .gap_2()
-          .child(add("mcp-add-http", "Add HTTP connector", McpKind::Http))
-          .child(add("mcp-add-command", "Add command connector", McpKind::Stdio))
-          .child(paste),
-      )
-      .child(ui::status(notice, tone, cx));
-    let mut page = vec![actions];
-    if let Some(panel) = &self.mcp.import {
-      page.push(import_group(panel, this, cx));
+    if rows.is_empty() {
+      rows.push(ui::note_row("No connectors added.", cx));
     }
-    page.push(ui::group(
-      "Configured connectors",
-      Some("Edit a connector to choose its tools. Turn it on here to use them.".into()),
-      rows,
-      cx,
-    ));
-    page
-  }
-
-  fn server_row(&self, server: &McpServerConfig, this: &WeakEntity<Self>, cx: &App) -> AnyElement {
-    let label = server.label.clone();
-    let mut summary = String::new();
-    let mut tone = Tone::Muted;
-    if server.kind == McpKind::Http && server.route == McpRoute::Provider {
-      let (text, hosted_tone) = hosted_summary(server, &self.model.read(cx).config().provider);
-      summary.push_str(&text);
-      tone = hosted_tone;
-    } else if server.all_tools {
-      summary.push_str(if server.watch_tool.is_some() {
-        "All tools except the watch tool"
-      } else {
-        "All tools"
-      });
-    } else {
-      let count = server
-        .enabled_tools
-        .iter()
-        .filter(|name| Some(name.as_str()) != server.watch_tool.as_deref())
-        .count();
-      summary.push_str(&count_line(count));
-      if let Some(watch) = &server.watch_tool {
-        let _ = write!(summary, ", watch: {watch}");
-      }
-    }
-    summary.push_str(", ");
-    match server.kind {
-      McpKind::Http => summary.push_str(server.url.as_deref().unwrap_or_default()),
-      McpKind::Stdio => {
-        summary.push_str(server.command.as_deref().unwrap_or_default());
-        for arg in &server.args {
-          summary.push(' ');
-          summary.push_str(arg);
-        }
-      }
-    }
-    let edit = ui::button(SharedString::from(format!("edit-{label}")), "Edit").on_click({
-      let this = this.clone();
-      let label = label.clone();
-      move |_, window, cx| {
-        let _ = this.update(cx, |view, cx| view.open_editor(Some(&label), McpKind::Http, window, cx));
-      }
-    });
-    let model = self.model.clone();
-    let switch = ui::switch(
-      SharedString::from(format!("enable-{label}")),
-      format!("Use {label}"),
-      server.enabled,
-      true,
-      {
-        let label = label.clone();
-        move |on, cx| {
-          model.update(cx, |model, cx| {
-            model.edit(
-              |config| {
-                if let Some(server) = config.mcp_servers.iter_mut().find(|server| server.label == label) {
-                  server.enabled = on;
-                }
-              },
-              cx,
-            );
-          });
-        }
-      },
-    );
-    ui::row(
-      label,
-      Some(ui::status(summary, tone, cx)),
-      h_flex().gap_3().items_center().child(edit).child(switch),
-    )
+    v_flex()
+      .flex_none()
+      .w_full()
+      .child(header)
+      .child(ui::group("", None, rows, cx))
   }
 }
 
-fn editor_page(editor: &Editor, provider: &str, this: &WeakEntity<SettingsView>, cx: &App) -> Vec<Div> {
-  let title = match (&editor.original, editor.kind) {
-    (Some(label), _) => format!("Edit {label}"),
-    (None, McpKind::Http) => "New HTTP connector".to_owned(),
-    (None, McpKind::Stdio) => "New command connector".to_owned(),
-  };
+fn editor_page(editor: &Editor, this: &WeakEntity<SettingsView>, cx: &App) -> Vec<Div> {
   let mut rows = vec![label_row(editor, cx)];
   match editor.kind {
     McpKind::Http => {
@@ -834,10 +818,10 @@ fn editor_page(editor: &Editor, provider: &str, this: &WeakEntity<SettingsView>,
         &editor.url,
         cx,
       ));
-      rows.push(route_row(editor.route, provider, this, cx));
+      rows.push(route_row(editor.route, this, cx));
       rows.push(pairs_block(
         "Headers",
-        "Sent with every request. Values are kept in the keychain.",
+        "Leave values blank to keep saved headers at this address.",
         &editor.headers,
         Row::Header,
         "Add header",
@@ -864,7 +848,7 @@ fn editor_page(editor: &Editor, provider: &str, this: &WeakEntity<SettingsView>,
       ));
     }
   }
-  vec![ui::group(title, None, rows, cx), tools_group(editor, this, cx)]
+  vec![ui::group("", None, rows, cx), tools_group(editor, this, cx)]
 }
 
 /// Which list of rows an action is for.
@@ -898,33 +882,6 @@ fn value(input: &Entity<InputState>, cx: &App) -> String {
   input.read(cx).value().trim().to_owned()
 }
 
-/// Writes the header values under `label`, removes the ones left blank, and drops the secrets of `stored` headers
-/// under `original` that are gone (or all of them when the label changed).
-fn store_headers(
-  secrets: &dyn Secrets,
-  label: &str,
-  values: &BTreeMap<String, String>,
-  original: Option<&str>,
-  stored: &[String],
-) -> Result<(), String> {
-  for (name, value) in values {
-    let value = (!value.is_empty()).then_some(value.as_str());
-    secrets
-      .set(&keys::mcp_header(label, name), value)
-      .map_err(|error| error.message)?;
-  }
-  if let Some(original) = original {
-    for name in stored {
-      if original != label || !values.contains_key(name) {
-        secrets
-          .set(&keys::mcp_header(original, name), None)
-          .map_err(|error| error.message)?;
-      }
-    }
-  }
-  Ok(())
-}
-
 fn label_row(editor: &Editor, cx: &App) -> AnyElement {
   let label = value(&editor.label, cx);
   let hint: SharedString = if label.is_empty() {
@@ -947,60 +904,17 @@ fn field_row(title: &'static str, hint: &'static str, input: &Entity<InputState>
   )
 }
 
-/// The provider `id` when it cannot connect to MCP servers itself.
-fn without_remote_mcp(id: &str) -> Option<&'static ProviderInfo> {
-  provider::info(id).filter(|info| !info.supports_remote_mcp())
-}
-
-/// The line for connectors that are on but go through a voice provider that cannot use them. They stay unused: they
-/// never move to this Mac on their own.
-pub(super) fn unusable_connectors(config: &Config) -> Option<String> {
-  let info = without_remote_mcp(&config.provider)?;
-  let count = config
-    .mcp_servers
-    .iter()
-    .filter(|server| server.enabled && server.kind == McpKind::Http && server.route == McpRoute::Provider)
-    .count();
-  match count {
-    0 => None,
-    1 => Some(format!("{} can't use 1 connector. See Connectors.", info.name)),
-    count => Some(format!("{} can't use {count} connectors. See Connectors.", info.name)),
-  }
-}
-
-/// What the list says about a connector on the provider route while `provider` is in use.
-fn hosted_summary(server: &McpServerConfig, provider: &str) -> (String, Tone) {
-  if let Some(info) = without_remote_mcp(provider) {
-    let tone = if server.enabled { Tone::Bad } else { Tone::Muted };
-    return (format!("Voice provider: not available with {}", info.name), tone);
-  }
-  server.hosted_review().map_or_else(
-    || {
-      let count = count_line(server.hosted_tools().len());
-      (format!("Voice provider: {count}"), Tone::Muted)
-    },
-    |review| (format!("Voice provider: {review}"), Tone::Bad),
-  )
-}
-
-/// Who connects on `route`, and that the provider in use cannot when that is so.
-fn route_help(route: McpRoute, provider: &str) -> SharedString {
-  match (route, without_remote_mcp(provider)) {
-    (McpRoute::Local, _) => "Local or network server. Choose which tools to share.".into(),
-    (McpRoute::Provider, None) => "Public server. The provider calls the tools you turn on from its own cloud.".into(),
-    (McpRoute::Provider, Some(info)) => format!(
-      "Not available with {}. Choose This Mac to use this connector with it.",
-      info.name
-    )
-    .into(),
-  }
-}
-
-fn route_row(route: McpRoute, provider: &str, this: &WeakEntity<SettingsView>, cx: &App) -> AnyElement {
+fn route_row(route: McpRoute, this: &WeakEntity<SettingsView>, cx: &App) -> AnyElement {
   let this = this.clone();
   ui::row(
     "Connects from",
-    Some(ui::help(route_help(route, provider), cx)),
+    Some(ui::help(
+      match route {
+        McpRoute::Local => "This Mac calls the selected tools.",
+        McpRoute::Provider => "The voice provider calls these tools directly.",
+      },
+      cx,
+    )),
     ui::segmented(
       "route",
       &[("This Mac", McpRoute::Local), ("Voice provider", McpRoute::Provider)],
@@ -1017,7 +931,6 @@ fn route_row(route: McpRoute, provider: &str, this: &WeakEntity<SettingsView>, c
     ),
   )
 }
-
 fn remove_button(id: SharedString, what: Row, index: usize, this: &WeakEntity<SettingsView>) -> Button {
   let this = this.clone();
   ui::button(id, "Remove").on_click(move |_, _, cx| {
@@ -1090,65 +1003,63 @@ fn args_block(args: &[Entity<InputState>], this: &WeakEntity<SettingsView>, cx: 
   )
 }
 
-fn actions_bar(editor: &Editor, this: &WeakEntity<SettingsView>, cx: &App) -> Div {
-  let on = |action: fn(&mut SettingsView, &mut Context<SettingsView>)| {
+fn editor_actions(editor: &Editor, this: &WeakEntity<SettingsView>, cx: &App) -> Div {
+  let mut actions = h_flex().items_center().gap_2();
+  if editor.original.is_some() {
     let this = this.clone();
-    move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
-      let _ = this.update(cx, action);
-    }
-  };
-  let delete = if editor.confirm_delete {
-    h_flex()
-      .gap_2()
-      .child(
-        Button::new("delete-confirm")
-          .label("Delete")
-          .danger()
-          .on_click(on(SettingsView::delete_server)),
-      )
-      .child(ui::button("delete-keep", "Keep").on_click(on(|view, cx| {
-        if let Some(editor) = &mut view.mcp.editor {
-          editor.confirm_delete = false;
-        }
-        cx.notify();
-      })))
+    actions = actions.child(
+      Button::new("delete-connector")
+        .danger()
+        .label(if editor.confirm_delete {
+          "Confirm deletion"
+        } else {
+          "Delete"
+        })
+        .on_click(move |_, window, cx| {
+          let _ = this.update(cx, |view, cx| {
+            if let Some(editor) = &mut view.mcp.editor {
+              if editor.confirm_delete {
+                view.submit_editor(true, window, cx);
+              } else {
+                editor.confirm_delete = true;
+                cx.notify();
+              }
+            }
+          });
+        }),
+    );
+  }
+  let discard = this.clone();
+  let apply = this.clone();
+  let label = if editor.original.is_some() {
+    "Update connector"
   } else {
-    h_flex().children(editor.original.is_some().then(|| {
-      ui::button("delete", "Delete connector").on_click(on(|view, cx| {
-        if let Some(editor) = &mut view.mcp.editor {
-          editor.confirm_delete = true;
-        }
-        cx.notify();
-      }))
-    }))
+    "Add connector"
   };
-  let (text, tone): (SharedString, Tone) = match (&editor.error, editor.confirm_delete) {
-    (Some(error), _) => (error.clone().into(), Tone::Bad),
-    (None, true) => (
-      "Deletes the connector and its header values. This cannot be undone.".into(),
-      Tone::Bad,
-    ),
-    (None, false) if editor.original.is_none() => ("Save, then turn on the connector in the list.".into(), Tone::Muted),
-    (None, false) => ("Nothing changes until you save.".into(), Tone::Muted),
-  };
-  v_flex()
-    .gap_2()
+  actions = actions
+    .child(div().flex_1())
     .child(
-      h_flex().w_full().justify_between().items_center().child(delete).child(
-        h_flex()
-          .gap_2()
-          .child(ui::button("editor-cancel", "Cancel").on_click(on(SettingsView::close_editor)))
-          .child(
-            Button::new("editor-save")
-              .label("Save")
-              .primary()
-              .w(px(72.0))
-              .disabled(editor.saving)
-              .on_click(on(SettingsView::save_editor)),
-          ),
-      ),
+      ui::button("discard-connector", "Discard").on_click(move |_, window, cx| {
+        let _ = discard.update(cx, |view, cx| {
+          view.mcp.editor = None;
+          view.error = None;
+          window.close_sheet(cx);
+          cx.notify();
+        });
+      }),
     )
-    .child(ui::status(text, tone, cx))
+    .child(
+      Button::new("apply-connector")
+        .primary()
+        .label(label)
+        .on_click(move |_, window, cx| {
+          let _ = apply.update(cx, |view, cx| view.submit_editor(false, window, cx));
+        }),
+    );
+  v_flex()
+    .w_full()
+    .child(ui::status(editor.error.clone().unwrap_or_default(), Tone::Bad, cx))
+    .child(actions)
 }
 
 /// A voice provider never gets all tools, so its switch stays off and the help says why.
@@ -1282,15 +1193,6 @@ const fn effect_note(effect: ToolEffect) -> &'static str {
   }
 }
 
-/// "1 tool selected".
-fn count_line(count: usize) -> String {
-  match count {
-    0 => "No tools selected".to_owned(),
-    1 => "1 tool selected".to_owned(),
-    count => format!("{count} tools selected"),
-  }
-}
-
 /// The switch shows the effective selection. All tools locks it without overwriting individual choices.
 fn tool_row(tool: &DiscoveredTool, editor: &Editor, this: &WeakEntity<SettingsView>, cx: &App) -> AnyElement {
   let switch = {
@@ -1316,7 +1218,7 @@ fn tool_row(tool: &DiscoveredTool, editor: &Editor, this: &WeakEntity<SettingsVi
       v_flex()
         .flex_1()
         .min_w_0()
-        .gap_1()
+        .gap_0p5()
         .child(
           div()
             .text_sm()
@@ -1392,7 +1294,7 @@ fn watch_row(editor: &Editor, listed: &[DiscoveredTool], this: &WeakEntity<Setti
   )
 }
 
-fn import_group(panel: &Import, this: &WeakEntity<SettingsView>, cx: &App) -> Div {
+fn import_group(panel: &Import, cx: &App) -> Div {
   let (line, tone): (SharedString, Tone) = match &panel.result {
     None => (
       "Imported connectors and tools start off. Header values go to the keychain.".into(),
@@ -1406,31 +1308,13 @@ fn import_group(panel: &Import, this: &WeakEntity<SettingsView>, cx: &App) -> Di
     Some(Ok((_, skipped))) => skipped.clone(),
     _ => Vec::new(),
   };
-  let close = {
-    let this = this.clone();
-    ui::button("import-close", "Close").on_click(move |_, _, cx| {
-      let _ = this.update(cx, |view, cx| {
-        view.mcp.import = None;
-        cx.notify();
-      });
-    })
-  };
-  let run = {
-    let this = this.clone();
-    Button::new("import-run")
-      .label("Add connectors")
-      .primary()
-      .on_click(move |_, _, cx| {
-        let _ = this.update(cx, SettingsView::run_import);
-      })
-  };
   ui::group(
     "Paste JSON",
     None,
     vec![ui::block(
       "MCP JSON",
       Some(ui::status(line, tone, cx)),
-      Some(h_flex().gap_2().child(close).child(run).into_any_element()),
+      None,
       v_flex()
         .gap_1()
         .pb_1()
@@ -1449,6 +1333,30 @@ fn import_group(panel: &Import, this: &WeakEntity<SettingsView>, cx: &App) -> Di
     )],
     cx,
   )
+}
+
+fn import_actions(this: &WeakEntity<SettingsView>) -> Div {
+  let close = {
+    let this = this.clone();
+    ui::button("import-close", "Close").on_click(move |_, window, cx| {
+      let _ = this.update(cx, |view, cx| {
+        view.mcp.import = None;
+        view.error = None;
+        window.close_sheet(cx);
+        cx.notify();
+      });
+    })
+  };
+  let run = {
+    let this = this.clone();
+    Button::new("import-run")
+      .label("Add connectors")
+      .primary()
+      .on_click(move |_, _, cx| {
+        let _ = this.update(cx, SettingsView::run_import);
+      })
+  };
+  h_flex().gap_2().child(close).child(run)
 }
 
 /// `text` on one line.
@@ -1470,54 +1378,100 @@ impl MaskToggleIf for Input {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use noberro_session::secrets::{CredentialEdits, MemorySecrets, Secrets as _};
+  use noberro_session::{Config, Preset};
 
-  fn hosted(enabled: bool) -> McpServerConfig {
+  fn studio() -> McpServerConfig {
     McpServerConfig {
-      label: "home".to_owned(),
-      kind: McpKind::Http,
-      url: Some("https://example.com/mcp".to_owned()),
-      route: McpRoute::Provider,
-      enabled_tools: vec!["read".to_owned()],
-      hosted_approved: vec!["read".to_owned()],
-      enabled,
-      ..McpServerConfig::default()
+      label: "studio".into(),
+      url: Some("https://studio.example.com/mcp".into()),
+      headers: vec!["Authorization".into()],
+      enabled_tools: vec!["list_projects".into()],
+      ..McpServerConfig::new()
     }
   }
 
   #[test]
-  fn an_approved_provider_connector_says_muse_cannot_use_it() {
-    let unavailable = "Voice provider: not available with Muse".to_owned();
-    assert_eq!(hosted_summary(&hosted(true), "meta"), (unavailable.clone(), Tone::Bad));
-    assert_eq!(hosted_summary(&hosted(false), "meta"), (unavailable, Tone::Muted));
-    for provider in ["xai", "openai"] {
-      assert_eq!(
-        hosted_summary(&hosted(true), provider),
-        ("Voice provider: 1 tool selected".to_owned(), Tone::Muted),
-        "{provider}"
+  fn sheet_saves_address_credentials_and_grants_only_for_its_profile() {
+    let mut config = Config::default();
+    let owner = config.add_profile(Preset::General).unwrap();
+    let original = studio();
+    let secrets = MemorySecrets::new();
+    let slot = keys::mcp_header(&original.id, "Authorization");
+    let mut edits = CredentialEdits::default();
+    let initial = Headers::from([("Authorization".into(), "first".into())]);
+    config
+      .put_connector(&owner, None, original.clone(), initial, &mut edits)
+      .unwrap();
+    edits.commit(&secrets, || Ok(())).unwrap();
+    assert_eq!(config.active().unwrap().connectors, []);
+    let mut edited = original.clone();
+    edited.label = "projects".into();
+    edited.url = Some("https://projects.example.com/mcp".into());
+    edited.enabled_tools = vec!["list_folders".into()];
+    let headers = |value: &str| checked_headers(Some(&original), &edited, vec![("Authorization".into(), value.into())]);
+    assert!(headers("").is_err());
+    for fail in [true, false] {
+      let mut candidate = config.clone();
+      let mut edits = CredentialEdits::default();
+      candidate
+        .put_connector(
+          &owner,
+          Some(&original),
+          edited.clone(),
+          headers("second").unwrap(),
+          &mut edits,
+        )
+        .unwrap();
+      let result = edits.commit(&secrets, || {
+        assert!(matches!(secrets.get(&slot).as_deref(), Some("second")));
+        if fail {
+          return Err("Could not save.".into());
+        }
+        config = candidate;
+        Ok(())
+      });
+      assert_eq!(result.is_err(), fail);
+      let saved = config.profile(&owner).unwrap().connectors.first().unwrap();
+      assert_eq!(saved, if fail { &original } else { &edited });
+      assert!(
+        secrets
+          .get(&slot)
+          .is_some_and(|value| value == if fail { "first" } else { "second" })
       );
+      assert_eq!(config.active().unwrap().connectors, []);
     }
   }
 
   #[test]
-  fn only_connectors_in_use_through_the_provider_count_against_muse() {
-    let mut config = Config {
-      provider: "meta".to_owned(),
-      mcp_servers: vec![
-        hosted(false),
-        McpServerConfig {
-          route: McpRoute::Local,
-          ..hosted(true)
-        },
-      ],
-      ..Config::default()
-    };
-    assert_eq!(unusable_connectors(&config), None);
-    config.mcp_servers.push(hosted(true));
-    assert_eq!(
-      unusable_connectors(&config).as_deref(),
-      Some("Muse can't use 1 connector. See Connectors.")
+  fn rename_keeps_credentials_and_rejects_stale_updates() {
+    let mut config = Config::default();
+    let owner = config.active().unwrap().id.clone();
+    let original = studio();
+    let slot = keys::mcp_header(&original.id, "Authorization");
+    let secrets = MemorySecrets::new();
+    let mut edits = CredentialEdits::default();
+    let initial = Headers::from([("Authorization".into(), "first".into())]);
+    config
+      .put_connector(&owner, None, original.clone(), initial, &mut edits)
+      .unwrap();
+    edits.commit(&secrets, || Ok(())).unwrap();
+    let mut renamed = original.clone();
+    renamed.label = "projects".into();
+    let keep = checked_headers(Some(&original), &renamed, vec![("Authorization".into(), String::new())]).unwrap();
+    let mut edits = CredentialEdits::default();
+    config
+      .put_connector(&owner, Some(&original), renamed.clone(), keep, &mut edits)
+      .unwrap();
+    edits.commit(&secrets, || Ok(())).unwrap();
+    let mut edits = CredentialEdits::default();
+    let replacement = Headers::from([("Authorization".into(), "second".into())]);
+    assert!(
+      config
+        .put_connector(&owner, Some(&original), original.clone(), replacement, &mut edits)
+        .is_err()
     );
-    "xai".clone_into(&mut config.provider);
-    assert_eq!(unusable_connectors(&config), None);
+    assert_eq!(config.active().unwrap().connectors, [renamed]);
+    assert!(matches!(secrets.get(&slot).as_deref(), Some("first")));
   }
 }

@@ -175,6 +175,16 @@ impl AppState {
     }
   }
 
+  /// The updater is global. Levels, transcript fragments, notifications and mute belong to the old call.
+  pub fn switch_profile(&mut self, watch: bool) {
+    let update = std::mem::replace(&mut self.update, Update::Off);
+    *self = Self {
+      watch,
+      update,
+      ..Self::new()
+    };
+  }
+
   /// Folds one session event in.
   pub fn apply(&mut self, event: &SessionEvent) -> Changes {
     self.apply_at(event, Instant::now())
@@ -939,6 +949,18 @@ mod tests {
     let changes = state.apply(&SessionEvent::Watch(false));
     assert!(!changes.phase && changes.tray());
     assert!(!state.watching());
+  }
+
+  #[test]
+  fn switching_profiles_removes_the_old_float_and_alert_state() {
+    let mut state = AppState::new();
+    state.apply(&SessionEvent::Phase(Phase::Listening));
+    state.apply(&SessionEvent::Muted(true));
+    state.apply(&alert(1, None));
+    state.switch_profile(true);
+    assert_eq!(state.phase, Phase::Idle);
+    assert!(state.watch && !state.muted);
+    assert!(state.notification(1).is_none());
   }
 
   fn alert(id: u64, agent: Option<&str>) -> SessionEvent {

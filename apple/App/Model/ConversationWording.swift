@@ -40,6 +40,14 @@ enum ConversationWording {
       "Another device took over the conversation."
     case .removed:
       "\(computerName) unpaired this iPhone."
+    case .profileChanged:
+      "The active assistant changed on \(computerName)."
+    case .noAssistant:
+      "No assistant on \(computerName). Add a profile there to start a conversation."
+    case .unavailable:
+      "The assistant on \(computerName) is unavailable."
+    case .buttonUnavailable:
+      "This button is no longer available on the active assistant."
     case .gone:
       "The conversation was already over on \(computerName)."
     case .error:

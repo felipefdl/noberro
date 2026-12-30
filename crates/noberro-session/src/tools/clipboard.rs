@@ -12,8 +12,10 @@ use crate::util::BoxFuture;
 /// Puts text on the clipboard.
 pub const COPY_TO_CLIPBOARD: &str = "copy_to_clipboard";
 
-/// Sets the clipboard's text. Blocking.
+/// Plain text clipboard access. Blocking.
 pub trait Clipboard: Send + Sync {
+  /// Read plain text, if present and accessible.
+  fn get_text(&self) -> Option<String>;
   /// Replaces what the clipboard holds with `text`.
   fn set_text(&self, text: &str) -> Result<(), String>;
 }
@@ -26,6 +28,10 @@ pub struct SystemClipboard {
 }
 
 impl Clipboard for SystemClipboard {
+  fn get_text(&self) -> Option<String> {
+    arboard::Clipboard::new().ok()?.get_text().ok()
+  }
+
   fn set_text(&self, text: &str) -> Result<(), String> {
     let mut slot = self.clipboard.lock().unwrap_or_else(PoisonError::into_inner);
     let mut clipboard = match slot.take() {
@@ -85,6 +91,8 @@ impl ToolSource for ClipboardSource {
 
   fn list(&self) -> BoxFuture<'_, Result<Listing, String>> {
     let tools = vec![SourceTool {
+      read_only: None,
+      destructive: None,
       name: COPY_TO_CLIPBOARD.to_owned(),
       description: prompts::COPY_TO_CLIPBOARD_DESCRIPTION.to_owned(),
       parameters: json!({

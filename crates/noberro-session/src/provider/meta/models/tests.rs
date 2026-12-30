@@ -65,7 +65,7 @@ async fn a_decoded_task_asks_for_its_strict_format_without_storage() {
   assert_eq!(body["text"]["format"]["name"], "backend_needed");
   assert_eq!(body["text"]["format"]["strict"], true);
 
-  let prose = text_request("muse-ember-1.1", prompts::DIGEST_INSTRUCTIONS, "Log");
+  let prose = text_request("muse-ember-1.1", prompts::COMPACT_INSTRUCTIONS, "Log");
   assert!(prose.get("text").is_none());
 }
 
@@ -95,7 +95,7 @@ async fn a_rejection_gives_its_status_and_none_of_its_body() {
   let body = json!({"error": {"message": "secret-key cannot read: User: stop"}});
   let (base, _request) = answering_json("401 Unauthorized", &body).await;
   assert_eq!(
-    text().ask(&base, prompts::DIGEST_INSTRUCTIONS, "User: stop").await,
+    text().ask(&base, prompts::COMPACT_INSTRUCTIONS, "User: stop").await,
     Err("Meta rejected the text request (HTTP 401).".to_owned())
   );
 }
@@ -103,7 +103,7 @@ async fn a_rejection_gives_its_status_and_none_of_its_body() {
 #[tokio::test]
 async fn an_unfinished_answer_is_no_answer() {
   let (base, _request) = answering_json("200 OK", &answer("incomplete", "User asked")).await;
-  assert!(text().ask(&base, prompts::DIGEST_INSTRUCTIONS, "Log").await.is_err());
+  assert!(text().ask(&base, prompts::COMPACT_INSTRUCTIONS, "Log").await.is_err());
 }
 
 #[tokio::test]
@@ -111,7 +111,7 @@ async fn an_oversized_answer_is_refused_before_it_is_read() {
   let head = format!("200 OK\r\ncontent-length: {}", (16 << 20) + 1);
   let (base, _request) = answering(head, String::new()).await;
   assert_eq!(
-    text().ask(&base, prompts::DIGEST_INSTRUCTIONS, "Log").await,
+    text().ask(&base, prompts::COMPACT_INSTRUCTIONS, "Log").await,
     Err("The text response from Meta was too large.".to_owned())
   );
 }

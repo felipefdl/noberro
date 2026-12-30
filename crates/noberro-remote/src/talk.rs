@@ -39,25 +39,36 @@ const PLAYED_WAIT: Duration = Duration::from_secs(10);
 #[derive(Default)]
 pub struct Hub {
   holder: Option<Holder>,
+  pub(super) retired: bool,
+}
+
+impl Hub {
+  /// Invalidate late hellos and cancel any grace timer, including when this profile is selected again.
+  pub(super) fn retire(&mut self) {
+    self.retired = true;
+    if let Some(holder) = self.holder.take() {
+      holder.finish(EndReason::ProfileChanged);
+    }
+  }
 }
 
 struct Holder {
   device_id: String,
   stream: u64,
   /// Tells the holding stream it was replaced; `None` while its stream has dropped.
-  kick: Option<oneshot::Sender<()>>,
+  kick: Option<oneshot::Sender<EndReason>>,
   /// The resume window running while the stream has dropped.
   window: Option<AbortHandle>,
 }
 
 impl Holder {
   /// Ends this holder's stream or window, for a stream that takes its place.
-  fn replace(self) {
+  fn finish(self, reason: EndReason) {
     if let Some(window) = self.window {
       window.abort();
     }
     if let Some(kick) = self.kick {
-      let _ = kick.send(());
+      let _ = kick.send(reason);
     }
   }
 }
@@ -138,16 +149,23 @@ async fn handshake(shared: Arc<Shared>, device: Device, body: Incoming) -> impl 
   }
   let (out, frames) = mpsc::unbounded_channel();
   match start {
-    Ok(start) => {
-      let stream = Stream {
-        id: shared.next_stream(),
-        shared,
-        device,
-        out,
-      };
-      tracing::info!(device = %stream.device.id, ?start, "a paired device opened a voice stream");
-      tokio::spawn(stream.talk(start, reader));
-    }
+    Ok(start) => match shared.active.binding() {
+      Err(EndReason::NoAssistant | EndReason::Unavailable) if matches!(start, Start::Button { .. }) => {
+        ended(&out, EndReason::ButtonUnavailable, None);
+      }
+      Err(reason) => ended(&out, reason, None),
+      Ok(route) => {
+        let stream = Stream {
+          id: shared.next_stream(),
+          route,
+          shared,
+          device,
+          out,
+        };
+        tracing::info!(device = %stream.device.id, "a paired device opened a voice stream");
+        tokio::spawn(stream.talk(start, reader));
+      }
+    },
     Err(Some(message)) => ended(&out, EndReason::Error, Some(&message)),
     Err(None) => {}
   }
@@ -179,8 +197,8 @@ enum Exit {
   HangUp,
   /// The stream dropped: the conversation waits for `resume`.
   Dropped,
-  /// Another stream took the conversation.
-  Replaced,
+  /// Another stream or profile took the conversation.
+  Retired(EndReason),
   /// The device was unpaired.
   Removed,
   /// The device sent an unreadable frame.
@@ -192,6 +210,7 @@ enum Exit {
 struct Stream {
   id: u64,
   shared: Arc<Shared>,
+  route: Arc<crate::listener::Binding>,
   device: Device,
   out: Outbox,
 }
@@ -202,8 +221,15 @@ impl Stream {
   }
 
   async fn talk(self, start: Start, mut reader: Reader) {
-    let mut events = self.shared.conversation.events();
-    let (kick, mut kicked) = oneshot::channel();
+    let starting = self.route.starting.lock().await;
+    let mut metadata = self.route.info.subscribe();
+    if let Start::Button { button } = &start
+      && !metadata.borrow().buttons.iter().any(|item| &item.id == button)
+    {
+      return ended(&self.out, EndReason::ButtonUnavailable, None);
+    }
+    let mut events = self.route.conversation.events();
+    let (kick, kicked) = oneshot::channel();
     let remote = if start == Start::Resume {
       let Some(remote) = self.resume(kick) else {
         tracing::info!(device = %self.device.id, "resume found no conversation to continue");
@@ -211,57 +237,84 @@ impl Stream {
       };
       remote
     } else {
-      self.take_over(kick)
+      let Some(remote) = self.take_over(kick) else {
+        return ended(&self.out, EndReason::ProfileChanged, None);
+      };
+      remote
     };
-    self.send(&ServerMessage::Ready {
-      protocol: PROTOCOL,
-      server: &self.shared.name,
-    });
+    {
+      let info = metadata.borrow_and_update();
+      self.send(&ServerMessage::Ready {
+        protocol: PROTOCOL,
+        server: &self.shared.name,
+        profile: (&*info).into(),
+        buttons: &info.buttons,
+      });
+    }
     remote.bind(self.id, self.out.clone());
-    let conversation = &self.shared.conversation;
+    let conversation = &self.route.conversation;
     let was_open = conversation.phase().is_active();
     if let Some(phase) = phase_name(&conversation.phase()) {
       self.send(&ServerMessage::Phase { phase });
     }
     match start {
       Start::Talk => conversation.talk().await,
-      Start::Brief => conversation.brief().await,
+      Start::Button { button } => {
+        if !conversation.run_button(&button).await {
+          drop(starting);
+          return self
+            .leave(&remote, Exit::Ended(EndReason::ButtonUnavailable, None))
+            .await;
+        }
+      }
       Start::Resume | Start::Chat => {}
     }
-    let exit = match end_of(&conversation.phase()) {
-      Some((reason, message)) => Exit::Ended(reason, message),
+    drop(starting);
+    let exit = if let Some((reason, message)) = end_of(&conversation.phase()) {
+      Exit::Ended(reason, message)
+    } else {
       // Phases from before the conversation opened may still be queued: an inactive one counts only once an active
       // one came.
-      None => {
-        self
-          .serve(&remote, &mut reader, &mut events, &mut kicked, was_open)
-          .await
+      tokio::select! {
+        biased;
+        reason = kicked => Exit::Retired(reason.unwrap_or(EndReason::Ended)),
+        exit = self.serve(&remote, &mut reader, &mut events, was_open, &mut metadata) => exit,
       }
     };
     self.leave(&remote, exit).await;
   }
 
   /// Takes the conversation from whoever holds it and the audio for this device.
-  fn take_over(&self, kick: oneshot::Sender<()>) -> Arc<RemoteDevice> {
-    let previous = lock(&self.shared.hub).holder.replace(Holder {
+  fn take_over(&self, kick: oneshot::Sender<EndReason>) -> Option<Arc<RemoteDevice>> {
+    let mut hub = lock(&self.route.hub);
+    if hub.retired {
+      return None;
+    }
+    let previous = hub.holder.replace(Holder {
       device_id: self.device.id.clone(),
       stream: self.id,
       kick: Some(kick),
       window: None,
     });
+    // Hold the lease through attachment so a concurrent retirement detaches this exact call.
+    let remote = self.route.switch.attach();
+    drop(hub);
     if let Some(previous) = previous {
-      previous.replace();
+      previous.finish(EndReason::Replaced);
     }
-    self.shared.switch.attach()
+    Some(remote)
   }
 
   /// Continues the conversation this device held when its stream dropped, if it is still open.
-  fn resume(&self, kick: oneshot::Sender<()>) -> Option<Arc<RemoteDevice>> {
-    if !self.shared.conversation.phase().is_active() {
+  fn resume(&self, kick: oneshot::Sender<EndReason>) -> Option<Arc<RemoteDevice>> {
+    if !self.route.conversation.phase().is_active() {
       return None;
     }
-    let remote = self.shared.switch.remote()?;
-    let mut hub = lock(&self.shared.hub);
+    let remote = self.route.switch.remote()?;
+    let mut hub = lock(&self.route.hub);
+    if hub.retired {
+      return None;
+    }
     let holder = hub
       .holder
       .as_mut()
@@ -276,7 +329,7 @@ impl Stream {
       },
     );
     drop(hub);
-    previous.replace();
+    previous.finish(EndReason::Replaced);
     Some(remote)
   }
 
@@ -286,8 +339,8 @@ impl Stream {
     remote: &RemoteDevice,
     reader: &mut Reader,
     events: &mut broadcast::Receiver<SessionEvent>,
-    kicked: &mut oneshot::Receiver<()>,
     was_open: bool,
+    metadata: &mut tokio::sync::watch::Receiver<noberro_session::RouteInfo>,
   ) -> Exit {
     let mut opened = was_open;
     let mut uplink = match Uplink::new() {
@@ -313,7 +366,7 @@ impl Stream {
             Some(Err(error)) => tracing::debug!(%error, bytes = packet.len(), "an audio packet was dropped"),
             None => {}
           },
-          Ok(Frame::Message(DeviceMessage::Mute { muted })) => self.shared.conversation.set_muted(muted).await,
+          Ok(Frame::Message(DeviceMessage::Mute { muted })) => self.route.conversation.set_muted(muted).await,
           Ok(Frame::Message(DeviceMessage::Played { position })) => remote.played(position),
           Ok(Frame::Message(DeviceMessage::End)) => return Exit::HangUp,
           Ok(Frame::Message(DeviceMessage::AudioSetup(setup))) => tracing::info!(
@@ -349,7 +402,10 @@ impl Stream {
             ending = Some((EndReason::Error, Some("The session ended.".to_owned()), Instant::now()));
           }
         },
-        _ = &mut *kicked => return Exit::Replaced,
+        Ok(()) = metadata.changed() => {
+          let info = metadata.borrow_and_update();
+          self.send(&ServerMessage::Route { profile: (&*info).into(), buttons: &info.buttons });
+        },
         _ = ping.tick() => self.send(&ServerMessage::Ping),
         _ = check.tick() => match self.shared.store.devices() {
           Ok(devices) if !devices.iter().any(|device| device.id == self.device.id) => return Exit::Removed,
@@ -362,16 +418,17 @@ impl Stream {
 
   /// Does what `exit` means for the conversation and the audio, and closes the stream.
   async fn leave(&self, remote: &RemoteDevice, exit: Exit) {
-    let switch = &self.shared.switch;
+    let switch = &self.route.switch;
+    if lock(&self.route.hub).retired {
+      remote.unbind(self.id);
+      return ended(&self.out, EndReason::ProfileChanged, None);
+    }
     match exit {
       Exit::Dropped => {
         tracing::info!(device = %self.device.id, "the stream dropped; the conversation waits for resume");
         self.wait_for_resume();
       }
-      Exit::Replaced => {
-        tracing::info!(device = %self.device.id, "another stream took the conversation");
-        ended(&self.out, EndReason::Replaced, None);
-      }
+      Exit::Retired(reason) => ended(&self.out, reason, None),
       Exit::Ended(reason, message) => {
         if self.release() {
           switch.detach();
@@ -382,7 +439,7 @@ impl Stream {
         // The device is done: nothing the end of the conversation plays or flushes goes to it.
         remote.unbind(self.id);
         if self.release() {
-          self.shared.conversation.stop().await;
+          self.route.conversation.stop().await;
           switch.detach();
         }
         let (reason, message) = match exit {
@@ -400,8 +457,8 @@ impl Stream {
 
   /// Lets go of the conversation if this stream holds it; whether it did.
   fn release(&self) -> bool {
-    let mut hub = lock(&self.shared.hub);
-    let ours = hub.holder.as_ref().is_some_and(|holder| holder.stream == self.id);
+    let mut hub = lock(&self.route.hub);
+    let ours = !hub.retired && hub.holder.as_ref().is_some_and(|holder| holder.stream == self.id);
     if ours {
       hub.holder = None;
     }
@@ -411,12 +468,15 @@ impl Stream {
 
   /// Keeps the conversation for this device through the resume window.
   fn wait_for_resume(&self) {
-    let mut hub = lock(&self.shared.hub);
+    let mut hub = lock(&self.route.hub);
+    if hub.retired {
+      return;
+    }
     let Some(holder) = hub.holder.as_mut().filter(|holder| holder.stream == self.id) else {
       return;
     };
     holder.kick = None;
-    let window = tokio::spawn(resume_window(self.shared.clone(), self.id, self.shared.resume_window));
+    let window = tokio::spawn(resume_window(self.route.clone(), self.id, self.shared.resume_window));
     holder.window = Some(window.abort_handle());
     drop(hub);
   }
@@ -424,7 +484,7 @@ impl Stream {
 
 /// Ends the dropped stream's conversation when no `resume` came within `window`, or forgets the stream once the
 /// conversation ended at the computer meanwhile; either way the audio goes back to the computer.
-async fn resume_window(shared: Arc<Shared>, stream: u64, window: Duration) {
+async fn resume_window(shared: Arc<crate::listener::Binding>, stream: u64, window: Duration) {
   let mut events = shared.conversation.events();
   let deadline = tokio::time::sleep(window);
   tokio::pin!(deadline);

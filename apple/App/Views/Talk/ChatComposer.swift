@@ -15,6 +15,7 @@ struct ChatComposer: View {
         VoiceControl()
         TextField("Message Noberro", text: $draft.text)
           .textFieldStyle(.plain)
+          .disabled(model.chat.assistant?.profile == nil)
           .focused($isEditing)
           .submitLabel(.send)
           .onSubmit(send)

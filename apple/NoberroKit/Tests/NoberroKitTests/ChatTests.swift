@@ -9,8 +9,8 @@ struct ChatTests {
   let transport = FakeTransport()
 
   private func beginSnapshot(_ channel: FakeChannel) {
-    channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio"))
-    channel.emit(.clear)
+    channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio", assistant: .coding))
+    channel.emit(.clear(.coding))
   }
 
   private func connected() async throws -> (Chat, FakeChannel) {
@@ -51,7 +51,7 @@ struct ChatTests {
     channel.emit(.chatState(busy: true, error: nil))
     await settle()
     #expect(!chat.isReady && chat.lines.last == final)
-    channel.emit(.clear)
+    channel.emit(.clear(.coding))
     channel.emit(.chatState(busy: false, error: nil))
     try await eventually("the reset snapshot") { chat.isReady && chat.lines.isEmpty }
     #expect(chat.error == nil)
@@ -104,6 +104,54 @@ struct ChatTests {
     #expect(next.isClosed && chat.activeRoute == nil)
   }
 
+  @Test func `a profile change retires the draft submission before opening a new snapshot`() async throws {
+    let (chat, first) = try await connected()
+    defer { chat.disconnect() }
+    let id = chat.streamID
+    let next = transport.willOpen()
+    let send = Task { try await chat.send("Start a build") }
+    try await eventually("the pending request") { first.sent.last == .text("Start a build") }
+    first.emit(.ended(ConversationEnd(reason: .profileChanged)))
+    await #expect(throws: (any Error).self) { try await send.value }
+    try await eventually("a fresh chat without backoff") { next.sent == [.hello(.chat)] }
+    #expect(chat.lines.isEmpty && !chat.isReady && chat.assistant == nil)
+    let home = AssistantProfile(id: "home", name: "Home")
+    next.emit(
+      .ready(
+        protocolVersion: remoteProtocolVersion, server: "Studio", assistant: .available(home, buttons: [])))
+    next.emit(.clear(home))
+    next.emit(.chatState(busy: false, error: nil))
+    try await eventually("Home") { chat.isReady && chat.assistant?.profile == home }
+    #expect(chat.streamID != id && chat.assistant?.buttons == [])
+    #expect(next.sent == [.hello(.chat)])
+    let renamed = AssistantProfile(id: "home", name: "House")
+    let buttons = [
+      AssistantButton(id: "lights", name: "Lights"), AssistantButton(id: "music", name: "Music"),
+      AssistantButton(id: "news", name: "News"),
+    ]
+    let stream = chat.streamID
+    next.emit(.route(.available(renamed, buttons: buttons)))
+    try await eventually("renamed assistant") { chat.assistant == .available(renamed, buttons: buttons) }
+    next.emit(.route(.available(renamed, buttons: [buttons[2], buttons[0]])))
+    try await eventually("removed and reordered buttons") { chat.assistant?.buttons == [buttons[2], buttons[0]] }
+    #expect(chat.streamID == stream)
+  }
+
+  @Test func `a computer without a profile keeps its pairing and reconnects when a profile appears`() async throws {
+    let first = transport.willOpen()
+    let chat = Chat(transport: transport, clock: clock)
+    defer { chat.disconnect() }
+    chat.connect(to: .studio)
+    first.emit(.ended(ConversationEnd(reason: .noAssistant)))
+    try await eventually("no assistant") { chat.assistant == .noAssistant }
+    #expect(!chat.isReady && chat.lines.isEmpty && chat.removedComputerID == nil)
+    let next = transport.willOpen()
+    clock.advance(by: Conversation.retryDelay)
+    beginSnapshot(next)
+    next.emit(.chatState(busy: false, error: nil))
+    try await eventually("assistant added") { chat.isReady && chat.assistant == .coding }
+  }
+
   @Test func `switching computers cancels a pending send and ignores old events`() async throws {
     let (chat, studio) = try await connected()
     defer { chat.disconnect() }
@@ -152,8 +200,8 @@ struct ChatTests {
     let chat = Chat(transport: transport, clock: clock)
     chat.connect(to: .studio)
     defer { chat.disconnect() }
-    channel.emit(.ready(protocolVersion: remoteProtocolVersion - 1, server: "Studio"))
-    channel.emit(.clear)
+    channel.emit(.ready(protocolVersion: remoteProtocolVersion - 1, server: "Studio", assistant: .coding))
+    channel.emit(.clear(.coding))
     channel.emit(.chatState(busy: false, error: nil))
     try await eventually("the version error") { chat.error != nil && channel.isClosed }
     await #expect(throws: (any Error).self) { try await chat.send("Check my agents") }

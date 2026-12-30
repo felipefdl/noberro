@@ -41,8 +41,8 @@ struct TalkLook: Equatable {
   /// The strength of the phase color on the ring, the glyph, and the controls: dimmed in Always On.
   var emphasis: Double { isLuminanceReduced ? 0.6 : 1 }
 
-  /// Catch me up shows while no conversation is open; while one is, its place stays empty.
-  var showsCatchUp: Bool { !status.isLive }
+  /// Only offer assistant buttons outside a conversation.
+  var showsButtons: Bool { !status.isLive }
 
   /// The volume control shows while a conversation is open and the crown is turning the volume, or always while
   /// VoiceOver runs so it can be reached; never in Always On. Hidden, it keeps its place and the crown.
