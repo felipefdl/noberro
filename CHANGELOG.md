@@ -2,6 +2,20 @@
 
 What changed in each release of Noberro, newest first, written for the people who use it. Each release has a `## <version> - <YYYY-MM-DD>` heading, then one `- ` line for each change. A change may start with a short `**title.**` in bold; the rest is plain text. A release's section opens its notes on GitHub.
 
+## 0.13.0 - 2026-12-30
+
+- **Assistant profiles.** A profile keeps its own role, preferences, voice provider, connectors and conversation. Switch from the menu bar, with `Ctrl+Alt+P`, or with a shortcut you give a profile. Start one from the Coding, Home, General or Personal template, and choose how often it asks before acting.
+- **Herdr is a connector you can turn off.** Each profile lists Herdr and Screen beside its own MCP connectors. With Herdr off, Noberro is a voice assistant for whatever the other connectors reach, such as your house.
+- **Writers.** Speak and get a draft on your clipboard. **One shot** transcribes and writes once. **Discuss** is a voice conversation over a draft you can also type in, with **Undo** and **Start over**. **Better Prompt** (`Ctrl+Alt+X`, or `Ctrl+Alt+Shift+X` for Discuss) and **Better Email** come built in, and you can add your own.
+- A writer can read the text on your clipboard as context. Turn on **Use clipboard as context** for that writer. The panel shows the text and lets you remove it.
+- **Buttons.** Each profile has up to three buttons that run an instruction you write, with an optional shortcut. They replace the fixed catch-up in the menu, on iPhone, in CarPlay and on Apple Watch. Coding starts with **Catch me up**.
+- **Generate a role.** Describe what a profile is for and Noberro writes its role from the profile's connectors. You compare it with the current one and choose **Use** or **Discard**. **Reference tools** lets it read a connector's guide first.
+- **New Settings and menu.** Settings lists your profiles, your writers and the app-wide pages. The menu shows Talk, Chat, the active profile, its buttons and your writers.
+- Each profile has its own External apps token. An app that connects with it uses that profile's tools.
+- Noberro no longer reads your agents in the background every two minutes. Watch agents updates and timed checks work as before.
+- Your settings move to the new layout the first time this version starts.
+- The iPhone and Apple Watch apps need the matching build from TestFlight. This GitHub release is for Mac only.
+
 ## 0.12.2 - 2026-12-28
 
 - Chat shows deeply nested Markdown as plain text instead of crashing the app.
