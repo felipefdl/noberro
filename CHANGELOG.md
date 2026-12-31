@@ -2,6 +2,14 @@
 
 What changed in each release of Noberro, newest first, written for the people who use it. Each release has a `## <version> - <YYYY-MM-DD>` heading, then one `- ` line for each change. A change may start with a short `**title.**` in bold; the rest is plain text. A release's section opens its notes on GitHub.
 
+## 0.15.0 - 2026-12-30
+
+- **Noberro on iPad and iPhone Duo.** The iPhone app also runs on iPad, fits both displays of iPhone Duo, and works in every orientation.
+- **Voice comes first on iPhone.** The talk button is the home screen. Tap the assistant's name at the top to pick an assistant or a computer. Chat opens as a sheet on iPhone and as a column beside the voice screen on iPad.
+- **Apple Watch pages.** Turn the Digital Crown to move between Talk, your buttons and the conversation. During a call the screen shows only the call, and the crown sets the volume. When a conversation ends because of a problem, the watch explains it in an alert.
+- The iPhone and iPad app needs iOS 27.1 or later.
+- These changes are in the iPhone, iPad and Apple Watch apps from TestFlight. The Mac app works as before.
+
 ## 0.14.0 - 2026-12-30
 
 - **Switch assistants from your devices.** The iPhone, Apple Watch and CarPlay list your assistants and let you pick one. The choice becomes the active assistant on the Mac and every paired device, as if you had switched in the menu bar. The picker is unavailable during a call.
