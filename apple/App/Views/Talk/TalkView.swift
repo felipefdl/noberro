@@ -12,12 +12,62 @@ struct TalkView: View {
   var body: some View {
     let conversation = model.conversation
     let title = model.assistantPicker.title
-    NavigationStack {
-      VoiceStage()
-        .accessibilityHidden(showsChat && width == .compact)
+    GeometryReader { space in
+      // A half-open display always has room for both: Chat takes the leading half.
+      let divided = !space.reservedRegions(kind: .division).isEmpty
+      // A flat window narrower than this presents Chat as a sheet, as a phone does.
+      let hasRoom = width == .regular && (divided || space.size.width >= 700)
+      let showsPane = hasRoom && (showsChat || divided)
+      NavigationStack {
+        Group {
+          if showsPane {
+            Group {
+              if !divided {
+                // The default split switches axes when the keyboard appears in tall windows.
+                // Chat floats as a panel over the stage's canvas, so no hard edge cuts the window.
+                HStack(spacing: 0) {
+                  VoiceStage(sharesWindow: true)
+                  chat(inPane: true)
+                    .frame(width: min(space.size.width / 2, 520) - 12)
+                    .background(.background, in: .rect(cornerRadius: 28))
+                    .clipShape(.rect(cornerRadius: 28))
+                    .padding(.trailing, 12)
+                    .padding(.bottom, 8)
+                }
+                .background { WaveBackground() }
+              } else {
+                ArrangementView {
+                  chat(inPane: true)
+                } secondary: {
+                  VoiceStage(sharesWindow: true)
+                }
+                .arrangementViewStyle(.split)
+                .background {
+                  // Paint through the split's gutter from the center of the hinge.
+                  GeometryReader { canvas in
+                    if let fold = canvas.reservedRegions(kind: .division).first?.frame {
+                      if fold.width > fold.height {
+                        WaveBackground().padding(.top, fold.midY)
+                      } else {
+                        WaveBackground().padding(.leading, fold.midX)
+                      }
+                    }
+                  }
+                  .ignoresSafeArea()
+                }
+              }
+            }
+            .background(.background)
+            .toolbarBackgroundVisibility(.hidden, for: .navigationBar)
+          } else {
+            VoiceStage(sharesWindow: false)
+          }
+        }
+        .accessibilityHidden(showsChat && !hasRoom)
         .navigationTitle(title.isEmpty ? "Noberro" : title)
         .navigationSubtitle(model.computerName)
         .toolbarTitleDisplayMode(.inline)
+        .toolbarRole(showsPane ? .editor : .automatic)
         .toolbar {
           if !conversation.state.isLive {
             ToolbarTitleMenu { TalkMenu() }
@@ -26,25 +76,54 @@ struct TalkView: View {
             Button("Settings", systemImage: "gearshape") { showsSettings = true }
               .accessibilityIdentifier("settings")
           }
-          ToolbarItem(placement: .topBarTrailing) {
-            Button("Chat", systemImage: "bubble.left.and.bubble.right") { showsChat.toggle() }
+          if showsPane {
+            ToolbarItem(placement: .topBarTrailing) {
+              NewConversation { isEditing = false }
+            }
+          }
+          if !(divided && hasRoom) {
+            ToolbarItem(placement: .topBarTrailing) {
+              Button("Chat", systemImage: "bubble.left.and.bubble.right") {
+                withAnimation { showsChat.toggle() }
+              }
               .accessibilityIdentifier("chat")
+            }
           }
         }
         .sheet(isPresented: $showsSettings) { SettingsSheet() }
+      }
+      .sheet(isPresented: Binding(get: { showsChat && !hasRoom }, set: { showsChat = $0 })) {
+        chatSheet
+          .presentationBackground(.background)
+          .presentationDetents(space.size.height / 2 >= 350 ? [.medium, .large] : [.large])
+      }
     }
-    .inspector(isPresented: $showsChat) {
-      NavigationStack {
-        VStack(spacing: 8) {
-          ChatTranscript(chat: model.chat)
-            .id(model.chat.assistant?.profile?.id)
-            .scrollDismissesKeyboard(.interactively)
-          ChatComposer(draft: model.draft, includesVoice: width == .compact, isEditing: $isEditing)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-        .id(model.selected?.id)
-        .padding(.horizontal)
-        .padding(.bottom, 8)
+    .onChange(of: conversation.state) { old, new in
+      announce(from: old, to: new)
+    }
+  }
+
+  private func chat(inPane: Bool) -> some View {
+    ChatTranscript(chat: model.chat)
+      .id(model.chat.assistant?.profile?.id)
+      .safeAreaBar(edge: .bottom, spacing: 0) {
+        ChatComposer(draft: model.draft, includesVoice: !inPane, isEditing: $isEditing)
+          .fixedSize(horizontal: false, vertical: true)
+          .padding(.horizontal, 16)
+          .padding(.bottom, 8)
+          .background {
+            if inPane { Rectangle().fill(.background) }
+          }
+      }
+      .id(model.selected?.id)
+  }
+
+  private var chatSheet: some View {
+    NavigationStack {
+      chat(inPane: false)
+        .toolbarMinimizationBehavior(.never, for: .navigationBar)
+        .toolbarBackground(.background, for: .navigationBar)
+        .toolbarBackgroundVisibility(.visible, for: .navigationBar)
         .navigationTitle("Chat")
         .toolbarTitleDisplayMode(.inline)
         .toolbar {
@@ -56,11 +135,6 @@ struct TalkView: View {
             NewConversation { isEditing = false }
           }
         }
-      }
-      .presentationDetents([.medium, .large])
-    }
-    .onChange(of: conversation.state) { old, new in
-      announce(from: old, to: new)
     }
   }
 

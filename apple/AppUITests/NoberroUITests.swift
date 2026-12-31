@@ -18,7 +18,7 @@ final class NoberroUITests: XCTestCase {
     continueAfterFailure = false
   }
 
-  func testCallerIDWarningAppearsBeforeOptingIn() throws {
+  func testCallerIDWarningAndAddressEditsInSettings() throws {
     guard let uri = ProcessInfo.processInfo.environment["NOBERRO_UI_CALLER_URI"], let link = URL(string: uri) else {
       throw XCTSkip("Set TEST_RUNNER_NOBERRO_UI_CALLER_URI to an unused offer from the loopback listener.")
     }
@@ -33,6 +33,21 @@ final class NoberroUITests: XCTestCase {
     XCTAssertTrue(app.buttons["callerPhoto"].isHittable)
     XCTAssertFalse(springboard.alerts.firstMatch.exists)
     snap("caller-id")
+
+    let bar = app.navigationBars["Settings"]
+    let address = app.textFields["Address"].firstMatch
+    address.tap()
+    address.typeText("a")
+    bar.swipeDown()
+    XCTAssertTrue(bar.exists, "A valid address change also needs Done")
+    address.tap()
+    address.typeText("/bad")
+    bar.swipeDown()
+    XCTAssertTrue(bar.exists)
+    app.buttons["settings-done"].tap()
+    let problem = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "isn't a name or IP address"))
+    XCTAssertTrue(problem.firstMatch.waitForExistence(timeout: 5))
+    XCTAssertTrue(bar.exists)
   }
 
   /// Uses a separate, fresh loopback offer in `TEST_RUNNER_NOBERRO_UI_CHAT_URI`. Start with microphone access

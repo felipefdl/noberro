@@ -1,7 +1,7 @@
 import NoberroKit
 import SwiftUI
 
-/// Save applies only to edited addresses. Other settings take effect immediately.
+/// Done saves edited addresses. Other settings take effect immediately.
 struct SettingsSheet: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
@@ -11,9 +11,12 @@ struct SettingsSheet: View {
   @State private var confirmsUnpair = false
   @State private var unpairError: String?
   @State private var isUnpairing = false
+  @FocusState private var editingAddress: Bool
 
   var body: some View {
     let speedComputer = model.savingConnection ? nil : model.selected
+    let hosts = HostList.normalized(rows.map(\.text))
+    let problem = hosts == saved ? nil : HostList.problem(in: hosts)
     NavigationStack {
       Form {
         Section {
@@ -41,6 +44,7 @@ struct SettingsSheet: View {
               .textInputAutocapitalization(.never)
               .autocorrectionDisabled()
               .accessibilityLabel("Address")
+              .focused($editingAddress)
           }
           .onDelete { rows.remove(atOffsets: $0) }
           Button("Add address", systemImage: "plus") {
@@ -49,7 +53,9 @@ struct SettingsSheet: View {
         } header: {
           Text("Addresses")
         } footer: {
-          Text(addressFooter)
+          Text(
+            problem?.message ?? saveError
+              ?? String(localized: "Add a hostname or IP address to reach your Mac over Wi-Fi or VPN."))
         }
 
         if Bundle.main.object(forInfoDictionaryKey: "NoberroOffersCallerPhoto") as? Bool == true {
@@ -76,13 +82,15 @@ struct SettingsSheet: View {
       .navigationBarTitleDisplayMode(.inline)
       .toolbarMinimizationBehavior(.never, for: .navigationBar)
       .toolbar {
-        ToolbarItem(placement: .cancellationAction) {
-          Button("Cancel", role: .cancel) { dismiss() }
-            .disabled(model.savingConnection)
-        }
         ToolbarItem(placement: .confirmationAction) {
-          Button("Save", role: .confirm) { save() }
-            .disabled(!canSave || model.savingConnection)
+          Button(role: .confirm) {
+            editingAddress = false
+            guard problem == nil else { return }
+            if save(hosts) { dismiss() }
+          }
+          .accessibilityLabel("Done")
+          .accessibilityIdentifier("settings-done")
+          .disabled(model.savingConnection || isUnpairing)
         }
       }
       .confirmationDialog(
@@ -110,7 +118,8 @@ struct SettingsSheet: View {
       }
     }
     .presentationSizing(.form)
-    .interactiveDismissDisabled(model.savingConnection)
+    .interactiveDismissDisabled(hosts != saved || model.savingConnection || isUnpairing)
+    .onChange(of: hosts) { saveError = nil }
     .onChange(of: model.selected?.id, initial: true) {
       saveError = nil
       saved = model.selected?.hosts ?? []
@@ -164,26 +173,15 @@ struct SettingsSheet: View {
     }
   }
 
-  private var addressFooter: String {
-    if let saveError { return saveError }
-    if let problem = HostList.problem(in: rows.map(\.text)), rows.map(\.text) != saved {
-      return problem.message
-    }
-    return String(localized: "Add a hostname or IP address to reach your Mac over Wi-Fi or VPN.")
-  }
-
-  private var canSave: Bool {
-    let hosts = HostList.normalized(rows.map(\.text))
-    return hosts != saved && HostList.problem(in: hosts) == nil
-  }
-
-  private func save() {
-    guard let computer = model.selected else { return }
+  private func save(_ hosts: [String]) -> Bool {
+    guard hosts != saved, let computer = model.selected else { return true }
     do {
-      try model.setHosts(HostList.normalized(rows.map(\.text)), for: computer.id)
-      dismiss()
+      try model.setHosts(hosts, for: computer.id)
+      saved = hosts
+      return true
     } catch {
       saveError = PairingMessage.text(for: error)
+      return false
     }
   }
 

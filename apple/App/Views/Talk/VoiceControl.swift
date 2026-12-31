@@ -5,20 +5,36 @@ import UIKit
 /// Flat displays share one canvas. On a fold each part gets its own region.
 struct VoiceStage: View {
   @Environment(AppModel.self) private var model
+  let sharesWindow: Bool
 
   var body: some View {
     let end = selectedEnd
-    ArrangementView {
-      StageRegion(controls: true) { diameter in
-        VoiceActions(end: end, diameter: diameter)
+    GeometryReader { geometry in
+      let divided = !sharesWindow && !geometry.reservedRegions(kind: .division).isEmpty
+      let actions = StageRegion(controls: true, divided: divided) { diameter, _ in
+        VoiceActions(end: end, diameter: diameter, divided: divided)
       }
-    } secondary: {
-      StageRegion(controls: false) { _ in
-        VoiceStatus(end: end)
+      let status = StageRegion(controls: false, divided: divided) { diameter, centered in
+        VoiceStatus(end: end, centered: centered, meterDiameter: divided ? diameter : nil)
       }
-      .background { WaveBackground() }
+      if sharesWindow {
+        ZStack {
+          actions
+          status
+        }
+      } else {
+        ArrangementView {
+          actions
+        } secondary: {
+          status
+        }
+        .arrangementViewStyle(.overlay)
+        .ignoresSafeArea(.container, edges: divided ? .all : [])
+      }
     }
-    .arrangementViewStyle(.overlay)
+    .background {
+      if !sharesWindow { WaveBackground() }
+    }
   }
 
   private var selectedEnd: ConversationEnd? {
@@ -29,26 +45,30 @@ struct VoiceStage: View {
 }
 
 private struct StageRegion<Content: View>: View {
-  @Environment(\.splitArrangementAxis) private var split
   @Environment(\.dynamicTypeSize) private var typeSize
   let controls: Bool
-  @ViewBuilder let content: (CGFloat) -> Content
+  let divided: Bool
+  @ViewBuilder let content: (CGFloat, Bool) -> Content
 
   var body: some View {
     GeometryReader { geometry in
       let size = geometry.size
-      let horizontal = split == nil && typeSize.isAccessibilitySize && size.height < 480
-      let vertical = split == nil && !horizontal
-      let diameter = min(180, max(112, size.height * 0.24))
+      let short = size.height < (typeSize.isAccessibilitySize ? 480 : 310)
+      let horizontal = !divided && short && (typeSize.isAccessibilitySize || size.width >= 480)
+      let vertical = !divided && !horizontal
+      // Leave room for the button row, its gap and vertical padding above a keyboard.
+      let preferred = min(180, max(112, size.height * 0.24))
+      let diameter = min(preferred, max(64, size.height - 144))
       // Both layers meet just above the microphone. Its center stays on the stage's midpoint.
       let boundary = max(size.height * 0.35, (size.height - diameter) / 2)
       ScrollView {
-        content(diameter)
+        content(diameter, !vertical)
           .padding(.horizontal)
           .padding(.vertical, vertical ? 0 : 8)
           .frame(maxWidth: .infinity)
       }
       .scrollBounceBehavior(.basedOnSize)
+      .scrollEdgeEffectHidden()
       .defaultScrollAnchor(controls ? .top : .bottom)
       .defaultScrollAnchor(vertical ? (controls ? .top : .bottom) : .center, for: .alignment)
       .frame(
@@ -64,17 +84,37 @@ private struct StageRegion<Content: View>: View {
 private struct VoiceStatus: View {
   @Environment(AppModel.self) private var model
   let end: ConversationEnd?
+  let centered: Bool
+  let meterDiameter: CGFloat?
 
   var body: some View {
     let conversation = model.conversation
+    let reason = end.flatMap { ConversationWording.endReason($0, computerName: model.conversationComputerName) }
     VStack(spacing: 12) {
-      VoiceCaption(end: end)
+      if !centered || conversation.state.isLive || reason != nil || model.assistantPicker.failure != nil {
+        VoiceCaption(reason: reason)
+      }
       Text(ConversationWording.phase(conversation.state, isMuted: conversation.isMuted, tool: conversation.activeTool))
-        .lineLimit(2, reservesSpace: true)
+        .lineLimit(2, reservesSpace: !centered)
         .accessibilityIdentifier("phase")
         .font(.title2.weight(.semibold))
+      if let meterDiameter, conversation.state.isLive {
+        StageMeter(diameter: meterDiameter)
+      }
     }
-    .padding(.bottom, 20)
+    .padding(.bottom, centered ? 0 : 20)
+  }
+}
+
+private struct StageMeter: View {
+  let diameter: CGFloat
+
+  var body: some View {
+    VoiceMeter()
+      .foregroundStyle(Palette.ink)
+      .aspectRatio(536 / 470, contentMode: .fit)
+      .frame(height: diameter * 0.8)
+      .accessibilityHidden(true)
   }
 }
 
@@ -84,41 +124,42 @@ private struct VoiceActions: View {
   @ScaledMetric(relativeTo: .subheadline) private var slotHeight = 44.0
   let end: ConversationEnd?
   let diameter: CGFloat
+  let divided: Bool
 
   var body: some View {
     let live = model.conversation.state.isLive
     let buttons = model.assistant?.buttons ?? []
     VStack(spacing: diameter * 0.1) {
-      ZStack {
-        if live {
-          VoiceMeter()
-            .foregroundStyle(Palette.ink)
-            .aspectRatio(536 / 470, contentMode: .fit)
-            .frame(height: diameter * 0.8)
-            .accessibilityHidden(true)
-        } else {
-          Button {
-            model.start(.talk)
-          } label: {
-            Color.clear
-              .aspectRatio(1, contentMode: .fit)
-              .frame(height: diameter - 44)
-              .overlay {
-                Image(systemName: "mic.fill")
-                  .font(.system(size: diameter * 0.44))
-              }
+      if !live || !divided {
+        ZStack {
+          if live {
+            StageMeter(diameter: diameter)
+          } else {
+            Button {
+              model.start(.talk)
+            } label: {
+              Color.clear
+                .aspectRatio(1, contentMode: .fit)
+                .frame(height: diameter - 44)
+                .overlay {
+                  // Noberro's mark, whose bars fill about two thirds of its square: it overhangs the label.
+                  Image(.callIcon)
+                    .resizable()
+                    .frame(width: diameter * 0.85, height: diameter * 0.85)
+                }
+            }
+            .accessibilityLabel("Talk")
+            .controlSize(.extraLarge)
+            .buttonBorderShape(.circle)
+            .buttonStyle(.glassProminent)
+            .disabled(model.assistantInactive)
+            .accessibilityHint("Starts voice with \(model.computerName).")
+            .accessibilityIdentifier("talk")
           }
-          .accessibilityLabel("Talk")
-          .controlSize(.extraLarge)
-          .buttonBorderShape(.circle)
-          .buttonStyle(.glassProminent)
-          .disabled(model.assistantInactive)
-          .accessibilityHint("Starts voice with \(model.computerName).")
-          .accessibilityIdentifier("talk")
         }
+        .frame(height: diameter)
       }
-      .frame(height: diameter)
-      Color.clear.frame(height: max(72, slotHeight + 24)).overlay {
+      Color.clear.frame(height: divided && !live ? slotHeight : max(72, slotHeight + 24)).overlay {
         if live {
           CallControls()
         } else if end?.reason == .microphoneDenied, let url = URL(string: UIApplication.openSettingsURLString) {
@@ -150,7 +191,7 @@ private struct VoiceActions: View {
 private struct VoiceCaption: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dynamicTypeSize) private var typeSize
-  let end: ConversationEnd?
+  let reason: String?
 
   var body: some View {
     let conversation = model.conversation
@@ -168,8 +209,7 @@ private struct VoiceCaption: View {
             .accessibilityIdentifier("caption")
         } else if let failure = model.assistantPicker.failure {
           Text(failure)
-        } else if let end, let reason = ConversationWording.endReason(end, computerName: model.conversationComputerName)
-        {
+        } else if let reason {
           ScrollView {
             Text(reason)
           }

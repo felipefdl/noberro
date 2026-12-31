@@ -158,7 +158,7 @@ final class SpeedUITests: XCTestCase {
   }
 
   private func closeSettings() {
-    app.buttons["Cancel"].tap()
+    app.buttons["settings-done"].tap()
     XCTAssertTrue(app.navigationBars["Settings"].waitForNonExistence(timeout: 5), "the settings sheet closes")
   }
 

@@ -41,9 +41,11 @@ final class AssistantPickerUITests: XCTestCase {
     attach("noberro-picker-after")
     let message = app.textFields["message"]
     app.focusChatComposer()
+    let composerFrame = message.frame
     message.typeText("Check billing")
     let send = app.buttons["chat-send"]
     XCTAssertTrue(send.wait(for: \.isEnabled, toEqual: true, timeout: 10))
+    XCTAssertTrue(message.wait(for: \.frame, toEqual: composerFrame, timeout: 5))
     send.tap()
     XCTAssertTrue(app.staticTexts["user-message"].waitForExistence(timeout: 10))
     XCTAssertFalse(app.buttons["chat-error"].exists)

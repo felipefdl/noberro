@@ -12,14 +12,13 @@ The iPhone and Apple Watch apps draw their own chrome and stack every function o
 ## Stack
 
 - `NavigationStack`, system toolbars, and `ToolbarTitleMenu`: the system moves them to the side of the display on iPhone Duo and draws their Liquid Glass.
-- `ArrangementView` in overlay style (iOS 27.1): it separates the stage from its controls around the fold.
-- `inspector(isPresented:content:)`: one declaration that is a sheet in compact width and a trailing column in regular width.
+- `ArrangementView` (iOS 27.1): the overlay style separates the stage from its controls around the fold, and the split style puts Chat and the stage on either side of it.
 - Vertical-page `TabView` on watchOS: the Digital Crown moves between pages.
 
 ## Decisions
 
 - Voice is home on every device; chat never replaces the stage: confirmed product direction.
-- Chat is a sheet in compact width and a column in regular width, closed until asked for; the choice survives a fold, a rotation, and a resize: one pattern for both widths.
+- Chat is a sheet where the window is compact or narrower than 700 points, a floating panel beside the stage in a wider flat window, and always open on the leading half of a half-open display. It is closed until asked for everywhere else: a narrow window keeps the talk control full size, and a half-open display has a half to spare.
 - The assistant picker and the computer picker live in the title menu: it replaces the custom header and two switcher rows.
 - The live controls (audio route, end, mute) and the assistant buttons sit in the arrangement's primary view, never in a toolbar: end and mute keep their size and a fixed place in every pose, and the fold needs a region to move them to.
 - The app supports iPad and every interface orientation on iPhone and iPad. Supporting iPad cannot be withdrawn after an App Store release.
@@ -60,16 +59,19 @@ Decide alone: naming, file layout under the two `Views/` folders, spacing, symbo
   - `NoberroUITests/NoberroUITests` and `NoberroUITests/AssistantPickerUITests`, updated for the title menu, on `iPhone 17`: green
   - Screenshots of the idle stage on iPhone 17 portrait and landscape, iPhone Duo closed, open flat, and each partially folded pose the tooling can set, and iPad Pro 11-inch in both orientations: no clipped, overlapping, or hinge-spanning control, and the three button slots in the same place with and without buttons
 
-### 3. Chat as an inspector
+### 3. Chat beside the stage
 
 - After: 2
-- The Chat toolbar item toggles an inspector holding `ChatTranscript` and `ChatComposer`, with New conversation and its confirmation in the inspector's own toolbar. The `open-chat` and `show-voice` mode switch is deleted.
-- Compact width: a sheet with medium and large detents. Regular width: a trailing column, the stage keeping the larger share.
+- The Chat toolbar item toggles `ChatTranscript` and `ChatComposer`, with New conversation and its confirmation in the toolbar. The `open-chat` and `show-voice` mode switch is deleted.
+- Compact width, or a flat window narrower than 700 points: a sheet with medium and large detents, full height where half the window is under 350 points.
+- A wider flat window: a rounded panel on the trailing side, at most half the window, over the stage's continuous background.
+- A half-open display: Chat fills the leading half (the top half when the hinge is horizontal) and the stage the other; the Chat toolbar item is hidden.
+- A short window shows the composer's status as one line above a full-width message field; call controls sit beside the field.
 - Drafts, scroll reset on a computer change, and the reset confirmation rules of `apple/AGENTS.md` hold.
 - Done when:
   - The chat tests in `NoberroUITests` and `NoberroUITests/MultiComputerUITests`, updated, on `iPhone 17`: green
-  - On iPhone Duo: chat opened while closed is a sheet; unfolding shows it as a column with the same transcript position and draft; folding returns the sheet
-  - On iPad Pro 11-inch landscape: the column sits beside the stage and typing a message with the keyboard up hides neither the composer nor the live controls
+  - On iPhone Duo: chat opened while closed, or open flat in portrait, is a sheet; open flat in landscape it is a panel beside the stage; half-open it is always on the leading half
+  - On iPad Pro 11-inch landscape: the panel sits beside the stage and typing a message with the keyboard up hides neither the composer nor the live controls
 
 ### 4. Pairing and Settings resize
 
@@ -137,3 +139,6 @@ Decide alone: naming, file layout under the two `Views/` folders, spacing, symbo
 | 2026-12-30 | 5 | Completed | `main` |
 | 2026-12-30 | 6 | Completed | `main` |
 | 2026-12-30 | 7 | Completed | `main` |
+| 2026-12-31 | 3 | Updated | Chat is a sheet in narrow windows, a floating panel in wide ones, and always open on the leading half of a half-open display, from the user's review on iPhone Duo. |
+| 2026-12-31 | 4 | Updated | Settings closes with one Done button that saves valid address edits. |
+| 2026-12-31 | 2 | Updated | Half-open stage centers status and controls in their halves on one line; checked in every Duo pose through Device Hub. |

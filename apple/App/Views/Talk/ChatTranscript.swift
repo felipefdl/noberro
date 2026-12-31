@@ -4,7 +4,9 @@ import SwiftUI
 /// Display only the computer's lines. A spoken turn also arrives over the voice stream, but belongs here just once.
 struct ChatTranscript: View {
   let chat: Chat
-  @State private var position = ScrollPosition(idType: TranscriptLine.ID.self, edge: .bottom)
+  #if os(watchOS)
+    @State private var position = ScrollPosition(idType: TranscriptLine.ID.self, edge: .bottom)
+  #endif
   @State private var followsLatest = true
 
   #if os(iOS)
@@ -20,30 +22,43 @@ struct ChatTranscript: View {
           TranscriptRow(line: line)
         }
       }
-      .scrollTargetLayout()
+      #if os(watchOS)
+        .scrollTargetLayout()
+      #endif
       .padding(.vertical, rowSpacing / 2)
     }
     .defaultScrollAnchor(.bottom, for: .initialOffset)
     #if os(iOS)
-      .defaultScrollAnchor(.top, for: .alignment)
+      .contentMargins(.horizontal, 16, for: .scrollContent)
+      .scrollDismissesKeyboard(.interactively)
+      .scrollBounceBehavior(.always)
+      .scrollEdgeEffectStyle(.hard, for: .top)
+      .scrollEdgeEffectStyle(.soft, for: .bottom)
     #else
-      .defaultScrollAnchor(.bottom, for: .alignment)
+      .scrollPosition($position)
     #endif
     .defaultScrollAnchor(followsLatest ? .bottom : nil, for: .sizeChanges)
-    .scrollPosition($position)
+    .defaultScrollAnchor(.bottom, for: .alignment)
     .onScrollPhaseChange { _, phase, context in
       // Don't pull someone reading earlier turns back down on every word of a streaming answer.
       let geometry = context.geometry
       followsLatest = phase == .idle && geometry.visibleRect.maxY >= geometry.contentSize.height - 8
     }
-    .onChange(of: chat.lines.last) { _, line in
-      if line == nil { followsLatest = true }
-      if followsLatest { position.scrollTo(edge: .bottom) }
-    }
+    #if os(watchOS)
+      .onChange(of: chat.lines.last) { _, line in
+        if line == nil { followsLatest = true }
+        if followsLatest { position.scrollTo(edge: .bottom) }
+      }
+    #else
+      .onChange(of: chat.lines.isEmpty) { _, empty in
+        if empty { followsLatest = true }
+      }
+    #endif
     .overlay {
       if chat.isReady && chat.lines.isEmpty && !chat.isBusy && chat.error == nil {
         #if os(iOS)
           ChatInvitation()
+            .allowsHitTesting(false)
         #else
           Text("No messages yet")
             .font(.subheadline)
@@ -99,7 +114,7 @@ private struct TranscriptRow: View {
     #if os(iOS)
       .textSelection(.enabled)
       .lineSpacing(3)
-      .padding(.horizontal, isUser ? 16 : 4)
+      .padding(.horizontal, isUser ? 16 : 0)
       .padding(.vertical, isUser ? 11 : 0)
       .background(Palette.ink.opacity(isUser ? 0.12 : 0), in: .rect(cornerRadius: 21))
       .padding(.leading, isUser ? 40 : 0)

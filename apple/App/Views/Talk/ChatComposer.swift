@@ -12,9 +12,16 @@ struct ChatComposer: View {
 
   var body: some View {
     let canSend = draft.canSend(to: model.chat)
-    let layout = height == .compact ? AnyLayout(HStackLayout(spacing: 12)) : AnyLayout(VStackLayout(spacing: 8))
+    // A short window keeps the message field full width: status is one line above it.
+    // Only controls that need a full-height slot sit beside the field.
+    let short = height == .compact && includesVoice
+    let sideBySide = short && needsControls
+    let layout =
+      sideBySide
+      ? AnyLayout(HStackLayout(spacing: 12)) : AnyLayout(VStackLayout(spacing: short ? 4 : 8))
     layout {
-      ChatStatus(draft: draft, includesVoice: includesVoice)
+      ChatStatus(draft: draft, includesVoice: includesVoice, isSlim: short && !sideBySide)
+        .padding(.top, short && !sideBySide ? 6 : 0)
       HStack(spacing: 8) {
         if includesVoice { VoiceControl() }
         TextField("Message", text: $draft.text, axis: .vertical)
@@ -41,6 +48,13 @@ struct ChatComposer: View {
     }
   }
 
+  /// Call controls, or the button to Settings after the microphone was denied.
+  private var needsControls: Bool {
+    let state = model.conversation.state
+    if case .ended(let end) = state { return end.reason == .microphoneDenied }
+    return state.isLive
+  }
+
   private func send() {
     guard draft.canSend(to: model.chat) else { return }
     isEditing = true
@@ -55,6 +69,7 @@ private struct ChatStatus: View {
   @Environment(\.verticalSizeClass) private var height
   let draft: ChatDraft
   let includesVoice: Bool
+  let isSlim: Bool
   @State private var detail: String?
 
   var body: some View {
@@ -65,8 +80,11 @@ private struct ChatStatus: View {
           detail = problem
         } label: {
           Label(problem, systemImage: "exclamationmark.circle")
-            .frame(maxWidth: .infinity, minHeight: 44)
+            .frame(maxWidth: .infinity, minHeight: isSlim ? nil : 44, alignment: .leading)
+            // A slim line keeps a full-size touch target without growing.
+            .padding(.vertical, isSlim ? 12 : 0)
             .contentShape(.rect)
+            .padding(.vertical, isSlim ? -12 : 0)
         }
         .accessibilityHint("Shows the full message.")
         .accessibilityIdentifier("chat-error")
@@ -74,7 +92,7 @@ private struct ChatStatus: View {
         let status = status
         Text(status)
           .foregroundStyle(isLive ? Color.primary : Color.secondary)
-          .frame(maxWidth: .infinity, alignment: isLive ? .leading : .center)
+          .frame(maxWidth: .infinity, alignment: isLive || height == .compact ? .leading : .center)
           .accessibilityHidden(status.isEmpty)
           .accessibilityIdentifier(isLive ? "phase" : "chat-status")
       }
@@ -92,7 +110,7 @@ private struct ChatStatus: View {
     }
     .font(.subheadline)
     .lineLimit(1, reservesSpace: true)
-    .frame(maxWidth: .infinity, minHeight: 52)
+    .frame(maxWidth: .infinity, minHeight: isSlim ? nil : 52)
     .alert("Noberro", item: $detail) { _ in
       Button("Dismiss", role: .cancel) {}
     } message: { message in
@@ -120,7 +138,7 @@ private struct ChatStatus: View {
     if draft.isSending { return String(localized: "Sending") }
     if !model.chat.isReady { return String(localized: "Connecting") }
     if model.chat.isBusy { return String(localized: "Noberro is replying") }
-    if height == .compact { return model.assistantPicker.title }
+    if includesVoice && height == .compact { return model.assistantPicker.title }
     return ""
   }
 }
