@@ -299,6 +299,10 @@ mod tests {
         ListenerOptions::new((Ipv4Addr::LOCALHOST, 0).into()),
         crate::Route::new(scripted::agents(), Scripted::spawn(switch.opener()), switch),
         Arc::new(MemorySpeed::default()),
+        Arc::new(crate::ProfileEntry {
+          id: "coding".into(),
+          name: "Coding".into(),
+        }),
       )
       .await
       .unwrap();

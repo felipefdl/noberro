@@ -134,12 +134,7 @@ private struct TalkHeader: View {
           .accessibilityIdentifier("show-voice")
         }
       }
-      Text(model.assistant?.title ?? "")
-        .font(.subheadline)
-        .foregroundStyle(.secondary)
-        .lineLimit(1, reservesSpace: true)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityIdentifier("assistant-profile")
+      AssistantSwitcher()
       HStack(spacing: 6) {
         ForEach(0..<3) { slot in
           Color.clear

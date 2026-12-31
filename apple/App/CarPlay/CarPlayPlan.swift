@@ -14,6 +14,16 @@ struct CarPlayPlan: Equatable {
   /// With two or more computers, the list's second section: every computer, the selected one marked. Choosing one
   /// selects it for Talk and assistant buttons. Empty with one computer or none.
   var computers: [Computer]
+  var assistants: [Assistant] = []
+
+  struct Assistant: Equatable {
+    let computer: PairedLink.ID
+    let profile: AssistantProfile
+    let isSelected: Bool
+    let enabled: Bool
+
+    var symbol: String { isSelected ? "checkmark.circle.fill" : "person" }
+  }
 
   enum Button: Equatable {
     case mute
@@ -65,12 +75,13 @@ struct CarPlayPlan: Equatable {
   static let emptyTitle = "Not paired"
   static let emptySubtitle = "Noberro isn't paired with a computer yet."
   static let computersHeader = "Computers"
+  static let assistantsHeader = "Assistants"
 
   /// `conversationComputer`: the computer of the current or last conversation. Why it ended shows only while that
   /// computer is still the selected one.
   init(
     state: ConversationState, isMuted: Bool, conversationComputer: PairedLink.ID?, computers list: ComputerList,
-    microphone: Microphone, assistant: AssistantRoute?
+    microphone: Microphone, assistant: AssistantRoute?, picker: AssistantPicker? = nil, maximumItems: Int = .max
   ) {
     voice = state.isLive ? CarPlayVoiceState(state, isMuted: isMuted) : nil
     guard let selected = list.selected else {
@@ -83,17 +94,29 @@ struct CarPlayPlan: Equatable {
       list.links.count < 2
       ? []
       : list.choices.map { Computer(id: $0.id, title: $0.name, detail: $0.address, isSelected: $0.isSelected) }
+    if !state.isLive, let picker, picker.hasMenu {
+      assistants = picker.profiles.prefix(maximumItems).map {
+        Assistant(computer: selected.id, profile: $0, isSelected: $0.id == picker.active, enabled: picker.canChoose)
+      }
+    }
     var detail: String?
-    if microphone != .granted {
+    if let failure = picker?.failure {
+      detail = failure
+    } else if microphone != .granted {
       detail = "Microphone not allowed"
     } else if case .ended(let end) = state, conversationComputer == selected.id {
       detail = ConversationWording.endReason(end, computerName: computerName)
     }
     if let assistant, assistant.profile == nil {
-      items = [Item(title: assistant.title, detail: computerName, symbol: "waveform", start: .talk, enabled: false)]
+      items = [
+        Item(
+          title: assistant.title, detail: picker?.failure ?? computerName, symbol: "waveform", start: .talk,
+          enabled: false)
+      ]
       return
     }
-    let name = assistant?.profile?.name ?? computerName
+    let confirmedName = picker.flatMap { $0.active == nil ? nil : $0.title }
+    let name = assistant?.profile?.name ?? confirmedName ?? computerName
     items = [Item(title: "Talk to \(name)", detail: detail, symbol: "waveform", start: .talk)]
     for button in assistant?.buttons ?? [] {
       items.append(Item(title: button.name, detail: nil, symbol: "play.fill", start: .button(button.id)))

@@ -142,11 +142,11 @@ public struct SpeedService: Sendable {
         requester: requester, localNetwork: localNetwork)
     } catch .rejected(status: 404, message: _) {
       throw .olderComputer
-    } catch .routeConflict("stale_route") {
+    } catch .routeConflict("stale_route", _) {
       throw .staleRoute
-    } catch .routeConflict("no_assistant") {
+    } catch .routeConflict("no_assistant", _) {
       throw .noAssistant
-    } catch .routeConflict("unavailable") {
+    } catch .routeConflict("unavailable", _) {
       throw .unavailable
     } catch .rejected(status: 409, message: _) {
       throw .notAdjustable

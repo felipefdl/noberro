@@ -33,12 +33,7 @@ struct TalkView: View {
     VStack(spacing: 4) {
       VStack(spacing: 0) {
         title(look)
-        Text(model.assistant?.title ?? "")
-          .font(.caption2)
-          .lineLimit(1, reservesSpace: true)
-          .foregroundStyle(.secondary)
-          .frame(maxWidth: .infinity)
-          .accessibilityIdentifier("assistant-profile")
+        AssistantName(model: model)
       }
       if look.showsButtons {
         ScrollView {
@@ -57,6 +52,7 @@ struct TalkView: View {
               }
               .frame(height: 44)
               .accessibilityIdentifier("button-\(button.id)")
+              .disabled(model.savingProfile)
             }
           }
         }
@@ -171,7 +167,7 @@ struct TalkView: View {
       .buttonStyle(.plain)
       .accessibilityLabel("Talk to \(model.computerName)")
       .accessibilityHint("Starts a conversation.")
-      .disabled(model.assistant == .noAssistant || model.assistant == .unavailable)
+      .disabled(model.savingProfile || model.assistant == .noAssistant || model.assistant == .unavailable)
       .accessibilityIdentifier("talk")
       .handGestureShortcut(.primaryAction)
     }

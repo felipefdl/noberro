@@ -5,8 +5,7 @@ import WatchKit
 /// The pairing steps the watch takes, and the speaking speed it reads and saves (`SpeedClient`), so the model can
 /// be tested without a phone, a computer, or a keychain.
 @MainActor
-protocol PairingClient: SpeedClient {
-  func assistant(on id: PairedLink.ID) async throws -> AssistantRoute
+protocol PairingClient: SpeedClient, AssistantClient {
   /// The paired computers and the selection.
   func computers() throws -> ComputerList
   /// Makes a paired computer the selected one.
@@ -69,6 +68,14 @@ struct LivePairingClient: PairingClient {
 
   func assistant(on id: PairedLink.ID) async throws -> AssistantRoute {
     try await service.assistant(on: id)
+  }
+
+  func profiles(on id: PairedLink.ID) async throws(PairingError) -> AssistantProfiles? {
+    try await service.profiles(on: id)
+  }
+
+  func selectProfile(_ profile: String, on id: PairedLink.ID) async throws(PairingError) -> AssistantProfiles {
+    try await service.selectProfile(profile, on: id)
   }
 
   func speed(of computer: PairedLink.ID) async throws(SpeedError) -> SpeakingSpeed {

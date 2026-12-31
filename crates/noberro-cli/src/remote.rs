@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use jiff::tz::TimeZone;
 use noberro_remote::{
-  AudioSwitch, Listener, ListenerOptions, OfferState, OfferTarget, Route, SpeedError, SpeedSetting, SpeedState, Store,
-  computer_name, offer_hosts,
+  AudioSwitch, Listener, ListenerOptions, OfferState, OfferTarget, ProfileEntry, Route, SpeedError, SpeedSetting,
+  SpeedState, Store, computer_name, offer_hosts,
 };
 use noberro_session::config::{ProviderSettings, Speed};
 use noberro_session::{BoxFuture, Config, ConfigError, ProfileConfig, ProfileId, ResolvedProfile, RouteInfo, Session};
@@ -140,6 +140,10 @@ pub async fn serve(config: &Config, session: &Session, switch: AudioSwitch) -> i
     buttons: config.profile.button_info(),
     generation: 1,
   };
+  let profile = ProfileEntry {
+    id: info.profile.clone(),
+    name: info.name.clone(),
+  };
   let speed = TalkSpeed {
     session: session.clone(),
     config: Mutex::new(config),
@@ -150,6 +154,7 @@ pub async fn serve(config: &Config, session: &Session, switch: AudioSwitch) -> i
     options,
     Route::new(info, Arc::new(session.clone()), switch),
     Arc::new(speed),
+    Arc::new(profile),
   )
   .await
   .map_err(io::Error::other)?;

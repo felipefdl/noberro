@@ -24,21 +24,38 @@ final class AppModel {
 
   var assistant: AssistantRoute? {
     if conversation.state.isLive, let live = conversation.assistant { return live }
-    return chat.assistant
+    return assistants.route
+  }
+
+  private let assistants: AssistantSelection
+  @ObservationIgnored private var profileRead: Task<Void, Never>?
+
+  var assistantPicker: AssistantPicker {
+    assistants.picker(live: conversation.state.isLive, liveRoute: conversation.assistant, disabled: savingConnection)
+  }
+
+  func refreshProfiles() {
+    profileRead?.cancel()
+    guard let selected, !chatWindows.isEmpty || carConnected, !savingConnection, !assistants.saving else { return }
+    profileRead = Task { await assistants.load(on: selected.id) }
+  }
+
+  func chatRouteChanged() {
+    guard let route = chat.assistant else { return }
+    assistants.receive(route)
+    refreshProfiles()
+  }
+
+  func selectProfile(_ id: String, on computer: PairedLink.ID) async {
+    guard selected?.id == computer, assistantPicker.accepts(id) else { return }
+    profileRead?.cancel()
+    if await assistants.choose(id, on: computer) { NoberroShortcuts.updateAppShortcutParameters() }
   }
 
   var assistantInactive: Bool { assistant == .noAssistant || assistant == .unavailable }
 
   /// CarPlay can be the only visible scene, with no chat observer.
-  private var carAssistant: AssistantRoute?
-  var carRoute: AssistantRoute? { assistant ?? carAssistant }
-
-  func refreshCarAssistant() async {
-    guard let selected, !conversation.state.isLive else { return }
-    let route = try? await service.assistant(on: selected.id)
-    guard !Task.isCancelled, self.selected == selected, !conversation.state.isLive else { return }
-    carAssistant = route
-  }
+  @ObservationIgnored var carConnected = false
 
   private(set) var savingConnection = false
   /// The selected computer's speaking speed, read when Settings opens; shared with the watch app.
@@ -58,6 +75,7 @@ final class AppModel {
     let keychain = DeviceKeychain()
     self.keychain = keychain
     service = PairingService(keychain: keychain)
+    assistants = AssistantSelection(client: service)
     companion = CompanionLink(pairing: service)
     #if targetEnvironment(simulator)
       // The simulator has no system calling service to grant audio ownership.
@@ -130,10 +148,12 @@ final class AppModel {
     let read = Self.read(keychain)
     let listChanged = read.links.map(ComputerEntity.init) != computers.links.map(ComputerEntity.init)
     let selectionChanged = selected?.id != read.selected?.id
-    if selected != read.selected { carAssistant = nil }
+    let linkChanged = selected != read.selected
+    if linkChanged { assistants.reset() }
     if listChanged { drafts.retain(read) }
     computers = read
     syncChat()
+    if linkChanged { refreshProfiles() }
     if listChanged || selectionChanged { NoberroShortcuts.updateAppShortcutParameters() }
   }
 

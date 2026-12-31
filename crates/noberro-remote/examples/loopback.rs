@@ -16,6 +16,10 @@
 //! default); bound to `0.0.0.0`, this computer's addresses instead of it. The conversation is the deterministic
 //! script in `tests/support/scripted.rs`. The speaking speed (`/v1/speed`) is held in memory: adjustable, starting at
 //! 1, with the computer's presets (`tests/support/speed.rs`).
+//! Coding starts active. Choosing Home or Coding switches to that assistant's own script.
+
+#[path = "../tests/support/profiles.rs"]
+mod profiles;
 
 #[allow(dead_code, reason = "the example uses part of the script's support")]
 #[path = "../tests/support/scripted.rs"]
@@ -32,8 +36,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use noberro_remote::{AudioSwitch, Listener, ListenerOptions, Offer, Store, TailcatStatus};
-use noberro_session::audio::AudioOpener;
+use noberro_remote::{Listener, ListenerOptions, Offer, Store, TailcatStatus};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 
 struct Args {
@@ -109,20 +112,17 @@ async fn run() -> Result<(), String> {
   let args = args()?;
   let temporary = tempfile::tempdir().map_err(|error| error.to_string())?;
   let store = Store::new(args.dir.unwrap_or_else(|| temporary.path().to_owned()));
-  // The listener has no audio of its own. Only a remote voice stream can open audio.
-  let local: AudioOpener = Arc::new(|_config| Err("the loopback listener has no audio of its own".to_owned()));
-  let switch = AudioSwitch::new(local);
-  let conversation = scripted::Scripted::spawn_with(switch.opener(), args.answer);
+  let profiles = Arc::new(profiles::MemoryProfiles::new(args.answer));
   let mut options = ListenerOptions::new(args.bind);
   options.name = args.name;
   options.hosts = args.hosts;
   options.tailcat = args.tailcat;
-  let speed = Arc::new(speed::MemorySpeed::default());
-  let listener = Listener::bind(
+  let listener = Listener::bind_active(
     store,
     options,
-    noberro_remote::Route::new(scripted::agents(), conversation.clone(), switch),
-    speed,
+    profiles.active.clone(),
+    profiles.speed.clone(),
+    profiles.clone(),
   )
   .await
   .map_err(|error| error.to_string())?;
@@ -153,7 +153,7 @@ async fn run() -> Result<(), String> {
           code = listener.pairing_code().await.map_err(|error| error.to_string())?;
           print_offer(&code.offer, port).map_err(|error| error.to_string())?;
         }
-        "end" => conversation.goodbye().await,
+        "end" => profiles.goodbye().await,
         "" => {}
         other => {
           let _ = writeln!(io::stderr(), "loopback: unknown command {other}; use pair or end");

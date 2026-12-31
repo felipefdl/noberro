@@ -31,6 +31,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::conversation::Conversation;
 use crate::frame::{EndReason, Profile};
 use crate::offer::{Offer, OfferTarget, computer_name, offer_hosts};
+use crate::profiles::{ProfileChoice, ProfileError, ProfileState};
 use crate::speed::{SpeedError, SpeedSetting};
 use crate::store::{Platform, Store, TailcatGrant};
 use crate::switch::AudioSwitch;
@@ -47,8 +48,8 @@ const KEEP_ALIVE: Duration = Duration::from_secs(5);
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The largest pairing request.
 const PAIR_BODY: usize = 16 * 1024;
-/// The largest speed request.
-const SPEED_BODY: usize = 1024;
+/// The largest profile or speed request.
+const SETTING_BODY: usize = 1024;
 
 const POST: &[Method] = &[Method::POST];
 const HEAD_POST: &[Method] = &[Method::HEAD, Method::POST];
@@ -215,6 +216,7 @@ pub struct Shared {
   pub resume_window: Duration,
   pub active: ActiveConversation,
   pub speed: Arc<dyn SpeedSetting>,
+  pub profiles: Arc<dyn ProfileChoice>,
   pub(crate) tailcat: Option<Weak<Tailcat>>,
   streams: AtomicU64,
 }
@@ -252,8 +254,9 @@ impl Listener {
     options: ListenerOptions,
     route: Route,
     speed: Arc<dyn SpeedSetting>,
+    profiles: Arc<dyn ProfileChoice>,
   ) -> Result<Self, RemoteError> {
-    Self::bind_active(store, options, ActiveConversation::new(Some(route)), speed).await
+    Self::bind_active(store, options, ActiveConversation::new(Some(route)), speed, profiles).await
   }
 
   /// Bind once and follow profile changes through `active`.
@@ -262,6 +265,7 @@ impl Listener {
     options: ListenerOptions,
     active: ActiveConversation,
     speed: Arc<dyn SpeedSetting>,
+    profiles: Arc<dyn ProfileChoice>,
   ) -> Result<Self, RemoteError> {
     let acceptor = tls(&store)?;
     let listen = |source| RemoteError::Listen {
@@ -284,6 +288,7 @@ impl Listener {
         resume_window: options.resume_window,
         active,
         speed,
+        profiles,
         tailcat: tailcat.as_ref().map(Arc::downgrade),
         streams: AtomicU64::new(0),
       }),
@@ -409,8 +414,8 @@ fn methods(path: &str, pairing_only: bool) -> Option<&'static [Method]> {
     "/v1/pair" => Some(HEAD_POST),
     "/v1/pairings" | "/v1/talk" => Some(POST),
     "/v1/device" => Some(DELETE),
-    "/v1/tailcat" => Some(PUT),
-    "/v1/route" => Some(&[Method::GET]),
+    "/v1/tailcat" | "/v1/profile" => Some(PUT),
+    "/v1/route" | "/v1/profiles" => Some(&[Method::GET]),
     "/v1/speed" => Some(GET_PUT),
     _ => None,
   }
@@ -461,6 +466,8 @@ async fn route(
       Err(failure) => store_failure(&failure),
     },
     "/v1/route" => shared.active.metadata(),
+    "/v1/profiles" => profile_answer(shared.profiles.list().await),
+    "/v1/profile" => choose_profile(&shared, request.into_body()).await,
     "/v1/speed" if method == Method::GET => {
       let result = match shared.active.binding() {
         Ok(route) => shared.speed.speed().await.and_then(|state| {
@@ -534,6 +541,38 @@ const fn speed_failure(reason: EndReason) -> SpeedError {
   }
 }
 
+async fn choose_profile(shared: &Shared, body: Incoming) -> Response<Body> {
+  #[derive(Deserialize)]
+  struct Choice {
+    profile: ProfileId,
+  }
+
+  let Some(Choice { profile }) = setting_request::<Choice>(body)
+    .await
+    .filter(|choice| choice.profile.validate().is_ok())
+  else {
+    return error(StatusCode::BAD_REQUEST, "Send a valid profile id.");
+  };
+  profile_answer(shared.profiles.choose(profile).await)
+}
+
+fn profile_answer(result: Result<ProfileState, ProfileError>) -> Response<Body> {
+  match result {
+    Ok(state) => json(StatusCode::OK, &state),
+    Err(reason @ ProfileError::UnknownProfile) => json(
+      StatusCode::CONFLICT,
+      &serde_json::json!({ "error": reason.to_string(), "code": "unknown_profile" }),
+    ),
+    Err(ProfileError::Failed(failure)) => {
+      tracing::warn!(error = %failure, "a paired device's profile request failed on this computer");
+      error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "The computer could not access its assistant settings.",
+      )
+    }
+  }
+}
+
 #[derive(Deserialize)]
 struct SpeedRequest {
   profile: ProfileId,
@@ -541,16 +580,19 @@ struct SpeedRequest {
   speed: f64,
 }
 
-async fn set_speed(shared: &Shared, body: Incoming) -> Response<Body> {
-  let request = Limited::new(body, SPEED_BODY).collect().await.ok().and_then(|body| {
+async fn setting_request<T: serde::de::DeserializeOwned>(body: Incoming) -> Option<T> {
+  Limited::new(body, SETTING_BODY).collect().await.ok().and_then(|body| {
     let bytes = body.to_bytes();
     // Serde also accepts positional arrays for structs. This endpoint requires named fields.
     bytes
       .trim_ascii_start()
       .starts_with(b"{")
-      .then(|| serde_json::from_slice::<SpeedRequest>(&bytes).ok())?
-  });
-  let Some(request) = request else {
+      .then(|| serde_json::from_slice(&bytes).ok())?
+  })
+}
+
+async fn set_speed(shared: &Shared, body: Incoming) -> Response<Body> {
+  let Some(request) = setting_request::<SpeedRequest>(body).await else {
     return error(StatusCode::BAD_REQUEST, "Send a profile, provider and numeric speed.");
   };
   match shared.active.binding() {
@@ -762,6 +804,8 @@ mod tests {
       "/v1/pairings",
       "/v1/talk",
       "/v1/route",
+      "/v1/profiles",
+      "/v1/profile",
       "/v1/speed",
       "/v1/device",
       "/v1/tailcat",

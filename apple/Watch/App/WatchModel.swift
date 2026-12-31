@@ -73,6 +73,7 @@ final class WatchModel {
   ) {
     self.client = client
     speed = SpeedSetting(client: client)
+    assistants = AssistantSelection(client: client)
     self.conversation = conversation
     self.preferences = preferences
     self.applyBoost = applyBoost
@@ -95,21 +96,34 @@ final class WatchModel {
   /// The selected computer, nil when the watch shows pairing.
   var selected: PairedLink? { computers.selected }
 
-  private var idleAssistant: AssistantRoute?
+  private let assistants: AssistantSelection
+  var savingProfile: Bool { assistants.saving }
+
+  var assistantPicker: AssistantPicker {
+    assistants.picker(live: isLive, liveRoute: conversation.assistant)
+  }
 
   var assistant: AssistantRoute? {
     if isLive, let live = conversation.assistant { return live }
-    return idleAssistant
+    return assistants.route
   }
 
   /// The watch doesn't open a chat stream. Read the route before showing assistant buttons.
   func refreshAssistant() async {
-    guard !isLive, let selected else { return }
-    let route = try? await client.assistant(on: selected.id)
-    guard !Task.isCancelled, self.selected == selected, !isLive else { return }
-    let buttonsChanged = idleAssistant?.buttons != route?.buttons
-    idleAssistant = route
-    if buttonsChanged { computersChanged() }
+    guard !isLive, !savingProfile, let selected else { return }
+    let previous = assistants.route?.buttons
+    await assistants.load(on: selected.id)
+    if previous != assistants.route?.buttons { computersChanged() }
+  }
+
+  func selectProfile(_ profile: String, on computer: PairedLink.ID) async {
+    guard selected?.id == computer, assistantPicker.accepts(profile) else { return }
+    endNotice = nil
+    if await assistants.choose(profile, on: computer) {
+      computersChanged()
+    } else if selected?.id == computer {
+      endNotice = assistants.failure
+    }
   }
 
   /// A conversation is open or opening.
@@ -158,7 +172,7 @@ final class WatchModel {
     }
     let listChanged = read.links.map(ComputerEntity.init) != computers.links.map(ComputerEntity.init)
     let selectionChanged = selected?.id != read.selected?.id
-    if selectionChanged { idleAssistant = nil }
+    if selectionChanged { assistants.reset() }
     computers = read
     if listChanged || selectionChanged { computersChanged() }
   }
@@ -209,9 +223,9 @@ final class WatchModel {
   func conversationChanged(_ state: ConversationState) {
     guard case .ended(let end) = state else { return }
     switch end.reason {
-    case .noAssistant: idleAssistant = .noAssistant
-    case .unavailable: idleAssistant = .unavailable
-    case .profileChanged, .buttonUnavailable: idleAssistant = nil
+    case .noAssistant: assistants.receive(.noAssistant)
+    case .unavailable: assistants.receive(.unavailable)
+    case .profileChanged, .buttonUnavailable: assistants.receive(nil)
     default: break
     }
     let computer = conversation.computerName ?? computerName

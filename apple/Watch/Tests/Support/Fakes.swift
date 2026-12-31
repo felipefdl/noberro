@@ -89,6 +89,17 @@ final class FakePairingClient: PairingClient {
 
   func assistant(on id: PairedLink.ID) async throws -> AssistantRoute { route }
 
+  var profileList: AssistantProfiles?
+  var profileResult: Result<AssistantProfiles, PairingError> = .failure(.invalidResponse)
+  private(set) var profileWrites: [String] = []
+
+  func profiles(on id: PairedLink.ID) async throws(PairingError) -> AssistantProfiles? { profileList }
+
+  func selectProfile(_ profile: String, on id: PairedLink.ID) async throws(PairingError) -> AssistantProfiles {
+    profileWrites.append(profile)
+    return try profileResult.get()
+  }
+
   // MARK: Speaking speed
 
   /// What `speed(of:)` answers.

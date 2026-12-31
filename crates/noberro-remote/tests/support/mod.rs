@@ -2,6 +2,7 @@
 //! running listener.
 
 pub mod device;
+pub mod profiles;
 pub mod rig;
 pub mod scripted;
 pub mod speed;

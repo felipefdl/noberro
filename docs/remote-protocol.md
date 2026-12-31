@@ -2,7 +2,7 @@
 
 How a paired device (the iPhone app with its CarPlay scene, the Apple Watch app) reaches the conversation on a computer. The computer side is `crates/noberro-remote`; the device side is `apple/NoberroKit`. A device can follow the transcript and send typed messages, or capture and play audio. The computer keeps the conversation, runs the tools, and connects to the providers.
 
-The iPhone, Apple Watch and CarPlay follow the computer's active assistant. The device never selects a profile. Each stream stays with the profile it joined. Writers are local to the computer and have no paired-device API.
+The iPhone, Apple Watch and CarPlay follow the computer's active assistant. Choosing an assistant on any of them switches it on the computer and every paired device. Each stream stays with the profile it joined until the stream ends. Writers are local to the computer and have no paired-device API.
 
 Protocol version: `4`.
 
@@ -110,6 +110,24 @@ Read the active assistant before offering a call, even on a voice-only device. T
 ```
 
 `state` is `available`, `no_assistant` (no profiles, `profile: null`) or `unavailable` (a configured profile without a usable session). Both inactive states keep the pairing and return `buttons: []`. The list contains zero to three `{ "id": string, "name": string }` entries in display order. Each id is stable within its profile. Names can change. The computer keeps instructions and keyboard shortcuts local. Show only the buttons in this list. Refresh on selection, return to the foreground and a profile change. The computer checks the current route again at `hello`. A profile's `id` is stable across renames. Its `name` is for display.
+
+### `GET /v1/profiles` (client certificate)
+
+List the computer's assistants in display order. Response `200`:
+
+```json
+{ "active": "coding", "profiles": [{ "id": "coding", "name": "Coding" }, { "id": "home", "name": "Home" }] }
+```
+
+`active` is the selected profile's id. With no assistants the response is `{ "active": null, "profiles": [] }`. Ids survive renames. Names are for display only. A host serving one assistant (`noberro talk`) lists only that assistant. If the computer answers `404`, hide the picker and keep following the active assistant.
+
+### `PUT /v1/profile` (client certificate)
+
+Send `{ "profile": "home" }` to choose an assistant by id. Response `200` has the same shape as `GET /v1/profiles`, with `active` set to the chosen id. Choosing the active assistant changes nothing.
+
+The computer saves and applies the choice just as it does for a local switch. Voice ends on the previous assistant. Open streams receive `ended` with reason `profile_changed`. Chat reconnects for a new snapshot. Refresh `/v1/route` for the new assistant's buttons.
+
+`400` means a missing or malformed id. `409` with `{ "error": "…", "code": "unknown_profile" }` means the computer does not serve that id. Reload the list and never retry with another id. `500` means the computer could not save the choice.
 
 ### `GET /v1/speed` (client certificate)
 

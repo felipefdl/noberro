@@ -33,7 +33,7 @@ public enum PairingError: Error, Equatable, LocalizedError {
   /// The computer answered with an error status.
   case rejected(status: Int, message: String?)
   /// A paired request named a route that changed or is not available.
-  case routeConflict(String)
+  case routeConflict(String, message: String?)
   /// The computer's answer was not what the protocol says.
   case invalidResponse
   /// None of the hosts could be reached.
@@ -55,7 +55,7 @@ public enum PairingError: Error, Equatable, LocalizedError {
     case .rejected(403, _): "The pairing code has expired or was already used. Make a new one."
     case .rejected(401, _): "The computer no longer knows this device. Pair again."
     case .rejected(_, let message): message ?? "The computer refused the request."
-    case .routeConflict: "The assistant changed or is unavailable."
+    case .routeConflict(_, let message): message ?? "The assistant changed or is unavailable."
     case .invalidResponse: "The computer answered in a way this app does not understand."
     case .unreachable(let message): message
     case .localNetworkDenied: Self.localNetworkHelp
@@ -275,6 +275,39 @@ public struct PairingService: Sendable {
     return uri
   }
 
+  /// A computer without a picker returns 404, distinct from a computer with no assistants configured.
+  public func profiles(on id: PairedLink.ID) async throws(PairingError) -> AssistantProfiles? {
+    do {
+      return try await profileRequest(on: id, choice: nil)
+    } catch .rejected(status: 404, message: _) {
+      return nil
+    }
+  }
+
+  public func selectProfile(_ profile: String, on id: PairedLink.ID) async throws(PairingError) -> AssistantProfiles {
+    try await profileRequest(on: id, choice: ProfileChoice(profile: profile))
+  }
+
+  private func profileRequest(on id: PairedLink.ID, choice: ProfileChoice?) async throws(PairingError)
+    -> AssistantProfiles
+  {
+    guard let pairing = try store.pairing(id) else { throw .notPaired }
+    let body: Data?
+    do {
+      body = try choice.map { try JSONEncoder().encode($0) }
+    } catch {
+      throw .invalidResponse
+    }
+    let data = try await pairing.send(
+      method: choice == nil ? "GET" : "PUT", path: choice == nil ? "/v1/profiles" : "/v1/profile",
+      body: body, store: store, requester: requester, localNetwork: localNetwork)
+    guard let list = try? JSONDecoder().decode(AssistantProfiles.self, from: data),
+      list.profiles.isEmpty ? list.active == nil : list.profiles.contains(where: { $0.id == list.active }),
+      choice == nil || choice?.profile == list.active
+    else { throw .invalidResponse }
+    return list
+  }
+
   /// Reads the selected assistant before a voice-only client offers its buttons.
   public func assistant(on id: PairedLink.ID) async throws(PairingError) -> AssistantRoute {
     guard let pairing = try store.pairing(id) else { throw .notPaired }
@@ -470,7 +503,7 @@ enum HTTPExchange {
           if http.statusCode == 409, let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
             let code = object["code"] as? String
           {
-            throw .routeConflict(code)
+            throw .routeConflict(code, message: object["error"] as? String)
           }
           throw .rejected(status: http.statusCode, message: HTTPExchange.errorMessage(data))
         }

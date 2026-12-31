@@ -10,8 +10,8 @@ pub use self::voice::{Control, WriterEvent};
 use self::voice::{Request, Voice};
 use global_hotkey::GlobalHotKeyEvent;
 use noberro_remote::{
-  ActiveConversation, Device, Listener, ListenerOptions, OfferState, PairingCode, RemoteError, SpeedError,
-  SpeedSetting, SpeedState, Store, TailcatStatus, offer_hosts,
+  ActiveConversation, Device, Listener, ListenerOptions, OfferState, PairingCode, ProfileChoice, ProfileError,
+  ProfileState, RemoteError, SpeedError, SpeedSetting, SpeedState, Store, TailcatStatus, offer_hosts,
 };
 
 mod endpoint;
@@ -93,6 +93,11 @@ pub enum UiEvent {
     generation: u64,
     status: TailcatStatus,
   },
+  /// A paired device lists assistants or chooses the computer's active profile.
+  Profiles {
+    choice: Option<ProfileId>,
+    reply: ProfileReply,
+  },
   /// A paired device reads the speaking speed (`change` is `None`) or sets it, as the Settings menu's speed row
   /// does. `reply` gets the speed in effect once the change has been applied, or why it was not.
   Speed {
@@ -103,6 +108,7 @@ pub enum UiEvent {
 
 /// Sends [`UiEvent`]s to the main thread.
 pub type UiSender = mpsc::UnboundedSender<UiEvent>;
+pub type ProfileReply = oneshot::Sender<Result<ProfileState, ProfileError>>;
 
 type Remote = Option<(u64, RemoteSettings)>;
 type CodeReply = oneshot::Sender<Result<PairingCode, String>>;
@@ -334,6 +340,11 @@ impl Controller {
     self.sharing.update(config);
   }
 
+  /// Queue the answer behind any pending reload so the next device request sees the selected route.
+  pub fn device_profiles(&self, reply: ProfileReply) {
+    let _ = self.voice.send(Request::Profiles(reply));
+  }
+
   pub fn refresh_tools(&self, id: ProfileId) {
     let _ = self.voice.send(Request::RefreshTools(id));
   }
@@ -483,9 +494,15 @@ async fn listen(
   options.tailcat = remote.tailcat;
   options.hosts.clone_from(&remote.hosts);
   let store = store()?;
-  let listener = Listener::bind_active(store, options, active, Arc::new(DeviceSpeed { ui }))
-    .await
-    .map_err(|error| error.to_string())?;
+  let listener = Listener::bind_active(
+    store,
+    options,
+    active,
+    Arc::new(DeviceSpeed { ui: ui.clone() }),
+    Arc::new(DeviceProfiles { ui }),
+  )
+  .await
+  .map_err(|error| error.to_string())?;
   let port = listener.local_addr().map_err(|error| error.to_string())?.port();
   let (bind, hosts) = (remote.bind.ip(), remote.hosts.clone());
   let first = tokio::task::spawn_blocking(move || offer_hosts(bind, &hosts).into_iter().next())
@@ -528,5 +545,31 @@ impl SpeedSetting for DeviceSpeed {
     speed: Speed,
   ) -> BoxFuture<'_, Result<SpeedState, SpeedError>> {
     self.ask(Some((profile, provider, speed)))
+  }
+}
+
+struct DeviceProfiles {
+  ui: UiSender,
+}
+
+impl DeviceProfiles {
+  fn ask(&self, choice: Option<ProfileId>) -> BoxFuture<'_, Result<ProfileState, ProfileError>> {
+    let (reply, answer) = oneshot::channel();
+    let _ = self.ui.send(UiEvent::Profiles { choice, reply });
+    Box::pin(async move {
+      answer
+        .await
+        .unwrap_or_else(|_| Err(ProfileError::Failed("the app is closing".to_owned())))
+    })
+  }
+}
+
+impl ProfileChoice for DeviceProfiles {
+  fn list(&self) -> BoxFuture<'_, Result<ProfileState, ProfileError>> {
+    self.ask(None)
+  }
+
+  fn choose(&self, id: ProfileId) -> BoxFuture<'_, Result<ProfileState, ProfileError>> {
+    self.ask(Some(id))
   }
 }

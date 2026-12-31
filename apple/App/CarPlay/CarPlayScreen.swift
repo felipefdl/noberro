@@ -41,6 +41,7 @@ final class CarPlayScreen: NSObject, CPInterfaceControllerDelegate {
       }
       self?.follow()
     }
+    model.carConnected = true
   }
 
   private func follow() {
@@ -52,7 +53,7 @@ final class CarPlayScreen: NSObject, CPInterfaceControllerDelegate {
     let model = model
     routeUpdates = Task {
       for await id in Observations({ model.conversation.state.isLive ? nil : model.selected?.id }) {
-        if id != nil { await model.refreshCarAssistant() }
+        if id != nil { model.refreshProfiles() }
       }
     }
     following = Task { [weak self] in
@@ -63,6 +64,7 @@ final class CarPlayScreen: NSObject, CPInterfaceControllerDelegate {
   }
 
   func disconnect() {
+    model.carConnected = false
     routeUpdates?.cancel()
     routeUpdates = nil
     following?.cancel()
@@ -74,7 +76,7 @@ final class CarPlayScreen: NSObject, CPInterfaceControllerDelegate {
     CarPlayPlan(
       state: model.conversation.state, isMuted: model.conversation.isMuted,
       conversationComputer: model.conversation.computerID, computers: model.computers, microphone: microphone,
-      assistant: model.carRoute)
+      assistant: model.assistant, picker: model.assistantPicker, maximumItems: CPListTemplate.maximumItemCount)
   }
 
   private static var microphone: CarPlayPlan.Microphone {
@@ -88,6 +90,9 @@ final class CarPlayScreen: NSObject, CPInterfaceControllerDelegate {
   private func draw(_ plan: CarPlayPlan) {
     if plan.items != drawn?.items || plan.computers != drawn?.computers {
       drawList(plan.items, computers: plan.computers)
+    }
+    if plan.assistants != drawn?.assistants {
+      drawAssistants(plan.assistants)
     }
     drawn = plan
     guard let state = plan.voice else {
@@ -130,12 +135,58 @@ final class CarPlayScreen: NSObject, CPInterfaceControllerDelegate {
     list.updateSections(sections)
   }
 
+  private weak var assistantList: CPListTemplate?
+
+  private func drawAssistants(_ choices: [CarPlayPlan.Assistant]) {
+    guard let first = choices.first else {
+      list.trailingNavigationBarButtons = []
+      closeAssistants()
+      return
+    }
+    let button = CPBarButton(title: CarPlayPlan.assistantsHeader) { [weak self] _ in
+      guard let self, voice == nil, interface.topTemplate === list else { return }
+      let template = CPListTemplate(title: CarPlayPlan.assistantsHeader, sections: [assistantSection(choices)])
+      assistantList = template
+      interface.pushTemplate(template, animated: true) { installed, error in
+        guard !installed else { return }
+        Self.log.error("opening assistants failed: \(error?.localizedDescription ?? "no reason", privacy: .public)")
+      }
+    }
+    button.isEnabled = first.enabled
+    list.trailingNavigationBarButtons = [button]
+    assistantList?.updateSections([assistantSection(choices)])
+  }
+
+  private func assistantSection(_ choices: [CarPlayPlan.Assistant]) -> CPListSection {
+    let rows = choices.map { choice in
+      let row = CPListItem(text: choice.profile.name, detailText: nil, image: UIImage(systemName: choice.symbol))
+      row.isEnabled = choice.enabled
+      row.handler = { [weak self] _, completion in
+        completion()
+        guard let self, voice == nil else { return }
+        closeAssistants()
+        Task.immediate { await model.selectProfile(choice.profile.id, on: choice.computer) }
+      }
+      return row
+    }
+    return CPListSection(items: rows)
+  }
+
+  private func closeAssistants() {
+    guard let assistantList, interface.topTemplate === assistantList else { return }
+    self.assistantList = nil
+    interface.popTemplate(animated: true) { popped, error in
+      guard !popped else { return }
+      Self.log.error("closing assistants failed: \(error?.localizedDescription ?? "no reason", privacy: .public)")
+    }
+  }
+
   /// Puts the voice control template up for a conversation, which starts once CarPlay shows it: recording is allowed
   /// only with the template on screen.
   private func start(_ mode: ConversationStart) {
-    guard model.carRoute != .noAssistant, model.carRoute != .unavailable else { return }
+    guard !model.assistantInactive else { return }
     if case .button(let id) = mode {
-      guard model.carRoute?.buttons.contains(where: { $0.id == id }) == true else { return }
+      guard model.assistant?.buttons.contains(where: { $0.id == id }) == true else { return }
     }
     guard voice == nil, CarPlayPlan.canStart(isPaired: model.isPaired, microphone: Self.microphone) else { return }
     starting = mode

@@ -4,7 +4,7 @@ import Foundation
 public let remoteProtocolVersion = 4
 
 /// The computer owns the profile. Only its stable id and display name cross the wire.
-public struct AssistantProfile: Equatable, Sendable, Identifiable {
+public struct AssistantProfile: Codable, Equatable, Sendable, Identifiable {
   public let id: String
   public let name: String
 
@@ -17,6 +17,21 @@ public struct AssistantProfile: Equatable, Sendable, Identifiable {
     guard let fields = value as? [String: String], let id = fields["id"], let name = fields["name"] else { return nil }
     return Self(id: id, name: name)
   }
+}
+
+/// The computer's assistants in display order. An empty list has no active id.
+public struct AssistantProfiles: Codable, Equatable, Sendable {
+  public let active: String?
+  public let profiles: [AssistantProfile]
+
+  public init(active: String?, profiles: [AssistantProfile]) {
+    self.active = active
+    self.profiles = profiles
+  }
+}
+
+struct ProfileChoice: Codable, Sendable {
+  let profile: String
 }
 
 /// Only the stable id and label are public to paired devices. Instructions stay on the computer.

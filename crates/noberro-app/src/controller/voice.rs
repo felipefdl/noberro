@@ -21,6 +21,7 @@ pub(super) enum Request {
   Button(ProfileId, String),
   Stop,
   Reload(Arc<Config>),
+  Profiles(super::ProfileReply),
   RefreshTools(ProfileId),
   Ask(ProfileId, oneshot::Sender<Result<Session, String>>),
   DeleteHistory(ProfileId),
@@ -143,6 +144,9 @@ impl Voice {
         Some(Request::Control(id, action)) => self.control(id, action).await,
         Some(Request::DeleteHistory(id)) => self.profiles.delete_history(id).await,
         Some(Request::Reload(config)) => self.reload(config, self.writer.is_some()).await,
+        Some(Request::Profiles(reply)) => {
+          let _ = reply.send(Ok(self.profiles.device_profiles()));
+        }
         Some(Request::RefreshTools(id)) => self.profiles.refresh_tools(&id).await,
         Some(Request::Ask(id, reply)) => {
           let _ = reply.send(self.profiles.shared_session(&id));

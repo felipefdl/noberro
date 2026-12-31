@@ -12,11 +12,12 @@ mod support;
 
 use std::time::Duration;
 
+use http::{Method, StatusCode};
 use hyper::client::conn::http2::SendRequest;
 use noberro_remote::{Conversation as _, Route};
 use noberro_session::RouteInfo;
 use serde_json::{Value, json};
-use support::device::{Body, Got, Talk};
+use support::device::{Body, Got, Talk, call, connect};
 use support::rig::{Rig, WINDOW, rig};
 
 fn ready() -> Value {
@@ -259,6 +260,83 @@ async fn a_missing_button_is_refused_before_taking_audio() {
   talk.hello("button");
   assert_eq!(talk.until("ended").await["reason"], "button_unavailable");
   assert!(!rig.switch.is_remote() && !rig.conversation.phase().is_active());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn choosing_an_assistant_retires_chat_only_when_the_profile_changes() {
+  let rig = rig().await;
+  let paired = rig.device("Jordan's iPhone").await;
+  let mut send = rig.connect(&paired).await;
+  let (mut chat, _) = connect_chat(&mut send).await;
+  let (status, mut expected) = call(&mut send, Method::GET, "/v1/profiles", None).await;
+  assert_eq!(status, StatusCode::OK);
+  assert_eq!(
+    expected,
+    json!({
+      "active": "coding",
+      "profiles": [{"id":"coding","name":"Coding"}, {"id":"home","name":"Home"}]
+    })
+  );
+  let choose = |id: &str| Some(json!({"profile": id}));
+  let (status, same) = call(&mut send, Method::PUT, "/v1/profile", choose("coding")).await;
+  assert_eq!(status, StatusCode::OK);
+  assert_eq!(same, expected);
+  chat.send(&json!({"type":"text", "text":"Who is working?"}));
+  chat.until("accepted").await;
+  assert_eq!(final_line(&mut chat).await["text"], "Who is working?");
+
+  for id in ["home", "coding"] {
+    expected["active"] = json!(id);
+    let (status, changed) = call(&mut send, Method::PUT, "/v1/profile", choose(id)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(changed, expected);
+    assert_eq!(chat.until("ended").await["reason"], "profile_changed");
+    let (_, list) = call(&mut send, Method::GET, "/v1/profiles", None).await;
+    assert_eq!(list, expected);
+    chat = Talk::open(&mut send).await.unwrap();
+    chat.hello("chat");
+    assert_eq!(chat.until("ready").await["profile"]["id"], id);
+    assert_eq!(chat.until("clear").await["profile"]["id"], id);
+    if id == "home" {
+      assert_eq!(chat.next().await.unwrap().kind(), Some("chat_state"));
+    } else {
+      assert_eq!(final_line(&mut chat).await["text"], "Who is working?");
+    }
+  }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_profile_choice_requires_a_paired_device_and_a_known_valid_id() {
+  let rig = rig().await;
+  let mut anonymous = connect(rig.port, &rig.ca, None).await.unwrap();
+  for (method, path) in [(Method::GET, "/v1/profiles"), (Method::PUT, "/v1/profile")] {
+    let (status, _) = call(&mut anonymous, method, path, Some(json!({"profile":"home"}))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+  }
+  let paired = rig.device("Jordan's iPhone").await;
+  let mut send = rig.connect(&paired).await;
+  for body in [
+    json!({}),
+    json!(["home"]),
+    json!({"profile": 1}),
+    json!({"profile": ""}),
+    json!({"profile": "a b"}),
+  ] {
+    let (status, _) = call(&mut send, Method::PUT, "/v1/profile", Some(body)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+  }
+  let (status, body) = call(
+    &mut send,
+    Method::PUT,
+    "/v1/profile",
+    Some(json!({"profile":"missing"})),
+  )
+  .await;
+  assert_eq!(status, StatusCode::CONFLICT);
+  assert_eq!(body["code"], "unknown_profile");
+  assert_ne!(body["error"].as_str().unwrap(), "");
+  let (_, list) = call(&mut send, Method::GET, "/v1/profiles", None).await;
+  assert_eq!(list["active"], "coding");
 }
 
 #[tokio::test(flavor = "multi_thread")]

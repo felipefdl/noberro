@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use noberro_agents::memory::MemoryFile;
-use noberro_remote::{ActiveConversation, AudioSwitch, Route};
+use noberro_remote::{ActiveConversation, AudioSwitch, ProfileEntry, ProfileState, Route};
 use noberro_session::audio::AudioOpener;
 use noberro_session::provider::{BuiltinProviders, ProviderFactory};
 use noberro_session::tools::{DefaultSources, SourceFactory};
@@ -151,6 +151,21 @@ impl Profiles {
 
   pub fn herdr_enabled(&self) -> bool {
     self.config.active().is_some_and(|profile| profile.herdr.enabled)
+  }
+
+  pub fn device_profiles(&self) -> ProfileState {
+    ProfileState {
+      active: self.info.as_ref().map(|route| route.profile.clone()),
+      profiles: self
+        .config
+        .profiles
+        .iter()
+        .map(|profile| ProfileEntry {
+          id: profile.id.clone(),
+          name: profile.name.clone(),
+        })
+        .collect(),
+    }
   }
 
   pub fn button_provider(&self, profile: &ProfileId, id: &str) -> Option<String> {
@@ -454,6 +469,10 @@ mod tests {
     old.talk().await;
     assert!(!old.phase().is_active());
     assert_eq!(profiles.active.as_ref().unwrap().id.as_ref(), home.as_str());
+    let choices = profiles.device_profiles();
+    assert_eq!(choices.active.as_ref(), Some(&home));
+    let names: Vec<_> = choices.profiles.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!(names, ["Studio", "Home"]);
     config.activate(&"coding".into()).unwrap();
     profiles.reload(Arc::new(config.clone())).await;
     assert_eq!(profiles.info.as_ref().unwrap().generation, 2);

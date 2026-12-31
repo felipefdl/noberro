@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::{AppContext as _, Context, Entity, Task};
-use noberro_remote::{SpeedError, SpeedState, TailcatStatus};
+use noberro_remote::{ProfileError, SpeedError, SpeedState, TailcatStatus};
 use noberro_session::config::{AgentDelivery, Speed};
 use noberro_session::secrets::CredentialEdits;
 use noberro_session::{
@@ -392,6 +392,7 @@ impl AppModel {
           cx.notify();
         }
       }
+      UiEvent::Profiles { choice, reply } => self.device_profiles(choice, reply, cx),
       UiEvent::Speed { change, reply } => {
         // A device that went away no longer waits for the answer.
         let _ = reply.send(self.device_speed(change, cx));
@@ -567,6 +568,31 @@ impl AppModel {
         self.refresh_tray(cx);
       }
     }
+  }
+
+  /// A paired device's assistants, after switching to `choice` when there is one. The switch goes through
+  /// [`AppModel::activate`], as the menu's does.
+  fn device_profiles(
+    &mut self,
+    choice: Option<ProfileId>,
+    reply: crate::controller::ProfileReply,
+    cx: &mut Context<Self>,
+  ) {
+    if let Some(id) = choice {
+      if let Err(error) = self.activate(&id, cx) {
+        let failure = if self.applied.profile(&id).is_none() {
+          ProfileError::UnknownProfile
+        } else {
+          ProfileError::Failed(error)
+        };
+        // A device that went away no longer waits for the answer.
+        let _ = reply.send(Err(failure));
+        return;
+      }
+    } else {
+      self.follow_file(cx);
+    }
+    self.controller.device_profiles(reply);
   }
 
   /// A paired device's speaking speed: the applied one, after `change` when there is one. A change goes through

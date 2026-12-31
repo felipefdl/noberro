@@ -8,6 +8,7 @@
 //!   route; pairing, offers for companion devices, unpairing, the computer's speaking speed, and the `/v1/talk`
 //!   chat and voice streams.
 //! - [`Conversation`]: the seam the listener drives the session through ([`noberro_session::Session`] implements it).
+//! - [`ProfileChoice`]: list assistants and change the active one for the computer and every device.
 //! - [`SpeedSetting`]: the seam devices read and change the computer's speaking speed through, which each host
 //!   implements over its own settings.
 //! - [`AudioSwitch`]: the session's audio opener, the computer's own audio or a device's while it holds voice.
@@ -22,6 +23,7 @@ mod frame;
 mod listener;
 mod offer;
 mod pki;
+mod profiles;
 mod speed;
 mod store;
 mod switch;
@@ -35,6 +37,7 @@ use std::path::PathBuf;
 pub use conversation::Conversation;
 pub use listener::{ActiveConversation, Listener, ListenerOptions, RESUME_WINDOW, Route};
 pub use offer::{Offer, OfferState, OfferTarget, PROTOCOL, QrMatrix, computer_name, offer_hosts};
+pub use profiles::{ProfileChoice, ProfileEntry, ProfileError, ProfileState};
 pub use speed::{SpeedError, SpeedSetting, SpeedState};
 pub use store::{Device, OFFER_LIFETIME, Pairing, Platform, Store};
 pub use switch::AudioSwitch;

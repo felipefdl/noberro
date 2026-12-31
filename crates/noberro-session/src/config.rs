@@ -121,6 +121,11 @@ fn new_id() -> String {
 pub struct ProfileId(pub String);
 
 impl ProfileId {
+  /// Check an id supplied outside the config file against the same rules as a saved profile.
+  pub fn validate(&self) -> Result<(), String> {
+    load::validate_id("profile", self.as_str())
+  }
+
   /// The stored identifier.
   pub fn as_str(&self) -> &str {
     &self.0

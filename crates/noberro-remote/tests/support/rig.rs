@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use noberro_remote::{AudioSwitch, Listener, ListenerOptions, Offer, Store};
-use noberro_session::audio::AudioOpener;
 
 use super::device::{self, Paired};
+use super::profiles::MemoryProfiles;
 use super::scripted::Scripted;
 use super::speed::MemorySpeed;
 
@@ -29,20 +29,16 @@ pub struct Rig {
 pub async fn rig() -> Rig {
   let dir = tempfile::tempdir().unwrap();
   let store = Store::new(dir.path().join("remote"));
-  let local: AudioOpener = Arc::new(|_config| Err("no audio on this computer".to_owned()));
-  let switch = AudioSwitch::new(local);
-  let conversation = Scripted::spawn(switch.opener());
-  let speed = Arc::new(MemorySpeed::default());
+  let profiles = Arc::new(MemoryProfiles::new(super::scripted::Answer::default()));
+  let switch = profiles.coding.switch.clone();
+  let conversation = profiles.coding.conversation.clone();
+  let speed = profiles.speed.clone();
   let mut options = ListenerOptions::new(([127, 0, 0, 1], 0).into());
   "Studio".clone_into(&mut options.name);
   options.hosts = vec!["127.0.0.1".to_owned()];
   options.resume_window = WINDOW;
-  let active = noberro_remote::ActiveConversation::new(Some(noberro_remote::Route::new(
-    super::scripted::agents(),
-    conversation.clone(),
-    switch.clone(),
-  )));
-  let listener = Listener::bind_active(store.clone(), options, active.clone(), speed.clone())
+  let active = profiles.active.clone();
+  let listener = Listener::bind_active(store.clone(), options, active.clone(), speed.clone(), profiles)
     .await
     .unwrap();
   tokio::spawn(listener.clone().serve());

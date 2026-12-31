@@ -118,6 +118,33 @@ struct LoopbackTests {
     #expect(conversation.activeTool == nil)
   }
 
+  @Test func `choosing an assistant retires chat and changes the computer route`() async throws {
+    let (store, link) = try await paired()
+    let service = PairingService(store: store)
+    let coding = AssistantProfile(id: "coding", name: "Coding")
+    let home = AssistantProfile(id: "home", name: "Home")
+    let list = try await service.profiles(on: link.id)
+    #expect(list == AssistantProfiles(active: coding.id, profiles: [coding, home]))
+
+    let transport = RecordingTransport(store: store)
+    let chat = Chat(transport: transport)
+    chat.connect(to: link)
+    defer { chat.disconnect() }
+    try await eventually("Coding snapshot") { chat.isReady && chat.assistant?.profile == coding }
+    let selected = try await service.selectProfile(home.id, on: link.id)
+    #expect(selected == AssistantProfiles(active: home.id, profiles: [coding, home]))
+    #expect(try await service.assistant(on: link.id).profile == home)
+    try await eventually("Home snapshot") { chat.isReady && chat.assistant?.profile == home }
+    #expect(transport.messages.contains(.ended(ConversationEnd(reason: .profileChanged))))
+
+    do {
+      _ = try await service.selectProfile("missing", on: link.id)
+      Issue.record("The computer accepted an unknown assistant.")
+    } catch {
+      guard case .routeConflict("unknown_profile", _) = error else { throw error }
+    }
+  }
+
   @Test func `two observers share typed and spoken turns across voice hangup and chat reconnect`() async throws {
     let (store, link) = try await paired()
     let other = MemoryPairingStore()

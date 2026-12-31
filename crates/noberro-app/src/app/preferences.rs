@@ -141,7 +141,11 @@ impl AppModel {
   }
 
   pub fn activate(&mut self, id: &ProfileId, cx: &mut Context<Self>) -> Result<(), String> {
-    self.edit(|config| config.activate(id), cx)
+    self.follow_file(cx);
+    if self.active_profile_id() == Some(id) {
+      return Ok(());
+    }
+    self.edit_current(|config| config.activate(id), cx)
   }
 
   pub fn role_revision(&self, id: &ProfileId) -> Option<u64> {

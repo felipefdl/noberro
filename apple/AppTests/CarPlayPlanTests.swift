@@ -11,7 +11,7 @@ struct CarPlayPlanTests {
 
   private func plan(
     _ state: ConversationState, muted: Bool = false, paired: Bool = true,
-    microphone: CarPlayPlan.Microphone = .granted
+    microphone: CarPlayPlan.Microphone = .granted, picker: AssistantPicker? = nil, maximumItems: Int = .max
   ) -> CarPlayPlan {
     CarPlayPlan(
       state: state, isMuted: muted, conversationComputer: "studio",
@@ -21,7 +21,52 @@ struct CarPlayPlanTests {
         buttons: [
           AssistantButton(id: "summary", name: "Summary"), AssistantButton(id: "news", name: "News"),
           AssistantButton(id: "schedule", name: "Schedule"),
-        ]))
+        ]), picker: picker, maximumItems: maximumItems)
+  }
+
+  private let coding = AssistantProfile(id: "coding", name: "Coding")
+  private let home = AssistantProfile(id: "home", name: "Home")
+
+  @Test func `the idle list offers assistants in computer order up to the car limit`() {
+    let list = AssistantProfiles(
+      active: coding.id, profiles: [home, coding, AssistantProfile(id: "desk", name: "Desk")])
+    let picker = AssistantPicker(list: list, route: nil, live: false, saving: false)
+    let choices = plan(.idle, picker: picker, maximumItems: 2).assistants
+    #expect(choices.map(\.profile) == [home, coding])
+    #expect(choices.map(\.isSelected) == [false, true])
+    #expect(choices.first?.computer == studio.id)
+    #expect(choices.first?.enabled == true)
+    #expect(plan(.connecting, picker: picker).assistants.isEmpty)
+    #expect(plan(.active(.listening), picker: picker).assistants.isEmpty)
+    #expect(plan(.idle, paired: false, picker: picker).assistants.isEmpty)
+  }
+
+  @Test func `one assistant or an older computer needs no menu`() {
+    let picker = AssistantPicker(
+      list: AssistantProfiles(active: coding.id, profiles: [coding]), route: nil, live: false, saving: false)
+    #expect(plan(.idle, picker: picker).assistants.isEmpty)
+    #expect(plan(.idle, picker: picker).items.first?.title == "Talk to Coding")
+    #expect(plan(.idle).assistants.isEmpty)
+  }
+
+  @Test func `talk names the confirmed assistant while its buttons load`() {
+    let list = AssistantProfiles(active: home.id, profiles: [coding, home])
+    let result = CarPlayPlan(
+      state: .idle, isMuted: false, conversationComputer: nil,
+      computers: ComputerList(links: [studio], selectedID: studio.id), microphone: .granted, assistant: nil,
+      picker: AssistantPicker(list: list, route: nil, live: false, saving: true))
+    #expect(result.items.map(\.title) == ["Talk to Home"])
+    #expect(result.assistants.filter(\.isSelected).map(\.profile) == [home])
+  }
+
+  @Test func `saving disables choices and a failed switch keeps the confirmed assistant and explains why`() {
+    let list = AssistantProfiles(active: coding.id, profiles: [coding, home])
+    let saving = AssistantPicker(list: list, route: nil, live: false, saving: true)
+    #expect(plan(.idle, picker: saving).assistants.map(\.enabled) == [false, false])
+    let failed = AssistantPicker(list: list, route: nil, live: false, saving: false, failure: "Could not save")
+    let result = plan(.ended(ConversationEnd(reason: .hangup)), picker: failed)
+    #expect(result.assistants.filter(\.isSelected).map(\.profile) == [coding])
+    #expect(result.items.first?.detail == "Could not save")
   }
 
   @Test func `the voice control template and the audio session are up exactly while a conversation is open`() {

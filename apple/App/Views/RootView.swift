@@ -18,7 +18,10 @@ struct RootView: View {
     .onChange(of: phase, initial: true) {
       // System alerts briefly make the scene inactive, including the first microphone prompt.
       if phase != .inactive { model.setChatVisible(phase == .active, in: window) }
+      if phase == .active { model.refreshProfiles() }
     }
+    .onChange(of: model.chat.assistant) { model.chatRouteChanged() }
+    .onChange(of: model.conversation.assistant) { model.refreshProfiles() }
     .onChange(of: model.assistant?.buttons) {
       NoberroShortcuts.updateAppShortcutParameters()
     }
