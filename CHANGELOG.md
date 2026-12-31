@@ -2,6 +2,12 @@
 
 What changed in each release of Noberro, newest first, written for the people who use it. Each release has a `## <version> - <YYYY-MM-DD>` heading, then one `- ` line for each change. A change may start with a short `**title.**` in bold; the rest is plain text. A release's section opens its notes on GitHub.
 
+## 0.14.0 - 2026-12-30
+
+- **Switch assistants from your devices.** The iPhone, Apple Watch and CarPlay list your assistants and let you pick one. The choice becomes the active assistant on the Mac and every paired device, as if you had switched in the menu bar. The picker is unavailable during a call.
+- The iPhone and Apple Watch apps need the matching build from TestFlight to show the picker. Older builds keep following the Mac's active assistant.
+- Setting `NOBERRO_CONFIG` to a file path makes Noberro use that config file.
+
 ## 0.13.0 - 2026-12-30
 
 - **Assistant profiles.** A profile keeps its own role, preferences, voice provider, connectors and conversation. Switch from the menu bar, with `Ctrl+Alt+P`, or with a shortcut you give a profile. Start one from the Coding, Home, General or Personal template, and choose how often it asks before acting.
