@@ -3,6 +3,6 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-export TZ=UTC CARGO_TERM_COLOR=always NEXTEST_PROFILE=ci RUSTUP_TOOLCHAIN=1.101.0
+export TZ=UTC CARGO_TERM_COLOR=always NEXTEST_PROFILE=ci
 
 just check
