@@ -15,7 +15,7 @@ The `noberro` binary: `main.rs` parses arguments (clap) and serves MCP through `
 
 ## Tests
 
-`tests/mcp_sources.rs` runs the session's MCP tool source against this crate's own binary over stdio and against the HTTP router. Give child processes a temporary config home, an explicit profile and an unreachable hc executable. Use `MemorySecrets` for token routing and rotation.
+`tests/mcp_sources.rs` runs the session's MCP tool source against this crate's own binary over stdio and against the HTTP router. Give child processes a temporary home, a config file named by `NOBERRO_CONFIG` (the only redirect Windows honors), an explicit profile and an unreachable hc executable. Use `MemorySecrets` for token routing and rotation.
 
 ```sh
 just task noberro-cli

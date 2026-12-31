@@ -243,7 +243,7 @@ Controls save when you change them. Press Enter in a single-line field or leave 
 
 Set a button’s shortcut in the profile’s **Buttons** tab. Set **Watch agents** under **Connectors > Herdr > Configure**. These shortcuts work only while their profile is active. Watch also needs Herdr on. You can reuse a key in different profiles, but not twice in one profile or for an app action, profile switch or writer.
 
-The app and command share `noberro/config.toml` under the per-user configuration folder (`~/Library/Application Support` on macOS, `~/.config` on Linux, `%APPDATA%` on Windows). Each profile and writer needs an `id`, `name` and `provider`. An invalid file produces an error and stays untouched.
+The app and command share `noberro/config.toml` under the per-user configuration folder (`~/Library/Application Support` on macOS, `~/.config` on Linux, `%APPDATA%` on Windows). Set `NOBERRO_CONFIG` to the path of another file to use that one. Each profile and writer needs an `id`, `name` and `provider`. An invalid file produces an error and stays untouched.
 
 ```toml
 active_profile = "coding"        # defaults to the first profile when absent or unknown

@@ -28,9 +28,8 @@ fn stdio_server(home: &std::path::Path) -> McpServerConfig {
   let profile = config.profiles.first_mut().unwrap();
   MISSING_HC.clone_into(&mut profile.herdr.hc);
   "/nonexistent/herdr-app".clone_into(&mut profile.herdr.program);
-  for base in [home.to_owned(), home.join("Library/Application Support")] {
-    config.save_to(&base.join("noberro/config.toml")).unwrap();
-  }
+  let file = home.join("config.toml");
+  config.save_to(&file).unwrap();
   McpServerConfig {
     label: "herdr".to_owned(),
     kind: McpKind::Stdio,
@@ -38,6 +37,7 @@ fn stdio_server(home: &std::path::Path) -> McpServerConfig {
     env: ["HOME", "XDG_CONFIG_HOME", "APPDATA", "USERPROFILE"]
       .into_iter()
       .map(|key| (key.to_owned(), home.display().to_string()))
+      .chain([("NOBERRO_CONFIG".to_owned(), file.display().to_string())])
       .collect(),
     args: ["stdio", "--hc", MISSING_HC].map(str::to_owned).to_vec(),
     watch_tool: Some("watch_agents".to_owned()),

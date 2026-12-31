@@ -1353,12 +1353,20 @@ impl McpServerConfig {
 }
 
 impl Config {
-  /// The config file: `<config dir>/noberro/config.toml`.
+  /// The config file: `NOBERRO_CONFIG` when set, else `<config dir>/noberro/config.toml`. Windows resolves its
+  /// config dir through the system, not the environment, so the variable is the only redirect that works there.
   pub fn path() -> PathBuf {
-    dirs::config_dir()
-      .unwrap_or_else(|| PathBuf::from("."))
-      .join("noberro")
-      .join("config.toml")
+    std::env::var_os("NOBERRO_CONFIG")
+      .filter(|path| !path.is_empty())
+      .map_or_else(
+        || {
+          dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("noberro")
+            .join("config.toml")
+        },
+        PathBuf::from,
+      )
   }
 
   /// Saves to [`Config::path`].
