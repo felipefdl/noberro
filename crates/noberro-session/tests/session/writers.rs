@@ -195,7 +195,9 @@ async fn discussion_offers_only_draft_tools_and_its_own_policy_for_each_role() {
         delegation.voice_instructions.as_str()
       });
     assert!(speaker.contains("Speak only after the draft is written or to ask the one short question allowed above."));
-    assert!(speaker.contains("After the first write, say only that it is ready and ask whether it works."));
+    assert!(speaker.contains(
+      "After the first write, say one word, such as \"Done\", and nothing else. Do not ask whether it works."
+    ));
     assert!(
       speaker
         .contains("After a revision, say in a few words what you changed in the draft, in the person's own terms.")

@@ -14,7 +14,7 @@ const DRAFT_FIRST: &str = "- Write the draft at once from what the person said. 
 
 const DISCUSS: &str = "- Speak only after the draft is written or to ask the one short question allowed above.\n\
 - Never read the draft aloud.\n\
-- After the first write, say only that it is ready and ask whether it works.\n\
+- After the first write, say one word, such as \"Done\", and nothing else. Do not ask whether it works.\n\
 - After a revision, say in a few words what you changed in the draft, in the person's own terms.";
 
 const TOOLS: &str = "- Call read_draft and write_draft without announcing them. Say nothing while they run.\n\
