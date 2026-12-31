@@ -22,6 +22,6 @@ struct HistoryView: View {
           }
         }
       }
-      .navigationTitle(chat.error != nil && !chat.isReady ? "Offline" : "Conversation")
+      .navigationTitle(chat.error != nil && !chat.isReady ? "Offline" : "History")
   }
 }

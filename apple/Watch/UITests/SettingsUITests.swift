@@ -24,7 +24,6 @@ final class SettingsUITests: XCTestCase {
     // The computer's speed, in a row that keeps its frame while it loads.
     openSettings(app)
     let speed = app.buttons["speed"]
-    XCTAssertTrue(speed.waitForExistence(timeout: 5))
     let loadingFrame = speed.frame
     let pairAnotherFrame = app.buttons["pairAnother"].frame
     snap("settings-1-opened")
@@ -102,6 +101,7 @@ final class SettingsUITests: XCTestCase {
     XCTAssertTrue(settings.waitForExistence(timeout: 10))
     settings.tap()
     XCTAssertTrue(app.buttons["pairAnother"].waitForExistence(timeout: 5))
+    reveal(app.buttons["speed"], in: app)
   }
 
   @MainActor
@@ -118,13 +118,13 @@ final class SettingsUITests: XCTestCase {
   @discardableResult
   private func reveal(_ element: XCUIElement, in app: XCUIApplication) -> XCUIElement {
     let screen = app.frame
-    func onScreen() -> Bool { element.exists && screen.contains(element.frame) }
+    func onScreen() -> Bool { element.exists && screen.contains(element.frame) && element.isHittable }
     for _ in 0..<12 where !onScreen() {
       // Past it already: drag the other way.
-      let past = element.exists && element.frame.maxY < screen.minY
+      let past = element.exists && element.frame.minY < screen.midY
       let from = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: past ? 0.4 : 0.7))
       let to = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: past ? 0.7 : 0.4))
-      from.press(forDuration: 0.05, thenDragTo: to)
+      from.press(forDuration: 0.05, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 0.2)
     }
     XCTAssertTrue(onScreen(), "\(element) is not on screen: \(element.frame) in \(screen)")
     return element

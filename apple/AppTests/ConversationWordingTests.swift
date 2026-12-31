@@ -31,6 +31,12 @@ struct ConversationWordingTests {
   @Test func `ordinary endings say nothing, the others say why`() {
     #expect(ConversationWording.endReason(ConversationEnd(reason: .hangup), computerName: "Studio") == nil)
     #expect(ConversationWording.endReason(ConversationEnd(reason: .ended), computerName: "Studio") == nil)
+    #expect(
+      ConversationWording.endReason(ConversationEnd(reason: .removed), computerName: "Studio")
+        == "Studio unpaired this device.")
+    #expect(
+      ConversationWording.endReason(ConversationEnd(reason: .notPaired), computerName: "Studio")
+        == "This device isn't paired with a computer.")
     let unreachable = ConversationWording.endReason(ConversationEnd(reason: .unreachable), computerName: "Studio")
     #expect(unreachable?.hasPrefix("Couldn't reach Studio.") == true)
     let localNetwork = ConversationWording.endReason(

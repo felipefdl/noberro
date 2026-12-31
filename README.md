@@ -13,7 +13,7 @@ Noberro lives in your Mac's menu bar. Give each assistant a job, a voice and the
 
 - **Talk or type.** Speak and hear the answer, or type and get a silent reply. Both appear in chat. Ending voice leaves the conversation intact.
 - **Keeps track of the agents.** When an agent you're discussing replies, Noberro explains what it found, what remains open and which option it recommends when there's enough evidence. Other alerts stay brief.
-- **Pick up on another device.** Talk on your Mac, follow up in writing on your iPhone, then continue by voice on Apple Watch or CarPlay.
+- **Pick up on another device.** Talk on your Mac, follow up in writing on your iPhone or iPad, then continue by voice on Apple Watch or CarPlay.
 - **Continue in another app.** Give an MCP client access to one assistant's conversation, its direct Herdr tools or both. Switching profiles on your Mac leaves the client connected to the same assistant.
 
 ## Features
@@ -76,11 +76,11 @@ If the voice provider doesn't connect within 10 seconds, Noberro shows **Reconne
 
 ## One conversation per profile
 
-Ask by voice, "Have the billing agent fix the failed test." Later, open chat on your paired iPhone and type "What did it find?" You can read the answer without starting voice. Open voice again on any device to follow up.
+Ask by voice, "Have the billing agent fix the failed test." Later, open Chat on your paired iPhone or iPad and type "What did it find?" You can read the answer without starting voice. Open voice again on any device to follow up.
 
 The menu bar app saves the last 200 completed transcript lines per profile, including spoken turns, as plain text beside `config.toml`. The profile with ID `coding` uses `noberro/conversation.json`. Other profiles use separate `chat-*.json` files named from the profile ID. Renaming a profile keeps its conversation. Deleting it removes its saved conversation, agent check and ignore lists, connector credentials and external app token. Noberro restores recent context when you return. The model gets a bounded excerpt, not the full history. After 12 hours of quiet the model starts fresh, but Chat still shows the earlier lines. **New conversation** clears only the active profile's history and context. It does not stop your agents.
 
-Paired devices follow the active profile. Choose an assistant on your Mac, iPhone, Apple Watch or CarPlay to switch it on the Mac and every paired device. Switching ends voice and updates open chats. External apps use the profile that issued their token, even when another profile is active. With no profiles, devices stay paired and show that no assistant is available. Writers still work.
+Paired devices follow the active profile. Choose an assistant on your Mac, iPhone, iPad, Apple Watch, or CarPlay to switch it on the Mac and every paired device. Switching ends voice and updates open chats. External apps use the profile that issued their token, even when another profile is active. With no profiles, devices stay paired and show that no assistant is available. Writers still work.
 
 Only the active profile watches agents, and only if Herdr is on. Switching pauses that profile's Watch choice and restores it when you return. Quitting forgets it. An inactive profile finishes requests it accepted and keeps scheduled checks. Its notifications start with its name and never speak.
 
@@ -98,7 +98,7 @@ Writers are separate. They have no access to the shared conversation, personal i
 | `noberro talk [--profile <name>]` | A voice session on the microphone and speakers, printing what happens, until Ctrl+C. Also serves paired devices and every enabled External apps profile. |
 | `noberro button <name-or-id> [--profile <name>] [--no-audio]` | Runs a saved request, such as `noberro button "Catch me up"`, and exits after the reply. `--no-audio` prints the answer without opening the microphone or speakers. |
 | `noberro say [--profile <name>] [--no-audio] <turn>...` | Sends typed turns to a voice session in order and prints what the assistant said and each tool call. `sleep:N` waits N seconds; `stop` ends the session and `talk` opens the next one. |
-| `noberro pair [--host <addr-or-name>]...` | Shows a QR code that pairs a phone or watch, and waits until one pairs or the code expires. |
+| `noberro pair [--host <addr-or-name>]...` | Shows a QR code for pairing an iPhone, iPad, or Apple Watch and waits until a device pairs or the code expires. |
 | `noberro devices [list]` | Lists the paired devices with their ids. |
 | `noberro devices remove <id-or-name>` | Unpairs a device. A conversation it holds ends within seconds. |
 
@@ -180,7 +180,7 @@ Each profile keeps its own check and ignore list in `noberro/state-<id>.json` un
 
 ## Paired devices
 
-The iPhone and Apple Watch apps connect to the computer over the local network or a VPN. On iPhone, you can also [use Tailcat](#try-tailcat-on-iphone) to pair and connect over cellular. The providers, tools and agents stay on the computer. Voice travels as Opus so a watch connected through its phone over Bluetooth can keep up. Update the computer and Apple apps together: they must speak the same protocol.
+Noberro on iPhone (including iPhone Duo), iPad, and Apple Watch connects to the computer over the local network or a VPN. On iPhone and iPad, you can also [use Tailcat](#try-tailcat-on-iphone-and-ipad) to pair and connect over cellular. The providers, tools and agents stay on the computer. Voice travels as Opus so a watch connected through its phone over Bluetooth can keep up. Update the computer and Apple apps together: they must speak the same protocol.
 
 Pair a device once, from **Settings > App > Devices** in the menu bar app or from a terminal:
 
@@ -191,33 +191,35 @@ noberro pair --host studio.tail1234.ts.net   # name a VPN address first
 
 - The code works once, for 5 minutes. `pair` turns on paired devices (`[remote] enabled`) if they are off and says so.
 - A device connects only while the menu bar app or `noberro talk` runs.
-- On iPhone, tap the microphone to talk or **Chat** to read and type. Closing Chat keeps your draft and leaves voice as it was.
+- On iPhone and iPad, the app opens to voice. Tap the microphone to talk. When voice is idle, tap the title to switch assistants, choose a computer, or pair another one.
+- Tap **Chat** to read and type. Chat opens as a sheet in a narrow window or beside voice in a wide one. Closing Chat keeps your draft and leaves voice as it was.
 - Use the iPhone Lock Screen or your car's Bluetooth call controls to mute or hang up. Hanging up ends voice and keeps your chat. Tap a Noberro call in **Phone > Recents** to start Talk with the last computer you selected.
 - To give iOS a photo for Noberro calls, tap **Settings > Show Noberro's logo on calls** on your iPhone. If you approve, a read-only Noberro card appears in Contacts. Noberro can't read your personal contacts. Tap the same button to remove the card.
 - With the card enabled, Noberro uses 555-0100 for caller ID so a car that syncs the card over Bluetooth can show the name and logo. **Don't dial the number.** It's reserved for fictional use in the North American Numbering Plan, but it could reach someone elsewhere. Start voice from Noberro instead.
 - On Apple Watch, tap **Pair with iPhone** after pairing your iPhone with the computer. You can cancel while you wait. If the iPhone doesn't answer, open Noberro on it and tap **Retry** on the watch.
-- Start voice with Noberro open on your watch. When you mute the microphone, the watch shows **Muted** instead of **Listening**. You can still hear replies.
-- If the microphone doesn't start after an automatic retry, keep Noberro open and tap **Talk** again. Dismiss the message to get back to the conversation shortcut.
-- You can pair an iPhone or Apple Watch with several computers. On iPhone, Apple Watch and CarPlay, choose a button by its name on the active profile. For Siri, Shortcuts or the Action button, select a computer and one of its current buttons. If you delete the button, select another one in the shortcut.
+- Turn the Digital Crown to move between **Talk**, **Buttons**, and **Conversation**. On Talk, tap the assistant name to switch assistants or the orb to start voice. Buttons shows the assistant's buttons. Conversation previews the last answer. Tap it to open the history.
+- Live voice has its own watch screen with mute and end controls. Turn the crown to adjust volume. When you mute the microphone, the watch shows **Muted** instead of **Listening**. You can still hear replies.
+- If the microphone doesn't start after an automatic retry, dismiss the alert, keep Noberro open, and tap **Talk** again.
+- You can pair an iPhone, iPad, or Apple Watch with several computers. On iPhone, iPad, Apple Watch, and CarPlay, choose a button by its name on the active profile. For Siri, Shortcuts or the Action button, select a computer and one of its current buttons. If you delete the button, select another one in the shortcut.
 - Multiple devices can follow chat at once. Only one holds voice. While a paired device holds voice, the computer's microphone and speakers stay closed. A dropped voice stream has 20 seconds to reconnect. Chat loads the latest messages when it reconnects.
 
-The apps run on iOS 27 and watchOS 27 and are built from `apple/` with Xcode: see [apple/AGENTS.md](apple/AGENTS.md). The CarPlay scene needs Apple's entitlement for voice-based conversational apps on a real car or phone; the simulator runs without it. The wire contract is [docs/remote-protocol.md](docs/remote-protocol.md).
+The apps require iOS 27.1 on iPhone, iPadOS 27.1 on iPad, or watchOS 27.0 on Apple Watch. To build them with Xcode, see [apple/AGENTS.md](apple/AGENTS.md). The CarPlay scene needs Apple's entitlement for voice-based conversational apps on a real car or phone; the simulator runs without it. The wire contract is [docs/remote-protocol.md](docs/remote-protocol.md).
 
-### Try Tailcat on iPhone
+### Try Tailcat on iPhone and iPad
 
-Tailcat is experimental and off by default. It lets an iPhone reach your Mac from another network without a VPN. Tailcat uses public relays to connect and can switch to a peer-to-peer path. Relays can see IP addresses and traffic timing, but they can't read your messages or listen to your audio.
+Tailcat is experimental and off by default. It lets an iPhone or iPad reach your Mac from another network without a VPN. Tailcat uses public relays to connect and can switch to a peer-to-peer path. Relays can see IP addresses and traffic timing, but they can't read your messages or listen to your audio.
 
-1. Build the Mac app with `just app` (stable Rust 1.101.0 or newer, CMake and `jq`). For iPhone, install Xcode and XcodeGen, run `just apple-gen`, then open `apple/Noberro.xcodeproj` in Xcode. Swift Package Manager downloads the Tailcat client. For a debug build of `noberro talk`, run `just tailcat` to put the helper next to the command.
+1. Build the Mac app with `just app` (stable Rust 1.101.0 or newer, CMake and `jq`). For iPhone and iPad, install Xcode and XcodeGen, run `just apple-gen`, then open `apple/Noberro.xcodeproj` in Xcode. Swift Package Manager downloads the Tailcat client. For a debug build of `noberro talk`, run `just tailcat` to put the helper next to the command.
 2. On the Mac, open **Settings > App > Devices**, turn on **Let paired devices connect** and **Tailcat (experimental)**, then wait for **Ready**.
-3. Click **Pair** and scan the code on your iPhone. Keep it private. It works once and expires after five minutes.
+3. Click **Pair** and scan the code on your iPhone or iPad. Keep it private. It works once and expires after five minutes.
 
 A code marked **Wi-Fi or cellular** works on either network. If Tailcat is unavailable, you can still pair over your local network or VPN. Choose **New code** when Tailcat is ready if you need to pair over cellular.
 
-An iPhone paired with Tailcat starts in **Automatic**. It tries your Mac directly over Wi-Fi or VPN first and uses Tailcat if it can't reach the Mac. In **Settings > Connection**, **Connected via** shows which route chat and voice are using.
+An iPhone or iPad paired with Tailcat starts in **Automatic**. It tries your Mac directly over Wi-Fi or VPN first and uses Tailcat if it can't reach the Mac. In **Settings > Connection**, **Connected via** shows which route chat and voice are using.
 
-Under **Mode**, choose **Direct only** to stop using Tailcat or **Tailcat only** to use only the tunnel. You can switch back to **Automatic** without pairing again. The iPhone remembers your choice for each computer, even after a restart.
+Under **Mode**, choose **Direct only** to stop using Tailcat or **Tailcat only** to use only the tunnel. You can switch back to **Automatic** without pairing again. The app remembers your choice for each computer, even after a restart.
 
-Already paired, or scanned a code from `noberro pair`? Choose **Automatic** while your iPhone can reach the Mac over Wi-Fi or VPN. That one-time setup doesn't require a new code. Apple Watch always connects directly. Turning off Tailcat on the Mac stops it for every phone. Unpair a phone to revoke its access.
+Already paired, or scanned a code from `noberro pair`? Choose **Automatic** while your iPhone or iPad can reach the Mac over Wi-Fi or VPN. That one-time setup doesn't require a new code. Apple Watch always connects directly. Turning off Tailcat on the Mac stops it for every device. Unpair a device to revoke its access.
 
 Both apps use the same [tailcat-rust](https://crates.io/crates/tailcat-rust) release. Run `just tailcat-test` on a Mac to test pairing and connecting through Tailcat with the direct route blocked. It uses public relays, temporary keys, scripted replies and synthetic audio. The regular tests don't contact Tailcat relays.
 
@@ -396,7 +398,7 @@ just run-app                              # the menu bar app, as target/release/
 | --- | --- |
 | `just app` | Build the menu bar app bundle without opening it |
 | `just check` | Quality gate: format, lint inheritance, supply chain, clippy, tests |
-| `just apple-gen` | Generate the Xcode project for the iPhone and Apple Watch apps with [XcodeGen](https://github.com/yonaskolb/XcodeGen) |
+| `just apple-gen` | Generate the Xcode project for the iPhone, iPad, and Apple Watch apps with [XcodeGen](https://github.com/yonaskolb/XcodeGen) |
 | `just apple-check` | Format lint, tests, and simulator builds of the Apple apps |
 
 `just app` signs the app ad hoc; set `NOBERRO_SIGNING_IDENTITY` to an Apple Development identity to keep the microphone permission across rebuilds. A build from source does not update itself. Device builds of the Apple apps need your team in `apple/Local.xcconfig`.

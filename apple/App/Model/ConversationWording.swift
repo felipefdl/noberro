@@ -26,7 +26,6 @@ enum ConversationWording {
     }
   }
 
-  /// The one-line phase under the control.
   static func phase(_ state: ConversationState, isMuted: Bool, tool: String?) -> String {
     state.isLive ? PhaseWording.text(status(state), isMuted: isMuted, tool: tool) : "Tap to talk"
   }
@@ -39,7 +38,7 @@ enum ConversationWording {
     case .replaced:
       "Another device took over the conversation."
     case .removed:
-      "\(computerName) unpaired this iPhone."
+      "\(computerName) unpaired this device."
     case .profileChanged:
       "The active assistant changed on \(computerName)."
     case .noAssistant:
@@ -63,7 +62,7 @@ enum ConversationWording {
     case .audioFailed:
       "Audio couldn't start." + (end.message.map { " \($0)" } ?? "")
     case .notPaired:
-      "This iPhone isn't paired with a computer."
+      "This device isn't paired with a computer."
     }
   }
 

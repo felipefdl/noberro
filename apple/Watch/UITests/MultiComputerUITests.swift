@@ -152,6 +152,7 @@ final class MultiComputerUITests: XCTestCase {
     try? screenshot.pngRepresentation.write(to: URL(filePath: folder).appending(path: "\(name).png"))
   }
 
+  @MainActor
   private func wait(
     for element: XCUIElement, label: String, timeout: TimeInterval, file: StaticString = #filePath, line: UInt = #line
   ) {

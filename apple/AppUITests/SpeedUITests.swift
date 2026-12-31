@@ -13,7 +13,7 @@ final class SpeedUITests: XCTestCase {
   private let app = XCUIApplication()
   private let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
   private let environment = ProcessInfo.processInfo.environment
-  private var header: XCUIElement { app.buttons["computer"] }
+  private var header: XCUIElement { app.navigationBars.firstMatch.staticTexts.firstMatch }
   private var picker: XCUIElement { app.buttons["speedPicker"] }
 
   override func setUp() async throws {
@@ -30,7 +30,7 @@ final class SpeedUITests: XCTestCase {
     app.launch()
     unpairEverything()
     open(studio)
-    wait(for: header, label: "Talking with Studio", timeout: 20)
+    wait(for: header, label: "Studio", timeout: 20)
 
     // The computer's speed, while the rows around it stay put.
     openSettings()
@@ -59,28 +59,28 @@ final class SpeedUITests: XCTestCase {
     closeSettings()
     app.terminate()
     app.launch()
-    wait(for: header, label: "Talking with Studio", timeout: 10)
+    wait(for: header, label: "Studio", timeout: 10)
     openSettings()
     wait(for: picker, toContain: "1.25x", timeout: 15)
     snap("speed-4-relaunched")
     closeSettings()
 
     // With two computers the row follows the selected one: Office is at 1x.
-    header.tap()
+    app.assistantMenu.tap()
     let pairAnother = app.buttons["Pair another computer"]
     XCTAssertTrue(pairAnother.waitForExistence(timeout: 5))
     pairAnother.tap()
     open(office)
-    wait(for: header, label: "Talking with Office", timeout: 20)
+    wait(for: header, label: "Office", timeout: 20)
     openSettings()
     wait(for: picker, toContain: "1x", timeout: 15)
     snap("speed-5-office")
     closeSettings()
-    header.tap()
+    app.assistantMenu.tap()
     let studioChoice = app.buttons["Studio"]
     XCTAssertTrue(studioChoice.waitForExistence(timeout: 5))
     studioChoice.tap()
-    wait(for: header, label: "Talking with Studio", timeout: 5)
+    wait(for: header, label: "Studio", timeout: 5)
     openSettings()
     wait(for: picker, toContain: "1.25x", timeout: 15)
 
@@ -98,7 +98,7 @@ final class SpeedUITests: XCTestCase {
     app.launch()
     unpairEverything()
     open(offer)
-    wait(for: header, label: "Talking with Studio", timeout: 20)
+    wait(for: header, label: "Studio", timeout: 20)
     openSettings()
     let connection = app.buttons["connectionPicker"]
     wait(for: connection, toContain: "Automatic", timeout: 5)
@@ -180,7 +180,7 @@ final class SpeedUITests: XCTestCase {
       XCTAssertTrue(confirm.waitForExistence(timeout: 5))
       confirm.tap()
       // A computer left from an earlier run may no longer listen: forget it here.
-      let forget = app.buttons["Forget on This iPhone"]
+      let forget = app.buttons["Forget on This Device"]
       if forget.waitForExistence(timeout: 5) { forget.tap() }
       XCTAssertTrue(app.buttons["unpair"].waitForNonExistence(timeout: 10), "the settings sheet closes")
     }

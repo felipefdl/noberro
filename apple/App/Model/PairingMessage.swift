@@ -32,7 +32,7 @@ enum PairingMessage {
     case .notPaired, .untrustedComputer:
       "Check that this is the right computer and pair again."
     case .keychain, .keyCreation:
-      "This iPhone couldn't save the connection. Unlock it and try again."
+      "This device couldn't save the connection. Unlock it and try again."
     case .rejected(503, _):
       "Tailcat isn't ready on your Mac. Wait a moment and try again."
     case .rejected(404, _), .invalidResponse:

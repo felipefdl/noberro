@@ -29,9 +29,7 @@ final class TalkFlowUITests: XCTestCase {
     let volume = app.descendants(matching: .any)["volume"]
     XCTAssertFalse(volume.exists, "no volume control while idle")
     let summary = app.buttons["button-summary"].firstMatch
-    XCTAssertTrue(summary.waitForExistence(timeout: 10))
-    XCTAssertEqual(summary.label, "Summary")
-    let summaryFrame = summary.frame
+    XCTAssertFalse(summary.exists && summary.isHittable)
     attachScreenshot(named: "ready")
     talk.tap()
 
@@ -55,7 +53,8 @@ final class TalkFlowUITests: XCTestCase {
       XCTAssertGreaterThanOrEqual(control.width, 44)
       XCTAssertFalse(control.intersects(volume.frame), "the volume control overlaps a control")
     }
-    XCTAssertFalse(summaryFrame.intersects(endFrame), "The button must not sit over End")
+    XCUIDevice.shared.rotateDigitalCrown(delta: 0.25)
+    XCTAssertTrue(end.isHittable, "turning the crown must not page away from live voice")
 
     // Muting stops the input meter, not the conversation. Unmuting restores Listening.
     XCTAssertEqual(mute.value as? String, "0")
@@ -72,22 +71,38 @@ final class TalkFlowUITests: XCTestCase {
     end.tap()
     XCTAssertTrue(talk.waitForExistence(timeout: 10), "the conversation did not end")
     XCTAssertTrue(volume.waitForNonExistence(timeout: 5), "the volume control goes with the conversation")
-    XCTAssertEqual(summary.frame, summaryFrame, "Summary comes back in its place")
     attachScreenshot(named: "ready after end")
 
     // A button start speaks at once, then listens. The loopback speaks for one second, so sample the status
     // quickly rather than waiting for one label.
+    for _ in 0..<2 where !summary.exists {
+      app.swipeUp()
+    }
+    XCTAssertTrue(summary.wait(for: \.isHittable, toEqual: true, timeout: 5))
+    XCTAssertEqual(summary.label, "Summary")
+    let summaryFrame = summary.frame
     summary.tap()
     let seen = phases(of: status, until: "Listening", timeout: 20)
     XCTAssertTrue(seen.contains("Speaking"), "phases seen: \(seen)")
     app.buttons["end"].tap()
     XCTAssertTrue(talk.waitForExistence(timeout: 10))
+    XCTAssertTrue(talk.isHittable, "ending a button start returns to Talk")
+    for _ in 0..<2 where !summary.exists {
+      app.swipeUp()
+    }
+    XCTAssertTrue(summary.wait(for: \.isHittable, toEqual: true, timeout: 5))
+    XCTAssertEqual(summary.frame, summaryFrame, "Summary comes back in its place")
+    for _ in 0..<2 where !app.buttons["history"].exists {
+      app.swipeUp()
+    }
     // Reading the answer after ending voice uses only the watch's history connection.
     let history = app.buttons["history"].firstMatch
     XCTAssertTrue(history.waitForExistence(timeout: 10))
-    XCTAssertTrue(waitForLabel(of: history, toStartWith: "Noberro: Two agents are working.", timeout: 10))
+    XCTAssertTrue(waitForLabel(of: history, toStartWith: "Conversation, Noberro: Two agents are working.", timeout: 10))
+    attachScreenshot(named: "conversation answer")
     history.tap()
     XCTAssertTrue(app.staticTexts["assistant-message"].firstMatch.waitForExistence(timeout: 10))
+    attachScreenshot(named: "history")
     XCTAssertFalse(app.buttons["end"].exists)
 
     // The always-on look while listening: dimmed, with the volume control hidden.
@@ -130,6 +145,7 @@ final class TalkFlowUITests: XCTestCase {
 
     XCTAssertTrue(app.buttons["pair"].waitForExistence(timeout: 15), "the watch did not return to pairing")
     attachScreenshot(named: "unpaired")
+    XCTAssertTrue(app.buttons["pair"].isHittable)
   }
 
   /// Talk without a microphone, as on a watch whose microphone does not start: the conversation ends with the reason,
@@ -148,31 +164,35 @@ final class TalkFlowUITests: XCTestCase {
     let status = app.staticTexts["status"]
     let ready = status.label
     let talkFrame = talk.frame
-    let failure = app.staticTexts["endNotice"]
+    let failure = app.staticTexts["Mic didn't start. Keep Noberro open and try again."].firstMatch
     XCTAssertFalse(failure.exists, "no failure before talking")
 
     // Both entry points need to listen after starting, even when the computer would speak first.
     for (attempt, button) in [
       ("first", talk), ("retry", talk), ("button-summary", app.buttons["button-summary"].firstMatch),
     ] {
+      if attempt == "button-summary" {
+        app.swipeUp()
+        XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 5))
+      }
       button.tap()
       let seen = phases(of: status, until: String(ready.prefix { $0 != " " }), timeout: 20)
       XCTAssertTrue(seen.contains("Connecting"), "\(attempt): voice did not start, phases seen: \(seen)")
       XCTAssertFalse(seen.contains("Listening"), "\(attempt): listening without a microphone")
       XCTAssertTrue(failure.waitForExistence(timeout: 5), "\(attempt): no failure shown, phases seen: \(seen)")
-      XCTAssertEqual(failure.label, "Mic didn't start. Keep Noberro open and try again.")
+      XCTAssertTrue(app.staticTexts["Voice ended"].firstMatch.exists)
+      attachScreenshot(named: "microphone failure \(attempt)")
+      let dismiss = app.buttons["OK"].firstMatch
+      XCTAssertTrue(dismiss.isHittable)
+      dismiss.tap()
+      XCTAssertTrue(failure.waitForNonExistence(timeout: 5))
+      XCTAssertTrue(talk.waitForExistence(timeout: 5))
+      attachScreenshot(named: "dismissed \(attempt)")
       XCTAssertEqual(status.label, ready, "\(attempt): the conversation is still open")
       XCTAssertFalse(app.buttons["end"].exists, "\(attempt): the conversation is still open")
       XCTAssertTrue(talk.isEnabled && talk.isHittable, "\(attempt): Talk is not ready to try again")
       XCTAssertEqual(talk.frame, talkFrame, "\(attempt): Talk stays put")
-      attachScreenshot(named: "microphone failure \(attempt)")
     }
-    let dismiss = app.buttons["dismissNotice"]
-    XCTAssertTrue(dismiss.isHittable)
-    dismiss.tap()
-    XCTAssertTrue(failure.waitForNonExistence(timeout: 5))
-    XCTAssertTrue(app.buttons["history"].firstMatch.waitForExistence(timeout: 5))
-    XCTAssertEqual(talk.frame, talkFrame)
   }
 
   /// The first word of each status label seen, until one starts with `last`.
@@ -181,7 +201,8 @@ final class TalkFlowUITests: XCTestCase {
     var seen: [String] = []
     let deadline = Date.now.addingTimeInterval(timeout)
     while Date.now < deadline {
-      let word = String(element.label.prefix { $0 != " " })
+      guard let label = try? element.snapshot().label else { break }
+      let word = String(label.prefix { $0 != " " })
       if !word.isEmpty, seen.last != word { seen.append(word) }
       if word == last, seen.count > 1 { break }
     }
@@ -200,12 +221,14 @@ final class TalkFlowUITests: XCTestCase {
     try? screenshot.pngRepresentation.write(to: URL(filePath: folder).appending(path: file))
   }
 
+  @MainActor
   private func waitForLabel(of element: XCUIElement, toStartWith prefix: String, timeout: TimeInterval) -> Bool {
     let predicate = NSPredicate(format: "label BEGINSWITH %@", prefix)
     return XCTWaiter().wait(for: [XCTNSPredicateExpectation(predicate: predicate, object: element)], timeout: timeout)
       == .completed
   }
 
+  @MainActor
   private func waitForValue(of element: XCUIElement, toBe value: String, timeout: TimeInterval) -> Bool {
     let predicate = NSPredicate(format: "value == %@", value)
     return XCTWaiter().wait(for: [XCTNSPredicateExpectation(predicate: predicate, object: element)], timeout: timeout)

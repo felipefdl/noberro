@@ -38,7 +38,7 @@ struct SettingsView: View {
           .accessibilityIdentifier("computerRow")
         }
         NavigationLink(value: Route.pairAnother) {
-          Label("Pair another computer", systemImage: "plus")
+          Label("Pair another", systemImage: "plus")
         }
         .disabled(model.isLive)
         .accessibilityIdentifier("pairAnother")

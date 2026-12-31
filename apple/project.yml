@@ -5,7 +5,7 @@ name: Noberro
 options:
   bundleIdPrefix: git.felipefdl.noberro
   deploymentTarget:
-    iOS: "27.0"
+    iOS: "27.1"
     watchOS: "27.0"
   xcodeVersion: "27.3"
   createIntermediateGroups: true
@@ -59,7 +59,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: git.felipefdl.noberro
         PRODUCT_NAME: Noberro
-        TARGETED_DEVICE_FAMILY: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
         # The CarPlay voice-based conversation entitlement is managed by Apple: device builds need it granted to
         # the App ID (see AGENTS.md). Simulator builds run without the grant.
         CODE_SIGN_ENTITLEMENTS: App/Noberro.entitlements
@@ -74,7 +74,14 @@ targets:
         # Reassess the exemption if Tailcat's encryption changes or the app ships on the French App Store.
         ITSAppUsesNonExemptEncryption: false
         UILaunchScreen: {}
-        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UISupportedInterfaceOrientations: &orientations
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad: *orientations
+        NoberroOffersCallerPhoto: true
+        NoberroOffersCallerPhoto~ipad: false
         NSMicrophoneUsageDescription: Noberro listens through the microphone while you talk with your computer.
         NSCameraUsageDescription: Noberro uses the camera to scan the pairing code your computer shows.
         NSLocalNetworkUsageDescription: Noberro connects to your computer on your network.
@@ -118,7 +125,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: git.felipefdl.noberro.activity
         PRODUCT_NAME: NoberroActivity
-        TARGETED_DEVICE_FAMILY: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
     info:
       path: Activity/Info.plist
       properties:
@@ -139,7 +146,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: git.felipefdl.noberro.caller-provider
         PRODUCT_NAME: NoberroCallerProvider
-        TARGETED_DEVICE_FAMILY: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
         SKIP_INSTALL: YES
         # The provider exports this PNG to Contacts, not just to an iOS image view.
         COMPRESS_PNG_FILES: NO
@@ -262,6 +269,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: git.felipefdl.noberro.loopback-tests
+        TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: YES
 
   NoberroTests:
@@ -278,6 +286,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: git.felipefdl.noberro.tests
+        TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: YES
         COMPRESS_PNG_FILES: NO
         STRIP_PNG_TEXT: NO
@@ -291,6 +300,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: git.felipefdl.noberro.ui-tests
+        TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_DEFAULT_ACTOR_ISOLATION: nonisolated
         TEST_TARGET_NAME: Noberro

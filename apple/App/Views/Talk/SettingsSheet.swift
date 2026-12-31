@@ -52,7 +52,9 @@ struct SettingsSheet: View {
           Text(addressFooter)
         }
 
-        CallerPhotoSection()
+        if Bundle.main.object(forInfoDictionaryKey: "NoberroOffersCallerPhoto") as? Bool == true {
+          CallerPhotoSection()
+        }
 
         Section {
           Button(role: .destructive) {
@@ -72,6 +74,7 @@ struct SettingsSheet: View {
       }
       .navigationTitle("Settings")
       .navigationBarTitleDisplayMode(.inline)
+      .toolbarMinimizationBehavior(.never, for: .navigationBar)
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
           Button("Cancel", role: .cancel) { dismiss() }
@@ -87,7 +90,7 @@ struct SettingsSheet: View {
       ) {
         Button("Unpair", role: .destructive) { unpair() }
       } message: {
-        Text("This iPhone stops talking with \(model.computerName), and the computer forgets it.")
+        Text("This device stops talking with \(model.computerName), and the computer forgets it.")
       }
       .alert(
         "Couldn't unpair",
@@ -97,7 +100,7 @@ struct SettingsSheet: View {
           if !$0 { unpairError = nil }
         }
       ) {
-        Button("Forget on This iPhone", role: .destructive) {
+        Button("Forget on This Device", role: .destructive) {
           if let computer = model.selected { model.forget(computer.id) }
           dismiss()
         }
@@ -106,6 +109,7 @@ struct SettingsSheet: View {
         Text(unpairError ?? "")
       }
     }
+    .presentationSizing(.form)
     .interactiveDismissDisabled(model.savingConnection)
     .onChange(of: model.selected?.id, initial: true) {
       saveError = nil
@@ -191,7 +195,7 @@ struct SettingsSheet: View {
         try await model.unpair(computer.id)
         dismiss()
       } catch {
-        unpairError = "\(PairingMessage.text(for: error)) You can forget \(model.computerName) on this iPhone only."
+        unpairError = "\(PairingMessage.text(for: error)) You can forget \(model.computerName) on this device only."
       }
       isUnpairing = false
     }

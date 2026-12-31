@@ -54,6 +54,10 @@ struct RootView: View {
     .onChange(of: model.selected?.id) {
       path.removeAll()
     }
+    // An intent can start voice from another screen, and a spoken goodbye can end it there.
+    .onChange(of: model.isLive) {
+      path.removeAll()
+    }
     // Leaving Pair another also stops an outstanding request to the iPhone.
     .onChange(of: path.contains(.pairAnother)) { _, isPairing in
       if !isPairing { model.cancelPairing() }

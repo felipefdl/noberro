@@ -4,14 +4,12 @@ import SwiftUI
 /// A compact row alongside the meter, with End between the audio controls.
 struct CallControls: View {
   @Environment(AppModel.self) private var model
-  @ScaledMetric(relativeTo: .body) private var scaledDiameter = 44.0
 
   var body: some View {
     let conversation = model.conversation
     let isMuted = conversation.isMuted
-    let diameter = min(max(scaledDiameter, 44), 52)
     let route = AudioRouteLabel(conversation.output)
-    HStack(spacing: 8) {
+    HStack(spacing: 24) {
       Menu {
         Picker("Audio", selection: outputSelection) {
           ForEach(conversation.outputs) { output in
@@ -21,12 +19,10 @@ struct CallControls: View {
         }
         .pickerStyle(.inline)
       } label: {
-        Image(systemName: route.symbol)
-          .contentTransition(.symbolEffect(.replace))
+        symbol(route.symbol)
       }
       .menuStyle(.button)
       .menuIndicator(.hidden)
-      .buttonStyle(CallButtonStyle(glass: .regular, diameter: diameter))
       .foregroundStyle(Color.primary)
       .accessibilityLabel("Audio")
       .accessibilityValue(route.name)
@@ -36,9 +32,9 @@ struct CallControls: View {
       Button {
         model.end()
       } label: {
-        Image(systemName: "phone.down.fill")
+        symbol("phone.down.fill")
       }
-      .buttonStyle(CallButtonStyle(glass: .regular.tint(.red), diameter: diameter))
+      .buttonStyle(.glass(.regular.tint(.red)))
       .foregroundStyle(.white)
       .accessibilityLabel("End voice")
       .accessibilityIdentifier("end")
@@ -46,11 +42,10 @@ struct CallControls: View {
       Button {
         model.setMuted(!isMuted)
       } label: {
-        Image(systemName: isMuted ? "mic.slash.fill" : "mic.fill")
-          .contentTransition(.symbolEffect(.replace))
+        symbol(isMuted ? "mic.slash.fill" : "mic.fill")
       }
       // Muted is a white disc with a black glyph in both appearances, as on a phone call.
-      .buttonStyle(CallButtonStyle(glass: isMuted ? .regular.tint(.white) : .regular, diameter: diameter))
+      .buttonStyle(.glass(isMuted ? .regular.tint(.white) : .regular))
       .foregroundStyle(isMuted ? Color.black : Color.primary)
       .accessibilityLabel("Mute")
       .accessibilityValue(isMuted ? "On" : "Off")
@@ -58,7 +53,17 @@ struct CallControls: View {
     }
     .font(.body)
     .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+    .controlSize(.large)
+    .buttonStyle(.glass)
+    .buttonBorderShape(.circle)
     .fixedSize()
+  }
+
+  private func symbol(_ name: String) -> some View {
+    Color.clear
+      .aspectRatio(1, contentMode: .fit)
+      .frame(height: 24)
+      .overlay { Image(systemName: name).contentTransition(.symbolEffect(.replace)) }
   }
 
   /// The output in use, and choosing another.
@@ -70,18 +75,5 @@ struct CallControls: View {
       guard let output = conversation.outputs.first(where: { $0.id == id }) else { return }
       conversation.select(output)
     }
-  }
-}
-
-/// A glass circle of a fixed diameter, the same for every control in the row.
-private struct CallButtonStyle: ButtonStyle {
-  let glass: Glass
-  let diameter: Double
-
-  func makeBody(configuration: Configuration) -> some View {
-    configuration.label
-      .frame(width: diameter, height: diameter)
-      .contentShape(.circle)
-      .glassEffect(glass.interactive(), in: .circle)
   }
 }

@@ -14,11 +14,13 @@ final class AssistantPickerUITests: XCTestCase {
     app.open(link)
     let confirm = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Open"]
     if confirm.waitForExistence(timeout: 3) { confirm.tap() }
-    let picker = app.buttons["assistant-profile"]
-    XCTAssertTrue(picker.wait(for: \.label, toEqual: "Assistant, Coding", timeout: 20))
-    app.buttons["open-chat"].tap()
-    XCTAssertTrue(app.staticTexts["empty-chat"].waitForExistence(timeout: 15))
-    let frame = picker.frame
+    let picker = app.assistantMenu
+    XCTAssertTrue(picker.waitForExistence(timeout: 20))
+    let buttons = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'button-'"))
+    XCTAssertTrue(app.buttons["button-summary"].waitForExistence(timeout: 10))
+    XCTAssertEqual(buttons.count, 1)
+    let talkFrame = app.buttons["talk"].frame
+    let phaseFrame = app.staticTexts["phase"].frame
     picker.tap()
     let coding = app.buttons["Coding"]
     let home = app.buttons["Home"]
@@ -28,13 +30,17 @@ final class AssistantPickerUITests: XCTestCase {
     XCTAssertTrue(coding.isSelected)
     XCTAssertFalse(home.isSelected)
     home.tap()
-    XCTAssertTrue(picker.wait(for: \.label, toEqual: "Assistant, Home", timeout: 15))
+    XCTAssertTrue(app.navigationBars["Home"].waitForExistence(timeout: 15))
+    XCTAssertEqual(buttons.count, 0)
+    XCTAssertEqual(app.buttons["talk"].frame, talkFrame)
+    XCTAssertEqual(app.staticTexts["phase"].frame, phaseFrame)
+    app.buttons["chat"].tap()
+    XCTAssertTrue(app.staticTexts["empty-chat"].waitForExistence(timeout: 15))
     XCTAssertTrue(app.textFields["message"].wait(for: \.isEnabled, toEqual: true, timeout: 15))
     XCTAssertFalse(app.buttons["chat-error"].exists)
     attach("noberro-picker-after")
-    XCTAssertEqual(picker.frame, frame)
     let message = app.textFields["message"]
-    message.tap()
+    app.focusChatComposer()
     message.typeText("Check billing")
     let send = app.buttons["chat-send"]
     XCTAssertTrue(send.wait(for: \.isEnabled, toEqual: true, timeout: 10))
@@ -42,6 +48,7 @@ final class AssistantPickerUITests: XCTestCase {
     XCTAssertTrue(app.staticTexts["user-message"].waitForExistence(timeout: 10))
     XCTAssertFalse(app.buttons["chat-error"].exists)
 
+    app.buttons["close-chat"].tap()
     app.revealUnpairButton().tap()
     let unpair = app.buttons.matching(NSPredicate(format: "label == 'Unpair' AND identifier != 'unpair'")).firstMatch
     XCTAssertTrue(unpair.waitForExistence(timeout: 5))

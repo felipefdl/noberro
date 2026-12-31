@@ -9,59 +9,79 @@ struct PairView: View {
   /// Pairing another computer from Settings, rather than the first one.
   let isAddingComputer: Bool
 
-  /// Four lines of footnote text: the longest failure on the smallest watch.
-  @ScaledMetric(relativeTo: .footnote) private var messageHeight = 64.0
-  @ScaledMetric(relativeTo: .title2) private var markSize = 32.0
+  @Environment(\.dynamicTypeSize) private var typeSize
+  @ScaledMetric(relativeTo: .title2) private var markSize = 24.0
+  @ScaledMetric(relativeTo: .footnote) private var messageHeight = 50.0
 
   var body: some View {
-    ScrollView {
-      VStack(spacing: 6) {
-        NoberroMark()
-          .frame(width: markSize, height: markSize)
-        // One text slot, sized for the longest failure, so the button stays put when a pairing step or a failure
-        // replaces the intro. A long computer name truncates within it; VoiceOver still reads all of it.
-        Text(message)
-          .font(.footnote)
-          .foregroundStyle(failure == nil ? .primary : Palette.ready)
-          .multilineTextAlignment(.center)
-          .lineLimit(isWorking ? 4 : nil)
-          .frame(maxWidth: .infinity, minHeight: messageHeight, alignment: .top)
-          .accessibilityLabel(message)
-          .accessibilityIdentifier(failure == nil ? "pairingNotice" : "pairingFailure")
-        Button {
-          if isWorking {
-            model.cancelPairing()
-          } else {
-            Task { await model.pairThroughPhone() }
-          }
-        } label: {
-          ZStack {
-            Text("Pair with iPhone").hidden()
-            if isWorking {
-              HStack(spacing: 6) {
-                ProgressView()
-                  .controlSize(.small)
-                  .frame(width: 16, height: 16)
-                  .accessibilityHidden(true)
-                Text("Cancel")
-              }
-            } else if failure != nil {
-              Text("Retry")
-            } else {
-              Text("Pair with iPhone")
-            }
-          }
-          .frame(maxWidth: .infinity)
-        }
-        .tint(Palette.ready)
-        .accessibilityIdentifier("pair")
-        .handGestureShortcut(.primaryAction)
+    Group {
+      if typeSize.isAccessibilitySize {
+        ScrollView { content.scenePadding(.bottom) }
+      } else {
+        content
       }
     }
     .navigationTitle(isAddingComputer ? "Pair another" : "Noberro")
+    .navigationBarTitleDisplayMode(.inline)
     .sheet(isPresented: $model.isChoosingComputer) {
       ComputerChoiceView(model: model)
     }
+  }
+
+  private var content: some View {
+    VStack(spacing: 8) {
+      NoberroMark()
+        .frame(height: markSize)
+      let notice = Text(message)
+        .font(.footnote)
+        .foregroundStyle(failure == nil ? .primary : Palette.ready)
+        .multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityLabel(message)
+        .accessibilityIdentifier(failure == nil ? "pairingNotice" : "pairingFailure")
+      if typeSize.isAccessibilitySize {
+        notice
+      } else {
+        // Keep Pair in place while a step or a long failure replaces the intro.
+        ScrollView { notice.frame(maxWidth: .infinity) }
+          .contentMargins(.vertical, 0, for: .scrollContent)
+          .defaultScrollAnchor(.center, for: .alignment)
+          .scrollBounceBehavior(.basedOnSize)
+          .frame(maxHeight: messageHeight)
+          .id(message)
+      }
+      Button {
+        if isWorking {
+          model.cancelPairing()
+        } else {
+          Task { await model.pairThroughPhone() }
+        }
+      } label: {
+        ZStack {
+          Text("Pair with iPhone").hidden()
+          if isWorking {
+            HStack(spacing: 6) {
+              ProgressView()
+                .controlSize(.small)
+                .fixedSize()
+                .accessibilityHidden(true)
+              Text("Cancel")
+            }
+          } else if failure != nil {
+            Text("Retry")
+          } else {
+            Text("Pair with iPhone")
+          }
+        }
+        .lineLimit(nil)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity)
+      }
+      .tint(Palette.ready)
+      .accessibilityIdentifier("pair")
+      .handGestureShortcut(.primaryAction)
+    }
+    .scenePadding(.horizontal)
   }
 
   private var message: String { failure ?? model.pairing.status ?? intro }

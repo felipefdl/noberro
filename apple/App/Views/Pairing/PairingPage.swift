@@ -15,11 +15,15 @@ struct PairingPage: View {
   let leave: () -> Void
   var goBack: () -> Void = {}
   @Environment(\.openURL) private var openURL
+  @Environment(\.horizontalSizeClass) private var widthClass
+  @Environment(\.verticalSizeClass) private var heightClass
   @ScaledMetric(relativeTo: .body) private var statusHeight = 132.0
 
   var body: some View {
+    let compact = heightClass == .compact
+    let layout = compact ? AnyLayout(HStackLayout(spacing: 28)) : AnyLayout(VStackLayout(spacing: 20))
     FillingScrollView {
-      VStack(spacing: 28) {
+      VStack(spacing: 20) {
         if let backTitle {
           Button(backTitle, systemImage: "chevron.backward", action: goBack)
             .buttonStyle(.glass)
@@ -28,43 +32,50 @@ struct PairingPage: View {
             .accessibilityIdentifier("back")
         }
 
-        MarkTile(heights: .resting)
-          .frame(width: 88, height: 88)
-          .accessibilityHidden(true)
+        layout {
+          VStack(spacing: 16) {
+            MarkTile(heights: .resting)
+              .aspectRatio(1, contentMode: .fit)
+              .frame(height: compact ? 64 : 88)
+              .accessibilityHidden(true)
+            VStack(spacing: 10) {
+              Text(backTitle == nil ? "Pair with your computer" : "Pair another computer")
+                .font(compact ? .title2.bold() : .title.bold())
+              Text("Scan the QR code on your Mac. With Tailcat enabled, you can pair from anywhere.")
+                .foregroundStyle(.secondary)
+            }
+          }
+          .frame(maxWidth: .infinity)
 
-        VStack(spacing: 12) {
-          Text(backTitle == nil ? "Pair with your computer" : "Pair another computer")
-            .font(.title.bold())
-          Text(
-            "Scan the QR code on your Mac to pair your iPhone. With Tailcat enabled, you can pair from anywhere."
-          )
-          .font(.body)
-          .foregroundStyle(.secondary)
+          VStack(spacing: 16) {
+            statusRegion
+              .frame(maxWidth: .infinity, minHeight: statusHeight)
+            scanControls
+          }
+          .frame(maxWidth: .infinity)
         }
         .multilineTextAlignment(.center)
-
-        statusRegion
-          .frame(maxWidth: .infinity, minHeight: statusHeight)
-
-        VStack(spacing: 14) {
-          Button(action: scan) {
-            Label("Scan code", systemImage: "qrcode.viewfinder")
-              .frame(maxWidth: .infinity)
-          }
-          .buttonStyle(.glassProminent)
-          .controlSize(.large)
-          .disabled(status.isWorking || !CodeScanner.canScan)
-
-          Text("The Camera app can scan the code too.")
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-            .multilineTextAlignment(.center)
-        }
       }
-      .padding(.horizontal, 28)
-      .padding(.vertical, 40)
-      .frame(maxWidth: 520)
-      .frame(maxWidth: .infinity)
+      .padding(.horizontal, 24)
+      .padding(.vertical, compact ? 16 : 32)
+      .containerRelativeFrame(.horizontal) { width, _ in
+        widthClass == .regular && !compact ? width * 0.6 : width
+      }
+    }
+  }
+
+  private var scanControls: some View {
+    VStack(spacing: 14) {
+      Button(action: scan) {
+        Label("Scan code", systemImage: "qrcode.viewfinder")
+      }
+      .buttonStyle(.glassProminent)
+      .controlSize(.large)
+      .disabled(status.isWorking || !CodeScanner.canScan)
+
+      Text("The Camera app can scan the code too.")
+        .font(.footnote)
+        .foregroundStyle(.secondary)
     }
   }
 
@@ -99,14 +110,14 @@ struct PairingPage: View {
     case .idle:
       if camera == .denied || camera == .restricted {
         VStack(spacing: 12) {
-          Text("Noberro isn't allowed to use the camera. Turn it on in Settings, or scan the code with the Camera app.")
+          Text("Allow camera access in Settings to scan with Noberro.")
             .font(.callout)
             .multilineTextAlignment(.center)
           Button("Open Settings", action: openSettings)
             .buttonStyle(.glass)
         }
       } else if !CodeScanner.canScan {
-        Text("This iPhone can't scan codes in Noberro right now. Scan the code with the Camera app.")
+        Text("Noberro can't scan codes on this device right now.")
           .font(.callout)
           .foregroundStyle(.secondary)
           .multilineTextAlignment(.center)

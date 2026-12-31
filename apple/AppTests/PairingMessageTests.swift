@@ -31,6 +31,9 @@ struct PairingMessageTests {
 
   @Test func `failures read as plain words`() {
     #expect(
+      PairingMessage.connectionFailure(.keyCreation("private detail"))
+        == "This device couldn't save the connection. Unlock it and try again.")
+    #expect(
       PairingMessage.text(for: PairingError.unreachable("NSURLErrorDomain -1004")).hasPrefix(
         "Couldn't reach the computer."))
     #expect(

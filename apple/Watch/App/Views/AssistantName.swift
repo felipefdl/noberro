@@ -17,21 +17,23 @@ struct AssistantName: View {
               .imageScale(.small)
               .accessibilityHidden(true)
           }
-          .frame(maxWidth: .infinity, minHeight: 24)
+          .frame(maxWidth: .infinity, minHeight: 18)
+          .padding(.vertical, 13)
           .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        // Expand the target to 44 points without separating the two lines of the title.
+        .padding(.vertical, -13)
         .disabled(!picker.canChoose)
         .accessibilityLabel(picker.title)
         .accessibilityHint("Choose an assistant for all devices.")
       } else {
         Text(picker.title)
           .foregroundStyle(.secondary)
-          .frame(maxWidth: .infinity, minHeight: 24)
+          .frame(maxWidth: .infinity, minHeight: 18)
       }
     }
     .font(.caption2)
-    .lineLimit(1, reservesSpace: true)
     .accessibilityIdentifier("assistant-profile")
     .sheet(isPresented: $choosing) {
       AssistantChoices(model: model)
@@ -56,7 +58,6 @@ private struct AssistantChoices: View {
       } label: {
         HStack {
           Text(profile.name)
-            .lineLimit(2)
           Spacer(minLength: 4)
           Image(systemName: "checkmark")
             .foregroundStyle(Palette.ready)

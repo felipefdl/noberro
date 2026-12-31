@@ -49,21 +49,31 @@ private struct ScannerScreen: View {
   @Environment(\.dismiss) private var dismiss
 
   var body: some View {
-    CodeScanner(found: found)
-      .ignoresSafeArea()
-      .overlay(alignment: .bottom) {
-        VStack(spacing: 16) {
-          Text("Point the camera at the code on your computer.")
-            .font(.headline)
-            .multilineTextAlignment(.center)
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
-            .glassEffect(.regular, in: .rect(cornerRadius: 16))
-          Button("Cancel") { dismiss() }
-            .buttonStyle(.glass)
-            .controlSize(.large)
+    ZStack(alignment: .bottom) {
+      CodeScanner(found: found)
+        .ignoresSafeArea()
+      ViewThatFits(in: .vertical) {
+        instructions
+        ScrollView {
+          instructions.frame(maxWidth: .infinity)
         }
-        .padding(24)
+        .defaultScrollAnchor(.bottom)
       }
+    }
+  }
+
+  private var instructions: some View {
+    VStack(spacing: 16) {
+      Text("Point the camera at the code on your computer.")
+        .font(.headline)
+        .multilineTextAlignment(.center)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+        .glassEffect(.regular, in: .rect(cornerRadius: 16))
+      Button("Cancel") { dismiss() }
+        .buttonStyle(.glass)
+        .controlSize(.large)
+    }
+    .padding(24)
   }
 }

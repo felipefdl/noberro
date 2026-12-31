@@ -4,7 +4,7 @@ import SwiftUI
 /// Display only the computer's lines. A spoken turn also arrives over the voice stream, but belongs here just once.
 struct ChatTranscript: View {
   let chat: Chat
-  @State private var position = ScrollPosition(edge: .bottom)
+  @State private var position = ScrollPosition(idType: TranscriptLine.ID.self, edge: .bottom)
   @State private var followsLatest = true
 
   #if os(iOS)
@@ -20,6 +20,7 @@ struct ChatTranscript: View {
           TranscriptRow(line: line)
         }
       }
+      .scrollTargetLayout()
       .padding(.vertical, rowSpacing / 2)
     }
     .defaultScrollAnchor(.bottom, for: .initialOffset)
@@ -58,18 +59,20 @@ struct ChatTranscript: View {
 #if os(iOS)
   private struct ChatInvitation: View {
     var body: some View {
-      let title = Text("Ask about your agents")
+      let title = Text("Start a chat")
         .font(.title2.weight(.medium))
         .multilineTextAlignment(.center)
         .accessibilityIdentifier("empty-chat")
       ViewThatFits(in: .vertical) {
-        VStack(spacing: 18) {
+        VStack(spacing: 16) {
           MarkTile(heights: .resting)
-            .frame(width: 64, height: 64)
+            .aspectRatio(1, contentMode: .fit)
+            .frame(height: 64)
             .accessibilityHidden(true)
           title
         }
         title
+        Color.clear
       }
       .padding(.horizontal)
     }

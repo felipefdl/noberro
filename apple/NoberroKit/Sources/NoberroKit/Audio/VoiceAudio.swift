@@ -60,6 +60,9 @@
     /// removing the speaker override leaves the voice on the speaker.
     private var defaultsToSpeaker = true
     #if os(iOS)
+      // AVAudioSession lists inputs but not available outputs. Only phone hardware has a receiver.
+      private static let builtInOutputs: [AudioOutput] =
+        UIDevice.current.userInterfaceIdiom == .phone ? [.speaker, .receiver] : [.speaker]
       /// Follows the proximity sensor while audio runs, and after it stops until the sensor reads far.
       private var proximityToken: NotificationCenter.ObservationToken?
     #endif
@@ -294,7 +297,7 @@
             ?? AudioOutput(
               id: route.outputs.first?.uid ?? kind.rawValue, kind: kind, name: route.outputs.first?.portName ?? "")
         }
-        var available = [AudioOutput.speaker, .receiver] + devices
+        var available = Self.builtInOutputs + devices
         if !available.contains(current) { available.append(current) }
         speaker.hasDevices = !devices.isEmpty
         if outputs != available { outputs = available }

@@ -45,7 +45,7 @@ final class NoberroUITests: XCTestCase {
     open(link)
     assertVoiceHome()
     snap("voice-home")
-    app.buttons["open-chat"].tap()
+    app.buttons["chat"].tap()
     let field = app.textFields["message"]
     XCTAssertTrue(field.waitForExistence(timeout: 20))
     let empty = app.staticTexts["empty-chat"]
@@ -54,10 +54,11 @@ final class NoberroUITests: XCTestCase {
     let send = app.buttons["chat-send"]
     let phase = app.staticTexts["phase"]
     XCTAssertFalse(send.isEnabled)
-    field.tap()
+    app.focusChatComposer()
+    let composerFrame = field.frame
     field.typeText("Check billing")
     XCTAssertTrue(send.wait(for: \.isEnabled, toEqual: true, timeout: 15))
-    let composerFrame = field.frame
+    XCTAssertTrue(field.wait(for: \.frame, toEqual: composerFrame, timeout: 5))
     send.tap()
     let reply = app.staticTexts.matching(identifier: "assistant-message").firstMatch
     XCTAssertTrue(reply.waitForExistence(timeout: 10))
@@ -68,31 +69,34 @@ final class NoberroUITests: XCTestCase {
     XCTAssertFalse(send.isEnabled)
     XCTAssertEqual(field.frame, composerFrame)
     snap("chat-reply")
-    app.buttons["show-voice"].tap()
+    app.buttons["close-chat"].tap()
     assertVoiceHome()
-    app.buttons["open-chat"].tap()
+    app.buttons["chat"].tap()
     XCTAssertTrue(reply.waitForExistence(timeout: 5))
     XCTAssertEqual(app.staticTexts["user-message"].label, "You: Check billing")
 
+    app.buttons["close-chat"].tap()
     app.buttons["button-summary"].tap()
     allowMicrophoneIfAsked()
     poll(phase, label: "Listening", timeout: 30)
+    app.buttons["chat"].tap()
     let spoken = app.staticTexts.matching(identifier: "assistant-message").element(boundBy: 1)
     XCTAssertTrue(spoken.waitForExistence(timeout: 10))
     app.buttons["mute"].tap()
-    field.tap()
+    app.focusChatComposer()
     field.typeText("Check shipping")
-    app.buttons["show-voice"].tap()
-    XCTAssertTrue(app.buttons["open-chat"].waitForExistence(timeout: 5))
+    app.buttons["close-chat"].tap()
+    XCTAssertTrue(app.buttons["chat"].waitForExistence(timeout: 5))
     XCTAssertFalse(field.exists)
     assertMutedCall()
     snap("voice-stage")
 
-    app.buttons["open-chat"].tap()
+    app.buttons["chat"].tap()
     XCTAssertTrue(field.waitForExistence(timeout: 5))
     XCTAssertEqual(field.value as? String, "Check shipping")
     assertMutedCall()
     XCTAssertTrue(spoken.exists, "the spoken turn is still in Chat")
+    app.focusChatComposer()
     XCTAssertTrue(send.wait(for: \.isEnabled, toEqual: true, timeout: 10))
     send.tap()
     let shipping = app.staticTexts.matching(
@@ -101,14 +105,16 @@ final class NoberroUITests: XCTestCase {
     XCTAssertTrue(shipping.waitForExistence(timeout: 10))
     snap("chat-with-voice")
     app.buttons["end"].tap()
-    XCTAssertTrue(app.buttons["button-summary"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.buttons["end"].waitForNonExistence(timeout: 10))
     XCTAssertTrue(app.buttons["talk"].isEnabled)
     XCTAssertTrue(shipping.exists)
+    app.buttons["close-chat"].tap()
+    assertVoiceHome()
 
     app.terminate()
     app.launch()
     assertVoiceHome()
-    app.buttons["open-chat"].tap()
+    app.buttons["chat"].tap()
     XCTAssertTrue(shipping.waitForExistence(timeout: 20), "the computer still has the typed turn")
     snap("chat-history")
     let reset = app.buttons["new-conversation"]
@@ -130,6 +136,7 @@ final class NoberroUITests: XCTestCase {
     XCTAssertTrue(empty.waitForExistence(timeout: 10))
     XCTAssertFalse(reply.exists)
     XCTAssertFalse(shipping.exists)
+    app.buttons["close-chat"].tap()
     unpair()
   }
 
@@ -143,7 +150,7 @@ final class NoberroUITests: XCTestCase {
     while app.buttons["settings"].waitForExistence(timeout: 3) {
       unpair()
       // A computer left from an earlier run may no longer listen: forget it here.
-      let forget = app.buttons["Forget on This iPhone"]
+      let forget = app.buttons["Forget on This Device"]
       if forget.waitForExistence(timeout: 5) { forget.tap() }
       XCTAssertTrue(app.buttons["unpair"].waitForNonExistence(timeout: 10), "the settings sheet closes")
     }
@@ -152,9 +159,7 @@ final class NoberroUITests: XCTestCase {
 
     // Pairing through the link the Camera app would open.
     open(link)
-    let computer = app.buttons["computer"]
-    XCTAssertTrue(computer.waitForExistence(timeout: 20), "paired")
-    XCTAssertEqual(computer.label, "Talking with Studio", "paired with the loopback's Studio")
+    XCTAssertTrue(app.navigationBars.firstMatch.staticTexts["Studio"].waitForExistence(timeout: 20))
     let phase = app.staticTexts["phase"]
     assertVoiceHome()
     snap("paired")
@@ -213,9 +218,10 @@ final class NoberroUITests: XCTestCase {
   }
 
   private func assertVoiceHome(file: StaticString = #filePath, line: UInt = #line) {
-    XCTAssertTrue(app.buttons["open-chat"].waitForExistence(timeout: 20), file: file, line: line)
+    XCTAssertTrue(app.buttons["chat"].waitForExistence(timeout: 20), file: file, line: line)
     XCTAssertTrue(app.buttons["talk"].isEnabled, file: file, line: line)
-    XCTAssertTrue(app.buttons["button-summary"].isHittable, file: file, line: line)
+    XCTAssertTrue(
+      app.buttons["button-summary"].wait(for: \.isHittable, toEqual: true, timeout: 15), file: file, line: line)
     XCTAssertFalse(app.textFields["message"].exists, file: file, line: line)
     XCTAssertFalse(app.buttons["end"].exists, file: file, line: line)
     XCTAssertFalse(springboard.alerts.buttons["Allow"].firstMatch.exists, file: file, line: line)
@@ -294,6 +300,15 @@ final class NoberroUITests: XCTestCase {
 }
 
 extension XCUIApplication {
+  @MainActor
+  func focusChatComposer() {
+    let bar = navigationBars["Chat"]
+    let start = bar.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4))
+    start.press(forDuration: 0.15, thenDragTo: coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.05)))
+    textFields["message"].tap()
+    XCTAssertTrue(keyboards.firstMatch.waitForExistence(timeout: 5))
+  }
+
   /// A form builds its last row only after scrolling past the per-computer settings and addresses.
   @MainActor
   func revealUnpairButton() -> XCUIElement {
@@ -303,5 +318,10 @@ extension XCUIApplication {
     if !unpair.exists || !unpair.isHittable { swipeUp() }
     XCTAssertTrue(unpair.waitForExistence(timeout: 5))
     return unpair
+  }
+
+  @MainActor
+  var assistantMenu: XCUIElement {
+    navigationBars.firstMatch.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Coding'")).firstMatch
   }
 }
