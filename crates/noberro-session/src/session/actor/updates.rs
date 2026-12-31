@@ -121,6 +121,19 @@ impl Actor {
       SENTENCE_CHARS
     };
     let account = report.map_or(Account::Unusable, |report| report.account(agent, limit));
+    let outcome = match (&account, followed) {
+      (_, false) => "no longer followed",
+      (Account::Nothing, true) => "nothing new",
+      (Account::News(_), true) => "news",
+      (Account::Unusable, true) => "fallback",
+    };
+    tracing::info!(
+      agent = %agent.address,
+      project = %agent.project,
+      outcome,
+      keep = report.map(|report| report.keep),
+      "report reviewed"
+    );
     if account != Account::Unusable
       && report.is_some_and(|report| !report.keep)
       && let Some(version) = review.follow

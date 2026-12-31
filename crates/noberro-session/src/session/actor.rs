@@ -2301,6 +2301,7 @@ impl Actor {
       match about {
         Some(agent) if from_agents => {
           if self.followed(&agent.address) {
+            log_report(Some(&agent), "review");
             let review = workspace::Review {
               source: source.clone(),
               report: text,
@@ -2309,11 +2310,15 @@ impl Actor {
             };
             self.read_report(agent, Some(review));
           } else if self.digests.discussing(&agent.address) {
+            log_report(Some(&agent), "context read");
             self.read_report(agent, None);
+          } else {
+            log_report(Some(&agent), "not followed");
           }
         }
         // A connector supplies its own display text.
         agent if self.watch => {
+          log_report(agent.as_ref(), "queued");
           enqueue(
             &mut self.pending,
             Held {
@@ -2326,7 +2331,7 @@ impl Actor {
           );
           queued = true;
         }
-        _ => {}
+        agent => log_report(agent.as_ref(), "watch off"),
       }
     }
     if queued {
@@ -3716,6 +3721,17 @@ async fn watch_loop(source: Arc<dyn ToolSource>, key: Arc<str>, internal: mpsc::
     tokio::time::sleep(backoff).await;
     backoff = (backoff * 2).min(WATCH_BACKOFF_MAX);
   }
+}
+
+/// One line of the everyday log per report: the agent it is about and what became of it.
+fn log_report(agent: Option<&Mention>, outcome: &str) {
+  tracing::info!(
+    agent = agent.map(|agent| agent.address.as_str()),
+    project = agent.map(|agent| agent.project.as_str()),
+    state = agent.map(|agent| agent.state.as_str()),
+    outcome,
+    "agent report"
+  );
 }
 
 /// Only newer news of the same kind supersedes queued news about an agent. A followed agent's news must not swallow
