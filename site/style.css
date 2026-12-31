@@ -319,7 +319,7 @@ h1 span {
 .demo {
   --you: #ffd296;
   width: min(100%, 33.5rem);
-  margin-top: clamp(2.65rem, 3.9vw, 5rem);
+  line-height: 1.42;
   padding: 1.2rem 1.55rem 1.35rem;
   border-radius: 1.65rem;
   color: #fff;
@@ -332,6 +332,9 @@ h1 span {
     0 2px 4px #082a1914,
     0 18px 38px #0b302732,
     0 42px 66px #092b2821;
+}
+.intro .demo {
+  margin-top: clamp(2.65rem, 3.9vw, 5rem);
 }
 .demo :focus-visible,
 .command button:focus-visible {
@@ -438,7 +441,6 @@ audio {
   padding-top: 1rem;
   font-size: 1rem;
   letter-spacing: -0.01em;
-  line-height: 1.42;
 }
 .exchange {
   display: grid;
@@ -528,6 +530,7 @@ audio {
 }
 
 #features,
+#writers,
 #devices,
 #install {
   padding-block: clamp(4rem, 7.1vw, 7rem);
@@ -535,7 +538,7 @@ audio {
 #features {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
-  gap: 5.5%;
+  gap: 3rem 5.5%;
 }
 article .line {
   display: block;
@@ -568,6 +571,7 @@ main p {
 article p {
   margin-top: 0.75rem;
 }
+#writers,
 #devices,
 #install {
   display: grid;
@@ -575,6 +579,29 @@ article p {
   grid-template-columns: 1fr 1fr;
   gap: 8%;
   border-top: 1px solid var(--rule);
+}
+.writer-example fieldset {
+  margin: 0 auto 1.2rem;
+}
+.writer-example .demo {
+  margin-inline: auto;
+  gap: 1.2rem;
+}
+.writer-example p {
+  color: inherit;
+  font: inherit;
+  margin: 0;
+}
+.drafts {
+  display: grid;
+}
+.drafts .answer {
+  grid-area: 1 / 1;
+  max-width: none;
+}
+#writers:not(:has([value="prompt"]:checked)) .prompt,
+#writers:not(:has([value="email"]:checked)) .email {
+  visibility: hidden;
 }
 .device-copy {
   grid-column: 2;
@@ -793,12 +820,13 @@ footer a:not(.brand) {
   .summary {
     max-width: 33rem;
   }
+  #writers,
   #devices,
   #install {
     gap: 5%;
   }
   #features {
-    gap: 4%;
+    column-gap: 4%;
   }
   article h2 {
     line-height: 1.2;
@@ -903,8 +931,10 @@ footer a:not(.brand) {
   .forest {
     width: 48rem;
   }
-  .demo {
+  .intro .demo {
     margin-top: 2.6rem;
+  }
+  .demo {
     padding: 1.05rem 1.2rem 1.2rem;
     border-radius: 1.35rem;
   }
@@ -938,6 +968,7 @@ footer a:not(.brand) {
     max-width: 96%;
   }
   #features,
+  #writers,
   #devices,
   #install {
     grid-template-columns: 1fr;

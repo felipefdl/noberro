@@ -25,8 +25,8 @@
   <g id="call">
     <path id="divider" d="M49 139h422" stroke="#dbe3df"/>
     <path id="waveform" d="M72 105v3m6-9v15m6-21v27m6-22v17m6-11v5m6-8v11m6-15v19m6-16v13m6-9v5" stroke="#268661" stroke-width="3.7" stroke-linecap="round"/>
-    <text x="137" y="112" font-weight="550">Listening</text>
-    <text id="timer" x="216" y="112" font-size="15" fill="#617269">0:12</text>
+    <text x="137" y="112" font-weight="550">Coding</text>
+    <text id="timer" x="207" y="112" font-size="15" fill="#617269">Listening 0:12</text>
     <circle id="mic" cx="335" cy="106" r="19" fill="#eef2ef"/>
     <circle cx="388" cy="106" r="19" fill="#f95449"/>
     <g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">

@@ -4,10 +4,10 @@
     <meta charset="utf-8" />
     <meta name="color-scheme" content="light dark" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Noberro | Voice and chat for coding agents on Mac</title>
+    <title>Noberro | Voice assistants and dictation for Mac</title>
     <meta
       name="description"
-      content="Start Herdr coding agents, check progress, and answer questions by voice or chat from your Mac menu bar. Continue on iPhone or Apple Watch."
+      content="Give each assistant its own tools and conversation. Talk or type across Apple devices, manage coding agents, and dictate prompts and emails on your Mac."
     />
     <meta name="robots" content="max-image-preview:large" />
     <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f7f9f4" />
@@ -18,17 +18,14 @@
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Noberro" />
     <meta property="og:url" content="https://felipefdl.github.io/noberro/" />
-    <meta property="og:title" content="Noberro | Talk to your coding agents" />
+    <meta property="og:title" content="Noberro | Talk to your assistants" />
     <meta
       property="og:description"
-      content="Find out who's blocked and send a decision without switching terminals. An open source voice and chat app for Herdr."
+      content="Switch assistants across devices, check on coding agents, or turn a spoken idea into a draft. Free and open source for Mac."
     />
     <meta property="og:image" content="https://felipefdl.github.io/noberro/share.jpg" />
     <meta property="og:image:type" content="image/jpeg" />
-    <meta
-      property="og:image:alt"
-      content="Noberro: Talk to your coding agents. A lookout above a forest of fir trees."
-    />
+    <meta property="og:image:alt" content="Noberro: Talk to your assistants. A lookout above a forest of fir trees." />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
     <meta name="twitter:card" content="summary_large_image" />
@@ -38,9 +35,9 @@
         "@type": "SoftwareApplication",
         "name": "Noberro",
         "url": "https://felipefdl.github.io/noberro/",
-        "description": "A Mac menu bar app for starting and managing Herdr coding agents by voice or chat. Use your own API key from xAI, OpenAI, or Meta.",
+        "description": "A Mac menu bar app for talking and chatting with assistants across devices and drafting text by voice. Each assistant has its own conversation, voice and connectors.",
         "image": "https://felipefdl.github.io/noberro/share.jpg",
-        "applicationCategory": "DeveloperApplication",
+        "applicationCategory": "ProductivityApplication",
         "operatingSystem": "macOS 13 or later",
         "processorRequirements": "Apple silicon",
         "downloadUrl": "https://github.com/felipefdl/noberro/releases/latest",
@@ -107,6 +104,7 @@
         </button>
         <nav id="navigation" aria-label="Main">
           <a href="#features">Features</a>
+          <a href="#writers">Writers</a>
           <a href="#devices">Devices</a>
           <a href="#install">Install</a>
           <a href="https://github.com/felipefdl/noberro#readme"
@@ -123,10 +121,10 @@
         </a>
       </header>
       <section class="intro" id="main" aria-labelledby="headline">
-        <h1 id="headline">Talk to your <span>coding agents.</span></h1>
+        <h1 id="headline">Talk to your <span>assistants.</span></h1>
         <p class="summary">
-          Noberro lets you start tasks, check progress, and unblock your Herdr agents by voice or chat without switching
-          terminals.
+          Check on coding agents, ask what's on your calendar, or dictate an email. Noberro lives in your Mac's menu bar
+          and works by voice or chat.
         </p>
         <div class="actions">
           <a class="action download" href="https://github.com/felipefdl/noberro/releases/latest">
@@ -143,7 +141,7 @@
             <svg class="line copy" aria-hidden="true"><use href="#copy" /></svg>
           </button>
         </div>
-        <div class="demo" role="group" aria-label="Voice demo">
+        <div class="demo" role="group" aria-label="Coding assistant voice demo">
           <audio src="./demo.mp3" preload="metadata" controls aria-label="Example conversation"></audio>
           <div class="player" hidden>
             <button id="play" type="button" aria-label="Play demo">
@@ -218,12 +216,45 @@
       <section id="features" aria-label="Features">
         <article>
           <svg class="line" viewBox="0 0 32 32" aria-hidden="true">
+            <circle cx="12" cy="10" r="5" />
+            <path d="M3 27v-2a8 8 0 0 1 8-8h2a8 8 0 0 1 8 8v2M21 5a5 5 0 0 1 0 10m2 3a8 8 0 0 1 6 8v1" />
+          </svg>
+          <h2>Give each assistant a job</h2>
+          <p>
+            Keep work and home in separate profiles. Each has its own conversation, voice and preferences. Write a role
+            or describe the job and review the role Noberro suggests.
+          </p>
+        </article>
+        <article>
+          <svg class="line" viewBox="0 0 32 32" aria-hidden="true">
+            <path d="M12 4v6m8-6v6M7 10h18v4a9 9 0 0 1-18 0Zm9 13v5" />
+          </svg>
+          <h2>Choose the tools</h2>
+          <p>
+            Connect a calendar or home automation system through MCP. Turn on Screen for an assistant if you want to ask
+            about the window in front of you.
+          </p>
+        </article>
+        <article>
+          <svg class="line" viewBox="0 0 32 32" aria-hidden="true">
+            <rect x="3" y="7" width="26" height="18" rx="6" />
+            <path d="m8 16 3 3 5-6m4 3h4" />
+          </svg>
+          <h2>Save requests as buttons</h2>
+          <p>
+            Give each profile up to three buttons with optional keyboard shortcuts. Coding starts with
+            <strong>Catch me up</strong> for progress, failures and decisions that need you.
+          </p>
+        </article>
+        <article>
+          <svg class="line" viewBox="0 0 32 32" aria-hidden="true">
             <rect x="3" y="5" width="26" height="22" rx="5" />
             <path d="m9 12 4 4-4 4m8 0h5" />
           </svg>
-          <h2>Start work in Herdr</h2>
+          <h2>Direct coding agents</h2>
           <p>
-            Name a project and describe the task. Noberro opens the agent in a Herdr tab where you can follow along.
+            With Herdr connected, name a project and describe the task. Noberro opens an agent in a tab. Send a
+            correction or show it your screen without switching windows.
           </p>
         </article>
         <article>
@@ -232,27 +263,74 @@
               d="M5 5a12 12 0 0 0-3 8m25-8a12 12 0 0 1 3 8M8 14a8 8 0 0 1 16 0c0 5 3 6 3 8 0 1-1 1.5-2 1.5H7c-1 0-2-.5-2-1.5 0-2 3-3 3-8Zm5 13a3.4 3.4 0 0 0 6 0"
             />
           </svg>
-          <h2>Get agent updates</h2>
-          <p>Turn on Agent notifications to find out when an agent needs input, hits an error, or finishes a turn.</p>
+          <h2>Hear when you're needed</h2>
+          <p>
+            Turn on <strong>Watch agents</strong> for updates when an agent needs input, fails or finishes a turn. Or
+            ask, "Check the build every ten minutes until it passes."
+          </p>
         </article>
         <article>
           <svg class="line" viewBox="0 0 32 32" aria-hidden="true">
-            <path
-              d="M4 11V8a3 3 0 0 1 3-3h4m10 0h4a3 3 0 0 1 3 3v3m0 10v3a3 3 0 0 1-3 3h-4m-10 0H7a3 3 0 0 1-3-3v-3m6-10 12 5-5 2-2 5Z"
-            />
+            <path d="M13 8H7a3 3 0 0 0-3 3v14a3 3 0 0 0 3 3h14a3 3 0 0 0 3-3v-6M14 18 28 4M17 4h11v11" />
           </svg>
-          <h2>Show what you see</h2>
+          <h2>Continue in another app</h2>
           <p>
-            Ask Noberro to look at the window in front or send it to an agent. Your screen stays private until you ask.
+            Give an MCP client access to one assistant's chat, its Herdr tools or both. The client stays with that
+            assistant even when you switch profiles on your Mac.
           </p>
         </article>
       </section>
+      <section id="writers" aria-labelledby="writer-title">
+        <div>
+          <h2 id="writer-title">Turn speech into a draft.</h2>
+          <p>
+            Open <strong>Writers</strong> on your Mac to dictate a prompt or an email, or create a writer with your own
+            instructions. Drafts stay out of your assistant's chat and off paired devices.
+          </p>
+          <p>
+            In <strong>One shot</strong>, finish speaking and the draft goes to your clipboard. Switch to
+            <strong>Discuss</strong> to revise the same draft by voice or keyboard. You can also let a writer use copied
+            text as context.
+          </p>
+        </div>
+        <div class="writer-example">
+          <fieldset>
+            <legend class="sr">Choose a writer to see how it uses the same recording</legend>
+            <label><input type="radio" name="writer" value="prompt" checked />Better Prompt</label>
+            <label><input type="radio" name="writer" value="email" />Better Email</label>
+          </fieldset>
+          <div class="demo exchange">
+            <p class="question">
+              <span class="speaker"
+                ><svg class="line" aria-hidden="true"><use href="#microphone" /></svg>You</span
+              >
+              We fixed that bug where a retry charged people twice. Can we get a test for that before Friday's release?
+            </p>
+            <div class="drafts" aria-live="polite">
+              <p class="answer prompt">
+                <span class="speaker"
+                  ><svg aria-hidden="true"><use href="#wave-mark" /></svg>Better Prompt</span
+                >
+                Add a regression test before Friday's release. Simulate a payment retry and verify that the customer is
+                charged only once.
+              </p>
+              <p class="answer email">
+                <span class="speaker"
+                  ><svg aria-hidden="true"><use href="#wave-mark" /></svg>Better Email</span
+                >
+                Hi team,<br />
+                We fixed the duplicate charge on payment retries. Could you add a test for it before Friday's release?
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
       <section id="devices" aria-labelledby="device-title">
         <div class="device-copy">
-          <h2 id="device-title">One conversation across devices.</h2>
+          <h2 id="device-title">Pick up where you left off.</h2>
           <p>
-            Your Mac keeps the conversation. Paired devices connect directly over your local network or VPN, without a
-            Noberro account.
+            Your Mac keeps a conversation for each assistant. Between calls, switch assistants on your Mac, iPhone,
+            Apple Watch or CarPlay. Every paired device follows your choice.
           </p>
           <fieldset>
             <legend class="sr">Choose a device to see an example</legend>
@@ -329,16 +407,20 @@
         </div>
         <ol>
           <li>
-            Install <a href="https://github.com/herdrdev/herdr-core">herdr-core</a> to connect to your agents. To start
-            new ones, install the <a href="https://github.com/herdrdev/herdr-app">Herdr desktop app</a> too.
+            For coding agents, install <a href="https://github.com/herdrdev/herdr-core">herdr-core</a> before opening
+            Noberro to start with the Coding profile. Add the
+            <a href="https://github.com/herdrdev/herdr-app">Herdr desktop app</a> to launch agents. Without Herdr, you
+            start with a general assistant.
           </li>
           <li>
-            Open Noberro from your menu bar. In <strong>Settings &gt; Voice</strong>, add your API key from xAI, OpenAI,
-            or Meta (Muse). Your provider bills you for usage.
+            Choose a provider in your profile's <strong>Voice</strong> tab or your writer's <strong>Model</strong> tab.
+            Add your xAI, OpenAI or Meta (Muse) key in <strong>Settings &gt; App &gt; API keys</strong>. Your provider
+            bills you for usage.
           </li>
           <li>
             Press <strong>Control + Option + Space</strong> to talk, or <strong>Control + Option + C</strong> to chat.
-            Try asking, "Which agents need me?"
+            Use <strong>Control + Option + P</strong> to switch assistants or <strong>Control + Option + X</strong> to
+            dictate a prompt.
           </li>
         </ol>
       </section>

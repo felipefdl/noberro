@@ -1,8 +1,8 @@
 # Noberro
 
-> Noberro is a Mac menu bar app for directing Herdr coding agents by voice or chat. The `noberro` command also shares agent tools with MCP clients.
+> Noberro is a Mac menu bar app for talking to your assistants by voice or chat. Each profile has its own conversation, instructions, voice provider and connectors.
 
-The prebuilt app and CLI require Apple silicon and macOS 13 or later. Put `hc` from [herdr-core](https://github.com/herdrdev/herdr-core) on `PATH`. Starting agents also requires `herdr-app` from the [Herdr desktop app](https://github.com/herdrdev/herdr-app).
+The prebuilt app and CLI require Apple silicon and macOS 13 or later. Herdr is optional. For coding agents, put `hc` from [herdr-core](https://github.com/herdrdev/herdr-core) on `PATH`. To start agents, also put `herdr-app` from the [Herdr desktop app](https://github.com/herdrdev/herdr-app) on `PATH`.
 
 ## Get started
 
@@ -10,12 +10,18 @@ The prebuilt app and CLI require Apple silicon and macOS 13 or later. Put `hc` f
 - [Full README in Markdown](https://raw.githubusercontent.com/felipefdl/noberro/main/README.md): Setup, configuration and source builds.
 - [Install with Homebrew](https://github.com/felipefdl/noberro#install): Run `brew install --cask felipefdl/tap/noberro`.
 - [GitHub releases](https://github.com/felipefdl/noberro/releases): Download the signed Mac app (.dmg) or CLI (.tar.gz).
-- [First run](https://github.com/felipefdl/noberro#first-run): In Settings > Voice, add an API key from xAI, OpenAI, or Meta (Muse) for voice and chat.
-- [Pair an iPhone or Apple Watch](https://github.com/felipefdl/noberro#paired-devices): Use Settings > Devices or `noberro pair`. Keep the menu bar app or `noberro talk` running on the local network or VPN.
+- [First run](https://github.com/felipefdl/noberro#first-run): You start with Coding if `hc` is available or Assistant otherwise. Choose a provider in the profile's Voice tab or the writer's Model tab. Add your xAI, OpenAI or Meta (Muse) key in Settings > App > API keys.
+- [Pair an iPhone or Apple Watch](https://github.com/felipefdl/noberro#paired-devices): Use Settings > App > Devices or `noberro pair`. Keep the menu bar app or `noberro talk` running.
+
+## Using Noberro
+
+- [Switch profiles](https://github.com/felipefdl/noberro#one-conversation-per-profile): Choose an assistant on Mac, iPhone, Apple Watch or CarPlay to switch it everywhere. Voice and chat share that profile's conversation.
+- [Buttons](https://github.com/felipefdl/noberro#features): Save up to three requests per profile. Run them from the Mac menu, a keyboard shortcut or a paired device.
+- [Writers on Mac](https://github.com/felipefdl/noberro#features): One shot turns speech into a draft and copies it. Discuss lets you revise it by voice or typing. Writers stay separate from assistant conversations and paired devices.
 
 ## CLI and MCP
 
-- [Command reference](https://github.com/felipefdl/noberro#the-noberro-command): Get a briefing, manage keys or remove a paired device.
-- [MCP server setup](https://github.com/felipefdl/noberro#mcp-server): Run `noberro serve` for HTTP, then `noberro setup` for client instructions. Clients that launch the server can use `noberro stdio` without a token.
-- [Tools and read-only access](https://github.com/felipefdl/noberro#tools): The tool reference lists what `--read-only` permits and how to get the MCP guide with `skill`.
+- [Command reference](https://github.com/felipefdl/noberro#the-noberro-command): Run a saved request with `noberro button`, manage keys or remove a paired device.
+- [External apps](https://github.com/felipefdl/noberro#mcp-server): In a profile's External apps tab, turn on Allow external apps and choose Add to an app. Its MCP token stays tied to that profile when you switch assistants.
+- [MCP tools](https://github.com/felipefdl/noberro#tools): Ask only (default) continues the profile's conversation through `ask_noberro`. Direct only lets clients control Herdr agents without chat access. Choose Both to allow either. Read only disables `ask_noberro` and prevents terminal control.
 - [Security](https://github.com/felipefdl/noberro#security): Protect the bearer token. HTTP traffic is unencrypted, and read-only clients can still see secrets in terminal output.
