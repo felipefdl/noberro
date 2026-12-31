@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 use noberro_agents::hc::{HcClient, HcConfig};
 use noberro_agents::{Agents, Window};
 use noberro_session::audio::{AudioDevice, AudioOpener, CHUNK_SAMPLES, Levels, Pcm, Playback, SAMPLE_RATE};
-use noberro_session::prompts::RECENT_UPDATES;
 use noberro_session::provider::{VisionImage, VisionProvider};
 use noberro_session::screen::image::{Rgba, RgbaImage};
 use noberro_session::screen::{CaptureError, Capturer, Shot};
@@ -435,7 +434,7 @@ impl Desk {
 
   fn kind(&self, tool: &str) -> Kind {
     // Real overviews advance a shared cursor. This desk has no cursor, so looking up a status is always a read.
-    if matches!(tool, RECENT_UPDATES | "check_agents" | LOOK_AT_SCREEN) || !self.listing.changes(tool) {
+    if matches!(tool, "check_agents" | LOOK_AT_SCREEN) || !self.listing.changes(tool) {
       Kind::Read
     } else {
       Kind::Change
@@ -634,7 +633,7 @@ impl ToolSource for Desk {
         cursor: cursor.unwrap_or_default(),
         updates: Vec::new(),
         about: Vec::new(),
-        plain: Vec::new(),
+        shared: Vec::new(),
         started: Vec::new(),
       })
     })

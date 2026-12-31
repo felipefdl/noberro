@@ -564,7 +564,7 @@ mod tests {
         about: Vec::new(),
         cursor: "c2".to_owned(),
         updates: vec!["Done.".to_owned()],
-        plain: Vec::new(),
+        shared: Vec::new(),
         started: Vec::new(),
       })
     );

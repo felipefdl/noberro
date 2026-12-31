@@ -207,6 +207,10 @@ pub struct ReadResult {
   /// Why it is incomplete, such as the program's status.
   #[serde(default)]
   pub why: Option<String>,
+  /// Where the text came from: `screen`, `history` (scrollback, nothing scrolled) or `stitched` (a full-screen
+  /// program read by scrolling it).
+  #[serde(default)]
+  pub how: Option<String>,
 }
 
 /// What a send did.

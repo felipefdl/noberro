@@ -344,7 +344,7 @@ impl ToolSource for AgentsSource {
         cursor: result.cursor,
         updates: result.updates,
         about: result.about,
-        plain: result.plain,
+        shared: result.shared,
         started,
       })
     })

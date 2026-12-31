@@ -821,6 +821,40 @@ async fn watch_runs_in_process_without_a_tool_call() {
 }
 
 #[tokio::test]
+async fn a_watch_says_which_updates_come_from_a_project_with_other_live_agents() {
+  let fixture = Fixture::new(&scenario(false));
+  let client = fixture.client(false);
+  let first = client.agents.watch(None, Duration::from_secs(5)).await.unwrap();
+  assert_eq!(first.shared, Vec::<bool>::new());
+  fixture.change(|scenario| {
+    set_state(scenario, T1, "done");
+    set_state(scenario, T2, "blocked");
+  });
+  let next = client
+    .agents
+    .watch(Some(&first.cursor), Duration::from_secs(5))
+    .await
+    .unwrap();
+  let flags: Vec<(&str, bool)> = next
+    .about
+    .iter()
+    .zip(&next.shared)
+    .map(|(agent, shared)| (agent.project.as_str(), *shared))
+    .collect();
+  assert_eq!(next.updates.len(), flags.len());
+  assert!(
+    flags.contains(&("working", true)),
+    "working has several agents: {flags:?}"
+  );
+  assert!(flags.contains(&("lakeside", false)), "lakeside has one: {flags:?}");
+  let structured = serde_json::to_value(&next).unwrap();
+  assert!(
+    structured.get("shared").is_none(),
+    "the tool's output is unchanged: {structured}"
+  );
+}
+
+#[tokio::test]
 async fn watching_with_starts_returns_new_work_beside_the_same_news_as_a_plain_watch() {
   let fixture = Fixture::new(&scenario(false));
   let client = fixture.client(false);
@@ -1019,17 +1053,118 @@ async fn automatic_reads_keep_an_unfamiliar_prompt_and_footer_without_scrolling_
     assert!(text.contains("❯ 32 45 31"), "{text}");
     assert!(text.contains("model: atlas · 34% context"), "{text}");
   }
-  for line in std::fs::read_to_string(log).unwrap().lines() {
-    let call: Value = serde_json::from_str(line).unwrap();
-    if call["method"] == "terminal.read" {
-      assert_eq!(
-        call["params"]["lines"], 0,
-        "history reads can scroll the window: {call}"
-      );
-    }
-  }
+  let calls = calls(&log);
+  assert!(!scrolled(&calls), "no automatic read may scroll the window");
+  assert_eq!(
+    history_reads(&calls, "t1"),
+    Vec::<u64>::new(),
+    "a terminal not known to keep scrollback is read by its screen alone"
+  );
 
   let (error, read) = client.call("read_agent", json!({"agent": "t1", "lines": 2})).await;
   assert!(!error, "{read}");
   assert_eq!(read, "❯ 32 45 31\nmodel: atlas · 34% context");
+}
+
+/// Every request the fake received, in order.
+fn calls(log: &Path) -> Vec<Value> {
+  std::fs::read_to_string(log)
+    .unwrap_or_default()
+    .lines()
+    .map(|line| serde_json::from_str(line).unwrap())
+    .collect()
+}
+
+/// Whether the fake scrolled a full-screen program to answer a read.
+fn scrolled(calls: &[Value]) -> bool {
+  calls.iter().any(|call| call["method"] == "fake.scrolled")
+}
+
+/// The history asked of `address` beyond the one-line question a working agent gets, in lines per read.
+fn history_reads(calls: &[Value], address: &str) -> Vec<u64> {
+  calls
+    .iter()
+    .filter(|call| call["method"] == "terminal.read" && call["params"]["terminal"] == address)
+    .filter_map(|call| call["params"]["lines"].as_u64())
+    .filter(|lines| *lines > 1)
+    .collect()
+}
+
+const ABOVE: &str = "The answer starts above the screen: the token was dropped after the redirect.";
+const BELOW: &str = "All 12 tests pass now.";
+
+/// A client that has polled `scenario` once and been told how each working agent answers a history read.
+async fn watched(fixture: &Fixture, log: &Path) -> Client {
+  let client = fixture.client_with_log(false, Some(log));
+  client.agents.watch(None, Duration::ZERO).await.unwrap();
+  for _ in 0..100 {
+    let asked = calls(log)
+      .iter()
+      .any(|call| call["method"] == "terminal.read" && call["params"]["terminal"] == "t1");
+    if asked {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+  // The answer follows its request by one write of the fake.
+  tokio::time::sleep(Duration::from_millis(200)).await;
+  client
+}
+
+fn finish_t1(fixture: &Fixture) {
+  fixture.change(|scenario| {
+    set_state(scenario, T1, "done");
+    scenario["screens"]["t1"] = json!(BELOW);
+  });
+}
+
+#[tokio::test]
+async fn a_scrollback_program_seen_working_is_read_with_its_history_once_done() {
+  let mut scenario = scenario(false);
+  scenario["history"] = json!({"t1": ABOVE, "t2": ABOVE});
+  let fixture = Fixture::new(&scenario);
+  let log = fixture.dir.path().join("calls.jsonl");
+  let client = watched(&fixture, &log).await;
+  finish_t1(&fixture);
+  let digest = client.agents.digest_screen("t1").await.unwrap().unwrap();
+  assert!(digest.contains(ABOVE) && digest.contains(BELOW), "{digest}");
+
+  // `t2` was already done at the first poll: nothing says its history is free to read.
+  let unseen = client.agents.digest_screen("t2").await.unwrap().unwrap();
+  assert!(!unseen.contains(ABOVE), "{unseen}");
+  let calls = calls(&log);
+  assert_eq!(history_reads(&calls, "t2"), Vec::<u64>::new());
+  assert!(!scrolled(&calls));
+}
+
+#[tokio::test]
+async fn a_full_screen_program_is_never_asked_for_history_once_it_stops_working() {
+  let mut scenario = scenario(false);
+  scenario["history"] = json!({"t1": ABOVE});
+  scenario["full_screen"] = json!(["t1"]);
+  let fixture = Fixture::new(&scenario);
+  let log = fixture.dir.path().join("calls.jsonl");
+  let client = watched(&fixture, &log).await;
+  finish_t1(&fixture);
+  let digest = client.agents.digest_screen("t1").await.unwrap().unwrap();
+  assert!(digest.contains(BELOW) && !digest.contains(ABOVE), "{digest}");
+  let calls = calls(&log);
+  assert_eq!(history_reads(&calls, "t1"), Vec::<u64>::new());
+  assert!(!scrolled(&calls));
+}
+
+#[tokio::test]
+async fn a_history_read_that_scrolled_is_the_last_one_for_that_terminal() {
+  let mut scenario = scenario(false);
+  scenario["history"] = json!({"t1": ABOVE});
+  let fixture = Fixture::new(&scenario);
+  let log = fixture.dir.path().join("calls.jsonl");
+  let client = watched(&fixture, &log).await;
+  finish_t1(&fixture);
+  // The program turns out to draw full screen after all.
+  fixture.change(|scenario| scenario["full_screen"] = json!(["t1"]));
+  client.agents.digest_screen("t1").await.unwrap();
+  let again = client.agents.digest_screen("t1").await.unwrap().unwrap();
+  assert!(again.contains(BELOW) && !again.contains(ABOVE), "{again}");
+  assert_eq!(history_reads(&calls(&log), "t1").len(), 1, "never asked again");
 }

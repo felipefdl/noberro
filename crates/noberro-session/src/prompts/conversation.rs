@@ -746,8 +746,17 @@ fn backend_tools(offered: Offered, services: &[String]) -> String {
   if !services.is_empty() {
     tools.push(format!("- Connected services: {}.", services.join(", ")));
   }
-  if offered.watch {
-    tools.push("- Updates: report news from connected tools and turn announcements on or off.".to_owned());
+  match (offered.follow, offered.watch) {
+    (true, true) => tools.push(
+      "- Updates: tell the person when one agent's turn ends or stop doing so, and turn announcements on or off for \
+       all agents."
+        .to_owned(),
+    ),
+    (true, false) => tools.push("- Updates: tell the person when one agent's turn ends, or stop doing so.".to_owned()),
+    (false, true) => {
+      tools.push("- Updates: turn announcements on or off for updates from connected tools.".to_owned());
+    }
+    (false, false) => {}
   }
   if offered.timers {
     tools.push(
@@ -819,9 +828,13 @@ fn delegate_when(offered: Offered) -> String {
     );
   }
   when.push_str(LIVE_DELEGATE);
+  if offered.follow {
+    when.push_str("- The person asks to be told about one agent, or to stop hearing about it.\n");
+  }
   if offered.watch {
-    when
-      .push_str("- The person asks for news when ready or to stop getting updates. Acknowledge in one or two words.\n");
+    when.push_str(
+      "- The person asks for updates about everything or to stop getting them. Acknowledge in one or two words.\n",
+    );
   }
   when
 }
@@ -897,8 +910,8 @@ pub fn paced_voice_instructions(prompt: &str, speed: Speed) -> String {
 #[cfg(test)]
 mod tests {
   use super::super::{
-    CANCEL_TIMER, END_CONVERSATION, RECENT_UPDATES, SET_TIMER, TURN_OFF_WATCH, TURN_ON_WATCH, language_rule,
-    updates_section,
+    CANCEL_TIMER, END_CONVERSATION, FOLLOW_AGENT, SET_TIMER, TURN_OFF_WATCH, TURN_ON_WATCH, UNFOLLOW_AGENT,
+    language_rule, updates_section,
   };
   use super::*;
   use crate::tools::agents::SHOW_AGENT;
@@ -907,7 +920,7 @@ mod tests {
 
   /// Every combination of what a model can be offered.
   fn every_offer() -> impl Iterator<Item = Offered> {
-    (0..8192_u32).map(|bits| Offered {
+    (0..16384_u32).map(|bits| Offered {
       check_agents: bits & 1 != 0,
       start_agent: bits & 2 != 0,
       send_message: bits & 4 != 0,
@@ -921,6 +934,7 @@ mod tests {
       read_agent: bits & 1024 != 0,
       correct_message: bits & 2048 != 0,
       timers: bits & 4096 != 0,
+      follow: bits & 8192 != 0,
     })
   }
 
@@ -940,7 +954,8 @@ mod tests {
       ("web_search", offered.web_search),
       (TURN_ON_WATCH, offered.watch),
       (TURN_OFF_WATCH, offered.watch),
-      (RECENT_UPDATES, offered.watch),
+      (FOLLOW_AGENT, offered.follow),
+      (UNFOLLOW_AGENT, offered.follow),
       (SET_TIMER, offered.timers),
       (CANCEL_TIMER, offered.timers),
     ]
@@ -1133,14 +1148,19 @@ mod tests {
         ("look at the person's screen", offered.look_at_screen),
         ("- Clipboard:", offered.copy_to_clipboard),
         ("- Web search:", offered.web_search),
-        ("- Updates:", offered.watch),
+        ("- Updates:", offered.watch || offered.follow),
         ("turn announcements on or off", offered.watch),
+        ("when one agent's turn ends", offered.follow),
         ("- Timers:", offered.timers),
       ] {
         assert_eq!(voice.contains(capability), available, "{capability} with {offered:?}");
       }
       assert!(voice.contains("Never promise to check back"));
-      assert!(voice.contains("never ask or offer to follow"));
+      assert_eq!(voice.contains("never ask or offer to follow"), !offered.follow);
+      assert_eq!(
+        voice.contains("its answer reaches the person on its own"),
+        offered.follow
+      );
     }
   }
 

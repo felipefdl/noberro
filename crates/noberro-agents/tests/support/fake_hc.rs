@@ -100,6 +100,13 @@ fn main() -> io::Result<()> {
       }
       _ => answer(method, &params),
     };
+    if let (Some(path), Ok(result)) = (call_log, &answered)
+      && result.get("how").and_then(Value::as_str) == Some("stitched")
+    {
+      // What a test checks for: a read that moved the person's window.
+      let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+      log.write_all(format!("{}\n", json!({"method": "fake.scrolled", "params": params})).as_bytes())?;
+    }
     let reply = match answered {
       Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
       Err((code, kind, message)) => {
@@ -119,6 +126,10 @@ fn main() -> io::Result<()> {
 /// `"wait"` supplies the `terminal.wait` result. `"keys_error"` makes `terminal.keys` fail.
 /// `"screens_after_keys"` lists replacement screen maps, one for each successful `terminal.keys` call. `"send"` and
 /// `"kill"` supply those results; `"send_exits"` ends this process on `terminal.send` without an answer.
+/// `"history"` maps an address to the text above its screen, which a `terminal.read` with `lines` returns from
+/// scrollback (`how: "history"`). An address also listed in `"full_screen"` is a full-screen program: while its
+/// status is `working`, `blocked` or `error` such a read gets the screen alone, and otherwise it is scrolled
+/// (`how: "stitched"`), which the call log records as `fake.scrolled`.
 fn scenario_answer(scenario: &Value, method: &str, params: &Value, keys_sent: usize) -> Answer {
   let terminals = scenario
     .get("terminals")
@@ -151,7 +162,30 @@ fn scenario_answer(scenario: &Value, method: &str, params: &Value, keys_sent: us
         .and_then(|screens| screens.get(wanted))
         .cloned()
         .unwrap_or_else(|| json!(""));
-      Ok(json!({"text": text, "complete": true, "how": "screen"}))
+      let listed = |key: &str| {
+        scenario
+          .get(key)
+          .and_then(Value::as_array)
+          .is_some_and(|addresses| addresses.iter().any(|address| address.as_str() == Some(wanted)))
+      };
+      let above = scenario
+        .get("history")
+        .and_then(|history| history.get(wanted))
+        .and_then(Value::as_str)
+        .filter(|_| params.get("lines").and_then(Value::as_u64).unwrap_or(0) > 0);
+      let busy = matches!(
+        find()?.pointer("/status/state").and_then(Value::as_str),
+        Some("working" | "blocked" | "error")
+      );
+      let whole = |above: &str| format!("{above}\n{}", text.as_str().unwrap_or_default());
+      Ok(match above {
+        Some(_) if listed("full_screen") && busy => {
+          json!({"text": text, "complete": false, "why": "working", "how": "screen"})
+        }
+        Some(above) if listed("full_screen") => json!({"text": whole(above), "complete": true, "how": "stitched"}),
+        Some(above) => json!({"text": whole(above), "complete": true, "how": "history"}),
+        None => json!({"text": text, "complete": true, "how": "screen"}),
+      })
     }
     _ => {
       let lean = scenario.get("lean").and_then(Value::as_bool).unwrap_or(false);

@@ -51,12 +51,29 @@ fn assert_brief(told: &[String], report: &str) {
   }
 }
 
-/// `told` is one follow-up with web's result and what the person asked it for.
-fn assert_explained(told: &[String]) {
-  assert_eq!(told.len(), 1, "{told:?}");
-  for detail in ["web: Ada finished", REQUEST, "All 12 login tests passed", QUESTION] {
-    assert!(told[0].contains(detail), "{detail}: {told:?}");
+/// Everything `provider` holds besides follow-ups: [`given`] and the prompt of every tool update so far.
+async fn known_to(provider: &FakeProvider) -> String {
+  let mut all = given(provider);
+  let mut updates = provider.updates.lock().await;
+  while let Ok(update) = updates.try_recv() {
+    all.push('\n');
+    all.push_str(&update.instructions);
   }
+  all
+}
+
+/// `told` is one follow-up that relays web's account with none of its terminal text or request, and `provider`
+/// already holds both as context for follow-up questions.
+/// Returns what the provider holds, since reading its tool updates takes them.
+async fn assert_relayed(provider: &FakeProvider, told: &[String]) -> String {
+  assert_eq!(told.len(), 1, "{told:?}");
+  assert!(told[0].contains("- web: Ada finished."), "{told:?}");
+  let known = known_to(provider).await;
+  for detail in [REQUEST, "All 12 login tests passed", QUESTION] {
+    assert!(!told[0].contains(detail), "{detail}: {told:?}");
+    assert!(known.contains(detail), "{detail}: {known}");
+  }
+  known
 }
 
 /// Spoken Watch over web, another agent of the web project whose address starts like web's, and api.
@@ -161,7 +178,7 @@ async fn unrelated_reports_do_not_delay_the_review_of_requested_work() {
   send_to_web(&voice).await;
   let delay = Duration::from_secs(20);
   h.providers
-    .answer_updates(TextMode::Slow(delay, update_answer("completed", LOGIN_SUMMARY)));
+    .answer_updates(TextMode::Slow(delay, update_answer(false, LOGIN_SUMMARY)));
   h.updates
     .send((0..4).map(|n| format!("job{n}: Finished.")).collect())
     .unwrap();
@@ -170,18 +187,18 @@ async fn unrelated_reports_do_not_delay_the_review_of_requested_work() {
   tokio::time::sleep(Duration::from_secs(35)).await;
   let told = follow_ups(&voice);
   assert_eq!(told.len(), 1, "{told:?}");
-  assert!(told[0].contains(LOGIN_REPORT), "{told:?}");
+  assert!(told[0].contains(&format!("- {LOGIN_SUMMARY}")), "{told:?}");
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_unrelated_report_stays_held_until_watch_is_on() {
+async fn an_unrelated_report_is_silent_until_watch_is_on() {
   let mut h = harness(Options {
     config: speech_config(),
     agents: vec![agent("web", "working")],
     ..Options::default()
   });
   h.providers
-    .answer_updates(TextMode::Answer(update_answer("decision", DECISION_SUMMARY)));
+    .answer_updates(TextMode::Answer(update_answer(true, DECISION_SUMMARY)));
   settle().await;
   let provider = h.talk().await;
   h.show("t-web", RESULT);
@@ -189,18 +206,18 @@ async fn an_unrelated_report_stays_held_until_watch_is_on() {
   assert_eq!(
     told_after(&provider, 0).await,
     Vec::<String>::new(),
-    "held with Watch off"
+    "silent with Watch off"
   );
   h.session.set_watch(true).await;
   settle().await;
   h.updates.send(vec!["web: Ada finished again.".to_owned()]).unwrap();
-  assert_brief(&told_after(&provider, 0).await, "- web: Ada finished again.");
+  assert_brief(&told_after(&provider, 0).await, &format!("- {DECISION_SUMMARY}"));
 }
 
 // MARK: Watch follow-ups
 
 #[tokio::test(start_paused = true)]
-async fn a_watch_follow_up_explains_the_result_of_requested_work_in_and_out_of_a_conversation() {
+async fn a_followed_agents_news_is_relayed_after_its_work_context_in_and_out_of_a_conversation() {
   for (id, open) in [
     ("xai", true),
     ("xai", false),
@@ -213,15 +230,22 @@ async fn a_watch_follow_up_explains_the_result_of_requested_work_in_and_out_of_a
     let voice = h.talk().await;
     send_to_web(&voice).await;
     h.show("t-web", RESULT);
-    let told = if open {
+    let (told, heard) = if open {
       h.updates.send(vec![REPORT.to_owned()]).unwrap();
-      told_after(&voice, 0).await
+      let told = told_after(&voice, 0).await;
+      let sent = voice.sent();
+      let news = sent.iter().position(|sent| matches!(sent, Sent::FollowUp(_))).unwrap();
+      assert!(
+        sent[..news].contains(&Sent::Tools),
+        "{id}: the context is published before the news"
+      );
+      (told, voice.clone())
     } else {
       h.session.stop().await;
       let voice = announce(&mut h, REPORT).await;
-      told_after(&voice, 0).await
+      (told_after(&voice, 0).await, voice)
     };
-    assert_explained(&told);
+    assert_relayed(&heard, &told).await;
     assert!(
       !told[0].contains("Screen of "),
       "{id}: no other agent's screen: {told:?}"
@@ -235,7 +259,7 @@ async fn a_watch_follow_up_explains_the_result_of_requested_work_in_and_out_of_a
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_agent_that_was_read_is_explained_without_inventing_a_request() {
+async fn an_agent_that_was_read_keeps_its_context_without_inventing_a_request() {
   let mut h = crew("xai").await;
   let voice = h.talk().await;
   user_asks(&voice, "What is web doing?");
@@ -246,8 +270,14 @@ async fn an_agent_that_was_read_is_explained_without_inventing_a_request() {
   h.updates.send(vec![REPORT.to_owned()]).unwrap();
   let told = told_after(&voice, 0).await;
   assert_eq!(told.len(), 1, "{told:?}");
-  assert!(told[0].contains(QUESTION), "{told:?}");
-  assert!(!told[0].contains(REQUEST), "{told:?}");
+  assert!(
+    !told[0].contains(QUESTION),
+    "the news carries no terminal text: {told:?}"
+  );
+  let known = known_to(&voice).await;
+  assert!(known.contains(QUESTION), "{known}");
+  assert!(!known.contains(REQUEST), "{known}");
+  assert!(reviews(&h)[0]["request"].is_null());
 }
 
 #[tokio::test(start_paused = true)]
@@ -297,7 +327,11 @@ async fn only_the_exact_agent_worked_with_is_explained() {
 
   h.updates.send(vec![other.to_owned(), REPORT.to_owned()]).unwrap();
   let told = told_after(&voice, 1).await;
-  assert_explained(&told);
+  let known = assert_relayed(&voice, &told).await;
+  assert!(
+    !known.contains("Rebuilt the cache layer."),
+    "only the agent the conversation worked with has context"
+  );
   assert!(told[0].contains("- web: Ben"), "{told:?}");
   assert!(!told[0].contains("Rebuilt the cache layer."), "{told:?}");
 }
@@ -321,21 +355,29 @@ async fn a_screen_that_is_empty_or_never_read_does_not_hold_the_news() {
     let told = follow_ups(&voice);
     assert_eq!(told.len(), 1, "hangs: {hangs}: {told:?}");
     assert!(told[0].contains("- web: Ada finished."), "{told:?}");
-    assert!(told[0].contains(REQUEST), "the request is still known: {told:?}");
+    assert!(!told[0].contains(REQUEST), "{told:?}");
+    let known = known_to(&voice).await;
+    assert!(known.contains(REQUEST), "the request is still known: {known}");
   }
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_huge_screen_is_cut_to_its_end() {
+async fn the_review_reads_the_whole_answer_and_the_conversation_keeps_its_newest_part() {
   let mut h = crew("xai").await;
   let voice = h.talk().await;
   send_to_web(&voice).await;
-  h.show("t-web", &format!("{}{RESULT}", "An older line.\n".repeat(20_000)));
+  let screen = format!("{}{RESULT}", "An older line.\n".repeat(20_000));
+  h.show("t-web", &screen);
   h.updates.send(vec![REPORT.to_owned()]).unwrap();
   let told = told_after(&voice, 0).await;
-  assert_explained(&told);
-  let length = told[0].chars().count();
-  assert!(length < 20_000, "{length}");
+  let known = assert_relayed(&voice, &told).await;
+  assert_eq!(
+    reviews(&h)[0]["terminal"],
+    screen,
+    "the review reads all the source returned"
+  );
+  let older = known.matches("An older line.").count();
+  assert!((1..2_000).contains(&older), "the context keeps to its budget: {older}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -367,14 +409,26 @@ async fn a_reset_forgets_the_request_and_the_work_even_while_its_screen_is_read(
 
 #[tokio::test(start_paused = true)]
 async fn a_new_conversation_starts_from_the_work_the_last_one_asked_for() {
-  let mut h = crew("xai").await;
+  let mut h = harness(Options {
+    agents: vec![agent("web", "working")],
+    tools: vec![FakeTool {
+      name: "send_message",
+      delay: Duration::ZERO,
+      output: "Sent.",
+    }],
+    ..Options::default()
+  });
   let voice = h.talk().await;
-  h.session.set_watch(false).await;
   send_to_web(&voice).await;
   h.session.stop().await;
   h.show("t-web", RESULT);
   h.updates.send(vec![REPORT.to_owned()]).unwrap();
   settle().await;
+  assert_eq!(
+    notified(&mut h),
+    ["web: Ada finished."],
+    "the news itself went out as a notification"
+  );
   let digests = h.providers.digests().len();
   let next = h.talk().await;
   settle().await;
@@ -385,4 +439,28 @@ async fn a_new_conversation_starts_from_the_work_the_last_one_asked_for() {
   assert_eq!(h.providers.digests().len(), digests, "from what was already read");
   assert_eq!(follow_ups(&next), Vec::<String>::new());
   assert_eq!(texts(&next), Vec::<String>::new());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_check_during_a_review_still_refreshes_the_terminal_context_and_tells_nothing() {
+  let mut h = crew("xai").await;
+  let voice = h.talk().await;
+  send_to_web(&voice).await;
+  h.show("t-web", RESULT);
+  h.agents.lock().unwrap().read_delay = Duration::from_millis(1_500);
+  h.updates.send(vec![REPORT.to_owned()]).unwrap();
+  settle().await;
+  // The model answers from a check of its own before the report's screen was read.
+  user_asks(&voice, "How is web?");
+  call(&voice, "check", "check_agents", &json!({"about": ["web"]}));
+  tokio::time::sleep(Duration::from_secs(3)).await;
+  assistant_says(&voice, "Web fixed the login form.");
+  assert_eq!(told_after(&voice, 0).await, Vec::<String>::new());
+  assert_eq!(
+    h.providers.digests(),
+    Vec::<String>::new(),
+    "no review of a report the model already answered from"
+  );
+  let known = h.session.context().await;
+  assert!(known.contains(QUESTION), "the read still reached the context: {known}");
 }

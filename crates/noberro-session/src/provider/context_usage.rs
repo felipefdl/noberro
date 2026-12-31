@@ -2,7 +2,7 @@
 //!
 //! Each request leaves exactly one INFO event, [`EVENT`], so its fields add up over a log:
 //!
-//! - `provider`, `model`, and `task` (`update_review` or `notification_review`).
+//! - `provider`, `model`, and `task` (`update_review`).
 //! - `outcome`: `answered` (a response came, a cut or refused one included), `failed`, or `cancelled` (dropped before
 //!   its response). The last two may still be billed, so their usage is unknown, not zero.
 //! - `usage`: `reported` when the provider gave the input and output tokens, else `unknown`.
@@ -120,11 +120,7 @@ impl Tokens {
 /// The background context task `instructions` are for. Timer checks, speech and screen reviews, the judge of an
 /// answer, and memory compaction are other work.
 fn task(instructions: &str) -> Option<&'static str> {
-  match instructions {
-    prompts::UPDATE_INSTRUCTIONS => Some("update_review"),
-    prompts::NOTIFICATION_INSTRUCTIONS => Some("notification_review"),
-    _ => None,
-  }
+  (instructions == prompts::UPDATE_INSTRUCTIONS).then_some("update_review")
 }
 
 /// xAI puts what it charged in every response, in ticks (<https://docs.x.ai/developers/cost-tracking>); `OpenAI`
@@ -344,13 +340,13 @@ mod tests {
   async fn a_request_without_a_response_is_unknown_and_logged_once() {
     let log = Log::default();
     let _guard = tracing::subscriber::set_default(log.clone());
-    let body = request("grok-4.5", prompts::NOTIFICATION_INSTRUCTIONS);
+    let body = request("grok-4.5", prompts::UPDATE_INSTRUCTIONS);
     let unknown = |outcome| {
       fields(&[
         ("message", EVENT),
         ("provider", "xAI"),
         ("model", "grok-4.5"),
-        ("task", "notification_review"),
+        ("task", "update_review"),
         ("outcome", outcome),
         ("usage", "unknown"),
         ("cost", "unknown"),

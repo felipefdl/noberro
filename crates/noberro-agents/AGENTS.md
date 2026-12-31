@@ -5,7 +5,7 @@ The herdr-core agent tools with no transport. `Agents` (`src/tools.rs`) is the w
 ## Modules
 
 - `hc/`: the `HcClient` pool of `hc connect` children (`client.rs`, `conn.rs`), `HcError`, and the typed methods' params and results (`types.rs`).
-- `tools.rs` and `tools/`: `Agents`, its `dispatch`, the catalog of names, descriptions, schemas, and hints (`tools/catalog.rs`), the overview tools (`tools/checks.rs`), `watch_agents` (`tools/watch.rs`), and the agent lists and visible screens for reports and timers (`tools/digests.rs`).
+- `tools.rs` and `tools/`: `Agents`, its `dispatch`, the catalog of names, descriptions, schemas, and hints (`tools/catalog.rs`), the overview tools (`tools/checks.rs`), `watch_agents` (`tools/watch.rs`), and the agent lists and last answers for reports and timers (`tools/digests.rs`). `WatchResult` carries `about` and `shared` beside `updates`, in the same order and outside the tool's output: the agent of each update and whether another live agent shares its project.
 - `shape.rs`: tool output, capped at `shape::MAX_CHARS`. `overview.rs`: `check_agents` text. `memory.rs`: the check and ignore state file. `names.rs`: misheard names to known ones. `voice.rs`: the wording check for direct MCP calls.
 - `window.rs`: `Window`, the only code that runs `herdr-app`.
 
@@ -24,7 +24,7 @@ The herdr-core agent tools with no transport. `Agents` (`src/tools.rs`) is the w
 - A new hc method gets typed params and results in `hc/types.rs` that keep only the fields read.
 - Every agent `start_agent` starts gets a tab in the Herdr window through `Window::start`, which opens the window when it is closed. When the window cannot be opened or `herdr-app` is missing, nothing starts and the tool says why; there is no detached start through hc, and the profile preview and focus choices do not change this.
 - `window.rs` never talks to hc: callers pass hc's terminals in as `Place::workers`. Which space a start goes to is documented on `space_for`; an unmatched project name is an error, never a guess.
-- For reports and timers, `tools/digests.rs` reads only an agent's visible screen, never its history: a background history read scrolls a full-screen program in the person's window. No model runs in this crate.
+- An automatic read never scrolls a program in the person's window. hc scrolls only a full-screen program, and only when it is not `working`, `blocked` or `error`. So `tools/digests.rs` asks a terminal for history only once it is known to answer from scrollback, learned from a one-line history read while the watch poll sees it `working`. Every other terminal, and any that ever answers `stitched`, gives its visible screen alone. The 200-character excerpts of `check_agents`, `watch_agents` and the agent in front always read the visible screen. No model runs in this crate.
 
 ## Tests
 

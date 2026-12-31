@@ -1,4 +1,5 @@
-//! Read the visible answer for a report. Watch can speak as soon as the read finishes, before the review returns.
+//! One job per agent reads the visible answer for a report and, for a followed agent, has the text model review it.
+//! A newer report replaces the job. An agent that is only being discussed gets the read without a model call.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -7,14 +8,29 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::time::{Instant, timeout};
 
-use super::super::digests::{self, Evidence};
-use super::{Actor, Internal, LIVE_AGENTS_WAIT, Mention, News, Report, RestState, Task, prompts};
+use super::super::digests;
+use super::updates::Report;
+use super::{Actor, Internal, LIVE_AGENTS_WAIT, Mention, RestState, Task, prompts};
 
 const REVIEW_TIMEOUT: Duration = Duration::from_secs(50);
 const CONCURRENCY: usize = 2;
 
+/// What a followed agent's report needs to become news.
+pub(super) struct Review {
+  /// The watcher that supplied the report. A removed source's news cannot pass to a different set of tools.
+  pub(super) source: Arc<str>,
+  /// The report as the source wrote it: input for the review, never shown.
+  pub(super) report: String,
+  /// The agent's project has other agents.
+  pub(super) shared: bool,
+  /// The agent's follow as the review input states it, set when that input is built.
+  pub(super) follow: Option<u64>,
+}
+
 struct Job {
   token: u64,
+  /// `None` for an agent that is only being discussed: its terminal context is refreshed and nothing is told.
+  review: Option<Review>,
   _task: Task,
 }
 
@@ -46,6 +62,21 @@ impl Background {
 
   pub(super) fn cancel(&mut self, address: &str) {
     self.jobs.remove(address);
+  }
+
+  /// The job of `address` goes on for the agent's context alone: nothing it finds is told.
+  pub(super) fn demote(&mut self, address: &str) {
+    if let Some(job) = self.jobs.get_mut(address) {
+      job.review = None;
+    }
+  }
+
+  /// The job of `address`, if `token` is still its latest.
+  fn take(&mut self, address: &str, token: u64) -> Option<Job> {
+    if self.jobs.get(address)?.token != token {
+      return None;
+    }
+    self.jobs.remove(address)
   }
 }
 
@@ -109,7 +140,8 @@ impl Actor {
     }
   }
 
-  pub(super) fn read_report(&mut self, agent: Mention) -> u64 {
+  /// Reads the agent's visible answer, replacing its job. With `review` the report then becomes news.
+  pub(super) fn read_report(&mut self, agent: Mention, review: Option<Review>) {
     self.background.token += 1;
     let token = self.background.token;
     let address = agent.address.clone();
@@ -125,54 +157,58 @@ impl Actor {
         .filter(|s| !s.trim().is_empty());
       let _ = internal.send(Internal::Workspace(Event::Read { agent, token, screen }));
     });
-    self.background.jobs.insert(address, Job { token, _task: task });
-    token
+    self.background.jobs.insert(
+      address,
+      Job {
+        token,
+        review,
+        _task: task,
+      },
+    );
   }
 
   fn screen_read(&mut self, agent: Mention, token: u64, screen: Option<&str>) {
-    let address = &agent.address;
-    if self.background.jobs.get(address).is_none_or(|job| job.token != token) {
+    let Some(job) = self.background.take(&agent.address, token) else {
       return;
-    }
+    };
     let terminal = screen.map(|s| digests::tail(s, digests::DETAIL_CHARS));
-    let detailed = self.attach_answer(&agent, token, terminal);
+    let answer = terminal.map(Arc::<str>::from);
+    // Only an agent under discussion keeps the answer for follow-up questions.
+    self.digests.answer(&agent, answer);
+    let Some(mut review) = job.review else {
+      return;
+    };
     let Some(model) = self.text_model() else {
-      self.background.cancel(address);
-      self.reviewed(&agent, token, None);
+      self.reviewed(&agent, review, None);
       return;
     };
-    let Some(held) = self
-      .pending
-      .iter()
-      .find(|held| matches!(held.news, News::Reviewing(id) if id == token))
-    else {
-      self.background.cancel(address);
-      return;
-    };
-    let instructions = if self.review_for_notification() {
-      prompts::NOTIFICATION_INSTRUCTIONS
-    } else {
-      prompts::UPDATE_INSTRUCTIONS
-    };
-    let request = self.touched.get(address).and_then(Option::as_deref);
+    let address = agent.address.clone();
     let language = self.config.profile.provider_settings().language_hint;
-    let input = prompts::update_input(
-      &agent,
-      &held.update.text,
-      terminal.unwrap_or_default(),
-      request,
-      language.as_deref(),
-    );
+    review.follow = self.follows.version(&address);
+    let input = prompts::update_input(&prompts::UpdateInput {
+      agent: &agent,
+      shared: review.shared,
+      report: &review.report,
+      // The review reads the whole answer. Only the conversation context keeps to its budget.
+      terminal: screen.unwrap_or_default(),
+      request: self.follows.request(&address),
+      asked: self.follows.asked(&address),
+      told: &self.follows.told(&address),
+      language: language.as_deref(),
+    });
     let captured = Instant::now();
     let has_screen = terminal.is_some();
     let permits = self.background.reviews.summaries.clone();
     let internal = self.internal.clone();
-    let address = address.clone();
     let task = Task::spawn(async move {
-      let report = bounded(permits, REVIEW_TIMEOUT, model.complete(instructions, &input))
-        .await
-        .and_then(Result::ok)
-        .and_then(|text| Report::parse(&text));
+      let report = bounded(
+        permits,
+        REVIEW_TIMEOUT,
+        model.complete(prompts::UPDATE_INSTRUCTIONS, &input),
+      )
+      .await
+      .and_then(Result::ok)
+      .and_then(|text| Report::parse(&text));
       let _ = internal.send(Internal::Workspace(Event::Summarized {
         agent,
         token,
@@ -181,48 +217,23 @@ impl Actor {
         report,
       }));
     });
-    self.background.jobs.insert(address, Job { token, _task: task });
-    if detailed && self.watch {
-      tracing::debug!(
-        has_answer = terminal.is_some(),
-        "agent answer ready for the conversation"
-      );
-      self.dispatch_updates();
-    }
-  }
-
-  /// Once the local read returns, Watch can speak even while a slower background review runs.
-  fn attach_answer(&mut self, agent: &Mention, token: u64, terminal: Option<&str>) -> bool {
-    let address = &agent.address;
-    let mut held = self
-      .pending
-      .iter_mut()
-      .find(|held| matches!(held.news, News::Reading(id) | News::Reviewing(id) if id == token));
-    let detailed = held.as_ref().is_some_and(|h| h.detail.is_some());
-    if detailed || self.digests.discussing(address) {
-      let answer = terminal.map(Arc::<str>::from);
-      self.digests.answer(agent, answer.clone());
-      if let Some(held) = held.as_mut() {
-        held.news = News::Reviewing(token);
-        if let Some(detail) = &mut held.detail {
-          detail.terminal = answer;
-        }
-      }
-    }
-    detailed
+    self.background.jobs.insert(
+      address,
+      Job {
+        token,
+        review: Some(review),
+        _task: task,
+      },
+    );
   }
 
   fn summarized(&mut self, agent: Mention, token: u64, captured: Instant, has_screen: bool, report: Option<Report>) {
-    if self
-      .background
-      .jobs
-      .get(&agent.address)
-      .is_none_or(|job| job.token != token)
-    {
+    let Some(job) = self.background.take(&agent.address, token) else {
       return;
+    };
+    if let Some(review) = job.review {
+      self.reviewed(&agent, review, report.as_ref());
     }
-    self.background.cancel(&agent.address);
-    self.reviewed(&agent, token, report.as_ref());
     let ms = captured.elapsed().as_millis();
     if let Some(report) = report {
       if !has_screen && report.digest.trim().is_empty() {
@@ -235,20 +246,9 @@ impl Actor {
     }
   }
 
-  /// Work the person assigned stays relevant even if they move to another agent while waiting.
-  /// Merely hearing an announcement does not give its next report this treatment.
-  pub(super) fn evidence_for(&self, agent: &Mention) -> Option<Evidence> {
-    let request = self.touched.get(&agent.address).and_then(Option::as_deref);
-    (request.is_some() || self.digests.current(&agent.address)).then(|| Evidence {
-      request: request.map(Arc::from),
-      terminal: None,
-    })
-  }
-
   pub(super) fn select_topic(&mut self, address: &str) {
     if let Some(agent) = self.digests.agent(address).cloned() {
-      let request = self.touched.get(address).and_then(Option::as_deref);
-      self.digests.discuss(&agent, request, false);
+      self.digests.discuss(&agent, self.follows.request(address), false);
     }
   }
 

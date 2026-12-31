@@ -2,10 +2,11 @@
 //! conversation across typed and spoken turns.
 //!
 //! It moves microphone audio to the provider and assistant audio to the speakers, runs tool calls (answering the
-//! model with a placeholder after 6 s and following up with the late result), and reconnects with backoff. It always
-//! collects updates from connected tools. Decisions, blockers and results of requested work reach the shared
-//! conversation at a pause. Routine reports wait for a request for updates. Watch includes all agents.
-//! When voice is closed, alerts use the configured delivery mode. With `[audio] keep_ready` audio stays up.
+//! model with a placeholder after 6 s and following up with the late result), and reconnects with backoff. It follows
+//! every agent the conversation gives work to and every agent the person asks it to follow, and tells the person
+//! when one of them ends a turn, saying only what is new. Watch does the same for all agents. News reaches an open
+//! conversation at a pause. When voice is closed, it uses the configured delivery mode. With `[audio] keep_ready`
+//! audio stays up.
 
 mod actor;
 mod digests;

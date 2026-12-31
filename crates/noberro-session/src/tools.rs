@@ -123,9 +123,9 @@ pub struct WatchReply {
   /// The agents of `updates`, in the same order, when the source knows them.
   #[serde(skip)]
   pub about: Vec<Mention>,
-  /// `updates` without the agent's program and session title, in the same order, when the source has them.
+  /// Per update, in the same order: whether its agent's project has other live agents, when the source knows.
   #[serde(skip)]
-  pub plain: Vec<String>,
+  pub shared: Vec<bool>,
   /// Local work that just started invalidates the previous answer. It is not news.
   #[serde(skip)]
   pub started: Vec<Mention>,
@@ -138,24 +138,23 @@ pub struct Update {
   pub text: String,
   /// The agent it is about.
   pub about: Option<Mention>,
-  /// The text without the agent's program and session title, for a delivery where it is the only agent of its
-  /// project.
-  pub plain: Option<String>,
+  /// Its agent's project has other live agents, so the project alone does not name it.
+  pub shared: bool,
 }
 
 impl Update {
-  /// The updates of `reply`, with their agents and plain texts when it has one per update.
+  /// The updates of `reply`, with their agents and project flags when it has one per update.
   pub fn of_reply(reply: WatchReply) -> Vec<Self> {
     let count = reply.updates.len();
     let mut about = (reply.about.len() == count).then(|| reply.about.into_iter());
-    let mut plain = (reply.plain.len() == count).then(|| reply.plain.into_iter());
+    let mut shared = (reply.shared.len() == count).then(|| reply.shared.into_iter());
     reply
       .updates
       .into_iter()
       .map(|text| Self {
         text,
         about: about.as_mut().and_then(Iterator::next),
-        plain: plain.as_mut().and_then(Iterator::next),
+        shared: shared.as_mut().and_then(Iterator::next).unwrap_or_default(),
       })
       .collect()
   }
@@ -222,7 +221,8 @@ pub trait ToolSource: Send + Sync {
     self.agents_now()
   }
 
-  /// Visible terminal text for the agent at `address` (`Ok(None)` when the screen is empty).
+  /// The agent's last answer at `address`, as much as can be read without scrolling its program (`Ok(None)` when it
+  /// shows no text).
   /// `None`: this source has no agents.
   fn digest_material<'a>(&'a self, _address: &'a str) -> Option<BoxFuture<'a, Result<Option<String>, String>>> {
     None

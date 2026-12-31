@@ -460,12 +460,15 @@ xAI, demo-voice · open 7:42 · 12480 characters · connection connected
 
 ### Speaking up
 
-- When agent notifications are on, report when an agent finishes, fails, or needs the person.
+- The app tells the person when an agent it follows ends a turn: when it answers, needs a decision or fails.
+- When the person asks to be told about one agent, call follow_agent. For all agents, call turn_on_watch.
+- When the person asks what is new, call check_agents.
 - Do not repeat what the person already heard.
 
-### Since this conversation opened
+### Tools
 
-The person turned agent notifications on.
+end_conversation, turn_on_watch, turn_off_watch, follow_agent, unfollow_agent, set_timer, cancel_timer, check_agents, \
+read_agent, send_message, web_search
 
 ## The conversation so far
 
@@ -488,13 +491,13 @@ Assistant: It is running the integration tests for the new block syntax. Forty o
 
 User: Tell me when it is done, please.
 
-Tool turn_on_watch {}:
+Tool follow_agent {\"agent\":\"atlas\",\"reason\":\"Tell me when the tests are done.\"}:
 
 ```
-Agent notifications are on.
+atlas is followed now. The end of its next turn reaches the person on its own.
 ```
 
-Assistant: Sure. I will tell you as soon as the parser agent finishes, and also if a test fails.
+Assistant: Sure. You will hear as soon as the parser agent finishes, and also if a test fails.
 
 User: And the docs agent, what does it want me to look at?
 

@@ -117,12 +117,12 @@ pub(super) async fn answer(response: reqwest::Response, provider: &str, api_key:
 /// that answers in prose.
 pub(super) fn format_for(instructions: &str) -> Option<Value> {
   let (name, properties) = match instructions {
-    prompts::UPDATE_INSTRUCTIONS | prompts::NOTIFICATION_INSTRUCTIONS => (
+    prompts::UPDATE_INSTRUCTIONS => (
       "agent_report",
       json!({
         "digest": {"type": "string"},
-        "kind": {"type": "string", "enum": ["routine", "decision", "blocked", "completed"]},
         "summary": {"type": "string"},
+        "keep": {"type": "boolean"},
       }),
     ),
     prompts::TIMER_INSTRUCTIONS => (
@@ -272,8 +272,7 @@ mod tests {
   #[test]
   fn decoded_tasks_get_a_strict_format_and_prose_tasks_none() {
     for (instructions, fields) in [
-      (prompts::UPDATE_INSTRUCTIONS, vec!["digest", "kind", "summary"]),
-      (prompts::NOTIFICATION_INSTRUCTIONS, vec!["digest", "kind", "summary"]),
+      (prompts::UPDATE_INSTRUCTIONS, vec!["digest", "keep", "summary"]),
       (prompts::TIMER_INSTRUCTIONS, vec!["rearm", "summary"]),
       (prompts::UNKEPT_PROMISE_JUDGE, vec!["needed"]),
     ] {

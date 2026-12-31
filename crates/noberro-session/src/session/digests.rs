@@ -101,10 +101,6 @@ impl Digests {
     self.topics.truncate(RECENT_TOPICS);
   }
 
-  pub(super) fn current(&self, address: &str) -> bool {
-    self.topics.first().is_some_and(|(agent, _)| agent.address == address)
-  }
-
   pub(super) fn discussing(&self, address: &str) -> bool {
     self.topics.iter().any(|(agent, _)| agent.address == address)
   }
@@ -244,6 +240,9 @@ mod tests {
 
     digests.discuss(&first, None, false);
     assert!(digests.changed());
-    assert!(digests.current("t1"));
+    assert_eq!(
+      digests.topics.first().map(|(agent, _)| agent.address.as_str()),
+      Some("t1")
+    );
   }
 }

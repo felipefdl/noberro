@@ -2,7 +2,9 @@
 //! that report back with the generation they belong to, so late reports from an ended session are dropped.
 
 mod chat;
+mod follows;
 mod notifications;
+mod resolve;
 mod timers;
 mod updates;
 mod workspace;
@@ -35,7 +37,6 @@ use super::rest::{self, Feed};
 use super::speech::Speech;
 use super::usage::Meter;
 use chat::ChatTurn;
-use updates::{News, Report};
 
 /// How often an open conversation reports what it has taken ([`SessionEvent::Usage`]).
 const USAGE_EVERY: Duration = Duration::from_secs(1);
@@ -89,7 +90,7 @@ const DRAIN_POLL: Duration = Duration::from_millis(50);
 const UPDATE_PAUSE: Duration = Duration::from_secs(6);
 /// While watching, how long an error stays shown before the phase goes back to watching.
 const WATCH_ERROR_HOLD: Duration = Duration::from_secs(5);
-/// How often a held update looks again while the conversation is busy.
+/// How often waiting news looks again while the conversation is busy.
 const UPDATE_POLL: Duration = Duration::from_millis(500);
 /// Longest wait, as a session opens, for the agents that exist (to drop the digests of agents that are gone).
 const LIVE_AGENTS_WAIT: Duration = Duration::from_secs(2);
@@ -146,6 +147,7 @@ enum Internal {
     updates: Vec<Update>,
   },
   Timer(timers::Event),
+  Follow(follows::Event),
   SpeechTick,
   WorkTick,
   /// Time to report what the open conversation has taken.
@@ -293,16 +295,23 @@ enum Opener {
   Button(String),
 }
 
-/// An update held for the person, one per agent.
+/// News ready to tell the person: one entry per agent for a followed agent's turn end, and one for a timer's answer.
 struct Held {
   /// The watcher that supplied it. A removed source's news cannot pass to a different set of tools.
   source: Arc<str>,
-  update: Update,
-  /// Whether this arrived while notifications for all agents were enabled.
-  watch: bool,
-  news: News,
-  /// Captured for this report only. Not part of the persisted notification or transcript.
-  detail: Option<digests::Evidence>,
+  agent: Option<Mention>,
+  /// The whole account: the chat line, the notification body and the item the voice model relays.
+  text: String,
+  /// The answer to a scheduled check.
+  timer: bool,
+  /// Its agent had a follow of its own when the review landed, so the news does not depend on Watch.
+  own: bool,
+}
+
+impl Held {
+  fn address(&self) -> Option<&str> {
+    self.agent.as_ref().map(|agent| agent.address.as_str())
+  }
 }
 
 /// What the open session is for and what happened in it so far. Reset by every start and teardown.
@@ -353,7 +362,7 @@ struct Turns {
   output_cut: bool,
   /// The assistant's response is streaming.
   assistant_turn_open: bool,
-  /// Delivers held updates at the next pause.
+  /// Delivers waiting news at the next pause.
   update_timer: Option<Task>,
   /// The handle of the agent the model was last told is in front in the Herdr window, or that Noberro put in front.
   front_told: Option<String>,
@@ -464,10 +473,10 @@ pub(super) struct Actor {
   watches: HashMap<Arc<str>, Watch>,
   /// Checks belong to the conversation, not to the connection or the current turn.
   timers: timers::Timers,
-  /// The latest report per agent, available on request even while its digest is being made.
+  /// News ready to tell, until it is delivered.
   pending: Vec<Held>,
-  /// Agents this conversation worked with and the outstanding request, if it sent one.
-  touched: HashMap<String, Option<String>>,
+  /// The agents this conversation follows and what the person was told about each.
+  follows: follows::Follows,
   /// Include all agents in announcements and idle alerts. Never saved.
   watch: bool,
   /// Returns an error shown while watching to the watching phase.
@@ -550,7 +559,7 @@ impl Actor {
       watches: HashMap::new(),
       timers: timers::Timers::default(),
       pending: Vec::new(),
-      touched: HashMap::new(),
+      follows: follows::Follows::default(),
       watch: false,
       error_hold: None,
       reopen: None,
@@ -583,7 +592,6 @@ impl Actor {
       return;
     };
     self.next_line = self.history.restore(&mut self.memory).await;
-    // Updates are collected for as long as the session runs, for the recent_updates tool.
     self.sync_tools();
     self.keep_ready();
     loop {
@@ -736,6 +744,7 @@ impl Actor {
         }
       }
       Internal::Timer(event) => self.timer_event(event),
+      Internal::Follow(event) => self.follow_event(event),
       Internal::Updates { source, updates } => {
         if self.current_watch(&source) {
           self.receive_updates(&source, updates);
@@ -979,22 +988,25 @@ impl Actor {
     } else if self.writer.is_some() {
       // Only the draft registry is reachable here, even if the provider invents a session control.
       self.execute_function(call_id, name, arguments);
-    } else if !self.turns.offered.watch
-      && matches!(
-        name.as_str(),
-        prompts::RECENT_UPDATES | prompts::TURN_ON_WATCH | prompts::TURN_OFF_WATCH
-      )
-    {
+    } else if !self.turns.offered.watch && matches!(name.as_str(), prompts::TURN_ON_WATCH | prompts::TURN_OFF_WATCH) {
       // The provider may finish a request made before the last watcher was removed.
       self.send_output(call_id, format!("Error: unknown tool {name}."));
-    } else if name == prompts::RECENT_UPDATES {
-      self.recent_updates(call_id);
     } else if name == prompts::TURN_ON_WATCH {
       self.watch_tool(call_id, &arguments, true);
     } else if name == prompts::TURN_OFF_WATCH {
       self.watch_tool(call_id, &arguments, false);
     } else if matches!(name.as_str(), prompts::SET_TIMER | prompts::CANCEL_TIMER) {
-      self.timer_tool(call_id, name, arguments);
+      self.timer_tool(resolve::Asked {
+        call_id,
+        name,
+        arguments,
+      });
+    } else if matches!(name.as_str(), prompts::FOLLOW_AGENT | prompts::UNFOLLOW_AGENT) {
+      self.follow_tool(resolve::Asked {
+        call_id,
+        name,
+        arguments,
+      });
     } else {
       self.execute_function(call_id, name, arguments);
     }
@@ -1184,7 +1196,7 @@ impl Actor {
     {
       self.background.reset();
       self.digests = Digests::default();
-      self.touched.clear();
+      self.follows.clear();
     }
     if !removed.is_empty() {
       tokio::spawn(async move {
@@ -1460,15 +1472,11 @@ impl Actor {
         }),
       }));
     }
+    let agents = self.config.profile.herdr.enabled && self.registry.offers("check_agents");
     if self.config.profile.herdr.enabled && !self.watches.is_empty() {
-      let check_agents = self.registry.offers("check_agents");
       for (name, description) in [
-        (
-          prompts::RECENT_UPDATES,
-          prompts::recent_updates_description(check_agents),
-        ),
-        (prompts::TURN_ON_WATCH, prompts::TURN_ON_WATCH_DESCRIPTION),
-        (prompts::TURN_OFF_WATCH, prompts::TURN_OFF_WATCH_DESCRIPTION),
+        (prompts::TURN_ON_WATCH, prompts::turn_on_watch_description(agents)),
+        (prompts::TURN_OFF_WATCH, prompts::turn_off_watch_description(agents)),
       ] {
         tools.push(ProviderTool::Function(FunctionSpec {
           name: name.to_owned(),
@@ -1477,12 +1485,14 @@ impl Actor {
         }));
       }
     }
-    if self.config.profile.herdr.enabled && self.registry.offers("check_agents") {
+    if agents {
+      tools.extend(follows::tools());
       tools.extend(timers::tools());
     }
     let builtin = [
       prompts::END_CONVERSATION,
-      prompts::RECENT_UPDATES,
+      prompts::FOLLOW_AGENT,
+      prompts::UNFOLLOW_AGENT,
       prompts::TURN_ON_WATCH,
       prompts::TURN_OFF_WATCH,
       prompts::SET_TIMER,
@@ -1805,16 +1815,15 @@ impl Actor {
     let mut assignment = updates::assignment(tool, &run.arguments);
     for agent in result.about.clone() {
       if !overview && !matches!(tool, "ignore_agents" | "unignore_agents") {
-        let request = self.touched.entry(agent.address.clone()).or_default();
         let replaced = assignment.is_some();
         if let Some(assigned) = assignment.take() {
-          *request = match assigned {
-            updates::Assignment::Request(text) => Some(text),
-            updates::Assignment::Withdraw => None,
-          };
+          self.follows.assign(&agent.address, assigned);
+          // The work changed: what is being read answers the old request.
           self.background.cancel(&agent.address);
         }
-        self.digests.discuss(&agent, request.as_deref(), replaced);
+        self
+          .digests
+          .discuss(&agent, self.follows.request(&agent.address), replaced);
         if tool == "read_agent" {
           self.digests.answer(
             &agent,
@@ -1822,15 +1831,18 @@ impl Actor {
           );
         }
       }
+      // The model just answered from this result, so a review of an older report must not announce it again. The
+      // terminal read still refreshes the agent's context.
+      self.background.demote(&agent.address);
       self.mention(agent);
     }
     // A tool result supersedes watch news, not the answer to a separate scheduled check.
     self.pending.retain(|held| {
-      held.is_timer()
+      held.timer
         || !result
           .about
           .iter()
-          .any(|agent| held.update.address() == Some(agent.address.as_str()))
+          .any(|agent| held.address() == Some(agent.address.as_str()))
     });
   }
 
@@ -1933,7 +1945,7 @@ impl Actor {
     let revision = self.tool_revision;
     let active = self.phase().is_active() || self.chat.is_some();
     let prune = active && !self.digests.is_empty();
-    let timers = active && !self.timers.is_empty();
+    let timers = active && !(self.timers.is_empty() && self.follows.is_empty());
     let current = self.registry.clone();
     let wanted = self.sources.build(&self.config, self.secrets.as_ref());
     let internal = self.internal.clone();
@@ -2249,7 +2261,7 @@ impl Actor {
       .watches
       .retain(|key, _| sources.iter().any(|source| source.key() == key.as_ref()));
     let retain = |held: &Held| {
-      if held.is_timer() {
+      if held.timer {
         self
           .registry
           .source("check_agents")
@@ -2276,42 +2288,48 @@ impl Actor {
     }
   }
 
-  /// Watch explicitly asks for every update. Otherwise the digest decides whether an agent this
-  /// conversation touched needs to interrupt. Unrelated reports wait for a request for updates.
+  /// A followed agent's report is reviewed before anything is told. An agent that is only being discussed gets its
+  /// terminal context refreshed. Every other update is news only while Watch is on, and nothing is held for later.
   fn receive_updates(&mut self, source: &Arc<str>, updates: Vec<Update>) {
-    let mut ready = false;
-    let notify = self.review_for_notification();
+    let from_agents = self
+      .registry
+      .source("check_agents")
+      .is_some_and(|agents| agents.key() == source.as_ref());
+    let mut queued = false;
     for update in updates {
-      let mut news = News::OnRequest;
-      let mut detail = None;
-      if let Some(agent) = &update.about
-        && self
-          .registry
-          .source("check_agents")
-          .is_some_and(|agents| agents.key() == source.as_ref())
-      {
-        detail = self.evidence_for(agent);
-        let review = notify || self.touched.contains_key(&agent.address) || detail.is_some();
-        if review || self.digests.discussing(&agent.address) {
-          let token = self.read_report(agent.clone());
-          if detail.is_some() {
-            news = News::Reading(token);
-          } else if review {
-            news = News::Reviewing(token);
+      let Update { text, about, shared } = update;
+      match about {
+        Some(agent) if from_agents => {
+          if self.followed(&agent.address) {
+            let review = workspace::Review {
+              source: source.clone(),
+              report: text,
+              shared,
+              follow: None,
+            };
+            self.read_report(agent, Some(review));
+          } else if self.digests.discussing(&agent.address) {
+            self.read_report(agent, None);
           }
         }
+        // A connector supplies its own display text.
+        agent if self.watch => {
+          enqueue(
+            &mut self.pending,
+            Held {
+              source: source.clone(),
+              agent,
+              text: shorten(&text, 320),
+              timer: false,
+              own: false,
+            },
+          );
+          queued = true;
+        }
+        _ => {}
       }
-      let held = Held {
-        source: source.clone(),
-        update,
-        watch: self.watch,
-        news,
-        detail,
-      };
-      ready |= held.ready();
-      enqueue(&mut self.pending, held);
     }
-    if ready {
+    if queued {
       self.dispatch_updates();
     }
   }
@@ -2325,29 +2343,25 @@ impl Actor {
     // While connecting, the session delivers them once its provider exists.
   }
 
-  /// An update is held to be told without being asked.
-  fn has_announced(&self) -> bool {
-    self.pending.iter().any(Held::ready)
+  /// News waits to be told.
+  const fn has_news(&self) -> bool {
+    !self.pending.is_empty()
   }
 
-  /// Takes the held updates marked to announce; the rest stay held. Their agents count as touched.
-  fn take_announced(&mut self) -> Vec<Held> {
-    self.take_ready(Held::ready)
-  }
-
-  fn take_ready(&mut self, ready: impl Fn(&Held) -> bool) -> Vec<Held> {
-    let told: Vec<_> = self.pending.extract_if(.., |held| ready(held)).collect();
-    for held in &told {
-      if let Some(agent) = &held.update.about {
-        self.touched.entry(agent.address.clone()).or_default();
+  /// Takes the news for delivery. Each agent's next review learns what the person was told.
+  fn take_news(&mut self) -> Vec<Held> {
+    let news = std::mem::take(&mut self.pending);
+    for held in &news {
+      if let Some(address) = held.address() {
+        self.follows.tell(address, &held.text);
       }
     }
-    told
+    news
   }
 
-  /// Held updates wait for a pause: no speech from either side for [`UPDATE_PAUSE`].
+  /// News waits for a pause: no speech from either side for [`UPDATE_PAUSE`].
   fn schedule_updates(&mut self) {
-    if self.chat.is_some() || !self.has_announced() || self.provider.is_none() || self.turns.update_timer.is_some() {
+    if self.chat.is_some() || !self.has_news() || self.provider.is_none() || self.turns.update_timer.is_some() {
       return;
     }
     let generation = self.generation;
@@ -2359,9 +2373,9 @@ impl Actor {
     }));
   }
 
-  /// Tells the held updates if the conversation is at a pause, else looks again later.
+  /// Tells the news if the conversation is at a pause, else looks again later.
   fn updates_due(&mut self) {
-    if !self.has_announced() || self.provider.is_none() {
+    if !self.has_news() || self.provider.is_none() {
       return;
     }
     if Instant::now() < self.last_speech + UPDATE_PAUSE {
@@ -2392,14 +2406,6 @@ impl Actor {
 
   fn deliver_pending_updates(&mut self) {
     self.say_updates(false);
-  }
-
-  /// Every held update for the person, drained.
-  fn hand_over(&mut self) -> Vec<Update> {
-    std::mem::take(&mut self.pending)
-      .into_iter()
-      .map(|held| held.update)
-      .collect()
   }
 
   // MARK: Memory
@@ -2500,8 +2506,8 @@ impl Actor {
   }
 
   /// Turns Watch on or off and tells the observers; returns whether it changed. On announces only updates that
-  /// arrive from now on; off leaves held updates to announce only for the agents the open conversation touched. An
-  /// open session runs on; without one, the rest phase follows.
+  /// arrive from now on; off drops the queued news of agents without a follow of their own, never a timer's answer.
+  /// An open session runs on; without one, the rest phase follows.
   fn change_watch(&mut self, on: bool) -> bool {
     if on == self.watch {
       return false;
@@ -2510,9 +2516,9 @@ impl Actor {
     tracing::info!(on, "watch");
     self.emit(SessionEvent::Watch(on));
     if !on {
-      for held in self.pending.iter_mut().chain(&mut self.turns.announcing) {
-        held.watch = false;
-      }
+      let stays = |held: &Held| held.timer || held.own;
+      self.pending.retain(stays);
+      self.turns.announcing.retain(stays);
     }
     if !self.phase().is_active() {
       self.error_hold = None;
@@ -2533,64 +2539,36 @@ impl Actor {
     if self.provider.is_none() {
       return;
     }
-    let held = self.take_announced();
-    if held.is_empty() {
+    let news = self.take_news();
+    if news.is_empty() {
       if opening {
         self.turns.speaking_alone = false;
       }
       return;
     }
-    // Wake first so the resumed conversation does not count these reports as already told.
+    // Wake first so the resumed conversation does not count this news as already told.
     self.wake("a message from the app");
-    let (origins, updates): (Vec<_>, Vec<_>) = held
-      .into_iter()
-      .map(|held| ((held.source, held.watch, held.news, held.detail), held.update))
-      .unzip();
-    // Several answers can arrive together. Give each its newest lines without multiplying the
-    // context budget by the number of terminals in the batch.
-    let detailed = origins.iter().filter(|(_, _, _, detail)| detail.is_some()).count();
-    let per_answer = digests::DETAIL_CHARS / detailed.max(1);
-    let details: Vec<_> = updates
-      .iter()
-      .zip(&origins)
-      .filter_map(|(update, (_, _, _, evidence))| {
-        let mut detail = evidence.as_ref()?.detail(update.about.as_ref()?);
-        detail.terminal = detail.terminal.map(|text| digests::tail(text, per_answer));
-        Some(detail)
-      })
-      .collect();
+    // The terminal context for follow-up questions reaches the conversation before the news does.
+    self.publish_context();
+    let items: Vec<&str> = news.iter().map(|held| held.text.as_str()).collect();
     let label = if opening { "announced" } else { "update" };
-    tracing::info!(
-      count = updates.len(),
-      detailed = details.len(),
-      opening,
-      "delivering updates"
-    );
+    tracing::info!(count = news.len(), opening, "delivering updates");
     if let Some(log) = self.memory.log() {
-      for update in &updates {
-        log.app(&format!("{label}: {}", update.text));
+      for held in &news {
+        log.app(&format!("{label}: {}", held.text));
       }
     }
-    self.send_follow_up(prompts::update_follow_up(&updates, &details, &self.language_rule()));
+    let message = prompts::update_follow_up(&items, &self.language_rule());
+    self.send_follow_up(message);
     self.new_turn();
-    for update in &updates {
-      if let Some(agent) = &update.about {
+    for held in &news {
+      if let Some(agent) = &held.agent {
         self.mention(agent.clone());
       }
     }
     self.turn_overview = self.turn_about.len() > 1;
     if opening {
-      self.turns.announcing = origins
-        .into_iter()
-        .zip(updates)
-        .map(|((source, watch, news, detail), update)| Held {
-          source,
-          update,
-          watch,
-          news,
-          detail,
-        })
-        .collect();
+      self.turns.announcing = news;
     }
   }
 
@@ -2847,6 +2825,12 @@ impl Actor {
     if announcing.is_empty() {
       return;
     }
+    // It did not reach the person, so the next review must not count it as told.
+    for held in &announcing {
+      if let Some(address) = held.address() {
+        self.follows.untell(address, &held.text);
+      }
+    }
     let held = std::mem::take(&mut self.pending);
     for entry in announcing.into_iter().chain(held) {
       enqueue(&mut self.pending, entry);
@@ -2962,7 +2946,7 @@ impl Actor {
 
   /// Something is under way or still to come: the conversation is not quiet.
   fn busy(&self) -> bool {
-    self.chat.is_some() || self.has_announced() || self.turn_in_progress()
+    self.chat.is_some() || self.has_news() || self.turn_in_progress()
   }
 
   fn turn_in_progress(&self) -> bool {
@@ -3151,7 +3135,7 @@ impl Actor {
     }
     self.memory.forget();
     self.history.clear();
-    self.touched.clear();
+    self.follows.clear();
     self.digests.forget_conversation();
     self.background.reset();
     self.pending.clear();
@@ -3203,7 +3187,7 @@ impl Actor {
     }
     let registry = self.registry.clone();
     let prune = !self.digests.is_empty();
-    let timers = !self.timers.is_empty();
+    let timers = !(self.timers.is_empty() && self.follows.is_empty());
     let generation = self.generation;
     let revision = self.tool_revision;
     let internal = self.internal.clone();
@@ -3236,6 +3220,7 @@ impl Actor {
     }
     if let Some(timed) = &facts.timed {
       self.timers.retain(timed);
+      self.follows.retain(timed);
     }
     self.turns.guidance = facts.guidance;
     self.drop_front_note();
@@ -3379,36 +3364,8 @@ impl Actor {
     }));
   }
 
-  /// Hands the collected updates to the model, once each.
-  fn recent_updates(&mut self, call_id: String) {
-    if self.provider.is_none() {
-      return;
-    }
-    let updates = self.hand_over();
-    let output = prompts::recent_updates(&updates);
-    if let Some(log) = self.memory.log() {
-      log.tool(prompts::RECENT_UPDATES, None, &output, false);
-    }
-    self.emit(SessionEvent::Tool {
-      name: prompts::RECENT_UPDATES.to_owned(),
-      state: ToolState::Started {
-        id: call_id.clone(),
-        arguments: None,
-      },
-    });
-    self.emit(SessionEvent::Tool {
-      name: prompts::RECENT_UPDATES.to_owned(),
-      state: ToolState::Finished {
-        id: call_id.clone(),
-        output: shorten(&output, 160),
-        is_error: false,
-      },
-    });
-    self.send_output(call_id, output);
-  }
-
   /// `turn_on_watch` and `turn_off_watch`: Watch on or off as the person asked by voice. The conversation stays
-  /// open, and updates already held are never newly announced.
+  /// open, and nothing that happened before is newly announced.
   fn watch_tool(&mut self, call_id: String, arguments: &str, on: bool) {
     let name = if on {
       prompts::TURN_ON_WATCH
@@ -3761,13 +3718,13 @@ async fn watch_loop(source: Arc<dyn ToolSource>, key: Arc<str>, internal: mpsc::
   }
 }
 
-/// Only a newer report of the same kind supersedes a pending report. An unsolicited update must not
-/// swallow the answer to a scheduled check, or vice versa.
+/// Only newer news of the same kind supersedes queued news about an agent. A followed agent's news must not swallow
+/// the answer to a scheduled check, or vice versa.
 fn enqueue(queue: &mut Vec<Held>, held: Held) {
-  if let Some(address) = held.update.address()
+  if let Some(address) = held.address()
     && let Some(slot) = queue
       .iter_mut()
-      .find(|queued| queued.update.address() == Some(address) && queued.is_timer() == held.is_timer())
+      .find(|queued| queued.address() == Some(address) && queued.timer == held.timer)
   {
     *slot = held;
     return;

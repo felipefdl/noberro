@@ -6,7 +6,7 @@ fn assert_home(prompt: &str) {
   assert!(prompt.contains(preset_role(Preset::Home)), "{prompt}");
   assert!(prompt.contains("opening a garage") && prompt.contains("clear yes"));
   assert!(prompt.ends_with("Keep replies short.\n</preferences>"));
-  for absent in ["agent", "herdr", "watch", "catch-up", "set_timer", "recent_updates"] {
+  for absent in ["agent", "herdr", "watch", "catch-up", "set_timer", "follow_agent"] {
     assert!(!prompt.to_lowercase().contains(absent), "{absent}: {prompt}");
   }
 }

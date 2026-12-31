@@ -48,11 +48,11 @@ pub struct WatchResult {
   #[serde(skip)]
   #[schemars(skip)]
   pub about: Vec<Mention>,
-  /// `updates` without the program and session title, in the same order: what to say of an agent that is the only
-  /// one of its project among the updates told together, where the title tells nothing apart.
+  /// Per update, in the same order: whether another live agent shares its project, so the project alone does not
+  /// name it.
   #[serde(skip)]
   #[schemars(skip)]
-  pub plain: Vec<String>,
+  pub shared: Vec<bool>,
 }
 
 /// What a cursor remembers: the core and every agent's `(turn, state)`.
@@ -106,6 +106,15 @@ fn starts(before: Option<&(u64, String)>, now: &Mark) -> bool {
     && before.is_none_or(|(turn, state)| *turn != now.turn || !matches!(state.as_str(), "working" | "blocked"))
 }
 
+/// Whether another live agent of `snapshot` works in the project of `agent`.
+fn shares_project(snapshot: &Snapshot, agent: &Terminal) -> bool {
+  let project = overview::project_of(agent);
+  snapshot
+    .agents
+    .iter()
+    .any(|other| other.address != agent.address && overview::project_of(other) == project)
+}
+
 /// Agents whose move since `cursor` counts by `counts`, excluding ignored agents.
 fn moved_agents<'a>(
   snapshot: &'a Snapshot,
@@ -125,16 +134,13 @@ fn moved_agents<'a>(
     .collect()
 }
 
-/// The agent an update names: by program and session title (`Some`), which only tell apart agents of one project,
-/// or plainly (`None`).
-type Who<'a> = Option<(&'a str, &'a str)>;
-
-/// An update names the project and agent, reports its status, then quotes visible terminal text if available.
-fn sentence(project: &str, who: Who<'_>, state: &str, excerpt: Option<&str>, address: &str) -> String {
-  let who = match who {
-    None => "the agent".to_owned(),
-    Some((program, "")) => format!("the {program} agent"),
-    Some((program, title)) => format!("the {program} agent of the session titled \"{title}\""),
+/// An update names the project and the agent by program and session title, reports its status, then quotes visible
+/// terminal text if available.
+fn sentence(project: &str, program: &str, title: &str, state: &str, excerpt: Option<&str>, address: &str) -> String {
+  let who = if title.is_empty() {
+    format!("the {program} agent")
+  } else {
+    format!("the {program} agent of the session titled \"{title}\"")
   };
   let what = match state {
     "blocked" => "is blocked and waiting on you",
@@ -178,6 +184,7 @@ impl Agents {
     let wait = wait.min(Duration::from_secs(u64::from(MAX_WAIT_SECONDS)));
     let start = Instant::now();
     let mut snapshot = self.snapshot().await.map_err(|error| failed(&error))?;
+    self.learn_scrollback(&snapshot);
     let Some(previous) = cursor.and_then(|cursor| Cursor::decode(cursor, &snapshot.core)) else {
       return Ok((WatchResult::empty(&snapshot), Vec::new()));
     };
@@ -191,13 +198,17 @@ impl Agents {
         Vec::new()
       };
       if !moved.is_empty() || !started.is_empty() {
-        let (updates, plain) = self.updates(&moved).await;
+        let updates = self.updates(&moved).await;
+        let shared = moved
+          .iter()
+          .map(|(agent, _)| shares_project(&snapshot, agent))
+          .collect();
         let about = moved.into_iter().map(|(agent, _)| Mention::of(agent)).collect();
         let news = WatchResult {
           cursor: Cursor::of(&snapshot).encode(),
           updates,
           about,
-          plain,
+          shared,
         };
         return Ok((news, started));
       }
@@ -207,6 +218,7 @@ impl Agents {
       }
       tokio::time::sleep(self.pace.watch_poll.min(left)).await;
       snapshot = self.snapshot().await.map_err(|error| failed(&error))?;
+      self.learn_scrollback(&snapshot);
     }
   }
 
@@ -228,8 +240,8 @@ impl Agents {
     })
   }
 
-  /// The same updates with and without the program and session title, in snapshot order.
-  async fn updates(&self, moved: &[(&Terminal, Mark)]) -> (Vec<String>, Vec<String>) {
+  /// One sentence per agent that moved, in snapshot order.
+  async fn updates(&self, moved: &[(&Terminal, Mark)]) -> Vec<String> {
     let requests = moved
       .iter()
       .map(|(agent, _)| (agent.address.clone(), WATCH_SCREEN_CHARS));
@@ -241,10 +253,16 @@ impl Agents {
         let program = shape::program_name(agent).unwrap_or("coding");
         let project = overview::project_of(agent);
         let title = overview::tidy_title(&agent.title);
-        let say = |who| sentence(&project, who, &mark.state, excerpt.as_deref(), &agent.address);
-        (say(Some((program, title.as_str()))), say(None))
+        sentence(
+          &project,
+          program,
+          &title,
+          &mark.state,
+          excerpt.as_deref(),
+          &agent.address,
+        )
       })
-      .unzip()
+      .collect()
   }
 }
 
@@ -255,7 +273,7 @@ impl WatchResult {
       cursor: Cursor::of(snapshot).encode(),
       updates: Vec::new(),
       about: Vec::new(),
-      plain: Vec::new(),
+      shared: Vec::new(),
     }
   }
 }
@@ -321,7 +339,8 @@ mod tests {
     assert_eq!(
       sentence(
         "lakeside",
-        Some(("omp", "Compare caching options")),
+        "omp",
+        "Compare caching options",
         "done",
         Some("It works."),
         "t17k"
@@ -330,13 +349,8 @@ mod tests {
        Visible terminal text: \"It works.\" [handle t17k]"
     );
     assert_eq!(
-      sentence("working", Some(("claude", "")), "blocked", None, "t3"),
+      sentence("working", "claude", "", "blocked", None, "t3"),
       "working: the claude agent is blocked and waiting on you. [handle t3]"
-    );
-    assert_eq!(
-      sentence("lakeside", None, "done", Some("> Deploy it"), "t17k"),
-      "lakeside: the agent finished its latest turn. Visible terminal text: \"> Deploy it\" [handle t17k]",
-      "plain: no program and no session title"
     );
   }
 }

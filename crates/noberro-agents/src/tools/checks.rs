@@ -15,7 +15,7 @@ use crate::overview::{self, Entry, Footer, LATEST_SCREEN_CHARS, SCREEN_CHARS, SH
 use crate::shape;
 
 /// Longest wait for one terminal's details or screen; a terminal that takes longer is shown without them.
-const FETCH_BOUND: Duration = Duration::from_secs(4);
+pub(super) const FETCH_BOUND: Duration = Duration::from_secs(4);
 
 /// Which agents `check_agents` reports.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]

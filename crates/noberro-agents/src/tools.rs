@@ -433,6 +433,8 @@ pub struct Agents {
   memory: Arc<OnceLock<MemoryFile>>,
   memory_lock: Arc<Mutex<()>>,
   prompts: Arc<queue::Prompts>,
+  /// Which terminals answer a history read from scrollback, so reports never scroll a program.
+  scrollback: Arc<digests::Scrollback>,
 }
 
 /// A tool as clients see it: what it is called, what it does, what it takes, and how it behaves.
@@ -601,6 +603,7 @@ impl Agents {
       memory: Arc::new(OnceLock::new()),
       memory_lock: Arc::new(Mutex::new(())),
       prompts: Arc::default(),
+      scrollback: Arc::default(),
     }
   }
 
