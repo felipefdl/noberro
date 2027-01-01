@@ -2,6 +2,13 @@
 
 What changed in each release of Noberro, newest first, written for the people who use it. Each release has a `## <version> - <YYYY-MM-DD>` heading, then one `- ` line for each change. A change may start with a short `**title.**` in bold; the rest is plain text. A release's section opens its notes on GitHub.
 
+## 0.16.1 - 2027-01-01
+
+- **Screen is off by default.** Turn it on for each assistant under **Connectors**. Saved choices stay as they are. If your config omits `screen`, that assistant has no screen access.
+- **Shorter spoken replies.** Assistants without Herdr work quietly through routine requests and give one brief answer. Ask for technical details when you want them.
+- Assistants are instructed to stick to the action and target you named. For example, Home looks for the RGB light on a fan instead of adjusting the white light's color temperature.
+- **Generate** starts from your chosen template and uses connector guides to write a shorter role focused on your usual requests. Your saved role stays in place until you choose **Use**.
+
 ## 0.16.0 - 2026-12-31
 
 - **Noberro follows the agents it gives work to.** When an agent you sent work to, or asked Noberro to follow, answers, needs a decision or fails, Noberro tells you what it said in two to four sentences. You no longer turn Watch on for that.
