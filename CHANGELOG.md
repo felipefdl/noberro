@@ -2,6 +2,10 @@
 
 What changed in each release of Noberro, newest first, written for the people who use it. Each release has a `## <version> - <YYYY-MM-DD>` heading, then one `- ` line for each change. A change may start with a short `**title.**` in bold; the rest is plain text. A release's section opens its notes on GitHub.
 
+## 0.17.1 - 2027-01-01
+
+- **The assistant keeps up when you switch devices.** After you moved from one device to another, it could still answer as if you were on the earlier one.
+
 ## 0.17.0 - 2027-01-01
 
 - **Your assistant knows which device you're using.** It's told whether you're at the computer, on iPhone, iPad, Apple Watch, or CarPlay, for both voice and chat.
