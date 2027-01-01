@@ -644,7 +644,10 @@ pub(crate) fn surface_note(surface: Surface) -> String {
     Surface::Watch => "on an Apple Watch",
     Surface::CarPlay => "in the car using CarPlay",
   };
-  format!("[Automatic note from the app, not spoken by the person] The person is {fact}. Do not answer this note.")
+  format!(
+    "[Automatic note from the app, not spoken by the person] Right now the person is {fact}. Anything earlier that \
+     names another device is out of date. Do not answer this note."
+  )
 }
 
 /// Replace an earlier selection without implying that the person chose a different agent.

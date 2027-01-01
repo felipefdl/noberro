@@ -1093,6 +1093,7 @@ impl Actor {
     if self.presence == Presence::Background || self.phase().is_active() {
       return;
     }
+    tracing::info!(?surface, "voice starts");
     self.voice_surface = surface;
     if self.chat.is_some() {
       self.queue_voice(opener);
@@ -1439,27 +1440,27 @@ impl Actor {
     if self.writer.is_some() {
       return instructions;
     }
-    instructions.push_str("\n\n");
-    instructions.push_str(&prompts::surface_note(self.voice_surface));
     if self.turns.offered.check_agents
       && let Some(context) = self.digests.context()
     {
       instructions.push_str("\n\n");
       instructions.push_str(&context);
     }
-    let Some(memory) = self.memory.prompt_sections_for(self.config.profile.herdr.enabled) else {
-      return instructions;
-    };
-    let (memory_chars, tail_chars) = self.memory.sizes();
-    tracing::info!(
-      memory_chars,
-      tail_chars,
-      section_chars = memory.chars().count(),
-      "session prompt includes the memory and recent transcript"
-    );
-    tracing::debug!(%memory, "memory in the prompt");
+    if let Some(memory) = self.memory.prompt_sections_for(self.config.profile.herdr.enabled) {
+      let (memory_chars, tail_chars) = self.memory.sizes();
+      tracing::info!(
+        memory_chars,
+        tail_chars,
+        section_chars = memory.chars().count(),
+        "session prompt includes the memory and recent transcript"
+      );
+      tracing::debug!(%memory, "memory in the prompt");
+      instructions.push_str("\n\n");
+      instructions.push_str(&memory);
+    }
+    // Last, so the memory and transcript, which may name an earlier device, never have the final word.
     instructions.push_str("\n\n");
-    instructions.push_str(&memory);
+    instructions.push_str(&prompts::surface_note(self.voice_surface));
     instructions
   }
 
@@ -3267,6 +3268,7 @@ impl Actor {
     if self.voice_surface == surface {
       return;
     }
+    tracing::info!(?surface, "voice moved to another device");
     self.voice_surface = surface;
     if self.chat.is_none()
       && let Some(provider) = self.provider.clone()
