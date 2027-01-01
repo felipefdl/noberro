@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use noberro_session::provider::{ProviderEvent, ProviderFactory, Record, SessionSetup, ToolUpdate, VoiceProvider};
 use noberro_session::secrets::Secrets;
 use noberro_session::tools::{SourceFactory, ToolSource};
-use noberro_session::{Config, MemorySecrets, Phase, ResolvedProfile, Session};
+use noberro_session::{Config, MemorySecrets, Phase, ResolvedProfile, Session, Surface};
 
 use super::*;
 use crate::frame::MESSAGE;
@@ -348,7 +348,7 @@ async fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
 
 impl Rig {
   async fn talk(&self) {
-    self.session.talk().await;
+    self.session.talk(Surface::Computer).await;
     let mut phase = self.session.clone();
     while phase.phase() != Phase::Listening {
       tokio::time::timeout(Duration::from_secs(3), phase.phase_changed())
@@ -450,7 +450,7 @@ async fn keep_ready_audio_moves_to_the_device_and_back() {
 async fn with_no_device_a_failed_local_open_fails_the_conversation() {
   let rig = rig(false);
   rig.local.fail.store(true, Ordering::SeqCst);
-  rig.session.talk().await;
+  rig.session.talk(Surface::Computer).await;
   assert_eq!(
     rig.session.phase(),
     Phase::Error("Audio unavailable: no microphone".to_owned())

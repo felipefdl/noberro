@@ -58,10 +58,10 @@ final class TalkStream: NSObject, TalkChannel, URLSessionDataDelegate, Sendable 
   /// Opens the stream with `hello` as its first frame and returns once the computer answered `200`. The hello
   /// goes with the request, so neither side waits on the other before the response headers.
   static func open(
-    url: URL, hello: HelloStart, timeout: Duration, route: PairedRoute
+    url: URL, hello: HelloStart, surface: StreamSurface, timeout: Duration, route: PairedRoute
   ) async throws -> TalkStream {
     let stream = try TalkStream(route: route, hello: hello)
-    stream.send(.hello(hello))
+    stream.send(.hello(hello, surface: surface))
     try await stream.start(url: url, timeout: timeout, route: route)
     return stream
   }

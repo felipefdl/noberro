@@ -35,7 +35,7 @@ pub use draft::Author;
 pub use secrets::{KeyringSecrets, LayeredSecrets, MemorySecrets, Secrets, SecretsError};
 pub use session::{
   AgentNotification, CHAT_LINES, CHAT_TEXT_BYTES, ChatState, Phase, Role, Session, SessionBuilder, SessionEvent,
-  ToolState, TranscriptLine, Usage,
+  Surface, ToolState, TranscriptLine, Usage,
 };
 pub use util::BoxFuture;
 pub use writer::{WriterClipboard, WriterCommand, WriterDraft, WriterPhase, WriterSession, WriterStart, WriterState};

@@ -209,7 +209,8 @@ impl Talk {
   }
 
   pub fn hello(&self, start: &str) {
-    let mut message = json!({ "type": "hello", "protocol": noberro_remote::PROTOCOL, "start": start });
+    let mut message =
+      json!({ "type": "hello", "protocol": noberro_remote::PROTOCOL, "start": start, "surface": "iphone" });
     if start == "button" {
       message["button"] = json!("summary");
     }

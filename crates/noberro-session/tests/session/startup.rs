@@ -18,7 +18,7 @@ async fn words_spoken_while_connecting_wait_for_ready_and_go_before_live_audio()
   });
   let mut events = h.session.events();
   h.providers.mode.store(SILENT, Ordering::SeqCst);
-  h.session.talk().await;
+  h.session.talk(Surface::Computer).await;
   settle().await;
   assert!(h.providers.opened().is_empty(), "the tools are still being listed");
   mic_chunk(&mic, 1).await;
@@ -57,7 +57,7 @@ async fn words_held_for_a_session_that_never_connected_do_not_reach_the_next_one
     h.providers
       .mode
       .store(if stopped { SILENT } else { REFUSE }, Ordering::SeqCst);
-    h.session.talk().await;
+    h.session.talk(Surface::Computer).await;
     settle().await;
     for word in 1..=3 {
       mic_chunk(&mic, word).await;
@@ -94,7 +94,7 @@ async fn a_silent_first_connection_is_replaced_and_the_held_words_follow() {
     ..Options::default()
   });
   h.providers.mode.store(SILENT, Ordering::SeqCst);
-  h.session.talk().await;
+  h.session.talk(Surface::Computer).await;
   settle().await;
   mic_chunk(&mic, 1).await;
   tokio::time::sleep(Duration::from_secs(2)).await;
@@ -141,7 +141,7 @@ async fn a_silent_first_connection_is_replaced_and_the_held_words_follow() {
 async fn text_typed_while_connecting_does_not_lift_the_deadline() {
   let h = harness(Options::default());
   h.providers.mode.store(SILENT, Ordering::SeqCst);
-  h.session.talk().await;
+  h.session.talk(Surface::Computer).await;
   settle().await;
   let provider = h.providers.last();
   let connecting = provider.connect_times()[0];
@@ -164,7 +164,7 @@ async fn text_typed_while_connecting_does_not_lift_the_deadline() {
 async fn a_first_connection_ready_before_the_deadline_stays_open_past_it() {
   let h = harness(Options::default());
   h.providers.mode.store(SILENT, Ordering::SeqCst);
-  h.session.talk().await;
+  h.session.talk(Surface::Computer).await;
   settle().await;
   let provider = h.providers.last();
   tokio::time::sleep(Duration::from_secs(9)).await;
@@ -180,7 +180,10 @@ async fn a_typed_chat_waits_past_the_voice_deadline() {
   let h = harness(Options::default());
   let state = h.session.chat_state();
   h.providers.mode.store(SILENT, Ordering::SeqCst);
-  h.session.chat("Which one is blocked?".to_owned()).await.unwrap();
+  h.session
+    .chat("Which one is blocked?".to_owned(), Surface::Computer)
+    .await
+    .unwrap();
   settle().await;
   let chat = h.providers.chat();
   tokio::time::sleep(Duration::from_secs(15)).await;

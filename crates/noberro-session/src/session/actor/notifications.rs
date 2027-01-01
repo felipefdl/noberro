@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use super::{Actor, Held, Mention, Opener, Role, SessionEvent, enqueue};
+use super::{Actor, Held, Mention, Opener, Role, SessionEvent, Surface, enqueue};
 use crate::config::AgentDelivery;
 use crate::prompts;
 use crate::session::AgentNotification;
@@ -67,7 +67,7 @@ impl Actor {
           self.emit(SessionEvent::AgentNotification(held.notification(self.next_line)));
         }
       }
-      self.start(Opener::Watch);
+      self.start(Opener::Watch, Surface::Computer);
       return;
     }
     let news = self.take_news();
@@ -100,6 +100,7 @@ impl Actor {
       log.app(&note);
     }
     if self.phase().is_active() {
+      self.change_surface(Surface::Computer);
       self.join_in();
       if self.chat.is_none()
         && let Some(provider) = &self.provider
@@ -108,7 +109,7 @@ impl Actor {
         provider.send_context(note);
       }
     } else {
-      self.start(Opener::Person);
+      self.start(Opener::Person, Surface::Computer);
     }
   }
 }

@@ -185,12 +185,12 @@
       let fixture = Fixture(direct: [.refused, reachable])
       let id = try await fixture.pair(.studio, mode: .automatic)
       let attempts = Mutex<[ConnectionRoute]>([])
-      let transport = URLSessionTalkTransport(store: fixture.store, requester: fixture.requests) { _, _, _, route in
+      let transport = URLSessionTalkTransport(store: fixture.store, requester: fixture.requests) { _, _, _, _, route in
         attempts.withLock { $0.append(route.kind) }
         throw TalkError.timedOut
       }
-      await #expect(throws: TalkError.timedOut) { try await transport.connect(start, to: id) }
-      await #expect(throws: TalkError.timedOut) { try await transport.connect(start, to: id) }
+      await #expect(throws: TalkError.timedOut) { try await transport.connect(start, surface: .iPhone, to: id) }
+      await #expect(throws: TalkError.timedOut) { try await transport.connect(start, surface: .iPhone, to: id) }
 
       #expect(attempts.withLock { $0 } == [.tailcat, .direct])
       #expect(fixture.requests.computer.requests.map(\.method) == ["HEAD", "HEAD"])

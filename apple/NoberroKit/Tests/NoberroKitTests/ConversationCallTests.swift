@@ -64,7 +64,7 @@ struct ConversationCallTests {
 
   private func start() -> Conversation {
     let conversation = Conversation(transport: transport, audio: audio, call: call, clock: ManualClock())
-    conversation.start(with: .studio)
+    conversation.start(with: .studio, surface: .iPhone)
     return conversation
   }
 
@@ -112,7 +112,7 @@ struct ConversationCallTests {
     #expect(call.starts == [false])
     #expect(call.connections == 1)
     #expect(call.ends.isEmpty)
-    #expect(second.sent == [.hello(.resume), .mute(true)])
+    #expect(second.sent == [.hello(.resume, surface: .iPhone), .mute(true)])
     second.emit(.ended(ConversationEnd(reason: .replaced)))
     await settle()
     #expect(call.ends == [.replaced])
@@ -132,7 +132,7 @@ struct ConversationCallTests {
     conversation.end()
     conversation.setMuted(true)
     #expect(call.ends == [.hangup])
-    #expect(channel.sent == [.hello(.talk), .mute(true), .mute(false), .end])
+    #expect(channel.sent == [.hello(.talk, surface: .iPhone), .mute(true), .mute(false), .end])
     channel.emit(.ended(ConversationEnd(reason: .hangup)))
     await settle()
     #expect(call.ends == [.hangup])
@@ -168,7 +168,7 @@ struct ConversationCallTests {
   @Test func `startup without a system call needs only the stream`() async {
     let channel = transport.willOpen()
     let conversation = Conversation(transport: transport, audio: audio, clock: ManualClock())
-    conversation.start(with: .studio)
+    conversation.start(with: .studio, surface: .iPhone)
     let startup = waitForStartup(of: conversation)
     await settle()
     #expect(startup.outcome == .waiting)
@@ -234,7 +234,7 @@ struct ConversationCallTests {
     // A late activation cannot turn the failure into a start.
     conversation.callAudioActivated()
     await settle()
-    #expect(channel.sent == [.hello(.talk), .mute(false), .end])
+    #expect(channel.sent == [.hello(.talk, surface: .iPhone), .mute(false), .end])
     #expect(startup.outcome == .waiting)
     if isAnswered { channel.emit(.ended(ConversationEnd(reason: .hangup))) } else { channel.drop() }
     await settle()
@@ -246,7 +246,7 @@ struct ConversationCallTests {
 
     // The next call starts clean: neither the failure nor the activation carries over.
     let next = transport.willOpen()
-    conversation.start(with: .studio)
+    conversation.start(with: .studio, surface: .iPhone)
     let restart = waitForStartup(of: conversation)
     await settle()
     next.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio", assistant: .coding))

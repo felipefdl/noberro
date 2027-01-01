@@ -44,11 +44,11 @@ public final class Chat {
   }
 
   /// Follows this computer until disconnected or switched. A reconnect fetches history, never resends a request.
-  public func connect(to computer: PairedLink) {
+  public func connect(to computer: PairedLink, surface: StreamSurface) {
     guard self.computer != computer || task == nil else { return }
     disconnect()
     self.computer = computer
-    open(computer.id, after: .zero)
+    open(computer.id, surface: surface, after: .zero)
   }
 
   /// Closes this observer only. Nothing is deleted on the computer.
@@ -88,13 +88,13 @@ public final class Chat {
     channel.send(.reset)
   }
 
-  private func open(_ id: PairedLink.ID, after delay: Duration) {
+  private func open(_ id: PairedLink.ID, surface: StreamSurface, after delay: Duration) {
     let deadline = ticker.now() + delay
     task = Task { [weak self, transport, ticker] in
       do {
         if delay > .zero { try await ticker.sleepUntil(deadline) }
         try Task.checkCancellation()
-        let opened = try await transport.connect(.chat, to: id)
+        let opened = try await transport.connect(.chat, surface: surface, to: id)
         defer { opened.close() }
         try Task.checkCancellation()
         let watchdog = StreamWatchdog(ticker)
@@ -113,7 +113,7 @@ public final class Chat {
         throw TalkError.unreachable("Lost the connection to the computer.")
       } catch {
         guard !Task.isCancelled else { return }
-        self?.failed(error, on: id)
+        self?.failed(error, on: id, surface: surface)
       }
     }
   }
@@ -181,7 +181,7 @@ public final class Chat {
     pending = nil
   }
 
-  private func failed(_ failure: any Error, on id: PairedLink.ID) {
+  private func failed(_ failure: any Error, on id: PairedLink.ID, surface: StreamSurface) {
     closeStream()
     error = failure.localizedDescription
     switch failure {
@@ -189,7 +189,7 @@ public final class Chat {
       lines = []
       assistant = nil
       error = nil
-      open(id, after: .zero)
+      open(id, surface: surface, after: .zero)
       return
     case ChatError.inactive(let route):
       lines = []
@@ -210,7 +210,7 @@ public final class Chat {
     default:
       break
     }
-    open(id, after: retryDelay)
+    open(id, surface: surface, after: retryDelay)
     retryDelay = min(retryDelay * 2, .seconds(30))
   }
 }

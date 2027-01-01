@@ -187,7 +187,7 @@ final class WatchModel {
   func start(_ mode: ConversationStart = .talk) {
     guard let selected, !isLive else { return }
     endNotice = nil
-    conversation.start(mode, with: selected)
+    conversation.start(mode, with: selected, surface: .watch)
   }
 
   /// Starts a conversation for an intent: with the computer named, which becomes the selected one, or the one last

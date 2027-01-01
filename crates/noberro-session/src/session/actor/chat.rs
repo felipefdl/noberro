@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use super::super::ChatReply;
-use super::{Actor, Internal, Opener, Phase, ProviderEvent, RestState, Task, Turns, VoiceProvider};
+use super::{Actor, Internal, Opener, Phase, ProviderEvent, RestState, Surface, Task, Turns, VoiceProvider};
 
 /// Includes listing tools, connecting, and the model's tool calls. A stalled turn must eventually release voice.
 const TURN_TIMEOUT: Duration = Duration::from_secs(180);
@@ -24,6 +24,7 @@ pub(super) struct ChatTurn {
   /// Taken exactly once, on Ready.
   request: Option<String>,
   pub(super) reply: Option<ChatReply>,
+  pub(super) surface: Option<Surface>,
   /// Prior dialogue, before the current request is recorded. Never part of the instructions.
   pub(super) previous: crate::provider::Record,
   voice: Voice,
@@ -39,7 +40,12 @@ impl ChatTurn {
 }
 
 impl Actor {
-  pub(super) fn begin_chat(&mut self, text: String, reply: Option<ChatReply>) -> Result<(), String> {
+  pub(super) fn begin_chat(
+    &mut self,
+    text: String,
+    surface: Option<Surface>,
+    reply: Option<ChatReply>,
+  ) -> Result<(), String> {
     // An authenticated external turn has a reply channel and does not need the foreground.
     if self.presence == super::Presence::Background && reply.is_none() {
       return Err("This assistant is no longer active.".to_owned());
@@ -70,6 +76,7 @@ impl Actor {
     let internal = self.internal.clone();
     self.begin_record();
     self.chat = Some(ChatTurn {
+      surface,
       request: Some(text.clone()),
       reply,
       previous: self.memory.running_history().unwrap_or_default(),

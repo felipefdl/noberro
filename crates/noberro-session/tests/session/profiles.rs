@@ -5,7 +5,7 @@ use noberro_session::{Confirmation, Preset, ProfileConfig};
 fn assert_home(prompt: &str) {
   assert!(prompt.contains(preset_role(Preset::Home)), "{prompt}");
   assert!(prompt.contains("opening a garage") && prompt.contains("clear yes"));
-  assert!(prompt.ends_with("Keep replies short.\n</preferences>"));
+  assert!(prompt.contains("Keep replies short.\n</preferences>"));
   for absent in ["agent", "herdr", "watch", "catch-up", "set_timer", "follow_agent"] {
     assert!(!prompt.to_lowercase().contains(absent), "{absent}: {prompt}");
   }
@@ -29,7 +29,7 @@ async fn home_has_only_its_connector_and_controls_and_reloads_its_role() {
       config: config.clone(),
       ..Options::default()
     });
-    assert!(!h.session.run_button("missing").await);
+    assert!(!h.session.run_button("missing", Surface::Computer).await);
     h.session.set_watch(true).await;
     assert_eq!(h.session.phase(), Phase::Idle);
     assert!(h.providers.opened().is_empty());
@@ -40,7 +40,10 @@ async fn home_has_only_its_connector_and_controls_and_reloads_its_role() {
       assert_home(&voice.setup.delegation.as_ref().unwrap().voice_instructions);
     }
     h.session.stop().await;
-    h.session.chat("Are the lights on?".to_owned()).await.unwrap();
+    h.session
+      .chat("Are the lights on?".to_owned(), Surface::Computer)
+      .await
+      .unwrap();
     settle().await;
     let chat = h.providers.chat();
     assert_eq!(tool_names(&chat.setup.tools), ["home__lights"]);
@@ -78,9 +81,9 @@ async fn a_background_profile_does_not_monitor_or_capture_and_resumes_on_return(
     ..Options::default()
   });
   settle().await;
-  h.session.talk().await;
+  h.session.talk(Surface::Computer).await;
   h.session.toggle().await;
-  assert!(!h.session.run_button("catch-up").await);
+  assert!(!h.session.run_button("catch-up", Surface::Computer).await);
   h.session.set_watch(true).await;
   settle().await;
   assert_eq!(h.agents.lock().unwrap().watch_calls, 0);
@@ -108,7 +111,12 @@ async fn an_external_ask_can_reach_a_background_profile_without_starting_voice_o
     audio: Some((device.clone(), mic.clone())),
     ..Options::default()
   });
-  assert!(h.session.chat("Stale foreground request".into()).await.is_err());
+  assert!(
+    h.session
+      .chat("Stale foreground request".into(), Surface::Computer)
+      .await
+      .is_err()
+  );
   let session = h.session.clone();
   let reply = tokio::spawn(async move { session.ask("What finished?".into()).await });
   settle().await;
@@ -126,7 +134,10 @@ async fn an_external_ask_can_reach_a_background_profile_without_starting_voice_o
 #[tokio::test(start_paused = true)]
 async fn an_accepted_chat_turn_finishes_after_a_profile_switch() {
   let mut h = harness(Options::default());
-  h.session.chat("Current status?".to_owned()).await.unwrap();
+  h.session
+    .chat("Current status?".to_owned(), Surface::Computer)
+    .await
+    .unwrap();
   settle().await;
   let chat = h.providers.chat();
   h.session.set_foreground(false).await;

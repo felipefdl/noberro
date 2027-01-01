@@ -29,7 +29,7 @@ struct SlowLinkTests {
     let audio = RealtimeAudio(answerSamples: Self.answerSamples)
     let transport = RecordingTransport(store: store)
     let conversation = Conversation(transport: transport, audio: audio)
-    conversation.start(with: pairing.link)
+    conversation.start(with: pairing.link, surface: .iPhone)
     defer { conversation.end() }
     try await eventually("listening", timeout: .seconds(15)) { conversation.state == .active(.listening) }
     // The microphone has been flowing since the audio started; after a second of it the script answers.

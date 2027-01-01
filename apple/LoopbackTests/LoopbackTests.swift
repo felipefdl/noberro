@@ -27,7 +27,7 @@ struct LoopbackTests {
 
     let audio = SilentAudio()
     let conversation = Conversation(transport: URLSessionTalkTransport(keychain: keychain), audio: audio)
-    conversation.start(.talk, with: link)
+    conversation.start(.talk, with: link, surface: .iPhone)
     try await eventually { conversation.state == .active(.listening) || !conversation.state.isLive }
     #expect(conversation.state == .active(.listening))
     #expect(conversation.computerName == "Studio")

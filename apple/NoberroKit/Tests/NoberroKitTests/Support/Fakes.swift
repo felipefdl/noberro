@@ -73,12 +73,13 @@ final class FakeTransport: TalkTransport {
   /// The computer of every connect, in order.
   var computers: [PairedLink.ID] { targets.withLock { $0 } }
 
-  func connect(_ start: HelloStart, to computer: PairedLink.ID) async throws -> any TalkChannel {
+  func connect(_ start: HelloStart, surface: StreamSurface, to computer: PairedLink.ID) async throws -> any TalkChannel
+  {
     targets.withLock { $0.append(computer) }
     let next = queue.withLock { $0.isEmpty ? nil : $0.removeFirst() }
     guard let next else { throw TalkError.unreachable("nothing queued") }
     let channel = try next.get()
-    channel.send(.hello(start))
+    channel.send(.hello(start, surface: surface))
     return channel
   }
 }

@@ -14,7 +14,7 @@ use http::{Response, StatusCode, header};
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::{Frame as BodyFrame, Incoming};
 use noberro_session::prompts::display_name;
-use noberro_session::{Phase, SessionEvent, ToolState};
+use noberro_session::{Phase, SessionEvent, Surface, ToolState};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, MissedTickBehavior};
@@ -140,16 +140,16 @@ async fn handshake(shared: Arc<Shared>, device: Device, body: Incoming) -> impl 
     decoder: Decoder::default(),
   };
   let start = hello(&mut reader).await;
-  if start == Ok(Start::Chat) {
+  if let Ok((Start::Chat, surface)) = start {
     let (out, frames) = mpsc::channel(8);
-    tokio::spawn(chat::serve(shared, device, reader, out));
+    tokio::spawn(chat::serve(shared, device, surface, reader, out));
     return Either::Left(stream::unfold(frames, |mut frames| async move {
       Some((frames.recv().await?, frames))
     }));
   }
   let (out, frames) = mpsc::unbounded_channel();
   match start {
-    Ok(start) => match shared.active.binding() {
+    Ok((start, surface)) => match shared.active.binding() {
       Err(EndReason::NoAssistant | EndReason::Unavailable) if matches!(start, Start::Button { .. }) => {
         ended(&out, EndReason::ButtonUnavailable, None);
       }
@@ -163,7 +163,7 @@ async fn handshake(shared: Arc<Shared>, device: Device, body: Incoming) -> impl 
           out,
         };
         tracing::info!(device = %stream.device.id, "a paired device opened a voice stream");
-        tokio::spawn(stream.talk(start, reader));
+        tokio::spawn(stream.talk(start, surface, reader));
       }
     },
     Err(Some(message)) => ended(&out, EndReason::Error, Some(&message)),
@@ -174,10 +174,20 @@ async fn handshake(shared: Arc<Shared>, device: Device, body: Incoming) -> impl 
   }))
 }
 
-async fn hello(reader: &mut Reader) -> Result<Start, Option<String>> {
+async fn hello(reader: &mut Reader) -> Result<(Start, Surface), Option<String>> {
   match tokio::time::timeout(HELLO_WAIT, reader.next()).await {
-    Ok(Ok(Frame::Message(DeviceMessage::Hello { protocol, start }))) if protocol == PROTOCOL => Ok(start),
-    Ok(Ok(Frame::Message(DeviceMessage::Hello { protocol, .. }))) => Err(Some(version_mismatch(protocol))),
+    Ok(Ok(Frame::Message(DeviceMessage::Hello {
+      protocol,
+      start,
+      surface,
+    })))
+      if protocol == PROTOCOL =>
+    {
+      Ok((start, surface))
+    }
+    Ok(Ok(Frame::Message(DeviceMessage::Hello { protocol, .. } | DeviceMessage::IncompatibleHello { protocol }))) => {
+      Err(Some(version_mismatch(protocol)))
+    }
     Ok(Ok(_)) => Err(Some("The first frame must be hello.".to_owned())),
     Ok(Err(ReadError::Frame(error))) => Err(Some(error.to_string())),
     Ok(Err(ReadError::Dropped)) => Err(None),
@@ -220,7 +230,7 @@ impl Stream {
     send(&self.out, message);
   }
 
-  async fn talk(self, start: Start, mut reader: Reader) {
+  async fn talk(self, start: Start, surface: Surface, mut reader: Reader) {
     let starting = self.route.starting.lock().await;
     let mut metadata = self.route.info.subscribe();
     if let Start::Button { button } = &start
@@ -258,16 +268,16 @@ impl Stream {
       self.send(&ServerMessage::Phase { phase });
     }
     match start {
-      Start::Talk => conversation.talk().await,
+      Start::Talk | Start::Resume => conversation.talk(surface).await,
       Start::Button { button } => {
-        if !conversation.run_button(&button).await {
+        if !conversation.run_button(&button, surface).await {
           drop(starting);
           return self
             .leave(&remote, Exit::Ended(EndReason::ButtonUnavailable, None))
             .await;
         }
       }
-      Start::Resume | Start::Chat => {}
+      Start::Chat => {}
     }
     drop(starting);
     let exit = if let Some((reason, message)) = end_of(&conversation.phase()) {

@@ -126,7 +126,10 @@ async fn a_typed_turn_starts_from_the_latest_digest() {
     ..Options::default()
   });
   review_reports(&mut h, vec![REPORT.to_owned()]).await;
-  h.session.chat("How is web?".to_owned()).await.unwrap();
+  h.session
+    .chat("How is web?".to_owned(), Surface::Computer)
+    .await
+    .unwrap();
   settle().await;
   let known = given(&h.providers.chat());
   assert!(known.contains("Login work on web."), "{known}");

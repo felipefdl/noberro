@@ -13,7 +13,8 @@ use crate::provider::ProviderFactory;
 use crate::secrets::keys;
 use crate::tools::CallResult;
 use crate::{
-  Author, Config, Phase, Preset, ProfileConfig, Secrets, Session, SessionEvent, WriterConfig, WriterId, WriterMode,
+  Author, Config, Phase, Preset, ProfileConfig, Secrets, Session, SessionEvent, Surface, WriterConfig, WriterId,
+  WriterMode,
 };
 
 /// Plain text copied before a writer opened. Clones share the same bounded snapshot.
@@ -676,7 +677,7 @@ impl Run {
     let mut events = session.events();
     let muted = self.state.borrow().muted;
     session.set_muted(muted).await;
-    session.talk().await;
+    session.talk(Surface::Computer).await;
     loop {
       tokio::select! {
         biased;

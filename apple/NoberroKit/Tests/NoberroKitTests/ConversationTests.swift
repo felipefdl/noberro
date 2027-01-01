@@ -19,7 +19,7 @@ struct ConversationTests {
   func activeConversation(_ mode: ConversationStart = .talk) async -> (Conversation, FakeChannel) {
     let channel = transport.willOpen()
     let conversation = makeConversation()
-    conversation.start(mode, with: .studio)
+    conversation.start(mode, with: .studio, surface: .carPlay)
     await settle()
     channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio", assistant: .coding))
     channel.emit(.phase(.listening))
@@ -38,9 +38,9 @@ struct ConversationTests {
   @Test func `talk opens with hello and becomes active on ready`() async {
     let channel = transport.willOpen()
     let conversation = makeConversation()
-    conversation.start(with: .studio)
+    conversation.start(with: .studio, surface: .iPhone)
     await settle()
-    #expect(channel.sent == [.hello(.talk)])
+    #expect(channel.sent == [.hello(.talk, surface: .iPhone)])
     #expect(conversation.state == .connecting)
     #expect(conversation.startedAt == nil)
 
@@ -58,12 +58,12 @@ struct ConversationTests {
 
   @Test func `a button starts voice with its id`() async {
     let (_, channel) = await activeConversation(.button("summary"))
-    #expect(channel.sent.first == .hello(.button("summary")))
+    #expect(channel.sent.first == .hello(.button("summary"), surface: .carPlay))
   }
 
   @Test func `start is ignored while a conversation is open`() async {
     let (conversation, _) = await activeConversation()
-    conversation.start(with: .studio)
+    conversation.start(with: .studio, surface: .iPhone)
     await settle()
     #expect(transport.connects == 1)
   }
@@ -94,7 +94,7 @@ struct ConversationTests {
   @Test func `sends the microphone only while ready and unmuted`() async {
     let channel = transport.willOpen()
     let conversation = makeConversation()
-    conversation.start(with: .studio)
+    conversation.start(with: .studio, surface: .iPhone)
     await settle()
     audio.speak()
     await settle()
@@ -347,13 +347,13 @@ struct ConversationTests {
   @Test func `a conversation starts unmuted although the computer reports muted after ready`() async {
     let channel = transport.willOpen()
     let conversation = makeConversation()
-    conversation.start(with: .studio)
+    conversation.start(with: .studio, surface: .iPhone)
     await settle()
     channel.emit(.muted(true))
     channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio", assistant: .coding))
     channel.emit(.muted(true))
     await settle()
-    #expect(channel.sent == [.hello(.talk), .mute(false)])
+    #expect(channel.sent == [.hello(.talk, surface: .iPhone), .mute(false)])
     #expect(!conversation.isMuted)
     channel.emit(.muted(false))
     await settle()
@@ -395,7 +395,7 @@ struct ConversationTests {
     second.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio", assistant: .coding))
     second.emit(.muted(false))
     await settle()
-    #expect(second.sent == [.hello(.resume), .mute(true)])
+    #expect(second.sent == [.hello(.resume, surface: .carPlay), .mute(true)])
     #expect(conversation.isMuted)
   }
 
@@ -429,7 +429,7 @@ struct ConversationTests {
   @Test func `a hello the computer refuses shows its message`() async {
     let channel = transport.willOpen()
     let conversation = makeConversation()
-    conversation.start(with: .studio)
+    conversation.start(with: .studio, surface: .iPhone)
     await settle()
     let refusal = ConversationEnd(
       reason: .error, message: "The Noberro app on this device is out of date. Update it to talk through this computer."
@@ -473,7 +473,7 @@ struct ConversationTests {
   @Test func `hanging up while connecting stops at once`() async {
     let conversation = makeConversation()
     transport.willFail(TalkError.unreachable("down"))
-    conversation.start(with: .studio)
+    conversation.start(with: .studio, surface: .iPhone)
     conversation.end()
     await settle()
     #expect(conversation.state == .ended(ConversationEnd(reason: .hangup)))
@@ -482,7 +482,7 @@ struct ConversationTests {
   @Test func `a denied microphone is a state, without connecting`() async {
     audio.permission = false
     let conversation = makeConversation()
-    conversation.start(with: .studio)
+    conversation.start(with: .studio, surface: .iPhone)
     await settle()
     #expect(conversation.state == .ended(ConversationEnd(reason: .microphoneDenied)))
     #expect(transport.connects == 0)
@@ -491,7 +491,7 @@ struct ConversationTests {
   @Test func `audio that cannot start ends the conversation`() async {
     audio.startError = AudioFailure()
     let conversation = makeConversation()
-    conversation.start(with: .studio)
+    conversation.start(with: .studio, surface: .iPhone)
     await settle()
     #expect(
       conversation.state == .ended(ConversationEnd(reason: .audioFailed, message: AudioFailure().localizedDescription)))
@@ -506,7 +506,7 @@ struct ConversationTests {
   func `a stream that cannot open ends the conversation`(error: TalkError, end: ConversationEnd) async {
     transport.willFail(error)
     let conversation = makeConversation()
-    conversation.start(with: .studio)
+    conversation.start(with: .studio, surface: .iPhone)
     await settle()
     #expect(conversation.state == .ended(end))
     #expect(audio.stops == 1)
@@ -515,7 +515,7 @@ struct ConversationTests {
   @Test func `an unpaired device says so`() async {
     transport.willFail(PairingError.notPaired)
     let conversation = makeConversation()
-    conversation.start(with: .studio)
+    conversation.start(with: .studio, surface: .iPhone)
     await settle()
     #expect(conversation.state == .ended(ConversationEnd(reason: .notPaired)))
   }
@@ -527,7 +527,7 @@ struct ConversationTests {
     await settle()
     #expect(conversation.state == .reconnecting)
     #expect(audio.resets == 1)
-    #expect(second.sent == [.hello(.resume)])
+    #expect(second.sent == [.hello(.resume, surface: .carPlay)])
 
     second.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio", assistant: .coding))
     await settle()
@@ -540,7 +540,7 @@ struct ConversationTests {
   {
     let first = transport.willOpen(route: .direct)
     let conversation = makeConversation()
-    conversation.start(with: .office)
+    conversation.start(with: .office, surface: .watch)
     #expect(conversation.computerID == PairedLink.office.id)
     #expect(conversation.computerName == "Office")
     await settle()
@@ -556,11 +556,11 @@ struct ConversationTests {
     resumed.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Office", assistant: .coding))
     await settle()
     #expect(conversation.activeRoute == .tailcat)
-    #expect(resumed.sent == [.hello(.resume), .mute(false)])
+    #expect(resumed.sent == [.hello(.resume, surface: .watch), .mute(false)])
     #expect(transport.computers == [PairedLink.office.id, PairedLink.office.id])
 
     // Another start is ignored while this one is live, whichever computer it names.
-    conversation.start(with: .studio)
+    conversation.start(with: .studio, surface: .iPhone)
     await settle()
     #expect(conversation.computerID == PairedLink.office.id)
     #expect(transport.connects == 2)
@@ -570,7 +570,7 @@ struct ConversationTests {
     await settle()
     #expect(conversation.activeRoute == nil)
     transport.willOpen()
-    conversation.start(with: .studio)
+    conversation.start(with: .studio, surface: .iPhone)
     await settle()
     #expect(conversation.computerID == PairedLink.studio.id)
     #expect(conversation.computerName == "Studio")
@@ -618,18 +618,18 @@ struct ConversationTests {
   @Test func `muting before ready is sent once ready`() async {
     let channel = transport.willOpen()
     let conversation = makeConversation()
-    conversation.start(with: .studio)
+    conversation.start(with: .studio, surface: .iPhone)
     conversation.setMuted(true)
     await settle()
     channel.emit(.ready(protocolVersion: remoteProtocolVersion, server: "Studio", assistant: .coding))
     await settle()
-    #expect(channel.sent == [.hello(.talk), .mute(true)])
+    #expect(channel.sent == [.hello(.talk, surface: .iPhone), .mute(true)])
   }
 
   @Test func `a protocol mismatch ends with an error`() async {
     let channel = transport.willOpen()
     let conversation = makeConversation()
-    conversation.start(with: .studio)
+    conversation.start(with: .studio, surface: .iPhone)
     await settle()
     channel.emit(.ready(protocolVersion: remoteProtocolVersion + 1, server: "Studio", assistant: .coding))
     await settle()

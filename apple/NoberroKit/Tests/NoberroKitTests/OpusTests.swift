@@ -80,7 +80,7 @@ struct BodyWriterTests {
     let writer = BodyWriter(output: try #require(output), encoder: try OpusEncoder())
     defer { writer.finish() }
 
-    writer.write(Frame.message(DeviceMessage.hello(.talk).payload).encoded)
+    writer.write(Frame.message(DeviceMessage.hello(.talk, surface: .watch).payload).encoded)
     for frame in OpusTests.tone(frames: 200) { writer.writeAudio(frame) }
     writer.write(Frame.message(DeviceMessage.end.payload).encoded)
     try await Task.sleep(for: .milliseconds(200))
@@ -94,7 +94,7 @@ struct BodyWriterTests {
 
     let frames = try await Self.read(reader) { frames in frames.last == .message(DeviceMessage.end.payload) }
     let messages = frames.compactMap { if case .message(let payload) = $0 { payload } else { nil } }
-    #expect(messages == [DeviceMessage.hello(.talk).payload, DeviceMessage.end.payload])
+    #expect(messages == [DeviceMessage.hello(.talk, surface: .watch).payload, DeviceMessage.end.payload])
     let audio = frames.filter { if case .audio = $0 { true } else { false } }
     let drained = writer.statistics
     #expect(audio.count == drained.sent)

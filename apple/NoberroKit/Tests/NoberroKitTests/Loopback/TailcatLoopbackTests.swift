@@ -43,7 +43,7 @@ struct TailcatLoopbackTests {
     #expect(try await speed.speed(of: link.id).speed == 1.25)
     try await phone.setConnectionMode(.automatic, for: link.id)
     let chat = Chat(transport: URLSessionTalkTransport(store: store))
-    chat.connect(to: try #require(try store.sortedLinks().first))
+    chat.connect(to: try #require(try store.sortedLinks().first), surface: .iPhone)
     defer { chat.disconnect() }
     try await eventually("Direct after returning to the LAN") { chat.isReady && chat.activeRoute == .direct }
     #expect(try store.sortedLinks().first?.deviceID == link.deviceID)
@@ -82,7 +82,7 @@ struct TailcatLoopbackTests {
 
       step = "opening chat without a direct route"
       let chat = Chat(transport: URLSessionTalkTransport(store: store))
-      chat.connect(to: enrolled.link)
+      chat.connect(to: enrolled.link, surface: .iPhone)
       defer { chat.disconnect() }
       try await eventually("chat after enrollment", timeout: .seconds(30)) { chat.isReady }
       #expect(chat.activeRoute == .tailcat)
@@ -119,7 +119,7 @@ struct TailcatLoopbackTests {
       #expect(current.adjustable && current.speed == 1)
     }
     let chat = Chat(transport: URLSessionTalkTransport(store: store))
-    chat.connect(to: link)
+    chat.connect(to: link, surface: .iPhone)
     defer { chat.disconnect() }
     try await eventually("chat over Tailcat", timeout: .seconds(30)) { chat.isReady }
     try await chat.send("Check my agents")
@@ -130,7 +130,7 @@ struct TailcatLoopbackTests {
     let transport = RecordingTransport(store: store)
     let audio = ScriptedAudio()
     let voice = Conversation(transport: transport, audio: audio)
-    voice.start(with: link)
+    voice.start(with: link, surface: .iPhone)
     defer { voice.end() }
     try await eventually("voice alongside chat") { voice.state == .active(.listening) }
     let current = try await speed.speed(of: link.id)

@@ -91,7 +91,7 @@ public final class Conversation {
 
   /// Opens a conversation with `computer`. Every stream of the conversation, resumes included, goes to that
   /// computer. Ignored while one is open or opening. It does not change the selection: the caller selects.
-  public func start(_ mode: ConversationStart = .talk, with computer: PairedLink) {
+  public func start(_ mode: ConversationStart = .talk, with computer: PairedLink, surface: StreamSurface) {
     guard !state.isLive else { return }
     state = .connecting
     computerID = computer.id
@@ -111,7 +111,7 @@ public final class Conversation {
     phase = .connecting
     ending = nil
     isAudioActive = call == nil
-    task = Task { await run(mode, with: computer.id) }
+    task = Task { await run(mode, with: computer.id, surface: surface) }
   }
 
   /// Moves the voice to one of `outputs`. Ignored when no conversation is open.
@@ -188,7 +188,7 @@ public final class Conversation {
 
   // MARK: Run
 
-  private func run(_ mode: ConversationStart, with computer: PairedLink.ID) async {
+  private func run(_ mode: ConversationStart, with computer: PairedLink.ID, surface: StreamSurface) async {
     guard await audio.requestPermission() else {
       await finish(ConversationEnd(reason: .microphoneDenied), stoppingAudio: false)
       return
@@ -212,7 +212,7 @@ public final class Conversation {
       for await frame in microphone { forward(frame) }
     }
     let metering = Task { await meter() }
-    let end = await converse(start: mode.hello, with: computer)
+    let end = await converse(start: mode.hello, with: computer, surface: surface)
     forwarding.cancel()
     metering.cancel()
     await finish(end, stoppingAudio: true)
@@ -225,14 +225,16 @@ public final class Conversation {
 
   /// Opens streams to `computer` until the conversation ends: the first with `start`, then `resume` after a drop,
   /// for up to the resume window.
-  private func converse(start initial: HelloStart, with computer: PairedLink.ID) async -> ConversationEnd {
+  private func converse(start initial: HelloStart, with computer: PairedLink.ID, surface: StreamSurface) async
+    -> ConversationEnd
+  {
     var start = initial
     var deadline: Duration?
     while true {
       if let ending { return ending }
       let opened: any TalkChannel
       do {
-        opened = try await transport.connect(start, to: computer)
+        opened = try await transport.connect(start, surface: surface, to: computer)
       } catch {
         if let ending { return ending }
         let failure = Self.end(for: error)

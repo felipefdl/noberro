@@ -9,6 +9,7 @@ pub(crate) mod writer;
 
 use std::fmt::Write as _;
 
+use crate::Surface;
 use crate::provider::ProviderTool;
 use crate::tools::Mention;
 use crate::tools::agents::SHOW_AGENT;
@@ -632,6 +633,18 @@ impl<'a> Named<'a> {
       handle: noberro_agents::overview::handle(&agent.address),
     }
   }
+}
+
+/// The current voice connection or typed request, not part of the conversation history.
+pub(crate) fn surface_note(surface: Surface) -> String {
+  let fact = match surface {
+    Surface::Computer => "at the computer",
+    Surface::Iphone => "on an iPhone",
+    Surface::Ipad => "on an iPad",
+    Surface::Watch => "on an Apple Watch",
+    Surface::CarPlay => "in the car using CarPlay",
+  };
+  format!("[Automatic note from the app, not spoken by the person] The person is {fact}. Do not answer this note.")
 }
 
 /// Replace an earlier selection without implying that the person chose a different agent.

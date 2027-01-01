@@ -148,9 +148,10 @@ final class RecordingTransport: TalkTransport {
     record.withLock { $0.channel }?.close()
   }
 
-  func connect(_ start: HelloStart, to computer: PairedLink.ID) async throws -> any TalkChannel {
-    record.withLock { $0.sent.append(.hello(start)) }
-    let channel = RecordingChannel(try await inner.connect(start, to: computer), transport: self)
+  func connect(_ start: HelloStart, surface: StreamSurface, to computer: PairedLink.ID) async throws -> any TalkChannel
+  {
+    record.withLock { $0.sent.append(.hello(start, surface: surface)) }
+    let channel = RecordingChannel(try await inner.connect(start, surface: surface, to: computer), transport: self)
     record.withLock {
       $0.opened.append(computer)
       $0.channel = channel

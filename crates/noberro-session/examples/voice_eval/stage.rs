@@ -20,7 +20,7 @@ use noberro_session::screen::{CaptureError, Capturer, Shot};
 use noberro_session::tools::agents::AgentsSource;
 use noberro_session::tools::screen::{LOOK_AT_SCREEN, SHOW_SCREEN_TO_AGENT, ScreenSource};
 use noberro_session::tools::{CallResult, Listing, SourceFactory, ToolSource, WatchReply};
-use noberro_session::{BoxFuture, Phase, ResolvedProfile, Secrets, Session, SessionEvent, ToolState};
+use noberro_session::{BoxFuture, Phase, ResolvedProfile, Secrets, Session, SessionEvent, Surface, ToolState};
 use serde_json::Value;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -690,7 +690,7 @@ impl Stage {
   /// Starts the conversation. The person says `opening`, if any, as soon as the audio is open, connected or not. A
   /// connection failure is not a behavioral result: it stops the run before any step.
   pub async fn open(&mut self, opening: Option<&'static str>, clips: &Clips) -> Result<(), String> {
-    self.session.talk().await;
+    self.session.talk(Surface::Computer).await;
     if let Some(name) = opening {
       self
         .until(OPEN_LIMIT, "the audio did not open", |stage| stage.microphone.opened())

@@ -15,7 +15,7 @@ use std::time::Duration;
 use noberro_remote::Conversation;
 use noberro_session::audio::{AudioConfig, AudioDevice, AudioOpener, Pcm, SAMPLE_RATE};
 use noberro_session::{
-  BoxFuture, CHAT_LINES, CHAT_TEXT_BYTES, ChatState, Phase, Role, SessionEvent, ToolState, TranscriptLine,
+  BoxFuture, CHAT_LINES, CHAT_TEXT_BYTES, ChatState, Phase, Role, SessionEvent, Surface, ToolState, TranscriptLine,
 };
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
@@ -80,6 +80,8 @@ pub struct Scripted {
   events: broadcast::Sender<SessionEvent>,
   phase: watch::Receiver<Phase>,
   chat: watch::Receiver<ChatState>,
+  /// Surface of the most recent accepted request.
+  pub surface: watch::Sender<Option<Surface>>,
 }
 
 impl Scripted {
@@ -114,6 +116,7 @@ impl Scripted {
       events,
       phase,
       chat,
+      surface: watch::Sender::new(None),
     })
   }
 
@@ -135,7 +138,7 @@ impl Conversation for Scripted {
     self.chat.clone()
   }
 
-  fn chat(&self, text: String) -> BoxFuture<'_, Result<(), String>> {
+  fn chat(&self, text: String, surface: Surface) -> BoxFuture<'_, Result<(), String>> {
     Box::pin(async move {
       if text.trim().is_empty() {
         return Err("Enter a message.".to_owned());
@@ -143,6 +146,7 @@ impl Conversation for Scripted {
       if text.len() > CHAT_TEXT_BYTES {
         return Err(format!("Messages can contain up to {CHAT_TEXT_BYTES} bytes."));
       }
+      self.surface.send_replace(Some(surface));
       self.request(Command::Text(text)).await;
       Ok(())
     })
@@ -152,15 +156,17 @@ impl Conversation for Scripted {
     Box::pin(self.request(Command::Reset))
   }
 
-  fn talk(&self) -> BoxFuture<'_, ()> {
+  fn talk(&self, surface: Surface) -> BoxFuture<'_, ()> {
+    self.surface.send_replace(Some(surface));
     Box::pin(self.request(Command::Talk))
   }
 
-  fn run_button<'a>(&'a self, id: &'a str) -> BoxFuture<'a, bool> {
+  fn run_button<'a>(&'a self, id: &'a str, surface: Surface) -> BoxFuture<'a, bool> {
     Box::pin(async move {
       if id != "summary" {
         return false;
       }
+      self.surface.send_replace(Some(surface));
       self.request(Command::Button).await;
       true
     })

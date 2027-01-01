@@ -1,7 +1,7 @@
 //! The seam the listener drives the session through. [`Session`] implements it; tests and the `loopback` example
 //! implement it with a scripted conversation, so they run the listener without a voice provider.
 
-use noberro_session::{BoxFuture, ChatState, Phase, Session, SessionEvent};
+use noberro_session::{BoxFuture, ChatState, Phase, Session, SessionEvent, Surface};
 use tokio::sync::{broadcast, watch};
 
 /// What the listener needs of a session.
@@ -11,13 +11,13 @@ pub trait Conversation: Send + Sync {
   /// The shared transcript and status, including the snapshot at subscription.
   fn chat_state(&self) -> watch::Receiver<ChatState>;
   /// Submits a typed turn, returning when the session accepts or refuses it.
-  fn chat(&self, text: String) -> BoxFuture<'_, Result<(), String>>;
+  fn chat(&self, text: String, surface: Surface) -> BoxFuture<'_, Result<(), String>>;
   /// Starts a new conversation for everyone.
   fn reset_context(&self) -> BoxFuture<'_, ()>;
   /// Opens voice, or joins an open voice connection ([`Session::talk`]).
-  fn talk(&self) -> BoxFuture<'_, ()>;
+  fn talk(&self, surface: Surface) -> BoxFuture<'_, ()>;
   /// Runs a button by id, returning false if the route cannot accept it ([`Session::run_button`]).
-  fn run_button<'a>(&'a self, id: &'a str) -> BoxFuture<'a, bool>;
+  fn run_button<'a>(&'a self, id: &'a str, surface: Surface) -> BoxFuture<'a, bool>;
   /// Ends voice without clearing the conversation ([`Session::stop`]).
   fn stop(&self) -> BoxFuture<'_, ()>;
   /// Mutes or unmutes the microphone ([`Session::set_muted`]); the device hears of it through its audio device.
@@ -33,20 +33,20 @@ impl Conversation for Session {
     Self::chat_state(self)
   }
 
-  fn chat(&self, text: String) -> BoxFuture<'_, Result<(), String>> {
-    Box::pin(Self::chat(self, text))
+  fn chat(&self, text: String, surface: Surface) -> BoxFuture<'_, Result<(), String>> {
+    Box::pin(Self::chat(self, text, surface))
   }
 
   fn reset_context(&self) -> BoxFuture<'_, ()> {
     Box::pin(Self::reset_context(self))
   }
 
-  fn talk(&self) -> BoxFuture<'_, ()> {
-    Box::pin(Self::talk(self))
+  fn talk(&self, surface: Surface) -> BoxFuture<'_, ()> {
+    Box::pin(Self::talk(self, surface))
   }
 
-  fn run_button<'a>(&'a self, id: &'a str) -> BoxFuture<'a, bool> {
-    Box::pin(Self::run_button(self, id))
+  fn run_button<'a>(&'a self, id: &'a str, surface: Surface) -> BoxFuture<'a, bool> {
+    Box::pin(Self::run_button(self, id, surface))
   }
 
   fn stop(&self) -> BoxFuture<'_, ()> {

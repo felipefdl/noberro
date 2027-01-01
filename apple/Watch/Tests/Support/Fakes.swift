@@ -162,7 +162,8 @@ nonisolated final class FailingTransport: TalkTransport {
 
   var computers: [PairedLink.ID] { targets.withLock { $0 } }
 
-  func connect(_ start: HelloStart, to computer: PairedLink.ID) async throws -> any TalkChannel {
+  func connect(_ start: HelloStart, surface: StreamSurface, to computer: PairedLink.ID) async throws -> any TalkChannel
+  {
     targets.withLock { $0.append(computer) }
     throw error
   }
@@ -174,7 +175,8 @@ nonisolated final class SilentTransport: TalkTransport {
 
   var computers: [PairedLink.ID] { targets.withLock { $0 } }
 
-  func connect(_ start: HelloStart, to computer: PairedLink.ID) async throws -> any TalkChannel {
+  func connect(_ start: HelloStart, surface: StreamSurface, to computer: PairedLink.ID) async throws -> any TalkChannel
+  {
     targets.withLock { $0.append(computer) }
     try await Task.sleep(for: .seconds(3600))
     throw CancellationError()

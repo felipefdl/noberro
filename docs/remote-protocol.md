@@ -4,9 +4,9 @@ How a paired device (the iPhone app with its CarPlay scene, the Apple Watch app)
 
 The iPhone, Apple Watch and CarPlay follow the computer's active assistant. Choosing an assistant on any of them switches it on the computer and every paired device. Each stream stays with the profile it joined until the stream ends. Writers are local to the computer and have no paired-device API.
 
-Protocol version: `4`.
+Protocol version: `5`.
 
-Version 4 requires the same version in the pairing offer and the stream `hello`. A version 3 device would read an unfamiliar end reason as a failure. Instead, a mismatched `hello` gets the existing `ended` with `reason: "error"` and a message naming which app to update, before any stream starts or audio changes hands. Existing certificates stay valid after both apps update. A version 3 speed write lacks the required scope and cannot change a setting.
+Version 5 requires `surface` on every stream. The pairing offer and the stream `hello` must use the same protocol version. A mismatched `hello` gets `ended` with `reason: "error"` and a message naming which app to update, before the stream starts or audio changes hands. Existing certificates stay valid after both apps update.
 
 ## Trust
 
@@ -26,7 +26,7 @@ A device's private key is created on the device and never leaves it (Secure Encl
 A pairing offer is a URI, shown as a QR code (`noberro pair`, or the menu bar app's Settings) or handed to a device by one already paired (`POST /v1/pairings`):
 
 ```
-noberro://pair?v=4&n=Studio&p=3440&h=192.168.1.20&h=studio.local&ca=<fingerprint>&t=<token>
+noberro://pair?v=5&n=Studio&p=3440&h=192.168.1.20&h=studio.local&ca=<fingerprint>&t=<token>
 ```
 
 | Field | Meaning |
@@ -182,7 +182,7 @@ On a voice stream, audio frames are the microphone, already echo-cancelled by th
 
 | `type` | Fields | Meaning |
 | --- | --- | --- |
-| `hello` | `protocol: 4`, `start: "chat" \| "talk" \| "button" \| "resume"`, `button: string` for `start: "button"` | The first frame, required. `chat` follows the conversation without taking the audio. `talk` opens voice or takes over an open voice connection. `button` does the same and runs the selected request by id, for example `{"type":"hello","protocol":4,"start":"button","button":"summary"}`. `resume` continues voice after a dropped stream. |
+| `hello` | `protocol: 5`, `surface: "iphone" \| "ipad" \| "watch" \| "carplay"`, `start: "chat" \| "talk" \| "button" \| "resume"`, `button: string` for `start: "button"` | The first frame, required. `chat` follows the conversation without taking the audio. `talk` opens voice or takes over an open voice connection. `button` does the same and runs the selected request by id, for example `{"type":"hello","protocol":5,"surface":"watch","start":"button","button":"summary"}`. `resume` continues voice after a dropped stream. |
 | `text` | `text: string` | Chat only. A typed message, not blank and at most 8,192 UTF-8 bytes before JSON escaping. |
 | `reset` | | Chat only. Start a new conversation on the computer and all devices. Send only after the person confirms. |
 | `mute` | `muted: bool` | Mutes or unmutes the microphone. Sent with the device's state once the stream is ready, on a new conversation (unmuted) and on a resume alike, then on every change; the device's state wins over the computer's from before. |
@@ -190,13 +190,21 @@ On a voice stream, audio frames are the microphone, already echo-cancelled by th
 | `end` | | Close this chat stream or hang up voice. The computer answers `ended`. Neither action clears history. |
 | `audio_setup` | `route: "speaker" \| "bluetooth_hfp" \| "bluetooth_a2dp" \| "wired" \| "carplay" \| "other"`, `hardware_rate: u32`, `output_rate: u32`, `input: "voice_processing" \| "plain" \| "none"` | How the device plays and records: where it plays, the hardware's sample rate and its output's in Hz, and how it takes the microphone. Sent after `ready` and after every route or configuration change. The computer logs it. |
 
+Every `hello` names the device the person is using. The computer refuses a missing or unknown `surface`, including `computer`. The assistant is told which device it is.
+
+- For `talk`, `button` and `resume`, the iOS app sends `carplay` while its CarPlay scene is connected, otherwise `iphone` or `ipad`. For example: `{"type":"hello","protocol":5,"start":"talk","surface":"carplay"}`.
+- For `chat`, the iOS app always sends `iphone` or `ipad`, even while CarPlay is connected. Each typed message uses that stream's surface without changing voice.
+- The Apple Watch app always sends `watch`.
+
+The surface stays fixed for the life of the stream. A change of audio route does not change it. `audio_setup` is a log diagnostic only.
+
 ### To the device
 
 Audio frames are the assistant's voice, played in the order received. The computer may send audio faster than real time, so the device queues it; the device adds only a small fixed cushion against network jitter. The last frame of a stretch of speech is padded with silence to 20 ms.
 
 | `type` | Fields | Meaning |
 | --- | --- | --- |
-| `ready` | `protocol: 4`, `server: string`, `profile: { id, name }`, `buttons: [{ id, name }]` | Identifies the assistant for this voice or chat stream. A chat snapshot follows on chat streams. |
+| `ready` | `protocol: 5`, `server: string`, `profile: { id, name }`, `buttons: [{ id, name }]` | Identifies the assistant for this voice or chat stream. A chat snapshot follows on chat streams. |
 | `route` | `profile: { id, name }`, `buttons: [{ id, name }]` | Replace the profile name and ordered button list in place on either stream after an addition, rename, reorder or removal. The profile id stays the same. Do not restart voice or discard a draft. |
 | `clear` | `profile: { id, name }` | Chat only. Replace the device's transcript with the snapshot that follows. |
 | `chat_state` | `busy: bool`, `error?: string` | Chat only. Ends a snapshot and reports later status changes. `busy` means the computer is answering a typed message. An absent `error` clears a previous error. |

@@ -2,7 +2,7 @@
 //! (audio: one Opus packet, 20 ms of 24 kHz mono; message: one JSON object with a `type`).
 
 use bytes::{Buf as _, BufMut as _, Bytes, BytesMut};
-use noberro_session::{ButtonInfo, Role, TranscriptLine};
+use noberro_session::{ButtonInfo, Role, Surface, TranscriptLine};
 use serde::{Deserialize, Serialize};
 
 /// Audio frame type.
@@ -39,6 +39,9 @@ pub enum DeviceMessage {
   Hello {
     /// The protocol version.
     protocol: u32,
+    /// Where the person is speaking or typing from for this stream.
+    #[serde(with = "DeviceSurface")]
+    surface: Surface,
     /// How the conversation starts.
     #[serde(flatten)]
     start: Start,
@@ -64,9 +67,29 @@ pub enum DeviceMessage {
   End,
   /// How the device plays and records, after its audio starts and after every route or configuration change.
   AudioSetup(AudioSetup),
+  /// An older or newer hello whose remaining fields could not be decoded.
+  #[serde(skip)]
+  IncompatibleHello { protocol: u32 },
   /// A `type` this side does not know, or a known one it could not read; skipped.
   #[serde(other)]
   Unknown,
+}
+
+/// Only a paired device can send a hello. The computer is not a wire value.
+#[derive(Deserialize)]
+#[serde(remote = "Surface", rename_all = "lowercase")]
+enum DeviceSurface {
+  Iphone,
+  Ipad,
+  Watch,
+  CarPlay,
+}
+
+/// An incompatible device may not send the fields this version requires.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Header {
+  Hello { protocol: u32 },
 }
 
 /// How a device plays and records.
@@ -335,6 +358,11 @@ impl Decoder {
         AUDIO => return Ok(Some(Frame::Audio(payload))),
         MESSAGE => {
           let message = serde_json::from_slice(&payload).unwrap_or_else(|error| {
+            if let Ok(Header::Hello { protocol }) = serde_json::from_slice(&payload)
+              && protocol != crate::PROTOCOL
+            {
+              return DeviceMessage::IncompatibleHello { protocol };
+            }
             tracing::debug!(
               line = error.line(),
               column = error.column(),
@@ -383,7 +411,10 @@ mod tests {
   fn frames_split_anywhere_decode_in_order_and_unknown_types_are_skipped() {
     let mut bytes = raw(AUDIO, &[1, 0, 0xff]);
     bytes.extend(raw(0x7f, b"later versions"));
-    bytes.extend(raw(MESSAGE, br#"{"type":"hello","protocol":4,"start":"resume"}"#));
+    bytes.extend(raw(
+      MESSAGE,
+      br#"{"type":"hello","protocol":5,"start":"resume","surface":"watch"}"#,
+    ));
     bytes.extend(raw(MESSAGE, br#"{"type":"wave","hand":"left"}"#));
     bytes.extend(raw(MESSAGE, br#"{"type":"played","position":480}"#));
     bytes.extend(raw(
@@ -408,7 +439,8 @@ mod tests {
       [
         Frame::Audio(Bytes::from_static(&[1, 0, 0xff])),
         Frame::Message(DeviceMessage::Hello {
-          protocol: 4,
+          protocol: 5,
+          surface: Surface::Watch,
           start: Start::Resume
         }),
         Frame::Message(DeviceMessage::Unknown),
@@ -431,22 +463,44 @@ mod tests {
   }
 
   #[test]
+  fn hello_requires_a_device_surface() {
+    let mut decoder = Decoder::default();
+    for json in [
+      r#"{"type":"hello","protocol":5,"start":"talk"}"#,
+      r#"{"type":"hello","protocol":5,"start":"talk","surface":"computer"}"#,
+    ] {
+      decoder.push(&raw(MESSAGE, json.as_bytes()));
+      assert_eq!(decoder.next_frame(), Ok(Some(Frame::Message(DeviceMessage::Unknown))));
+    }
+  }
+
+  #[test]
   fn chat_commands_are_distinct_from_voice_controls() {
     let mut decoder = Decoder::default();
     for (json, command) in [
       (
-        r#"{"type":"hello","protocol":4,"start":"button","button":"lights"}"#,
+        r#"{"type":"hello","protocol":5,"start":"talk","surface":"iphone"}"#,
         DeviceMessage::Hello {
-          protocol: 4,
+          protocol: 5,
+          surface: Surface::Iphone,
+          start: Start::Talk,
+        },
+      ),
+      (
+        r#"{"type":"hello","protocol":5,"start":"button","surface":"carplay","button":"lights"}"#,
+        DeviceMessage::Hello {
+          protocol: 5,
+          surface: Surface::CarPlay,
           start: Start::Button {
             button: "lights".into(),
           },
         },
       ),
       (
-        r#"{"type":"hello","protocol":4,"start":"chat"}"#,
+        r#"{"type":"hello","protocol":5,"start":"chat","surface":"ipad"}"#,
         DeviceMessage::Hello {
-          protocol: 4,
+          protocol: 5,
+          surface: Surface::Ipad,
           start: Start::Chat,
         },
       ),
@@ -531,12 +585,12 @@ mod tests {
     );
     assert_eq!(
       json(&ServerMessage::Ready {
-        protocol: 4,
+        protocol: 5,
         server: "Studio",
         profile,
         buttons: &[]
       }),
-      r#"{"type":"ready","protocol":4,"server":"Studio","profile":{"id":"home","name":"Home"},"buttons":[]}"#
+      r#"{"type":"ready","protocol":5,"server":"Studio","profile":{"id":"home","name":"Home"},"buttons":[]}"#
     );
     assert_eq!(json(&ServerMessage::Accepted), r#"{"type":"accepted"}"#);
     assert_eq!(

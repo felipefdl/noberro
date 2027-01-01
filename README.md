@@ -201,6 +201,7 @@ noberro pair --host studio.tail1234.ts.net   # name a VPN address first
 - Live voice has its own watch screen with mute and end controls. Turn the crown to adjust volume. When you mute the microphone, the watch shows **Muted** instead of **Listening**. You can still hear replies.
 - If the microphone doesn't start after an automatic retry, dismiss the alert, keep Noberro open, and tap **Talk** again.
 - You can pair an iPhone, iPad, or Apple Watch with several computers. On iPhone, iPad, Apple Watch, and CarPlay, choose a button by its name on the active profile. For Siri, Shortcuts or the Action button, select a computer and one of its current buttons. If you delete the button, select another one in the shortcut.
+- Your assistant knows which device you're using.
 - Multiple devices can follow chat at once. Only one holds voice. While a paired device holds voice, the computer's microphone and speakers stay closed. A dropped voice stream has 20 seconds to reconnect. Chat loads the latest messages when it reconnects.
 
 The apps require iOS 27.1 on iPhone, iPadOS 27.1 on iPad, or watchOS 27.0 on Apple Watch. To build them with Xcode, see [apple/AGENTS.md](apple/AGENTS.md). The CarPlay scene needs Apple's entitlement for voice-based conversational apps on a real car or phone; the simulator runs without it. The wire contract is [docs/remote-protocol.md](docs/remote-protocol.md).

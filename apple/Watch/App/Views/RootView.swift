@@ -41,7 +41,7 @@ struct RootView: View {
     .environment(chat)
     .onChange(of: observedComputer, initial: true) { _, computer in
       if let computer {
-        chat.connect(to: computer)
+        chat.connect(to: computer, surface: .watch)
       } else {
         chat.disconnect()
       }

@@ -338,7 +338,7 @@ mod tests {
   use noberro_session::audio::{AudioDevice, Levels, Pcm};
   use noberro_session::provider::{ProviderEvent, Record, SessionSetup, ToolUpdate, VoiceProvider};
   use noberro_session::secrets::EndpointToken;
-  use noberro_session::{AgentNotification, WriterMode, WriterPhase};
+  use noberro_session::{AgentNotification, Surface, WriterMode, WriterPhase};
   use noberro_session::{MemorySecrets, Phase, Preset, ProfileConfig};
   use tokio::sync::mpsc;
 
@@ -422,7 +422,7 @@ mod tests {
     assert!(!profiles.background.contains_key(home.as_str()));
     let old = profiles.active.as_ref().unwrap().session.clone();
     let _remote = profiles.active.as_ref().unwrap().switch.attach();
-    old.talk().await;
+    old.talk(Surface::Computer).await;
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
       while let Some(event) = events.recv().await {
         if let UiEvent::ProfileEvent {
@@ -466,7 +466,7 @@ mod tests {
     assert!(feed.changed().await.unwrap());
     assert!(!old.phase().is_active());
     assert!(profiles.background.contains_key("coding"));
-    old.talk().await;
+    old.talk(Surface::Computer).await;
     assert!(!old.phase().is_active());
     assert_eq!(profiles.active.as_ref().unwrap().id.as_ref(), home.as_str());
     let choices = profiles.device_profiles();
@@ -778,7 +778,12 @@ mod tests {
           .iter()
           .any(|line| line.text.contains("Studio lights"))
       );
-      assert!(background.chat("Not from an app".into()).await.is_err());
+      assert!(
+        background
+          .chat("Not from an app".into(), Surface::Computer)
+          .await
+          .is_err()
+      );
       EndpointToken::rotate(host.keys.as_ref(), &home).unwrap();
       assert!(
         ask_host(address, None, second.expose(), "Revoked".into())
@@ -821,7 +826,7 @@ mod tests {
   async fn mute_follows_capture_from_the_assistant_to_the_writer() {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
       let mut handoff = Handoff::new(false);
-      handoff.session.talk().await;
+      handoff.session.talk(Surface::Computer).await;
       while !matches!(
         handoff.events.recv().await.unwrap(),
         UiEvent::ProfileEvent {

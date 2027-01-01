@@ -1,7 +1,7 @@
 import Foundation
 
 /// The protocol version this kit speaks.
-public let remoteProtocolVersion = 4
+public let remoteProtocolVersion = 5
 
 /// The computer owns the profile. Only its stable id and display name cross the wire.
 public struct AssistantProfile: Codable, Equatable, Sendable, Identifiable {
@@ -82,6 +82,14 @@ public enum AssistantRoute: Equatable, Sendable {
   }
 }
 
+/// Where the person started a stream, independent of the current audio route.
+public enum StreamSurface: String, Sendable {
+  case iPhone = "iphone"
+  case iPad = "ipad"
+  case watch
+  case carPlay = "carplay"
+}
+
 /// How a `hello` opens the stream.
 public enum HelloStart: Equatable, Sendable {
   /// Opens a conversation, or takes over the one open at the computer.
@@ -128,7 +136,7 @@ public struct TranscriptLine: Identifiable, Equatable, Sendable {
 
 /// A message from the device to the computer.
 public enum DeviceMessage: Equatable, Sendable {
-  case hello(HelloStart)
+  case hello(HelloStart, surface: StreamSurface)
   case text(String)
   case reset
   case mute(Bool)
@@ -141,8 +149,8 @@ public enum DeviceMessage: Equatable, Sendable {
   public var payload: Data {
     var object: [String: Any] = [:]
     switch self {
-    case .hello(let start):
-      object = ["type": "hello", "protocol": remoteProtocolVersion]
+    case .hello(let start, let surface):
+      object = ["type": "hello", "protocol": remoteProtocolVersion, "surface": surface.rawValue]
       switch start {
       case .talk: object["start"] = "talk"
       case .resume: object["start"] = "resume"

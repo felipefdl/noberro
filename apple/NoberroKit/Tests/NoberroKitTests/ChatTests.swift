@@ -16,7 +16,7 @@ struct ChatTests {
   private func connected() async throws -> (Chat, FakeChannel) {
     let channel = transport.willOpen(route: .direct)
     let chat = Chat(transport: transport, clock: clock)
-    chat.connect(to: .studio)
+    chat.connect(to: .studio, surface: .iPad)
     beginSnapshot(channel)
     channel.emit(.chatState(busy: false, error: nil))
     try await eventually("the snapshot") { chat.isReady }
@@ -26,7 +26,7 @@ struct ChatTests {
   @Test func `only complete snapshots replace history and streamed revisions stay in place`() async throws {
     let channel = transport.willOpen()
     let chat = Chat(transport: transport, clock: clock)
-    chat.connect(to: .studio)
+    chat.connect(to: .studio, surface: .iPad)
     defer { chat.disconnect() }
     beginSnapshot(channel)
     for id in 1...200 {
@@ -73,7 +73,7 @@ struct ChatTests {
     try await eventually("the next message") { channel.sent.last == .text("Try again") }
     channel.emit(.accepted)
     try await second.value
-    #expect(channel.sent == [.hello(.chat), .text(limit), .text("Try again")])
+    #expect(channel.sent == [.hello(.chat, surface: .iPad), .text(limit), .text("Try again")])
     #expect(channel.audioFrames == 0)
     #expect(chat.lines.isEmpty)
   }
@@ -98,7 +98,7 @@ struct ChatTests {
     next.emit(.chatState(busy: true, error: nil))
     try await eventually("the recovered turn") { chat.isReady && chat.lines == [accepted] }
     #expect(chat.error == nil)
-    #expect(next.sent == [.hello(.chat)])
+    #expect(next.sent == [.hello(.chat, surface: .iPad)])
     #expect(chat.activeRoute == .tailcat)
     chat.disconnect()
     #expect(next.isClosed && chat.activeRoute == nil)
@@ -113,7 +113,7 @@ struct ChatTests {
     try await eventually("the pending request") { first.sent.last == .text("Start a build") }
     first.emit(.ended(ConversationEnd(reason: .profileChanged)))
     await #expect(throws: (any Error).self) { try await send.value }
-    try await eventually("a fresh chat without backoff") { next.sent == [.hello(.chat)] }
+    try await eventually("a fresh chat without backoff") { next.sent == [.hello(.chat, surface: .iPad)] }
     #expect(chat.lines.isEmpty && !chat.isReady && chat.assistant == nil)
     let home = AssistantProfile(id: "home", name: "Home")
     next.emit(
@@ -123,7 +123,7 @@ struct ChatTests {
     next.emit(.chatState(busy: false, error: nil))
     try await eventually("Home") { chat.isReady && chat.assistant?.profile == home }
     #expect(chat.streamID != id && chat.assistant?.buttons == [])
-    #expect(next.sent == [.hello(.chat)])
+    #expect(next.sent == [.hello(.chat, surface: .iPad)])
     let renamed = AssistantProfile(id: "home", name: "House")
     let buttons = [
       AssistantButton(id: "lights", name: "Lights"), AssistantButton(id: "music", name: "Music"),
@@ -141,7 +141,7 @@ struct ChatTests {
     let first = transport.willOpen()
     let chat = Chat(transport: transport, clock: clock)
     defer { chat.disconnect() }
-    chat.connect(to: .studio)
+    chat.connect(to: .studio, surface: .iPad)
     first.emit(.ended(ConversationEnd(reason: .noAssistant)))
     try await eventually("no assistant") { chat.assistant == .noAssistant }
     #expect(!chat.isReady && chat.lines.isEmpty && chat.removedComputerID == nil)
@@ -163,7 +163,7 @@ struct ChatTests {
     let office = transport.willOpen()
     studio.emit(.accepted)
     studio.emit(.ended(ConversationEnd(reason: .removed)))
-    chat.connect(to: .office)
+    chat.connect(to: .office, surface: .iPad)
     #expect(!chat.isReady && chat.lines.isEmpty)
     await #expect(throws: (any Error).self) { try await send.value }
     beginSnapshot(office)
@@ -172,7 +172,7 @@ struct ChatTests {
     office.emit(.chatState(busy: false, error: nil))
     try await eventually("Office history") { chat.isReady && chat.lines == [new] }
     #expect(chat.removedComputerID == nil)
-    #expect(office.sent == [.hello(.chat)])
+    #expect(office.sent == [.hello(.chat, surface: .iPad)])
     office.emit(.ended(ConversationEnd(reason: .removed)))
     try await eventually("the revocation") { chat.removedComputerID == PairedLink.office.id }
     #expect(!chat.isReady && chat.lines.isEmpty)
@@ -198,7 +198,7 @@ struct ChatTests {
   @Test func `an incompatible computer cannot enable sending or trigger a retry loop`() async throws {
     let channel = transport.willOpen()
     let chat = Chat(transport: transport, clock: clock)
-    chat.connect(to: .studio)
+    chat.connect(to: .studio, surface: .iPad)
     defer { chat.disconnect() }
     channel.emit(.ready(protocolVersion: remoteProtocolVersion - 1, server: "Studio", assistant: .coding))
     channel.emit(.clear(.coding))
@@ -208,6 +208,6 @@ struct ChatTests {
     clock.advance(by: .seconds(60))
     await settle()
     #expect(!chat.isReady && transport.connects == 1)
-    #expect(channel.sent == [.hello(.chat)])
+    #expect(channel.sent == [.hello(.chat, surface: .iPad)])
   }
 }

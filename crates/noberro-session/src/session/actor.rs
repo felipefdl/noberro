@@ -17,7 +17,7 @@ use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
-use super::{Command, Phase, Role, SessionBuilder, SessionEvent, ToolState, TranscriptLine, Usage};
+use super::{Command, Phase, Role, SessionBuilder, SessionEvent, Surface, ToolState, TranscriptLine, Usage};
 use crate::audio::{AudioDevice, AudioOpener, Pcm};
 use crate::config::ResolvedProfile;
 use crate::herdr_app::{self, HerdrApp};
@@ -456,6 +456,8 @@ pub(super) struct Actor {
   generation: u64,
   /// Bumped on every connect so events from a replaced connection are dropped.
   connection: u64,
+  /// Independent of a typed turn borrowing the provider slot while voice rests.
+  voice_surface: Surface,
   provider: Option<Arc<dyn VoiceProvider>>,
   /// Where the microphone goes.
   feed: watch::Sender<Feed>,
@@ -543,6 +545,7 @@ impl Actor {
       internal_rx: Some(internal_rx),
       generation: 0,
       connection: 0,
+      voice_surface: Surface::Computer,
       provider: None,
       feed,
       audio: None,
@@ -623,11 +626,12 @@ impl Actor {
 
   fn command(&mut self, command: Command) {
     match command {
-      Command::Talk => {
+      Command::Talk(surface) => {
         if self.phase().is_active() {
+          self.change_surface(surface);
           self.join_in();
         } else {
-          self.start(Opener::Person);
+          self.start(Opener::Person, surface);
         }
       }
       Command::TalkAbout(update) => self.talk_about(&update),
@@ -636,11 +640,11 @@ impl Actor {
         if self.phase().is_active() {
           self.stop();
         } else {
-          self.start(Opener::Person);
+          self.start(Opener::Person, Surface::Computer);
         }
       }
-      Command::Button(id, reply) => {
-        let _ = reply.send(self.run_button(&id));
+      Command::Button(id, surface, reply) => {
+        let _ = reply.send(self.run_button(&id, surface));
       }
       Command::Watch(on) if self.config.profile.herdr.enabled => self.set_watch(on),
       Command::Foreground(foreground) => self.set_foreground(foreground),
@@ -662,8 +666,8 @@ impl Actor {
         self.apply_mute();
       }
       Command::Text(text) => self.send_text(&text),
-      Command::Chat(text, reply, answer) => {
-        let _ = reply.send(self.begin_chat(text, answer));
+      Command::Chat(text, surface, reply, answer) => {
+        let _ = reply.send(self.begin_chat(text, surface, answer));
       }
       Command::Context(reply) => {
         let _ = reply.send(self.context());
@@ -1085,10 +1089,11 @@ impl Actor {
       .filter(|key| !key.is_empty())
   }
 
-  fn start(&mut self, opener: Opener) {
+  fn start(&mut self, opener: Opener, surface: Surface) {
     if self.presence == Presence::Background || self.phase().is_active() {
       return;
     }
+    self.voice_surface = surface;
     if self.chat.is_some() {
       self.queue_voice(opener);
       return;
@@ -1268,6 +1273,7 @@ impl Actor {
       for section in [
         self.memory.prompt_sections_for(self.config.profile.herdr.enabled),
         digests,
+        chat.surface.map(prompts::surface_note),
       ]
       .into_iter()
       .flatten()
@@ -1433,6 +1439,8 @@ impl Actor {
     if self.writer.is_some() {
       return instructions;
     }
+    instructions.push_str("\n\n");
+    instructions.push_str(&prompts::surface_note(self.voice_surface));
     if self.turns.offered.check_agents
       && let Some(context) = self.digests.context()
     {
@@ -1918,7 +1926,7 @@ impl Actor {
       self.notice("Settings changed. Reconnecting…");
       // Keep audio and tool connections through the restart.
       self.end_session(Phase::Idle, true);
-      self.start(Opener::Reopen);
+      self.start(Opener::Reopen, self.voice_surface);
     } else {
       self.rest();
       self.wake("the voice prompt changed");
@@ -3254,7 +3262,22 @@ impl Actor {
       self.turns.finish = None;
     }
   }
-  fn run_button(&mut self, id: &str) -> bool {
+
+  fn change_surface(&mut self, surface: Surface) {
+    if self.voice_surface == surface {
+      return;
+    }
+    self.voice_surface = surface;
+    if self.chat.is_none()
+      && let Some(provider) = self.provider.clone()
+    {
+      // A later focus note can replace the live context. Keep the new fact in the instructions too.
+      self.renew_instructions(&provider);
+      provider.send_context(prompts::surface_note(surface));
+    }
+  }
+
+  fn run_button(&mut self, id: &str, surface: Surface) -> bool {
     if self.presence == Presence::Background {
       return false;
     }
@@ -3262,12 +3285,14 @@ impl Actor {
       return false;
     };
     if !self.phase().is_active() {
-      self.start(Opener::Button(button.instruction.clone()));
+      self.start(Opener::Button(button.instruction.clone()), surface);
     } else if self.provider.is_some() && self.chat.is_none() {
       let request = prompts::button_request(&button.instruction, &self.language_rule());
+      self.change_surface(surface);
       self.send_button(request);
     } else {
       self.turns.button_queued = Some(button.instruction.clone());
+      self.change_surface(surface);
     }
     true
   }

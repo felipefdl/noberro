@@ -15,13 +15,13 @@ use std::time::Duration;
 use http::{Method, StatusCode};
 use hyper::client::conn::http2::SendRequest;
 use noberro_remote::{Conversation as _, Route};
-use noberro_session::RouteInfo;
+use noberro_session::{RouteInfo, Surface};
 use serde_json::{Value, json};
 use support::device::{Body, Got, Talk, call, connect};
 use support::rig::{Rig, WINDOW, rig};
 
 fn ready() -> Value {
-  json!({ "type": "ready", "protocol": 4, "server": "Studio", "profile": {"id": "coding", "name": "Coding"}, "buttons": [{"id":"summary","name":"Summary"}] })
+  json!({ "type": "ready", "protocol": 5, "server": "Studio", "profile": {"id": "coding", "name": "Coding"}, "buttons": [{"id":"summary","name":"Summary"}] })
 }
 
 fn home() -> RouteInfo {
@@ -170,6 +170,25 @@ async fn the_response_headers_come_before_the_device_sends_anything() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn voice_and_chat_use_the_surface_of_their_own_stream() {
+  let rig = rig().await;
+  let paired = rig.device("Jordan's iPhone").await;
+  let mut send = rig.connect(&paired).await;
+  let mut chat = Talk::open(&mut send).await.unwrap();
+  chat.hello("chat");
+  chat.until("chat_state").await;
+
+  let mut voice = Talk::open(&mut send).await.unwrap();
+  voice.send(&json!({"type":"hello", "protocol":5, "start":"talk", "surface":"carplay"}));
+  until_phase(&mut voice, "listening").await;
+  assert_eq!(*rig.conversation.surface.borrow(), Some(Surface::CarPlay));
+
+  chat.send(&json!({"type":"text", "text":"Check the agents."}));
+  chat.until("accepted").await;
+  assert_eq!(*rig.conversation.surface.borrow(), Some(Surface::Iphone));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn button_speaks_at_once() {
   let rig = rig().await;
   let (mut talk, _talk_connection) = open(&rig, "Jordan's Watch", "button").await;
@@ -186,7 +205,7 @@ async fn an_unknown_button_cannot_take_over_a_call_even_when_other_buttons_exist
   let (mut voice, mut connection) = open(&rig, "Jordan's iPhone", "talk").await;
   until_phase(&mut voice, "listening").await;
   let mut stale = Talk::open(&mut connection).await.unwrap();
-  stale.send(&json!({ "type": "hello", "protocol": 4, "start": "button", "button": "missing" }));
+  stale.send(&json!({ "type": "hello", "protocol": 5, "surface": "watch", "start": "button", "button": "missing" }));
   assert_eq!(stale.until("ended").await["reason"], "button_unavailable");
   voice.microphone(24_000, 1_000);
   assert!(audio(&answer(&mut voice).await) > 0);
@@ -205,8 +224,19 @@ async fn unacceptable_hellos_end_with_a_reason() {
     [Got::Message(json!({ "type": "ended", "reason": "gone" }))]
   );
 
+  for surface in [None, Some("computer")] {
+    let mut talk = Talk::open(&mut send).await.unwrap();
+    let mut hello = json!({ "type": "hello", "protocol": 5, "start": "talk" });
+    if let Some(value) = surface {
+      hello["surface"] = json!(value);
+    }
+    talk.send(&hello);
+    assert_eq!(talk.until("ended").await["reason"], "error");
+    assert!(!rig.switch.is_remote());
+  }
+
   let mut talk = Talk::open(&mut send).await.unwrap();
-  talk.send(&json!({ "type": "hello", "protocol": 3, "start": "talk" }));
+  talk.send(&json!({ "type": "hello", "protocol": 4, "start": "talk" }));
   let ended = talk.until("ended").await;
   assert_eq!(ended["reason"], "error");
   assert!(
@@ -217,7 +247,7 @@ async fn unacceptable_hellos_end_with_a_reason() {
   );
 
   let mut talk = Talk::open(&mut send).await.unwrap();
-  talk.send(&json!({ "type": "hello", "protocol": 5, "start": "talk" }));
+  talk.send(&json!({ "type": "hello", "protocol": 6, "surface": "iphone", "start": "talk" }));
   let ended = talk.until("ended").await;
   assert_eq!(ended["reason"], "error");
   assert!(
@@ -470,7 +500,7 @@ async fn a_dropped_stream_resumes_within_the_window() {
   assert!(rig.switch.is_remote(), "and keeps the device's audio");
 
   let mut again = Talk::open(&mut send).await.unwrap();
-  again.hello("resume");
+  again.send(&json!({"type":"hello", "protocol":5, "start":"resume", "surface":"carplay"}));
   let opening = through_phase(&mut again, "listening").await;
   assert_eq!(
     messages(&opening),
@@ -483,6 +513,7 @@ async fn a_dropped_stream_resumes_within_the_window() {
   );
   again.microphone(24_000, 500);
   answer(&mut again).await;
+  assert_eq!(*rig.conversation.surface.borrow(), Some(Surface::CarPlay));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -796,13 +827,21 @@ async fn removal_blocks_a_late_hello_and_commands_on_an_open_chat() {
 async fn a_full_window_rolls_forward_without_resending_unchanged_lines() {
   let rig = rig().await;
   for index in 0..100 {
-    rig.conversation.chat(format!("Check {index}")).await.unwrap();
+    rig
+      .conversation
+      .chat(format!("Check {index}"), Surface::Computer)
+      .await
+      .unwrap();
   }
   let mut send = rig.connect(&rig.device("Jordan's iPhone").await).await;
   let (mut chat, lines) = connect_chat(&mut send).await;
   assert_eq!(lines.len(), 200);
   assert_eq!(lines[0]["text"], "Check 0");
-  rig.conversation.chat("Check 100".to_owned()).await.unwrap();
+  rig
+    .conversation
+    .chat("Check 100".to_owned(), Surface::Computer)
+    .await
+    .unwrap();
   assert_eq!(final_line(&mut chat).await["text"], "Check 100");
   assert_eq!(final_line(&mut chat).await["text"], "Two agents are working.");
   let (_again, latest) = connect_chat(&mut send).await;

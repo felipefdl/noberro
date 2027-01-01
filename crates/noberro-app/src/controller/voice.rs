@@ -7,7 +7,7 @@ use noberro_session::config::AgentDelivery;
 use noberro_session::provider::ProviderFactory;
 use noberro_session::tools::clipboard::Clipboard;
 use noberro_session::{
-  AgentNotification, Config, ProfileId, Secrets, Session, WriterClipboard, WriterId, WriterMode, WriterPhase,
+  AgentNotification, Config, ProfileId, Secrets, Session, Surface, WriterClipboard, WriterId, WriterMode, WriterPhase,
   WriterSession, WriterStart, WriterState,
 };
 use tokio::sync::{mpsc, oneshot, watch};
@@ -178,7 +178,7 @@ impl Voice {
         }
         Some(Request::Chat(text, reply)) => {
           let result = match &self.profiles.active {
-            Some(live) => live.session.chat(text).await,
+            Some(live) => live.session.chat(text, Surface::Computer).await,
             None => Err("Add an assistant profile to start a conversation.".to_owned()),
           };
           let _ = reply.send(result);
@@ -195,7 +195,7 @@ impl Voice {
             if let Some(update) = update {
               live.session.talk_about(update).await;
             } else {
-              live.session.talk().await;
+              live.session.talk(Surface::Computer).await;
             }
           }
         }
@@ -216,7 +216,7 @@ impl Voice {
             && self.ready(provider).await
             && let Some(live) = &self.profiles.active
           {
-            live.session.run_button(&id).await;
+            live.session.run_button(&id, Surface::Computer).await;
           }
         }
         Some(Request::Shutdown(done)) => {

@@ -33,7 +33,7 @@ struct LoopbackTests {
     let transport = RecordingTransport(store: store)
     let audio = ScriptedAudio()
     let conversation = Conversation(transport: transport, audio: audio)
-    conversation.start(mode, with: link)
+    conversation.start(mode, with: link, surface: .iPhone)
     try await eventually("listening") { conversation.state == .active(.listening) }
     return (conversation, transport, audio)
   }
@@ -128,7 +128,7 @@ struct LoopbackTests {
 
     let transport = RecordingTransport(store: store)
     let chat = Chat(transport: transport)
-    chat.connect(to: link)
+    chat.connect(to: link, surface: .iPhone)
     defer { chat.disconnect() }
     try await eventually("Coding snapshot") { chat.isReady && chat.assistant?.profile == coding }
     let selected = try await service.selectProfile(home.id, on: link.id)
@@ -154,8 +154,8 @@ struct LoopbackTests {
     let transport = RecordingTransport(store: store)
     let phone = Chat(transport: transport)
     let tablet = Chat(transport: URLSessionTalkTransport(store: other))
-    phone.connect(to: link)
-    tablet.connect(to: second)
+    phone.connect(to: link, surface: .iPhone)
+    tablet.connect(to: second, surface: .iPad)
     defer {
       phone.disconnect()
       tablet.disconnect()
@@ -166,7 +166,7 @@ struct LoopbackTests {
       phone.lines.count == 2 && phone.lines.last?.isFinal == true && tablet.lines == phone.lines
     }
     #expect(phone.lines.map(\.text) == ["Check my agents", "Two agents are working."])
-    #expect(transport.sent == [.hello(.chat), .text("Check my agents")])
+    #expect(transport.sent == [.hello(.chat, surface: .iPhone), .text("Check my agents")])
 
     let (voice, _, audio) = try await listening(store, with: link)
     await audio.speak(seconds: 1)
@@ -182,7 +182,8 @@ struct LoopbackTests {
     try await eventually("a fresh snapshot after reconnect") {
       transport.opened.count == 2 && phone.isReady && phone.lines == tablet.lines && phone.lines.count == 4
     }
-    #expect(transport.sent == [.hello(.chat), .text("Check my agents"), .hello(.chat)])
+    #expect(
+      transport.sent == [.hello(.chat, surface: .iPhone), .text("Check my agents"), .hello(.chat, surface: .iPhone)])
     try await tablet.send("Check again")
     try await eventually("the next typed answer") {
       tablet.lines.count == 6 && tablet.lines.last?.isFinal == true && phone.lines == tablet.lines
@@ -197,7 +198,7 @@ struct LoopbackTests {
     let (store, link) = try await paired()
     let transport = RecordingTransport(store: store)
     let conversation = Conversation(transport: transport, audio: ScriptedAudio())
-    conversation.start(.button("summary"), with: link)
+    conversation.start(.button("summary"), with: link, surface: .iPhone)
     try await eventually("the tone") { transport.audioSamples == 24_000 }
     // Audio and messages travel separately, in either order.
     try await eventually("the speaking phase") { transport.messages.contains(.phase(.speaking)) }
@@ -239,7 +240,8 @@ struct LoopbackTests {
     let started = conversation.startedAt
     transport.dropStream()
     try await eventually("listening again") {
-      transport.sent.filter { $0 == .hello(.resume) }.count == 1 && conversation.state == .active(.listening)
+      transport.sent.filter { $0 == .hello(.resume, surface: .iPhone) }.count == 1
+        && conversation.state == .active(.listening)
     }
     #expect(conversation.startedAt == started)
     #expect(transport.messages.filter { if case .ready = $0 { true } else { false } }.count == 2)
@@ -271,13 +273,13 @@ struct LoopbackTests {
     #expect(try store.selected() == nil)
 
     let conversation = Conversation(transport: URLSessionTalkTransport(store: store), audio: ScriptedAudio())
-    conversation.start(with: link)
+    conversation.start(with: link, surface: .iPhone)
     try await eventually("ended") { !conversation.state.isLive }
     #expect(conversation.state == .ended(ConversationEnd(reason: .notPaired)))
 
     // The same certificate, still on another copy of this device, is no longer recognized.
     let stale = Conversation(transport: URLSessionTalkTransport(store: before), audio: ScriptedAudio())
-    stale.start(with: link)
+    stale.start(with: link, surface: .iPhone)
     try await eventually("ended") { !stale.state.isLive }
     #expect(stale.state == .ended(ConversationEnd(reason: .removed)))
   }
@@ -294,7 +296,8 @@ struct LoopbackTests {
     let (conversation, transport, _) = try await listening(store, with: studio)
     transport.dropStream()
     try await eventually("listening again") {
-      transport.sent.filter { $0 == .hello(.resume) }.count == 1 && conversation.state == .active(.listening)
+      transport.sent.filter { $0 == .hello(.resume, surface: .iPhone) }.count == 1
+        && conversation.state == .active(.listening)
     }
     #expect(transport.opened == [studio.id, studio.id])
     // Only the first listener has the conversation to end.

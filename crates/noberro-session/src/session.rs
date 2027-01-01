@@ -184,19 +184,39 @@ pub struct Usage {
   pub resting: bool,
 }
 
+/// Where the person is speaking or typing from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Surface {
+  /// At the computer that hosts the conversation.
+  Computer,
+  /// Using an iPhone.
+  Iphone,
+  /// Using an iPad.
+  Ipad,
+  /// Using an Apple Watch.
+  Watch,
+  /// In the car using `CarPlay`.
+  CarPlay,
+}
+
 type ChatReply = oneshot::Sender<Result<String, String>>;
 
 enum Command {
-  Talk,
+  Talk(Surface),
   TalkAbout(AgentNotification),
   Stop,
   Toggle,
-  Button(String, oneshot::Sender<bool>),
+  Button(String, Surface, oneshot::Sender<bool>),
   Foreground(bool),
   Watch(bool),
   Muted(bool),
   Text(String),
-  Chat(String, oneshot::Sender<Result<(), String>>, Option<ChatReply>),
+  Chat(
+    String,
+    Option<Surface>,
+    oneshot::Sender<Result<(), String>>,
+    Option<ChatReply>,
+  ),
   Context(oneshot::Sender<String>),
   ResetContext,
   Reload(Box<ResolvedProfile>),
@@ -253,8 +273,8 @@ impl Session {
   /// Opens a voice session (from idle or watching). It stays open, however long it is quiet, until the person ends it:
   /// [`Session::stop`], [`Session::toggle`], or a spoken farewell (the model's `end_conversation`). In a session that
   /// is already open (a button, Watch's announcement) the person joins in, which makes it theirs the same way.
-  pub async fn talk(&self) {
-    self.request(Command::Talk).await;
+  pub async fn talk(&self, surface: Surface) {
+    self.request(Command::Talk(surface)).await;
   }
 
   /// Opens or joins voice with the selected report as context, not as a new user request.
@@ -274,9 +294,9 @@ impl Session {
 
   /// Run a button on the foreground profile, opening voice if necessary. The microphone stays open.
   /// Returns false if the id is stale, the profile is inactive or the actor has stopped.
-  pub async fn run_button(&self, id: &str) -> bool {
+  pub async fn run_button(&self, id: &str, surface: Surface) -> bool {
     let (reply, accepted) = oneshot::channel();
-    self.request(Command::Button(id.to_owned(), reply)).await;
+    self.request(Command::Button(id.to_owned(), surface, reply)).await;
     accepted.await.unwrap_or(false)
   }
 
@@ -299,18 +319,18 @@ impl Session {
 
   /// Submits a silent turn without opening a microphone. Success means the actor accepted the turn, not that
   /// its work is done. Watch [`Self::chat_state`] for the answer or an error.
-  pub async fn chat(&self, text: String) -> Result<(), String> {
-    self.submit_chat(text, None).await
+  pub async fn chat(&self, text: String, surface: Surface) -> Result<(), String> {
+    self.submit_chat(text, Some(surface), None).await
   }
 
   /// Submits a silent turn like [`Self::chat`], but waits for that turn's final answer or error.
   pub async fn ask(&self, text: String) -> Result<String, String> {
     let (reply, result) = oneshot::channel();
-    self.submit_chat(text, Some(reply)).await?;
+    self.submit_chat(text, None, Some(reply)).await?;
     result.await.map_err(|_| "Noberro stopped.".to_owned())?
   }
 
-  async fn submit_chat(&self, text: String, answer: Option<ChatReply>) -> Result<(), String> {
+  async fn submit_chat(&self, text: String, surface: Option<Surface>, answer: Option<ChatReply>) -> Result<(), String> {
     if text.trim().is_empty() {
       return Err("Enter a message.".to_owned());
     }
@@ -318,7 +338,7 @@ impl Session {
       return Err(format!("Messages can contain up to {CHAT_TEXT_BYTES} bytes."));
     }
     let (reply, result) = oneshot::channel();
-    self.request(Command::Chat(text, reply, answer)).await;
+    self.request(Command::Chat(text, surface, reply, answer)).await;
     result.await.map_err(|_| "Noberro stopped.".to_owned())?
   }
 

@@ -24,7 +24,7 @@ use noberro_session::provider::{
 use noberro_session::tone::StartTone;
 use noberro_session::tools::{CallResult, Listing, Mention, SourceFactory, SourceTool, ToolSource, WatchReply};
 use noberro_session::{
-  AgentNotification, BoxFuture, MemorySecrets, Phase, Role, Secrets, Session, SessionEvent, ToolState, Usage,
+  AgentNotification, BoxFuture, MemorySecrets, Phase, Role, Secrets, Session, SessionEvent, Surface, ToolState, Usage,
 };
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
@@ -933,7 +933,7 @@ impl Harness {
 
   /// Opens a session and waits until it listens.
   async fn talk(&mut self) -> Arc<FakeProvider> {
-    self.session.talk().await;
+    self.session.talk(Surface::Computer).await;
     self.phase(Phase::Listening).await;
     self.providers.last()
   }
@@ -951,7 +951,7 @@ async fn restart_seeds_the_next_voice_provider_from_chat_and_reset_survives_anot
   let first = open();
   first
     .session
-    .chat("Which project needs a review?".to_owned())
+    .chat("Which project needs a review?".to_owned(), Surface::Computer)
     .await
     .unwrap();
   settle().await;
@@ -1069,7 +1069,7 @@ fn texts(provider: &FakeProvider) -> Vec<String> {
 #[tokio::test(start_paused = true)]
 async fn a_session_opens_with_every_tool_and_the_prompt_sections() {
   let mut h = harness(Options::default());
-  h.session.talk().await;
+  h.session.talk(Surface::Computer).await;
   h.phase(Phase::Listening).await;
   let provider = h.providers.last();
   assert_eq!(
@@ -1123,7 +1123,7 @@ async fn a_delegating_provider_gets_a_short_voice_prompt_and_its_backend_the_ses
     config,
     ..Options::default()
   });
-  h.session.talk().await;
+  h.session.talk(Surface::Computer).await;
   h.phase(Phase::Listening).await;
   let provider = h.providers.last();
   let setup = &provider.setup;
@@ -1320,7 +1320,7 @@ async fn without_an_api_key_the_session_says_how_to_add_one() {
     key: false,
     ..Options::default()
   });
-  h.session.talk().await;
+  h.session.talk(Surface::Computer).await;
   assert_eq!(
     h.session.phase(),
     Phase::Error("Add your xai API key with `noberro key set xai`.".to_owned())
@@ -1360,11 +1360,19 @@ async fn chat_waits_for_ready_and_never_opens_voice_or_audio() {
     let (mut h, device, mic) = with_microphone(config);
     let state = h.session.chat_state();
     h.providers.mode.store(SILENT, Ordering::SeqCst);
-    h.session.chat("Which one is blocked?".to_owned()).await.unwrap();
+    h.session
+      .chat("Which one is blocked?".to_owned(), Surface::Computer)
+      .await
+      .unwrap();
     settle().await;
     let chat = h.providers.chat();
     assert!(state.borrow().busy);
-    assert!(h.session.chat("Another request".to_owned()).await.is_err());
+    assert!(
+      h.session
+        .chat("Another request".to_owned(), Surface::Computer)
+        .await
+        .is_err()
+    );
     assert_eq!(texts(&chat), Vec::<String>::new());
     assert!(!chat.setup.instructions.contains("Which one is blocked?"));
     assert!(!chat.setup.instructions.contains("# Speaking"));
@@ -1402,7 +1410,10 @@ async fn ask_returns_its_own_silent_reply_and_shares_history_both_ways() {
   let mut config = base_config();
   config.profile.instructions = Some("Use project names in replies.".to_owned());
   let (h, device, mic) = with_microphone(config);
-  h.session.chat("Check the login fix.".to_owned()).await.unwrap();
+  h.session
+    .chat("Check the login fix.".to_owned(), Surface::Computer)
+    .await
+    .unwrap();
   settle().await;
   assistant_says(&h.providers.chat(), "Web is testing.");
   settle().await;
@@ -1436,7 +1447,7 @@ async fn ask_returns_its_own_silent_reply_and_shares_history_both_ways() {
   settle().await;
 
   // Leave the caller unpolled until another answer has replaced the latest line.
-  h.session.chat("And now?".to_owned()).await.unwrap();
+  h.session.chat("And now?".to_owned(), Surface::Computer).await.unwrap();
   settle().await;
   let next = h.providers.chat();
   assert!(said(&latest_record(&next)).ends_with(&[(Role::User, "What failed?"), (Role::Assistant, "The reset test.")]));
@@ -1463,7 +1474,7 @@ async fn ask_rejects_invalid_messages_and_missing_keys_before_recording() {
     ..Options::default()
   });
   for text in ["  ".to_owned(), "x".repeat(noberro_session::CHAT_TEXT_BYTES + 1)] {
-    let error = h.session.chat(text.clone()).await.unwrap_err();
+    let error = h.session.chat(text.clone(), Surface::Computer).await.unwrap_err();
     assert_eq!(h.session.ask(text).await.unwrap_err(), error);
   }
   let error = h.session.ask("What failed?".to_owned()).await.unwrap_err();
@@ -1514,7 +1525,10 @@ async fn ask_stops_waiting_on_reset_or_shutdown() {
 #[tokio::test(start_paused = true)]
 async fn chat_and_voice_share_the_conversation_across_a_hangup_and_a_provider_change() {
   let mut h = harness(Options::default());
-  h.session.chat("Track the login fix.".to_owned()).await.unwrap();
+  h.session
+    .chat("Track the login fix.".to_owned(), Surface::Computer)
+    .await
+    .unwrap();
   settle().await;
   assistant_says(&h.providers.chat(), "Web owns the login fix.");
   settle().await;
@@ -1527,7 +1541,10 @@ async fn chat_and_voice_share_the_conversation_across_a_hangup_and_a_provider_ch
   let mut config = base_config();
   config.profile.provider = "openai".to_owned();
   h.session.reload(config).await;
-  h.session.chat("What about tests?".to_owned()).await.unwrap();
+  h.session
+    .chat("What about tests?".to_owned(), Surface::Computer)
+    .await
+    .unwrap();
   settle().await;
   let chat = h.providers.chat();
   let history = latest_record(&chat);
@@ -1541,14 +1558,49 @@ async fn chat_and_voice_share_the_conversation_across_a_hangup_and_a_provider_ch
 }
 
 #[tokio::test(start_paused = true)]
+async fn voice_tracks_device_changes_across_joins_buttons_and_reconnects() {
+  let mut h = harness(Options::default());
+  h.session.talk(Surface::Iphone).await;
+  h.phase(Phase::Listening).await;
+  let voice = h.providers.last();
+  assert!(voice.setup.instructions.contains("iPhone"));
+  h.session.talk(Surface::Iphone).await;
+  assert_eq!(contexts(&voice), Vec::<String>::new());
+  h.session.talk(Surface::Watch).await;
+  h.session.talk(Surface::Watch).await;
+  assert!(matches!(contexts(&voice).as_slice(), [note] if note.contains("Apple Watch")));
+  assert!(h.session.run_button("catch-up", Surface::CarPlay).await);
+  assert!(matches!(contexts(&voice).as_slice(), [_, note] if note.contains("CarPlay")));
+  let before = voice.sent().len();
+  voice.emit(ProviderEvent::Closed(None));
+  reconnected(&mut h).await;
+  let sent = voice.sent();
+  let instructions = sent[before..]
+    .iter()
+    .rev()
+    .find_map(|item| match item {
+      Sent::Instructions(text) => Some(text),
+      _ => None,
+    })
+    .unwrap();
+  assert!(instructions.contains("CarPlay"));
+  assert!(!instructions.contains("iPhone"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn chat_during_voice_holds_the_microphone_and_resumes_with_the_silent_answer() {
   let (mut h, device, mic) = with_microphone(base_config());
   let voice = h.talk().await;
+  assert!(voice.setup.instructions.contains("at the computer"));
   exchange(&mut h, &voice, "Who has billing?", "The api agent.").await;
   let mut events = h.session.events();
-  h.session.chat("What is it doing?".to_owned()).await.unwrap();
+  h.session
+    .chat("What is it doing?".to_owned(), Surface::Ipad)
+    .await
+    .unwrap();
   settle().await;
   let chat = h.providers.chat();
+  assert!(latest_record(&chat).text.contains("iPad"));
   assert!(said(&latest_record(&chat)).contains(&(Role::Assistant, "The api agent.")));
   assert!(rested(&voice));
   mic_chunk(&mic, 73).await;
@@ -1560,6 +1612,8 @@ async fn chat_during_voice_holds_the_microphone_and_resumes_with_the_silent_answ
   settle().await;
   assert_eq!(voice.connect_times().len(), 2);
   assert_eq!(voice.audio(), [(true, 73)]);
+  assert!(voice.sent().iter().any(|item| matches!(item, Sent::Instructions(text)
+    if text.contains("at the computer") && !text.contains("iPad"))));
   let record = latest_record(&voice);
   assert!(record.text.contains("User: What is it doing?"));
   assert!(record.text.contains("Assistant: Testing invoices."));
@@ -1572,7 +1626,10 @@ async fn chat_during_voice_holds_the_microphone_and_resumes_with_the_silent_answ
 async fn live_resumes_with_the_spoken_exchange_and_the_typed_turn_including_its_tool_result() {
   let (mut h, voice) = live_conversation().await;
   exchange(&mut h, &voice, "Who has billing?", "The web agent.").await;
-  h.session.chat("How many are working?".to_owned()).await.unwrap();
+  h.session
+    .chat("How many are working?".to_owned(), Surface::Computer)
+    .await
+    .unwrap();
   settle().await;
   let chat = h.providers.chat();
   call(&chat, "check", "check_agents", &json!({}));
@@ -1600,7 +1657,10 @@ async fn live_resumes_with_the_spoken_exchange_and_the_typed_turn_including_its_
 async fn hanging_up_during_chat_leaves_its_tool_and_answer_running() {
   let mut h = harness(Options::default());
   let voice = h.talk().await;
-  h.session.chat("List my agents.".to_owned()).await.unwrap();
+  h.session
+    .chat("List my agents.".to_owned(), Surface::Computer)
+    .await
+    .unwrap();
   settle().await;
   let chat = h.providers.chat();
   call(&chat, "list", "list_agents", &json!({}));
@@ -1624,7 +1684,10 @@ async fn resetting_during_chat_discards_late_events_and_reopens_voice_empty() {
   let mut h = harness(Options::default());
   h.talk().await;
   let state = h.session.chat_state();
-  h.session.chat("A private question".to_owned()).await.unwrap();
+  h.session
+    .chat("A private question".to_owned(), Surface::Computer)
+    .await
+    .unwrap();
   settle().await;
   let old = h.providers.chat();
   old.emit(ProviderEvent::AssistantDelta("Partial answer".to_owned()));
@@ -1647,10 +1710,13 @@ async fn resetting_during_chat_discards_late_events_and_reopens_voice_empty() {
 async fn chat_failure_is_not_retried_and_voice_requested_during_chat_starts_after_it() {
   let (h, _, mic) = with_microphone(base_config());
   let state = h.session.chat_state();
-  h.session.chat("Ask web to fix it.".to_owned()).await.unwrap();
+  h.session
+    .chat("Ask web to fix it.".to_owned(), Surface::Computer)
+    .await
+    .unwrap();
   settle().await;
   let chat = h.providers.chat();
-  h.session.talk().await;
+  h.session.talk(Surface::Computer).await;
   assert_eq!(h.session.phase(), Phase::Connecting);
   mic_chunk(&mic, 31).await;
   settle().await;
@@ -1664,7 +1730,10 @@ async fn chat_failure_is_not_retried_and_voice_requested_during_chat_starts_afte
   assert_eq!(chat.connect_times().len(), 1);
   assert_eq!(texts(&chat), ["Ask web to fix it."]);
   assert_eq!(texts(&h.providers.last()), Vec::<String>::new());
-  h.session.chat("Did it get there?".to_owned()).await.unwrap();
+  h.session
+    .chat("Did it get there?".to_owned(), Surface::Computer)
+    .await
+    .unwrap();
   assert!(state.borrow().error.is_none());
 }
 
@@ -1674,7 +1743,7 @@ async fn the_next_chat_turn_keeps_long_messages_and_line_breaks() {
   let long = "é".repeat(2_000);
   let lines = "Check web.\n\n# Billing\n- Keep the tests.";
   for text in [long.as_str(), lines, "What did I ask?"] {
-    h.session.chat(text.to_owned()).await.unwrap();
+    h.session.chat(text.to_owned(), Surface::Computer).await.unwrap();
     settle().await;
     assistant_says(&h.providers.chat(), "All right.");
     settle().await;
@@ -1692,11 +1761,19 @@ async fn chat_never_interrupts_speech_and_a_reload_does_not_replay_the_request()
   let voice = h.talk().await;
   voice.emit(ProviderEvent::UserSpeechStarted);
   settle().await;
-  assert!(h.session.chat("Not my turn".to_owned()).await.is_err());
+  assert!(
+    h.session
+      .chat("Not my turn".to_owned(), Surface::Computer)
+      .await
+      .is_err()
+  );
   assert_eq!(h.session.chat_state().borrow().lines.len(), 0);
   voice.emit(ProviderEvent::UserSpeechStopped);
   exchange(&mut h, &voice, "Which one?", "Web.").await;
-  h.session.chat("Ask it to continue.".to_owned()).await.unwrap();
+  h.session
+    .chat("Ask it to continue.".to_owned(), Surface::Computer)
+    .await
+    .unwrap();
   settle().await;
   let chat = h.providers.chat();
   let mut config = base_config();
@@ -1730,7 +1807,10 @@ const LOGIN_SUMMARY: &str = "web fixed login and all 12 tests passed.";
 #[tokio::test(start_paused = true)]
 async fn requested_work_gets_one_chat_line_and_notification_with_the_reviewed_sentence() {
   let mut h = with_send_message(base_config());
-  h.session.chat("Ask web to fix login.".to_owned()).await.unwrap();
+  h.session
+    .chat("Ask web to fix login.".to_owned(), Surface::Computer)
+    .await
+    .unwrap();
   settle().await;
   let chat = h.providers.chat();
   send_login_fix(&chat).await;
@@ -1751,7 +1831,10 @@ async fn requested_work_gets_one_chat_line_and_notification_with_the_reviewed_se
   assert_eq!(input["terminal"], "Screen of t-web.");
   assert_eq!(input["request"], "Fix the login.");
   assert!(h.providers.opened().is_empty());
-  h.session.chat("Which project?".to_owned()).await.unwrap();
+  h.session
+    .chat("Which project?".to_owned(), Surface::Computer)
+    .await
+    .unwrap();
   settle().await;
   let chat = h.providers.chat();
   let history = latest_record(&chat);
@@ -2027,7 +2110,7 @@ async fn a_talk_after_a_button_carries_the_earlier_topic_and_the_reply_but_not_i
   h.session.stop().await;
   h.phase(Phase::Idle).await;
 
-  assert!(h.session.run_button("catch-up").await);
+  assert!(h.session.run_button("catch-up", Surface::Computer).await);
   h.phase(Phase::Listening).await;
   let reply = h.providers.last();
   let told = follow_ups(&reply);
@@ -2254,7 +2337,7 @@ async fn a_button_asks_at_once_with_the_microphone_open_and_stays_open() {
     audio: Some((device.clone(), mic)),
     ..Options::default()
   });
-  assert!(h.session.run_button("catch-up").await);
+  assert!(h.session.run_button("catch-up", Surface::Computer).await);
   h.phase(Phase::Listening).await;
   let provider = h.providers.last();
   assert_eq!(device.muted(), Some(false), "a button never mutes the person");
@@ -2283,9 +2366,9 @@ async fn talking_during_a_button_reply_makes_it_a_normal_session() {
     audio: Some((device.clone(), mic)),
     ..Options::default()
   });
-  assert!(h.session.run_button("catch-up").await);
+  assert!(h.session.run_button("catch-up", Surface::Computer).await);
   h.phase(Phase::Listening).await;
-  h.session.talk().await;
+  h.session.talk(Surface::Computer).await;
   assert_eq!(device.muted(), Some(false));
   let provider = h.providers.last();
   provider.emit(ProviderEvent::AssistantDelta("Nothing new.".to_owned()));
@@ -2302,7 +2385,7 @@ async fn a_button_in_an_open_session_only_asks() {
     ..Options::default()
   });
   let provider = h.talk().await;
-  assert!(h.session.run_button("catch-up").await);
+  assert!(h.session.run_button("catch-up", Surface::Computer).await);
   assert_coding_button(&provider);
   assert_ne!(device.muted(), Some(true));
   provider.emit(ProviderEvent::AssistantDelta("All quiet.".to_owned()));
@@ -2427,7 +2510,7 @@ async fn an_agent_that_is_not_followed_is_heard_only_through_a_check() {
       .instructions
       .contains(&updates_section(false, Offered::of(&provider.setup.tools)))
   );
-  assert!(h.session.run_button("catch-up").await);
+  assert!(h.session.run_button("catch-up", Surface::Computer).await);
   let told = follow_ups(&provider);
   assert_eq!(told.len(), 1);
   assert!(told[0].starts_with("First call check_agents"));
@@ -2472,12 +2555,12 @@ async fn a_button_runs_only_its_instruction_without_herdr_and_refuses_an_unknown
     config,
     ..Options::default()
   });
-  assert!(!h.session.run_button("missing").await);
+  assert!(!h.session.run_button("missing", Surface::Computer).await);
   assert!(h.providers.opened().is_empty());
-  assert!(h.session.run_button(&plan).await);
+  assert!(h.session.run_button(&plan, Surface::Computer).await);
   h.phase(Phase::Listening).await;
   let provider = h.providers.last();
-  assert!(!h.session.run_button("missing").await);
+  assert!(!h.session.run_button("missing", Surface::Computer).await);
   let told = follow_ups(&provider);
   assert_eq!(told.len(), 1);
   assert!(told[0].starts_with("Ask me about my day.\n\nSpeak "));
@@ -3605,7 +3688,7 @@ async fn a_prompt_names_only_the_tools_its_model_is_offered() {
       assert_eq!(voice.is_some(), provider_id != "xai", "{what}");
       assert_model_tools(&known, &setup.tools, &setup.instructions, voice, &what);
       // Only the editable instruction can mention a tool that the profile no longer offers.
-      assert!(h.session.run_button("catch-up").await);
+      assert!(h.session.run_button("catch-up", Surface::Computer).await);
       let told = follow_ups(&provider);
       assert_eq!(told.len(), 1, "{what}: {told:?}");
       let (_, fixed) = told[0].rsplit_once("\n\n").unwrap();
@@ -3700,7 +3783,10 @@ async fn chat_offers_agent_interruption_only_with_write_access() {
     let mut config = settings_config("openai");
     config.profile.herdr.read_only = read_only;
     let h = settings_harness(config, true);
-    h.session.chat("Interrupt the agent.".to_owned()).await.unwrap();
+    h.session
+      .chat("Interrupt the agent.".to_owned(), Surface::Computer)
+      .await
+      .unwrap();
     tokio::time::timeout(Duration::from_secs(5), h.providers.chat_opened.notified())
       .await
       .expect("the chat opened");
@@ -3813,7 +3899,10 @@ async fn muse_neither_gets_nor_names_a_connector_only_a_provider_could_run() {
     config: config.clone(),
     ..Options::default()
   });
-  h.session.chat("How is web?".to_owned()).await.unwrap();
+  h.session
+    .chat("How is web?".to_owned(), Surface::Computer)
+    .await
+    .unwrap();
   settle().await;
   let chat = h.providers.chat();
   assert_without_almanac(&chat.setup.tools, &chat.setup.instructions);
@@ -3996,7 +4085,7 @@ async fn an_edited_button_replaces_its_entire_instruction_without_a_new_connecti
   own.clone_into(&mut config.profile.buttons[0].instruction);
   h.session.reload(config).await;
   settle().await;
-  assert!(h.session.run_button("catch-up").await);
+  assert!(h.session.run_button("catch-up", Surface::Computer).await);
   let told = follow_ups(&provider);
   assert_eq!(told.len(), 1, "the open connection carries it");
   assert!(
@@ -4051,7 +4140,7 @@ async fn disabling_coding_agents_removes_watch_even_with_a_connector_that_can_re
     Some(voice),
     "Coding agents off",
   );
-  assert!(h.session.run_button("catch-up").await);
+  assert!(h.session.run_button("catch-up", Surface::Computer).await);
   assert_coding_button(&provider);
 }
 
@@ -4313,7 +4402,7 @@ async fn an_update_opens_a_session_that_announces_it_with_the_microphone_open_th
   h.session.stop().await;
   assert_eq!(h.session.phase(), Phase::Watching);
   // The next button starts a separate request.
-  assert!(h.session.run_button("catch-up").await);
+  assert!(h.session.run_button("catch-up", Surface::Computer).await);
   h.phase(Phase::Listening).await;
   assert_coding_button(&h.providers.last());
 }
@@ -4409,7 +4498,7 @@ async fn talk_and_button_while_watching_return_to_watching() {
   );
   h.session.stop().await;
   assert_eq!(h.session.phase(), Phase::Watching);
-  assert!(h.session.run_button("catch-up").await);
+  assert!(h.session.run_button("catch-up", Surface::Computer).await);
   h.phase(Phase::Listening).await;
   let reply = h.providers.last();
   reply.emit(ProviderEvent::AssistantDelta("All quiet.".to_owned()));
@@ -4550,7 +4639,7 @@ mod timers {
       vec![agent("web", "working")],
       [answer("", true), answer(LOGIN_SUMMARY, false)],
     );
-    h.session.chat(reason.to_owned()).await.unwrap();
+    h.session.chat(reason.to_owned(), Surface::Computer).await.unwrap();
     settle().await;
     let chat = h.providers.chat();
     repeating(&mut h, &chat, 10, reason).await;
@@ -4865,7 +4954,7 @@ async fn a_button_keeps_its_settings_until_it_has_played() {
     config: config.clone(),
     ..Options::default()
   });
-  assert!(h.session.run_button("catch-up").await);
+  assert!(h.session.run_button("catch-up", Surface::Computer).await);
   h.phase(Phase::Listening).await;
   config.profile.providers.get_mut("xai").unwrap().voice = "ara".to_owned();
   h.session.reload(config).await;
@@ -5730,7 +5819,10 @@ mod herdr_window {
     let window = FakeWindow::new();
     window.front("t-web");
     let (mut h, _device) = window_harness(&window, false);
-    h.session.chat("Have the other one go ahead.".to_owned()).await.unwrap();
+    h.session
+      .chat("Have the other one go ahead.".to_owned(), Surface::Computer)
+      .await
+      .unwrap();
     let first = h.providers.chat();
     eventually("the typed text", || !texts(&first).is_empty()).await;
     window.wait_status(0).await;
@@ -5748,7 +5840,7 @@ mod herdr_window {
     view.wait_for(|state| !state.busy).await.unwrap();
 
     let before = window.statuses();
-    h.session.chat("And now?".to_owned()).await.unwrap();
+    h.session.chat("And now?".to_owned(), Surface::Computer).await.unwrap();
     let second = h.providers.chat();
     eventually("the typed text", || !texts(&second).is_empty()).await;
     window.wait_status(before).await;
@@ -5758,7 +5850,10 @@ mod herdr_window {
 
     window.front("t-api");
     h.agents.lock().unwrap().lookup_delay = Duration::from_millis(200);
-    h.session.chat("Run the tests.".to_owned()).await.unwrap();
+    h.session
+      .chat("Run the tests.".to_owned(), Surface::Computer)
+      .await
+      .unwrap();
     let third = h.providers.chat();
     eventually("a note", || !contexts(&third).is_empty()).await;
     let sent = third.sent();
@@ -6426,7 +6521,10 @@ async fn a_drop_while_the_person_speaks_keeps_their_words_and_leaves_nothing_stu
   assert_eq!(follow_ups(&provider).len(), 1, "nobody speaks any more");
   assistant_says(&provider, "Ada finished.");
   settle().await;
-  h.session.chat("Which project?".to_owned()).await.unwrap();
+  h.session
+    .chat("Which project?".to_owned(), Surface::Computer)
+    .await
+    .unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -6445,7 +6543,10 @@ async fn a_drop_while_the_backend_works_leaves_nothing_stuck() {
   reconnected(&mut h).await;
   settle().await;
   assert_eq!(h.session.phase(), Phase::Listening);
-  h.session.chat("Which project?".to_owned()).await.unwrap();
+  h.session
+    .chat("Which project?".to_owned(), Surface::Computer)
+    .await
+    .unwrap();
 }
 
 /// Waits until a lost connection is back.

@@ -75,14 +75,16 @@ struct PairingsTests {
       try store.save(pairing)
 
       let transport = URLSessionTalkTransport(store: store)
-      let error = await #expect(throws: TalkError.self) { try await transport.connect(.resume, to: studio.id) }
+      let error = await #expect(throws: TalkError.self) {
+        try await transport.connect(.resume, surface: .iPhone, to: studio.id)
+      }
       guard case .unreachable(let message) = error else {
         Issue.record("Expected a retryable connection failure.")
         return
       }
       await #expect(throws: PairingError.unreachable(message)) { _ = try await PairedRoute(pairing, store: store) }
 
-      let opening = Task { @MainActor in try await transport.connect(.chat, to: studio.id) }
+      let opening = Task { @MainActor in try await transport.connect(.chat, surface: .iPhone, to: studio.id) }
       opening.cancel()
       await #expect(throws: CancellationError.self) { try await opening.value }
     }
@@ -96,7 +98,7 @@ struct PairingsTests {
       try store.save(pairing)
 
       await #expect(throws: PairingError.damagedPairing) {
-        _ = try await URLSessionTalkTransport(store: store).connect(.chat, to: studio.id)
+        _ = try await URLSessionTalkTransport(store: store).connect(.chat, surface: .iPhone, to: studio.id)
       }
       await #expect(throws: PairingError.damagedPairing) { try await phone.unpair(studio.id) }
       await #expect(throws: PairingError.damagedPairing) { _ = try await phone.companionOfferURI(for: studio.id) }

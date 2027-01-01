@@ -57,6 +57,10 @@ final class AppModel {
   /// CarPlay can be the only visible scene, with no chat observer.
   @ObservationIgnored var carConnected = false
 
+  private var surfaces: AppSurfaces {
+    AppSurfaces(idiom: UIDevice.current.userInterfaceIdiom, carConnected: carConnected)
+  }
+
   private(set) var savingConnection = false
   /// The selected computer's speaking speed, read when Settings opens; shared with the watch app.
   let speed: SpeedSetting
@@ -184,7 +188,7 @@ final class AppModel {
       chat.disconnect()
       return
     }
-    chat.connect(to: selected)
+    chat.connect(to: selected, surface: surfaces.chat)
   }
 
   func send(_ draft: ChatDraft) async {
@@ -198,7 +202,7 @@ final class AppModel {
   /// Starts a conversation with the selected computer.
   func start(_ mode: ConversationStart) {
     guard let selected, !conversation.state.isLive, !savingConnection else { return }
-    conversation.start(mode, with: selected)
+    conversation.start(mode, with: selected, surface: surfaces.voice)
     activities.begin(computerName: selected.computerName, content: .init(conversation))
   }
 

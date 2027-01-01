@@ -56,10 +56,21 @@ struct MessageTests {
       try #require(try JSONSerialization.jsonObject(with: message.payload) as? NSDictionary)
     }
     #expect(
-      try object(.hello(.button("summary"))) == [
-        "type": "hello", "protocol": 4, "start": "button", "button": "summary",
+      try object(.hello(.button("summary"), surface: .iPhone)) == [
+        "type": "hello", "protocol": 5, "start": "button", "button": "summary", "surface": "iphone",
       ])
-    #expect(try object(.hello(.chat)) == ["type": "hello", "protocol": 4, "start": "chat"])
+    #expect(
+      try object(.hello(.chat, surface: .iPad)) == [
+        "type": "hello", "protocol": 5, "start": "chat", "surface": "ipad",
+      ])
+    #expect(
+      try object(.hello(.resume, surface: .watch)) == [
+        "type": "hello", "protocol": 5, "start": "resume", "surface": "watch",
+      ])
+    #expect(
+      try object(.hello(.talk, surface: .carPlay)) == [
+        "type": "hello", "protocol": 5, "start": "talk", "surface": "carplay",
+      ])
     #expect(try object(.text("Check my agents")) == ["type": "text", "text": "Check my agents"])
     #expect(try object(.reset) == ["type": "reset"])
     #expect(try object(.mute(true)) == ["type": "mute", "muted": true])
@@ -78,8 +89,8 @@ struct MessageTests {
   @Test func `decodes every computer message`() {
     let fields = #""profile":{"id":"coding","name":"Coding"},"buttons":[{"id":"summary","name":"Summary"}]"#
     #expect(
-      Self.decode(#"{"type":"ready","protocol":4,"server":"Studio",\#(fields)}"#)
-        == .ready(protocolVersion: 4, server: "Studio", assistant: .coding))
+      Self.decode(#"{"type":"ready","protocol":5,"server":"Studio",\#(fields)}"#)
+        == .ready(protocolVersion: 5, server: "Studio", assistant: .coding))
     #expect(Self.decode(#"{"type":"clear","profile":{"id":"coding","name":"Coding"}}"#) == .clear(.coding))
     #expect(Self.decode(#"{"type":"route",\#(fields)}"#) == .route(.coding))
     for reason: EndReason in [.profileChanged, .noAssistant, .unavailable, .buttonUnavailable] {

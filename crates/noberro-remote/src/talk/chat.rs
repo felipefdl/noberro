@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use noberro_session::{CHAT_LINES, ChatState, TranscriptLine};
+use noberro_session::{CHAT_LINES, ChatState, Surface, TranscriptLine};
 use tokio::sync::{mpsc, watch};
 
 use super::{PAIRED_CHECK, PING_EVERY, ReadError, Reader, interval};
@@ -18,11 +18,23 @@ type SendResult<T = ()> = Result<T, mpsc::error::SendError<Bytes>>;
 struct Chat {
   shared: Arc<Shared>,
   device: Device,
+  surface: Surface,
   out: mpsc::Sender<Bytes>,
 }
 
-pub(super) async fn serve(shared: Arc<Shared>, device: Device, reader: Reader, out: mpsc::Sender<Bytes>) {
-  let chat = Chat { shared, device, out };
+pub(super) async fn serve(
+  shared: Arc<Shared>,
+  device: Device,
+  surface: Surface,
+  reader: Reader,
+  out: mpsc::Sender<Bytes>,
+) {
+  let chat = Chat {
+    shared,
+    device,
+    surface,
+    out,
+  };
   let mut check = interval(PAIRED_CHECK);
   let mut active = chat.shared.active.subscribe();
   let route = match chat.shared.active.binding() {
@@ -119,7 +131,7 @@ impl Chat {
             if let Some(end) = self.pairing_failure() {
               return self.send(end).await;
             }
-            match route.conversation.chat(text).await {
+            match route.conversation.chat(text, self.surface).await {
               Ok(()) => self.send(ServerMessage::Accepted).await?,
               Err(message) => self.send(ServerMessage::Rejected { message: &message }).await?,
             }

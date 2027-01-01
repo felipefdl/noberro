@@ -15,7 +15,7 @@ use noberro_session::provider;
 use noberro_session::secrets::{EndpointToken, keys};
 use noberro_session::{
   Config, KeyringSecrets, LayeredSecrets, MemorySecrets, Phase, ProfileId, ResolvedProfile, Role, Secrets, Session,
-  SessionEvent, ToolState,
+  SessionEvent, Surface, ToolState,
 };
 use tokio::sync::broadcast;
 use tokio::time::Instant;
@@ -276,7 +276,7 @@ pub async fn say(turns: Vec<String>, no_audio: bool, key: &KeyArgs) -> io::Resul
   let mut events = session.events();
   let mut printer = Printer::new(false);
   let result = async {
-    session.talk().await;
+    session.talk(Surface::Computer).await;
     until_listening(&mut events, &mut printer).await?;
     for turn in turns {
       if let Some(wait) = sleep_turn(&turn) {
@@ -289,7 +289,7 @@ pub async fn say(turns: Vec<String>, no_audio: bool, key: &KeyArgs) -> io::Resul
           continue;
         }
         "talk" => {
-          session.talk().await;
+          session.talk(Surface::Computer).await;
           until_listening(&mut events, &mut printer).await?;
           continue;
         }
@@ -341,7 +341,7 @@ pub async fn button(requested: &str, no_audio: bool, key: &KeyArgs) -> io::Resul
   }
   let session = builder.spawn();
   let mut events = session.events();
-  if !session.run_button(&id).await {
+  if !session.run_button(&id, Surface::Computer).await {
     session.shutdown().await;
     return Err(io::Error::other("The selected button is unavailable."));
   }
@@ -378,7 +378,7 @@ pub async fn talk(key: &KeyArgs) -> io::Result<()> {
     crate::remote::serve(&config, &session, switch).await?;
   }
   let mut events = session.events();
-  session.talk().await;
+  session.talk(Surface::Computer).await;
   let mut printer = Printer::new(true);
   printer.print(&SessionEvent::Phase(session.phase()))?;
   let result = async {

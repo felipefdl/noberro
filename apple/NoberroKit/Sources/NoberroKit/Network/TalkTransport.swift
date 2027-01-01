@@ -13,7 +13,7 @@ public enum TalkEvent: Equatable, Sendable {
 public protocol TalkTransport: Sendable {
   /// Opens a stream to one paired computer whose first frame is `hello` with `start`; it returns once the computer
   /// has answered `200`. `PairingError.notPaired` when that computer is not paired.
-  func connect(_ start: HelloStart, to computer: PairedLink.ID) async throws -> any TalkChannel
+  func connect(_ start: HelloStart, surface: StreamSurface, to computer: PairedLink.ID) async throws -> any TalkChannel
 }
 
 /// The path actually carrying a stream, independent of the user's connection preference.
@@ -70,7 +70,7 @@ public enum TalkError: Error, Equatable, LocalizedError {
 /// The transport over URLSession: one bidirectional HTTP/2 stream per conversation, with the device's client
 /// certificate and the stored CA as the only anchor. Automatic selects one destination before sending `hello`.
 public struct URLSessionTalkTransport: TalkTransport {
-  typealias Open = @Sendable (URL, HelloStart, Duration, PairedRoute) async throws -> any TalkChannel
+  typealias Open = @Sendable (URL, HelloStart, StreamSurface, Duration, PairedRoute) async throws -> any TalkChannel
 
   private let store: any PairingStore
   private let connectTimeout: Duration
@@ -85,7 +85,7 @@ public struct URLSessionTalkTransport: TalkTransport {
   init(
     store: any PairingStore, connectTimeout: Duration = .seconds(5), localNetwork: LocalNetworkAccess = .live,
     requester: any HostRequester = URLSessionHostRequester(),
-    open: @escaping Open = { try await TalkStream.open(url: $0, hello: $1, timeout: $2, route: $3) }
+    open: @escaping Open = { try await TalkStream.open(url: $0, hello: $1, surface: $2, timeout: $3, route: $4) }
   ) {
     self.store = store
     self.connectTimeout = connectTimeout
@@ -94,7 +94,9 @@ public struct URLSessionTalkTransport: TalkTransport {
     self.open = open
   }
 
-  public func connect(_ start: HelloStart, to computer: PairedLink.ID) async throws -> any TalkChannel {
+  public func connect(_ start: HelloStart, surface: StreamSurface, to computer: PairedLink.ID) async throws
+    -> any TalkChannel
+  {
     guard let pairing = try store.pairing(computer) else { throw PairingError.notPaired }
     let route: PairedRoute
     do {
@@ -114,7 +116,7 @@ public struct URLSessionTalkTransport: TalkTransport {
       guard let url = PairedLink.url(host: host, port: route.port, path: "/v1/talk") else { continue }
       try Task.checkCancellation()
       do {
-        let stream = try await open(url, start, connectTimeout, route)
+        let stream = try await open(url, start, surface, connectTimeout, route)
         if route.kind == .direct { store.recordWorkingHost(host, for: computer) }
         return stream
       } catch let error as TalkError {
