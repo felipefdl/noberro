@@ -207,7 +207,7 @@ more, exactly as given, and never try other spellings: when no agent matches, na
 and ask which one they mean.\n\n\
 When you tell the person about an agent, name it by its project, and by its session title only when the project \
 has several agents (its program when two are alike); never give a handle, terminal id, address, or any other \
-identifier unless the person asks for it.";
+identifier unless the person asks for it, not even to tell two agents apart or to say whose screen you read.";
 
 /// `start_agent`'s answer when no program was named and none is the default.
 const NO_DEFAULT_PROGRAM: &str = "No program was named and no default program is set. Ask the person which program \
@@ -1276,11 +1276,19 @@ impl Agents {
       .read(&target.address, raw)
       .await
       .map_err(|error| failed(&error))?;
-    let tail = shape::screen_tail(&screen.text, usize_from(lines), MAX_CHARS - 200);
+    // The header names the agent as the person knows it, so reads of several agents are told apart by it and not by
+    // their handles.
+    let header = format!("[screen of {}]\n", target.label);
+    let tail = shape::screen_tail(
+      &screen.text,
+      usize_from(lines),
+      MAX_CHARS.saturating_sub(200 + header.len()),
+    );
     let mut text = target
       .note
       .as_ref()
       .map_or_else(String::new, |note| format!("[{note}]\n"));
+    text.push_str(&header);
     if tail.cut {
       text.push_str("[earlier lines cut]\n");
     }

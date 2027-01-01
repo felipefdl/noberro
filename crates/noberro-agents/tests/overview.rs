@@ -660,7 +660,10 @@ async fn blocked_and_error_qualify_and_starting_work_does_not() {
   assert_eq!(screen.as_deref(), Some(decision));
   let (error, read) = client.call("read_agent", json!({"agent": "t7"})).await;
   assert!(!error, "{read}");
-  assert_eq!(read, decision);
+  assert_eq!(
+    read,
+    format!("[screen of the omp agent in idleproj (session \"Task of t7\")]\n{decision}")
+  );
   let (_, updates, _) = client.watch(json!({"cursor": cursor, "wait_seconds": 0})).await;
   assert!(updates.is_empty(), "{updates:?}");
 }
@@ -1063,7 +1066,10 @@ async fn automatic_reads_keep_an_unfamiliar_prompt_and_footer_without_scrolling_
 
   let (error, read) = client.call("read_agent", json!({"agent": "t1", "lines": 2})).await;
   assert!(!error, "{read}");
-  assert_eq!(read, "❯ 32 45 31\nmodel: atlas · 34% context");
+  assert_eq!(
+    read.split_once('\n').map(|(_, screen)| screen),
+    Some("❯ 32 45 31\nmodel: atlas · 34% context")
+  );
 }
 
 /// Every request the fake received, in order.

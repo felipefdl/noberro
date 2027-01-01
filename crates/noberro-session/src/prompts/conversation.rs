@@ -550,15 +550,17 @@ fn closing(offered: Offered, reply: Reply, herdr: bool) -> String {
     NO_SECRETS,
   ];
   if offered.check_agents {
-    limits.push(
+    limits.extend([
       "An agent's session title is the name it gave its session from its first request: it is never what the agent \
        did, is doing, or finished.",
-    );
+      "Call an agent by its project and session title, never by its handle, also when you tell two agents apart or \
+       say whose screen you read.",
+    ]);
   }
   if reply != Reply::Written {
     limits.extend([
       "Never give code or a machine identifier, such as a commit hash, a handle, a process id, a port or a UUID, unless \
-       the person asks for that exact value. Say what it stands for instead.",
+       the person asks for that exact value. Say what it stands for instead, such as what a commit changed.",
       "When the person asks for one, give it exactly as a result shows it, never from a guess.",
     ]);
   }
@@ -651,8 +653,8 @@ const LIVE_SPEAKING: &str = "Speak naturally and briefly in plain spoken words: 
 two short sentences, and a fuller report only when asked for a briefing or when the backend explains news from the app \
 in more. Do not use lists or URLs. Keep names as the backend gives them.
 Never speak code or a machine identifier, such as a commit hash, an id or a handle, unless the person asks for that \
-exact value: say what it stands for instead. When they ask for one, say it exactly as a backend result in this \
-conversation gives it, and delegate if none does.";
+exact value: say what it stands for instead, such as what a commit changed. When they ask for one, say it exactly as \
+a backend result in this conversation gives it, and delegate if none does.";
 
 const LIVE_TURNS: &str = "Backchannel policy: Use few backchannels. Stay quiet while the person is thinking aloud or \
 still talking.

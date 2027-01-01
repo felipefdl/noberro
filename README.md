@@ -163,7 +163,7 @@ If you correct a prompt you already sent, Noberro sends the replacement to the o
 | `skill` | The guide to using direct agent tools. When available, call it once before using the other tools. | yes |
 | `ask_noberro` | Sends `request` to the token's assistant and returns its answer. Requires a profile and a writable endpoint. | |
 | `check_agents` | An overview for "check my agents": a headline counting agents by state, then each recent agent with its project, state, and the end of its screen. By default only the agents that changed since the last check. | yes |
-| `read_agent` | The last lines of an agent's screen and history, including visible input: 40 by default, up to 200. | yes |
+| `read_agent` | The last lines of an agent's screen and history, including visible input, under a line naming the agent: 40 by default, up to 200. | yes |
 | `list_agents` | Live terminals, including shells: project, name, status, program, folder, session title, and a handle. `done` means the agent finished a turn and is still live. `all=true` adds exited terminals (`finished`) after the live ones. You can read their history but can't show or close them. | yes |
 | `list_templates` | hc templates: ready-made agent roles by name and description. | yes |
 | `start_agent` | Starts a template or command line in a Herdr tab, with an optional first task, project name or folder (`cwd`), and tab name. | |

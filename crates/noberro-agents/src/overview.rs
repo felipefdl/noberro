@@ -61,8 +61,9 @@ pub struct Footer {
 }
 
 /// What every output with handles says about them.
-pub const HANDLE_NOTE: &str = "A [handle …] is for tool calls only: to the person, name an agent by its project, by \
-its session title only when the project has several agents, and by its program when two are alike.";
+pub const HANDLE_NOTE: &str = "A [handle …] is for tool calls only and is never said to the person, not even to tell \
+two agents apart: to the person, name an agent by its project, by its session title only when the project has several \
+agents, and by its program when two are alike.";
 
 /// What every output with session titles says about them.
 pub const TITLE_NOTE: &str = "A session title only names the session, from its first request: it is not what the agent \
@@ -576,8 +577,9 @@ mod tests {
        - project lakeside: an omp agent with no session title is blocked and needs the person (2 min). [handle t3]\n\
        - project working: an omp agent with no session title finished its latest turn 3 hours ago. [handle t1]\n\
        For longer terminal excerpts from one project, call check_agents with project and scope \"all\".\n\
-       A [handle …] is for tool calls only: to the person, name an agent by its project, by its session title only \
-       when the project has several agents, and by its program when two are alike. A session title only names the \
+       A [handle …] is for tool calls only and is never said to the person, not even to tell two agents apart: to \
+       the person, name an agent by its project, by its session title only when the project has several agents, \
+       and by its program when two are alike. A session title only names the \
        session, from its first request: it is not what the agent did, is doing, or finished.\n\n\
        14 older agents, last active more than 12 hours ago, not listed.\n\
        3 unchanged since the last check: 2 finished, 1 still working.\n\

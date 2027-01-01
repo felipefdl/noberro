@@ -649,7 +649,7 @@ async fn tools_shape_hc_answers_and_report_hc_errors_as_tool_errors() {
   assert!(sent.ends_with("screen of t1\n> ok"), "{sent}");
 
   let (_, read) = call(&server, "read_agent", &json!({"agent": "t1", "lines": 1})).await;
-  assert_eq!(read, "> ok");
+  assert_eq!(read, "[screen of the claude agent in work (session \"busy\")]\n> ok");
 
   let (error, missing) = call(&server, "read_agent", &json!({"agent": "missing"})).await;
   assert!(error);
