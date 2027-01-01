@@ -179,6 +179,7 @@ pub async fn generate_role(
 ) -> Result<String, String> {
   #[derive(Serialize)]
   struct Input<'a> {
+    preset: &'static str,
     request: &'a str,
     tools: &'a [ToolSummary],
     references: &'a [Reference],
@@ -193,6 +194,7 @@ pub async fn generate_role(
     .writer_text(provider, key, info.text_model.to_owned(), Some("high".to_owned()))
     .ok_or_else(|| format!("{} cannot generate a role.", info.name))?;
   let input = serde_json::to_string(&Input {
+    preset: preset_role(profile.template),
     request: brief,
     tools,
     references,
