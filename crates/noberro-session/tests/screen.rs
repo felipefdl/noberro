@@ -107,20 +107,22 @@ async fn screen_tools(config: &Config) -> Option<Vec<String>> {
 
 #[tokio::test]
 async fn the_config_decides_which_screen_tools_are_offered() {
-  let config = Config::default();
+  let mut config = Config::default();
+  assert_eq!(screen_tools(&config).await, None);
+
+  config.profiles[0].screen = true;
   assert_eq!(
     screen_tools(&config).await.unwrap(),
     ["look_at_screen", "show_screen_to_agent"]
   );
-  let mut read_only = Config::default();
-  read_only.profiles[0].herdr.read_only = true;
-  assert_eq!(screen_tools(&read_only).await.unwrap(), ["look_at_screen"]);
-  let mut no_agents = Config::default();
-  no_agents.profiles[0].herdr.enabled = false;
-  assert_eq!(screen_tools(&no_agents).await.unwrap(), ["look_at_screen"]);
-  let mut off = Config::default();
-  off.profiles[0].screen = false;
-  assert_eq!(screen_tools(&off).await, None);
+  config.profiles[0].herdr.read_only = true;
+  assert_eq!(screen_tools(&config).await.unwrap(), ["look_at_screen"]);
+  config.profiles[0].herdr.read_only = false;
+  config.profiles[0].herdr.enabled = false;
+  assert_eq!(screen_tools(&config).await.unwrap(), ["look_at_screen"]);
+
+  config.profiles[0].screen = false;
+  assert_eq!(screen_tools(&config).await, None);
 }
 
 #[tokio::test]

@@ -14,7 +14,7 @@
 //! provider = "xai"
 //! confirmation = "none"
 //! shortcut = "Ctrl+Alt+A"
-//! screen = true
+//! screen = false
 //!
 //! [profiles.providers.xai]
 //! voice = "eve"
@@ -348,7 +348,7 @@ pub struct ProfileConfig {
   #[serde(default)]
   /// Connectors owned by this assistant, including disabled definitions.
   pub connectors: Vec<McpServerConfig>,
-  #[serde(default = "screen_default")]
+  #[serde(default)]
   /// Whether to offer the screen tools.
   pub screen: bool,
   #[serde(default)]
@@ -427,7 +427,7 @@ impl ProfileConfig {
         Preset::Home | Preset::General | Preset::Personal => Vec::new(),
       },
       connectors: Vec::new(),
-      screen: screen_default(),
+      screen: false,
       endpoint: EndpointSettings::default(),
       herdr: HerdrSettings {
         enabled: template == Preset::Coding,
@@ -724,10 +724,6 @@ pub struct AudioSettings {
   pub keep_ready: bool,
   /// The tone played when a person opens a conversation; [`StartTone::Off`] for none.
   pub start_tone: StartTone,
-}
-
-const fn screen_default() -> bool {
-  true
 }
 
 /// How to deliver agent alerts when voice isn't already open.
@@ -1676,12 +1672,24 @@ mod tests {
   }
 
   #[test]
-  fn templates_start_without_mcp_and_only_coding_enables_herdr() {
+  fn templates_start_without_screen_or_mcp_and_only_coding_enables_herdr() {
     for template in [Preset::Coding, Preset::General, Preset::Home, Preset::Personal] {
       let profile = ProfileConfig::preset_defaults(template);
       assert_eq!(profile.herdr.enabled, template == Preset::Coding);
+      assert!(!profile.screen);
       assert_eq!(profile.connectors, []);
     }
+  }
+
+  #[test]
+  fn screen_access_requires_an_explicit_grant_and_survives_migration() {
+    let current = Config::parse("[[profiles]]\nid='coding'\nname='Coding'\nprovider='xai'").unwrap();
+    assert!(!current.config.active().unwrap().screen);
+
+    let migrated = Config::parse("[screen]\nenabled = true").unwrap().config;
+    assert!(migrated.active().unwrap().screen);
+    let saved = Config::parse(&migrated.to_toml().unwrap()).unwrap().config;
+    assert!(saved.active().unwrap().screen);
   }
 
   #[test]
@@ -2098,7 +2106,7 @@ mod tests {
     assert_eq!(xai.voice, "eve");
     assert!(xai.web_search);
     assert!(xai.x_search);
-    assert!(config.profiles[0].screen);
+    assert!(!config.profiles[0].screen);
     assert_eq!(config.profiles[0].vision_model().as_deref(), Some("grok-4.7"));
     assert!(config.profiles[0].herdr.enabled);
     assert_eq!(config.profiles[0].herdr.default_program, None);

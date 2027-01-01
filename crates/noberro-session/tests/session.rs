@@ -3560,6 +3560,7 @@ async fn a_prompt_names_only_the_tools_its_model_is_offered() {
   for provider_id in ["xai", "openai", "meta"] {
     for case in &offer_cases() {
       let mut config = settings_config(provider_id);
+      config.profile.screen = true;
       (case.set)(&mut config);
       let mut h = settings_harness(config, case.clipboard);
       let provider = h.talk().await;
@@ -3584,6 +3585,7 @@ async fn a_prompt_names_only_the_tools_its_model_is_offered() {
           "unfollow_agent",
           "start_agent",
           "interrupt_agent",
+          "look_at_screen",
           "show_screen_to_agent",
           "copy_to_clipboard",
           "web_search",
@@ -3621,11 +3623,13 @@ async fn read_only_changes_the_tools_and_both_prompts_in_the_open_conversation()
   let known = known_tools();
   for provider_id in ["xai", "openai", "meta"] {
     let mut config = settings_config(provider_id);
+    config.profile.screen = true;
     let mut h = settings_harness(config.clone(), true);
     let provider = h.talk().await;
     assert!(provider.setup.instructions.contains("send_message"));
-    for read_only in [true, false] {
+    for (read_only, screen) in [(true, true), (false, true), (false, false), (false, true)] {
       config.profile.herdr.read_only = read_only;
+      config.profile.screen = screen;
       h.session.reload(config.clone()).await;
       let update = provider.next_tool_update().await;
       let voice = update.voice_instructions.as_deref();
@@ -3633,20 +3637,18 @@ async fn read_only_changes_the_tools_and_both_prompts_in_the_open_conversation()
       assert_model_tools(&known, &update.tools, &update.instructions, voice, provider_id);
       assert!(update.instructions.contains("check_agents"));
       let names = tool_names(&update.tools);
-      assert!(names.iter().any(|name| name == "list_templates"));
+      let has = |name: &str| names.iter().any(|tool| tool == name);
+      assert!(has("list_templates"));
+      assert_eq!(has("look_at_screen"), screen, "{provider_id}");
+      assert_eq!(has("show_screen_to_agent"), screen && !read_only, "{provider_id}");
       for name in [
         "start_agent",
         "send_message",
         "correct_message",
         "interrupt_agent",
         "stop_agent",
-        "show_screen_to_agent",
       ] {
-        assert_eq!(
-          names.iter().any(|tool| tool == name),
-          !read_only,
-          "{provider_id}: {name}"
-        );
+        assert_eq!(has(name), !read_only, "{provider_id}: {name}");
       }
       assert!(update.instructions.contains("## agents tools"));
       assert_eq!(update.instructions.contains("read-only"), read_only);

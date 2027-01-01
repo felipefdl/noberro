@@ -289,6 +289,7 @@ mod tests {
       assert_eq!(profile.template, template);
       assert_eq!(profile.name, name);
       assert_eq!(profile.herdr.enabled, found);
+      assert!(!profile.screen);
       let [prompt, email] = result.config.writers.as_slice() else {
         panic!("expected both starter writers");
       };
