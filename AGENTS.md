@@ -27,7 +27,7 @@ Dependencies point one way: `noberro-agents` and `noberro-audio` depend on no wo
 - Use a heading per topic and one direct rule per bullet for the editable button instructions and the fixed rules around personal preferences. Keep the provider-specific headings and order in `docs/prompts.md`. Never save built-in or generated text as personal preferences. Save a generated profile role only when the person asked for it, reviewed it and chose to save it.
 - `docs/remote-protocol.md` is the contract between `noberro-remote` and the Apple apps. A change to it, the Rust side, and the Swift side land together.
 - Secrets reach no log, test output, or report: the MCP bearer token (nor a request path that contains it), provider API keys, a pairing token, an offer URI, a private key.
-- `just check` passes on macOS, Linux, and Windows for the whole workspace, `noberro-app` included (CI runs all three). Platform-only code sits behind `cfg` with a working path elsewhere; Unix file modes behind `cfg(unix)`.
+- CI requires `just check` to pass for the whole workspace, including `noberro-app`, on macOS, Linux, and Windows. Platform-only code sits behind `cfg` with a working path elsewhere; Unix file modes behind `cfg(unix)`.
 - `unsafe_code` is denied workspace-wide. `unsafe` exists only in `crates/noberro-app/src/platform.rs`, `crates/noberro-audio/src/macos/permission.rs`, and `crates/noberro-session/src/screen/pointer.rs`, each under an `allow` or `expect` of `unsafe_code` with a `reason`; new native calls go into one of those files.
 - Logging has two depths: INFO for the everyday log, `tracing::debug!` for the detailed log that `[app] debug_logs` turns on. Code never reads the setting.
 - Rust tests reach no real hc, Herdr window, keychain, clipboard, config folder, provider API, or audio device: each crate's `AGENTS.md` names its fakes. Tests run with `TZ=UTC` under nextest (the `just` recipes set both).
@@ -36,9 +36,11 @@ Dependencies point one way: `noberro-agents` and `noberro-audio` depend on no wo
 
 ## Commands
 
+For focused verification, use `just t` for the affected Rust tests, `just task` for a crate, or the affected Apple target's build or tests. For UI feedback, rebuild the affected app and exercise the changed interaction in the running app. A local rebuild does not require either full gate.
+
 ```sh
 just check                               # the gate CI runs: fmt-check, lints-inherit, deny, audit, machete, clippy, test
-just task noberro-agents                 # clippy and tests for one crate while a change is in progress
+just task noberro-agents                 # clippy and tests for one crate
 just t noberro-agents 'test(restart)'    # a nextest filter within one crate
 just fmt                                 # format the workspace
 just apple-check                         # the Apple gate (macOS with Xcode); not part of `just check`
