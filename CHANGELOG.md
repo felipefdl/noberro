@@ -2,6 +2,11 @@
 
 What changed in each release of Noberro, newest first, written for the people who use it. Each release has a `## <version> - <YYYY-MM-DD>` heading, then one `- ` line for each change. A change may start with a short `**title.**` in bold; the rest is plain text. A release's section opens its notes on GitHub.
 
+## 0.17.0 - 2027-01-01
+
+- **Your assistant knows which device you're using.** It's told whether you're at the computer, on iPhone, iPad, Apple Watch, or CarPlay, for both voice and chat.
+- **Update the Mac and your devices together.** This version of the Mac app connects only to the matching iPhone, iPad, and Apple Watch apps, and the other way around.
+
 ## 0.16.1 - 2027-01-01
 
 - **Screen is off by default.** Turn it on for each assistant under **Connectors**. Saved choices stay as they are. If your config omits `screen`, that assistant has no screen access.
