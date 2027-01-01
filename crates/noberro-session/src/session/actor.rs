@@ -391,10 +391,9 @@ struct Turns {
 /// What the Herdr window shows for an answer line.
 struct Showing {
   line: u64,
-  agents: Vec<Mention>,
-  /// A brief over several agents, marked as the voice reaches each.
-  brief: bool,
-  reached: Option<usize>,
+  /// An answer about several agents: how the voice names them. The window follows it to each.
+  names: Option<herdr_app::Names>,
+  reached: Option<herdr_app::Reach>,
 }
 
 struct Audio {
@@ -485,8 +484,6 @@ pub(super) struct Actor {
   herdr: Option<HerdrApp>,
   /// The agents this turn's tool results were about, in order, without repeats.
   turn_about: Vec<Mention>,
-  /// They came from an overview (`check_agents` listing several, or an announcement): the answer is a brief.
-  turn_overview: bool,
   /// What the window shows for an answer line.
   showing: Option<Showing>,
   /// Waits for a quiet moment to apply voice settings or a start-only voice prompt.
@@ -565,7 +562,6 @@ impl Actor {
       reopen: None,
       herdr: None,
       turn_about: Vec::new(),
-      turn_overview: false,
       showing: None,
       speech: Speech::default(),
       speed: crate::config::Speed::NORMAL,
@@ -1740,7 +1736,6 @@ impl Actor {
   /// A new turn: the person spoke or typed, or an announcement starts.
   fn new_turn(&mut self) {
     self.turn_about.clear();
-    self.turn_overview = false;
   }
 
   /// The provider's voice model hands its work to a backend model.
@@ -1809,9 +1804,6 @@ impl Actor {
     }
     // An overview of several agents is no work with any of them.
     let overview = matches!(tool, "check_agents" | "list_agents") && result.about.len() > 1;
-    if overview {
-      self.turn_overview = true;
-    }
     let mut assignment = updates::assignment(tool, &run.arguments);
     for agent in result.about.clone() {
       if !overview && !matches!(tool, "ignore_agents" | "unignore_agents") {
@@ -1846,49 +1838,52 @@ impl Actor {
     });
   }
 
-  /// An assistant line starts: show the agent it is about, or list the agents of a brief.
+  /// An assistant line starts: show the agent it is about, or follow the voice through the agents of an answer about
+  /// several.
   fn show_for_line(&mut self, line: u64) {
     let Some(herdr) = &self.herdr else {
       return;
     };
-    let agents = self.turn_about.clone();
-    let brief = match agents.as_slice() {
+    let names = match self.turn_about.as_slice() {
       [] => return,
       [agent] => {
         herdr.answer(agent.clone());
-        false
+        None
       }
-      _ if self.turn_overview => {
-        herdr.brief(agents.clone());
-        true
+      agents => {
+        herdr.brief(agents.to_vec());
+        Some(herdr_app::Names::of(agents))
       }
-      _ => return,
     };
-    tracing::debug!(line, brief, agents = agents.len(), "showing the agents of an answer");
+    tracing::debug!(
+      line,
+      brief = names.is_some(),
+      agents = self.turn_about.len(),
+      "showing the agents of an answer"
+    );
     self.showing = Some(Showing {
       line,
-      agents,
-      brief,
+      names,
       reached: None,
     });
   }
 
-  /// The voice moved on in `line`: mark (or focus) the brief's agent it reached.
+  /// The voice moved on in `line`: mark (or focus) the agent it reached in an answer about several.
   fn advance_showing(&mut self, line: u64, chars: usize) {
-    let Some(showing) = self
-      .showing
-      .as_mut()
-      .filter(|showing| showing.line == line && showing.brief)
+    let Some(showing) = self.showing.as_mut().filter(|showing| showing.line == line) else {
+      return;
+    };
+    let Some(reach) = showing
+      .names
+      .as_ref()
+      .and_then(|names| names.reached(&self.speech.text, chars))
     else {
       return;
     };
-    let Some(index) = herdr_app::reached(&self.speech.text, chars, &showing.agents) else {
-      return;
-    };
-    if showing.reached != Some(index) {
-      showing.reached = Some(index);
+    if showing.reached != Some(reach) {
+      showing.reached = Some(reach);
       if let Some(herdr) = &self.herdr {
-        herdr.reached(index);
+        herdr.reached(reach);
       }
     }
   }
@@ -2571,7 +2566,6 @@ impl Actor {
         self.mention(agent.clone());
       }
     }
-    self.turn_overview = self.turn_about.len() > 1;
     if opening {
       self.turns.announcing = news;
     }

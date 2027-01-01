@@ -2,14 +2,17 @@
 //!
 //! The Herdr app, a separate program, shows the person's agents in a window; its `herdr-app` command changes what
 //! that window shows. While the assistant answers about one agent, the window peeks at that agent's terminal. While it
-//! briefs on several, a small overlay (the [`MOD_NAME`] mod, installed into the app's home) lists them and marks the
-//! one being spoken. With `auto_focus`, the window focuses each agent as the voice reaches it instead. The person can
-//! also ask to see an agent ([`show`]): the window focuses it, after giving it a tab when it has no place there.
+//! answers about several, a small overlay (the [`MOD_NAME`] mod, installed into the app's home) lists them and marks
+//! the one being spoken. With `auto_focus`, the window focuses each agent as the voice reaches it instead: the agent a
+//! word of its session title names, or for a named project its first agent the window goes to ([`Names`]). The person
+//! can also ask to see an agent ([`show`]): the window focuses it, after giving it a tab when it has no place there.
 //!
 //! The window is optional. When it is closed, `herdr-app` is missing, or a call fails or takes longer than
 //! [`CALL_TIMEOUT`], nothing happens and nothing is reported beyond a debug line. Calls run in order on their own task,
 //! never on a turn's path; [`HerdrApp::in_front`] reads the agent in front there too, after the calls queued before
-//! it. A focus the task made (`auto_focus`) is reported when it succeeded, before any later read is answered. The two exceptions run where they are asked for: [`agent_in_front`], read once as a conversation opens, and
+//! it. A focus the task made (`auto_focus`) is reported once the window shows that agent in front, before any later
+//! read is answered: a call the window accepted without moving, as for an agent with no tab, is no focus. The two
+//! exceptions run where they are asked for: [`agent_in_front`], read once as a conversation opens, and
 //! [`show`], whose failure is the tool's answer. Only `status` and `ls` are used to find the window: they never open
 //! one. Peeks and overlays the person opened are left alone: a peek is closed only when it is the one this module
 //! opened, and nothing is opened over an overlay already on screen.
@@ -49,7 +52,7 @@ pub struct HerdrApp {
 enum Op {
   Answer(Mention),
   Brief(Vec<Mention>),
-  Reached(usize),
+  Reached(Reach),
   End,
   Shown,
   Front(oneshot::Sender<Option<String>>),
@@ -83,15 +86,15 @@ impl HerdrApp {
     let _ = self.ops.send(Op::Answer(agent));
   }
 
-  /// A brief over `agents`, in the order it presents them, starts: list them in the overlay (with `auto_focus`, wait
-  /// for [`HerdrApp::reached`]). Ends whatever was shown before.
+  /// An answer about several `agents` starts: list them in the overlay (with `auto_focus`, wait for
+  /// [`HerdrApp::reached`]). Ends whatever was shown before.
   pub fn brief(&self, agents: Vec<Mention>) {
     let _ = self.ops.send(Op::Brief(agents));
   }
 
-  /// The voice reached the brief's agent at `index`: mark it (focus it with `auto_focus`).
-  pub fn reached(&self, index: usize) {
-    let _ = self.ops.send(Op::Reached(index));
+  /// The voice reached an agent of that answer: mark it (focus it with `auto_focus`).
+  pub fn reached(&self, reach: Reach) {
+    let _ = self.ops.send(Op::Reached(reach));
   }
 
   /// The answer or brief ended: close what was opened for it.
@@ -158,47 +161,134 @@ fn names(listing: &Value, address: &str) -> bool {
   }
 }
 
-/// Which of `agents` (a brief, in order) the voice has reached after `heard` characters of `text`.
-///
-/// It is the last agent whose project the heard text has named, found in order, so a project named twice counts for
-/// the later agent only after the earlier one. `None` before the first.
-pub fn reached(text: &str, heard: usize, agents: &[Mention]) -> Option<usize> {
-  let lower: Vec<char> = text.chars().flat_map(char::to_lowercase).collect();
-  let mut from = 0;
-  let mut current = None;
-  for (index, agent) in agents.iter().enumerate() {
-    let Some((at, len)) = needles(agent)
-      .iter()
-      .filter_map(|needle| find_word(&lower, needle, from).map(|at| (at, needle.len())))
-      .min_by_key(|(at, _)| *at)
-    else {
-      continue;
-    };
-    if at >= heard {
-      break;
-    }
-    current = Some(index);
-    from = at + len;
-  }
-  current
+/// Where the voice is in an answer about several agents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reach {
+  /// The agent it is on, by its place among the answer's agents.
+  pub agent: usize,
+  /// The voice named the agent's project, not the agent: another agent of that project can stand for it.
+  pub project: bool,
 }
 
-/// The ways a brief names `agent`'s project: the whole project, then each part of a `machine: folder` name.
-fn needles(agent: &Mention) -> Vec<Vec<char>> {
-  let project = agent.project.trim();
-  let mut needles = vec![project.to_owned()];
-  needles.extend(
-    project
-      .split([':', '/'])
-      .map(str::trim)
-      .filter(|part| part.chars().count() >= 3 && *part != project)
-      .map(str::to_owned),
-  );
-  needles
-    .into_iter()
-    .filter(|needle| !needle.is_empty())
-    .map(|needle| needle.chars().flat_map(char::to_lowercase).collect())
-    .collect()
+/// The state of an agent in the middle of a turn.
+const WORKING: &str = "working";
+/// The shortest word of a session title that names its agent.
+const TITLE_WORD_CHARS: usize = 4;
+
+/// How the agents of an answer are recognized in what the voice says.
+///
+/// A project, by its whole name or a part of a `machine: folder` name, names its first working agent here, else its
+/// first. Agents that share a project are told apart by a word of their session title that no other title here and
+/// no project name has. A title said in other words, such as a translation, names nobody.
+pub struct Names {
+  needles: Vec<Needle>,
+}
+
+struct Needle {
+  /// Lowercased.
+  word: Vec<char>,
+  reach: Reach,
+  /// A whole project name or a title word, which beats a part of another project's name said in the same place.
+  whole: bool,
+}
+
+impl Names {
+  /// The names of `agents`, in the order the answer got them.
+  pub fn of(agents: &[Mention]) -> Self {
+    let same = |agent: &Mention, other: &Mention| agent.project.trim() == other.project.trim();
+    let mut needles = Vec::new();
+    let mut project_words = HashSet::new();
+    for (index, agent) in agents.iter().enumerate() {
+      if agents.iter().take(index).any(|earlier| same(agent, earlier)) {
+        continue;
+      }
+      let lead = agents
+        .iter()
+        .position(|other| same(agent, other) && other.state == WORKING)
+        .unwrap_or(index);
+      let reach = Reach {
+        agent: lead,
+        project: true,
+      };
+      let project = agent.project.trim();
+      needles.extend(project_parts(project).map(|part| Needle {
+        word: part.chars().flat_map(char::to_lowercase).collect(),
+        reach,
+        whole: part == project,
+      }));
+      project_words.extend(words(project));
+    }
+    let titles: Vec<HashSet<String>> = agents.iter().map(|agent| words(&agent.title).collect()).collect();
+    for (index, (agent, title)) in agents.iter().zip(&titles).enumerate() {
+      // An agent alone in its project goes by the project: its title's words also describe other agents' work.
+      if agents.iter().filter(|other| same(agent, other)).count() < 2 {
+        continue;
+      }
+      let reach = Reach {
+        agent: index,
+        project: false,
+      };
+      needles.extend(
+        title
+          .iter()
+          .filter(|word| {
+            word.chars().count() >= TITLE_WORD_CHARS
+              && !project_words.contains(*word)
+              && titles.iter().filter(|other| other.contains(*word)).count() == 1
+          })
+          .map(|word| Needle {
+            word: word.chars().collect(),
+            reach,
+            whole: true,
+          }),
+      );
+    }
+    Self { needles }
+  }
+
+  /// Where the voice is after `heard` characters of `text`: at the name it said last. `None` before the first.
+  pub fn reached(&self, text: &str, heard: usize) -> Option<Reach> {
+    let lower: Vec<char> = text.chars().flat_map(char::to_lowercase).collect();
+    self
+      .needles
+      .iter()
+      .filter_map(|needle| {
+        last_word(&lower, &needle.word, heard).map(|at| (at, needle.word.len(), needle.whole, needle))
+      })
+      .max_by_key(|(at, len, whole, _)| (*at, *len, *whole))
+      .map(|(_, _, _, needle)| needle.reach)
+  }
+}
+
+/// The words of `text`, lowercased.
+fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+  text
+    .split(|c: char| !c.is_alphanumeric())
+    .filter(|word| !word.is_empty())
+    .map(str::to_lowercase)
+}
+
+/// The ways an answer names `project`: the whole name, then each part of a `machine: folder` name.
+fn project_parts(project: &str) -> impl Iterator<Item = &str> {
+  std::iter::once(project)
+    .chain(
+      project
+        .split([':', '/'])
+        .map(str::trim)
+        .filter(move |part| part.chars().count() >= 3 && *part != project),
+    )
+    .filter(|part| !part.is_empty())
+}
+
+/// Where `needle` last starts in `text` before `before`, as a whole word.
+fn last_word(text: &[char], needle: &[char], before: usize) -> Option<usize> {
+  let mut last = None;
+  let mut from = 0;
+  while let Some(at) = find_word(text, needle, from).filter(|at| *at < before) {
+    last = Some(at);
+    from = at + 1;
+  }
+  last
 }
 
 /// Where `needle` starts in `text` at or after `from`, as a whole word.
@@ -234,12 +324,40 @@ struct Peek {
   overlay: Option<String>,
 }
 
-/// A brief being shown.
+/// An answer about several agents being shown.
 struct Brief {
   agents: Vec<Mention>,
   current: Option<usize>,
+  /// The agent the window went to for it (`auto_focus`).
+  front: Option<usize>,
   /// The overlay this module opened for it.
   overlay: Option<String>,
+}
+
+impl Brief {
+  /// The agents that can stand for `reach`, best first: the agent itself, then, when only its project was named, the
+  /// others of that project here, working ones first.
+  fn candidates(&self, reach: Reach) -> Vec<usize> {
+    let Some(agent) = self.agents.get(reach.agent) else {
+      return Vec::new();
+    };
+    let mut order = vec![reach.agent];
+    if reach.project {
+      for working in [true, false] {
+        order.extend(
+          self
+            .agents
+            .iter()
+            .enumerate()
+            .filter(|(index, other)| {
+              *index != reach.agent && other.project == agent.project && (other.state == WORKING) == working
+            })
+            .map(|(index, _)| index),
+        );
+      }
+    }
+    order
+  }
 }
 
 impl Worker {
@@ -279,7 +397,7 @@ impl Worker {
         self.end().await;
         self.open_brief(agents).await;
       }
-      Op::Reached(index) => self.reach(index).await,
+      Op::Reached(reach) => self.reach(reach).await,
       Op::End => self.end().await,
       Op::Shown => self.close_peek().await,
       Op::Front(reply) => {
@@ -290,17 +408,29 @@ impl Worker {
     }
   }
 
-  /// Focuses `agent` and reports it once the window did.
-  async fn focus(&self, agent: &Mention) {
-    if self.cli.status().await.is_some()
-      && self
+  /// Focuses `agent` and reports it once the window shows it in front; whether it does. The window can accept the
+  /// call without moving, as for an agent with no tab there: that is no focus, and nothing is reported.
+  async fn focus(&self, agent: &Mention) -> bool {
+    if self.cli.status().await.is_none()
+      || self
         .cli
         .act("agent.focus", &json!({ "terminal": agent.address }))
         .await
-        .is_some()
+        .is_none()
     {
+      return false;
+    }
+    let moved = self
+      .cli
+      .status()
+      .await
+      .as_ref()
+      .and_then(front_agent)
+      .is_some_and(|front| front == agent.address);
+    if moved {
       (self.focused)(agent.address.clone());
     }
+    moved
   }
 
   async fn open_peek(&mut self, agent: Mention) {
@@ -360,6 +490,7 @@ impl Worker {
       self.brief = Some(Brief {
         agents,
         current: None,
+        front: None,
         overlay: None,
       });
       return;
@@ -373,6 +504,7 @@ impl Worker {
     let mut brief = Brief {
       agents,
       current: None,
+      front: None,
       overlay: None,
     };
     if write_state(&home, Some(&brief)).is_err() {
@@ -400,21 +532,33 @@ impl Worker {
     self.brief = Some(brief);
   }
 
-  async fn reach(&mut self, index: usize) {
+  async fn reach(&mut self, reach: Reach) {
     let Some(brief) = self.brief.as_mut() else {
       return;
     };
-    if brief.current == Some(index) {
+    if !self.auto_focus {
+      if brief.current != Some(reach.agent) && reach.agent < brief.agents.len() {
+        brief.current = Some(reach.agent);
+        if let Some(home) = &self.home {
+          let _ = write_state(home, self.brief.as_ref());
+        }
+      }
       return;
     }
-    let Some(agent) = brief.agents.get(index).cloned() else {
-      return;
-    };
-    brief.current = Some(index);
-    if self.auto_focus {
-      self.focus(&agent).await;
-    } else if let Some(home) = &self.home {
-      let _ = write_state(home, self.brief.as_ref());
+    let front = brief.front;
+    let candidates: Vec<(usize, Mention)> = brief
+      .candidates(reach)
+      .into_iter()
+      .filter_map(|index| Some((index, brief.agents.get(index)?.clone())))
+      .collect();
+    for (index, agent) in candidates {
+      // The window is there already, or goes there now. An agent without a tab is passed over.
+      if front == Some(index) || self.focus(&agent).await {
+        if let Some(brief) = self.brief.as_mut() {
+          brief.front = Some(index);
+        }
+        return;
+      }
     }
   }
 
@@ -593,43 +737,94 @@ mod tests {
   const BRIEF: &str = "Você tem quatro agentes. No projeto homeserver, a automação terminou. No xvan, os testes \
                        passaram. Em tmp, nada mudou. E o noberro ainda está trabalhando.";
 
+  fn titled(project: &str, title: &str, state: &str) -> Mention {
+    Mention {
+      address: format!("t-{title}"),
+      title: title.to_owned(),
+      state: state.to_owned(),
+      ..agent(project)
+    }
+  }
+
+  /// How many characters of `text` come before `word`.
+  fn at(text: &str, word: &str) -> usize {
+    text
+      .find(word)
+      .and_then(|bytes| text.get(..bytes))
+      .unwrap()
+      .chars()
+      .count()
+  }
+
+  const fn by_project(agent: usize) -> Reach {
+    Reach { agent, project: true }
+  }
+
+  const fn by_title(agent: usize) -> Reach {
+    Reach { agent, project: false }
+  }
+
   #[test]
   fn the_voice_reaches_each_agent_where_the_brief_names_its_project() {
-    let agents = [
+    let names = Names::of(&[
       agent("homeserver: Projects"),
       agent("xvan"),
       agent("tmp"),
       agent("noberro"),
-    ];
-    let at = |word: &str| {
-      BRIEF
-        .find(word)
-        .and_then(|bytes| BRIEF.get(..bytes))
-        .unwrap()
-        .chars()
-        .count()
-    };
-    assert_eq!(reached(BRIEF, 10, &agents), None, "before the first project");
-    assert_eq!(reached(BRIEF, at("homeserver") + 1, &agents), Some(0));
-    assert_eq!(reached(BRIEF, at("xvan") - 1, &agents), Some(0));
-    assert_eq!(reached(BRIEF, at("xvan") + 2, &agents), Some(1));
-    assert_eq!(reached(BRIEF, at("tmp") + 1, &agents), Some(2));
-    assert_eq!(reached(BRIEF, BRIEF.chars().count(), &agents), Some(3));
+    ]);
+    assert_eq!(names.reached(BRIEF, 10), None, "before the first project");
+    assert_eq!(names.reached(BRIEF, at(BRIEF, "homeserver") + 1), Some(by_project(0)));
+    assert_eq!(names.reached(BRIEF, at(BRIEF, "xvan") - 1), Some(by_project(0)));
+    assert_eq!(names.reached(BRIEF, at(BRIEF, "xvan") + 2), Some(by_project(1)));
+    assert_eq!(names.reached(BRIEF, at(BRIEF, "tmp") + 1), Some(by_project(2)));
+    assert_eq!(names.reached(BRIEF, BRIEF.chars().count()), Some(by_project(3)));
   }
 
   #[test]
-  fn an_agent_the_brief_never_names_is_skipped_and_words_inside_others_do_not_count() {
-    let agents = [agent("xvan"), agent("van"), agent("tmp")];
+  fn the_name_said_last_counts_in_any_order_and_words_inside_others_do_not() {
+    let end = BRIEF.chars().count();
+    let names = Names::of(&[agent("xvan"), agent("van"), agent("tmp")]);
     assert_eq!(
-      reached(BRIEF, BRIEF.chars().count(), &agents),
-      Some(2),
+      names.reached(BRIEF, end),
+      Some(by_project(2)),
       "van is only inside xvan"
     );
-    let later = [agent("tmp"), agent("xvan")];
+    let later = Names::of(&[agent("tmp"), agent("xvan")]);
     assert_eq!(
-      reached(BRIEF, BRIEF.chars().count(), &later),
-      Some(0),
-      "a project named before the previous one is not reached"
+      later.reached(BRIEF, at(BRIEF, "tmp") - 1),
+      Some(by_project(1)),
+      "xvan is said before tmp, whatever the order of the agents"
+    );
+    assert_eq!(later.reached(BRIEF, end), Some(by_project(0)));
+  }
+
+  #[test]
+  fn agents_of_one_project_are_told_apart_by_a_word_only_their_title_has() {
+    let names = Names::of(&[
+      titled("homeserver: home", "Deploy home with Docker Compose", "done"),
+      titled("home", "Assess migration", "done"),
+      titled("home", "Implement automation dashboards on mobile", "working"),
+      titled("home", "Reduce home font size and density", "working"),
+      titled("home", "Build Luau scripting on mobile", "working"),
+    ]);
+    let text = "No home, três agentes trabalhando: o de dashboards no celular, o de reduzir fonte e densidade da \
+                home, e o de scripting Luau. O deploy com Docker terminou, e o mobile segue.";
+    assert_eq!(
+      names.reached(text, at(text, "home") + 1),
+      Some(by_project(2)),
+      "a project stands for its first working agent, and its whole name beats a part of another's"
+    );
+    assert_eq!(names.reached(text, at(text, "dashboards") + 1), Some(by_title(2)));
+    assert_eq!(
+      names.reached(text, at(text, "scripting") - 1),
+      Some(by_project(2)),
+      "a translated title names nobody, and the project said again stands for the same agent"
+    );
+    assert_eq!(names.reached(text, at(text, "scripting") + 1), Some(by_title(4)));
+    assert_eq!(
+      names.reached(text, text.chars().count()),
+      Some(by_title(4)),
+      "an agent alone in its project goes by the project only, and a word two titles share names neither"
     );
   }
 

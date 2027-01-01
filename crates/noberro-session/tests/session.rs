@@ -481,12 +481,13 @@ impl ToolSource for FakeSource {
         return CallResult::error("no such tool");
       };
       tokio::time::sleep(found.delay).await;
-      // `about` names the projects of the agents the call was about, as the agent tools report them.
+      // `about` names the agents the call was about, as fake updates do: a project, or `project: {session title}` for
+      // one of several agents in it.
       let about = arguments
         .get("about")
         .and_then(Value::as_array)
-        .map_or_else(Vec::new, |projects| {
-          projects.iter().filter_map(Value::as_str).map(mention).collect()
+        .map_or_else(Vec::new, |agents| {
+          agents.iter().filter_map(Value::as_str).map(agent_of).collect()
         });
       CallResult {
         about,
@@ -4908,7 +4909,7 @@ mod herdr_window {
   /// A stand-in for `herdr-app` that records its calls and keeps a list of overlays, so no test touches a real window.
   /// Files in its folder switch failures on: `closed` (no window, as the real command reports it), `slow` (answers after
   /// 2 s), `refuse` (commands answer an error). `front` holds the handle `status` names as in front; `agent.focus`
-  /// writes it.
+  /// writes it, except for a terminal listed in `absent`: it has no tab, so the window accepts the call and stays.
   struct FakeWindow {
     dir: tempfile::TempDir,
   }
@@ -4946,7 +4947,8 @@ mod herdr_window {
           echo "o$n peek $t" >> "$D/overlays"; echo '{}' ;;
         mod.open) echo "o$n noberro-brief -" >> "$D/overlays"; echo '{}' ;;
         agent.focus)
-          printf '%s' "$3" | sed 's/.*"terminal":"\([^"]*\)".*/\1/' > "$D/front"; echo '{}' ;;
+          t=$(printf '%s' "$3" | sed 's/.*"terminal":"\([^"]*\)".*/\1/')
+          grep -qxF "$t" "$D/absent" 2>/dev/null || printf '%s' "$t" > "$D/front"; echo '{}' ;;
         overlay.close)
           id=$(printf '%s' "$3" | sed 's/.*"id":"\([^"]*\)".*/\1/')
           grep -v "^$id " "$D/overlays" > "$D/o.tmp"; mv "$D/o.tmp" "$D/overlays"; echo '{}' ;;
@@ -4980,6 +4982,16 @@ mod herdr_window {
     /// Puts the terminal `handle` in front, as the person does.
     fn front(&self, handle: &str) {
       std::fs::write(self.dir.path().join("front"), handle).unwrap();
+    }
+
+    /// Leaves the terminal `handle` without a tab in the window.
+    fn absent(&self, handle: &str) {
+      std::fs::write(self.dir.path().join("absent"), format!("{handle}\n")).unwrap();
+    }
+
+    /// The handle in front.
+    fn shows(&self) -> String {
+      std::fs::read_to_string(self.dir.path().join("front")).unwrap_or_default()
     }
 
     fn statuses(&self) -> usize {
@@ -5312,6 +5324,56 @@ mod herdr_window {
         .iter()
         .all(|call| !call.contains("peek") && !call.contains("mod.open"))
     );
+  }
+
+  #[tokio::test]
+  async fn auto_focus_follows_the_voice_through_agents_that_were_read_one_by_one() {
+    let window = FakeWindow::new();
+    let (mut h, device) = window_harness(&window, true);
+    let provider = h.talk().await;
+    call(&mut h, &provider, "read_agent", json!({"about": ["xvan", "tmp"]})).await;
+    answer(&provider, "In xvan the tests passed. And tmp is still working.", 4);
+    for step in 1..=4 {
+      device.hear(step * 24_000);
+      tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let commands = window.wait_for(|commands| commands.len() == 2).await;
+    assert_eq!(
+      commands,
+      [
+        r#"agent.focus {"terminal":"t-xvan"}"#,
+        r#"agent.focus {"terminal":"t-tmp"}"#
+      ]
+    );
+  }
+
+  #[tokio::test]
+  async fn a_named_project_shows_its_first_agent_that_has_a_tab() {
+    let window = FakeWindow::new();
+    let (mut h, device) = window_harness(&window, true);
+    window.absent("t-home-Deploy");
+    let provider = h.talk().await;
+    call(
+      &mut h,
+      &provider,
+      "check_agents",
+      json!({"about": ["home: {Deploy}", "home: {Dashboards}"]}),
+    )
+    .await;
+    answer(&provider, "In home one agent finished and one is in progress.", 2);
+    device.hear(24_000);
+    let commands = window.wait_for(|commands| commands.len() == 2).await;
+    assert_eq!(
+      commands,
+      [
+        r#"agent.focus {"terminal":"t-home-Deploy"}"#,
+        r#"agent.focus {"terminal":"t-home-Dashboards"}"#
+      ]
+    );
+    eventually("the agent with a tab in front", || {
+      window.shows() == "t-home-Dashboards"
+    })
+    .await;
   }
 
   #[tokio::test]
@@ -5784,6 +5846,30 @@ mod herdr_window {
     speak(&window, &provider).await;
     eventually("a note", || !contexts(&provider).is_empty()).await;
     assert!(contexts(&provider)[0].contains("the omp agent in api"));
+  }
+
+  #[tokio::test]
+  async fn a_focus_that_left_the_window_where_it_was_draws_no_note() {
+    let window = FakeWindow::new();
+    let (mut h, device, provider) = opened_with_web_in_front(&window, true).await;
+    window.absent("t-api");
+    call(&mut h, &provider, "read_agent", json!({"about": ["api"]})).await;
+    answer(&provider, "The api agent finished.", 1);
+    eventually("a focus attempt", || {
+      window
+        .calls()
+        .iter()
+        .any(|call| call == r#"do agent.focus {"terminal":"t-api"}"#)
+    })
+    .await;
+    device.hear(24_000);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    speak(&window, &provider).await;
+    assert_eq!(
+      contexts(&provider),
+      Vec::<String>::new(),
+      "web is still in front, as the model knows"
+    );
   }
 
   /// The model calls `name` with `arguments` as call `id`; waits for the call to finish and returns its output.
