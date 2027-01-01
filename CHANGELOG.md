@@ -2,6 +2,19 @@
 
 What changed in each release of Noberro, newest first, written for the people who use it. Each release has a `## <version> - <YYYY-MM-DD>` heading, then one `- ` line for each change. A change may start with a short `**title.**` in bold; the rest is plain text. A release's section opens its notes on GitHub.
 
+## 0.16.0 - 2026-12-31
+
+- **Noberro follows the agents it gives work to.** When an agent you sent work to, or asked Noberro to follow, answers, needs a decision or fails, Noberro tells you what it said in two to four sentences. You no longer turn Watch on for that.
+- **Watch adds every other agent.** With Watch on you also hear one sentence about agents you never touched. With it off they stay quiet.
+- **Updates say only what is new.** An update no longer repeats what an earlier one already told you.
+- Noberro names an agent by its project and session title, never by its short id, and says what a commit changed instead of its hash.
+- With Focus agents on, the Herdr window moves to each agent as Noberro names it, including when it read several agents, and skips an agent that has no tab.
+- The log has a line for every agent report and what became of it.
+- A writer in Discuss says one word after its first draft and no longer asks whether it works.
+- On iPhone, a Bluetooth output shows a neutral wireless symbol. AirPods symbols appear only for AirPods.
+- On iPhone Duo, Chat fits every pose: a sheet in narrow windows, a panel beside the voice screen in wide ones, and always open on the left half of a half-open display.
+- Settings on iPhone closes with one Done button that saves your changes, and the talk button shows Noberro's mark.
+
 ## 0.15.0 - 2026-12-30
 
 - **Noberro on iPad and iPhone Duo.** The iPhone app also runs on iPad, fits both displays of iPhone Duo, and works in every orientation.
